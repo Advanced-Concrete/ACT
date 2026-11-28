@@ -615,8 +615,8 @@
         ensureCleanPmPortalLayout();
         const hubLabel = effRole === 'supervisor' ? 'Supervisor Job Hub' : 'PM Project Hub';
         const viewMeta = {
-          pm_portal: { top: hubLabel,     eye: 'Project Workspace',      h1: hubLabel,     tab: 'docs' },
-          timecards: { top: 'Time Cards', eye: 'Crew Timekeeping',       h1: 'Time Cards', tab: 'hours' }
+          pm_portal: { top: hubLabel,     eye: 'Project Workspace', h1: hubLabel,     tab: 'docs' },
+          timecards: { top: 'Time Cards', eye: 'Crew Timekeeping',  h1: 'Time Cards', tab: 'hours' }
         };
         const cfg = viewMeta[featureKey] || viewMeta.pm_portal;
         activePmPortalTab = cfg.tab;
@@ -1336,8 +1336,8 @@
         body.innerHTML = `
           <div class="space-y-2.5">
             <div class="flex items-center justify-between gap-2 pb-2 border-b border-slate-800">
-              <h2 class="text-xs font-bold uppercase tracking-wider text-slate-300">Crew Hours (${totalHours.toFixed(1)} hrs)</h2>
-              <button onclick="openLogJobHoursModal()" class="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs">+ Log Hours</button>
+              <h2 class="text-xs font-bold uppercase tracking-wider text-slate-300">Crew Hours (${hoursList.length})</h2>
+              <span class="text-xs font-mono font-bold text-sky-400">${totalHours.toFixed(1)} hrs</span>
             </div>
             <div class="divide-y divide-slate-800">
               ${hoursList.map(t => `
@@ -1364,86 +1364,6 @@
           </div>
         `;
       }
-    }
-
-    function openLogJobHoursModal() {
-      const selectedJob = document.getElementById('pmPortalSelectedJob')?.value;
-      const jobOpts = (state.jobs || []).map(j => `<option value="${j.name.replace(/"/g, '&quot;')}" ${j.name === selectedJob ? 'selected' : ''}>${j.name}</option>`).join('');
-      const empOpts = (state.employees || []).map(e => `<option value="${e.full_name.replace(/"/g, '&quot;')}">${e.full_name}</option>`).join('');
-      const ccOpts = `<option value="">-- Cost Code --</option>` + (state.costCodes || []).map(c => `<option value="${c.name.replace(/"/g, '&quot;')}">${c.name}</option>`).join('');
-      const today = new Date().toISOString().slice(0, 10);
-
-      document.getElementById('modalTitle').textContent = 'Log Project Hours';
-      document.getElementById('modalBody').innerHTML = `
-        <div class="space-y-3 text-xs">
-          <div>
-            <label class="block font-bold text-slate-300 mb-1">Job Name</label>
-            <select id="logHrJob" class="w-full h-9 bg-slate-950 border border-slate-700 rounded-lg px-3 text-white">${jobOpts}</select>
-          </div>
-          <div class="grid grid-cols-2 gap-2">
-            <div>
-              <label class="block font-bold text-slate-300 mb-1">Employee</label>
-              <select id="logHrEmp" class="w-full h-9 bg-slate-950 border border-slate-700 rounded-lg px-2.5 text-white">${empOpts}</select>
-            </div>
-            <div>
-              <label class="block font-bold text-slate-300 mb-1">Work Date</label>
-              <input type="date" id="logHrDate" value="${today}" class="w-full h-9 bg-slate-950 border border-slate-700 rounded-lg px-2.5 text-white" />
-            </div>
-          </div>
-          <div class="grid grid-cols-2 gap-2">
-            <div>
-              <label class="block font-bold text-slate-300 mb-1">Hours</label>
-              <input type="number" step="0.25" id="logHrHours" placeholder="8.0" class="w-full h-9 bg-slate-950 border border-slate-700 rounded-lg px-3 text-white font-mono" />
-            </div>
-            <div>
-              <label class="block font-bold text-slate-300 mb-1">Cost Code</label>
-              <select id="logHrCc" class="w-full h-9 bg-slate-950 border border-slate-700 rounded-lg px-2 text-white">${ccOpts}</select>
-            </div>
-          </div>
-          <div>
-            <label class="block font-bold text-slate-300 mb-1">Work Notes (Optional)</label>
-            <input type="text" id="logHrNotes" placeholder="e.g. Footing pour & finish" class="w-full h-9 bg-slate-950 border border-slate-700 rounded-lg px-3 text-white" />
-          </div>
-          <div class="flex gap-2 pt-1">
-            <button onclick="saveLoggedJobHours()" class="flex-1 h-10 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold">Save Hours</button>
-            <button onclick="closeModal()" class="px-4 h-10 rounded-lg bg-slate-800 text-slate-300 font-bold border border-slate-700">Cancel</button>
-          </div>
-        </div>
-      `;
-      document.getElementById('appModal').classList.remove('hidden');
-    }
-
-    async function saveLoggedJobHours() {
-      const job_name = document.getElementById('logHrJob')?.value || '';
-      const employee_name = document.getElementById('logHrEmp')?.value || '';
-      const work_date = document.getElementById('logHrDate')?.value || new Date().toISOString().slice(0, 10);
-      const hours = Number(document.getElementById('logHrHours')?.value || 0);
-      const cost_code = document.getElementById('logHrCc')?.value || '';
-      const notes = document.getElementById('logHrNotes')?.value.trim() || '';
-
-      if (!job_name || hours <= 0) return showSimpleToast('Select a Job and enter valid Hours', true);
-
-      const entry = {
-        id: 'hr_' + Date.now(),
-        job_name,
-        employee_name,
-        cost_code,
-        work_date,
-        hours,
-        hourly_rate: 0,
-        notes,
-        approved_by_pm: true,
-        created_at: new Date().toISOString()
-      };
-
-      jobTimeEntries.unshift(entry);
-      try { localStorage.setItem('fieldops_job_time_entries', JSON.stringify(jobTimeEntries)); } catch (e) {}
-      if (supabaseClient && isOnline) {
-        try { await supabaseClient.from('job_time_entries').insert(entry); } catch (e) {}
-      }
-      closeModal();
-      renderPmPortalContent();
-      showSimpleToast('Hours Logged to Project!', false);
     }
 
     async function toggleApproveTimeEntry(id) {
