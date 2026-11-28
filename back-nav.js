@@ -1,22 +1,23 @@
 // =========================================================================
 // ACT MASTER - NATIVE BACK BUTTON & HISTORY CONTROLLER (back-nav.js)
 // Zero-conflict drop-in History API manager for Android, iOS & Desktop PWAs
-// - Pushes real user-gesture history entries (beats Chrome's history intervention)
-// - Steps back cleanly through: Modals -> Side Menu -> Blueprint Fullscreen ->
-//   Measure Mode -> Calendar Day View -> Previous View -> Role Home / Native Exit
-// - Role-safe Home restore: Admins always return to openAdminPage(), never raw #viewCrew
-// - Clears cached navigation snapshots immediately on Switch User / Logout
 // =========================================================================
 (function initACTBackNav() {
   'use strict';
 
   const KNOWN_MODALS = [
+    'actDoubleConfirmModal',
+    'fullscreenZoomModal',
     'bpCalLengthModal',
     'bpScaleModal',
+    'bpCalloutModal',
+    'bpDropboxModal',
+    'actPushAdminModal',
     'actDocsUploadModal',
     'actDocsViewerModal',
     'actCalManageModal',
-    'actCalEventModal'
+    'actCalEventModal',
+    'appModal'
   ];
 
   const PRIMARY_VIEW_IDS = [
@@ -35,20 +36,21 @@
     suppressNextPop: false,
     lastUserGestureAt: 0,
     activeUserKey: '',
-    viewStack: [],       // e.g. [{ kind: 'feature', key: 'blueprints' }]
-    homeSnapshot: null,  // Safe base snapshot (never stores #viewCrew for Admins)
+    viewStack: [],
+    homeSnapshot: null,
     lastSignature: '',
     observerTimer: null
   };
 
-  // =========================================================================
-  // 1. ROLE, USER IDENTITY & VISIBILITY INSPECTORS
-  // =========================================================================
   function getEffectiveRole() {
     if (typeof getActiveUserEffectiveRole === 'function') {
       return String(getActiveUserEffectiveRole() || 'crew').toLowerCase();
     }
     return typeof currentRole !== 'undefined' ? String(currentRole || 'crew').toLowerCase() : 'crew';
+  }
+
+  function getSafeAdminPageKey() {
+    return typeof currentAdminPage !== 'undefined' && currentAdminPage ? currentAdminPage : 'reconcile';
   }
 
   function getActiveUserKey() {
@@ -119,6 +121,14 @@
 
   function closeModalElement(modalEl) {
     if (!modalEl) return false;
+    if (modalEl.id === 'fullscreenZoomModal' && typeof window.closeFullscreenZoom === 'function') {
+      window.closeFullscreenZoom();
+      return true;
+    }
+    if (modalEl.id === 'appModal' && typeof window.closeModal === 'function') {
+      window.closeModal();
+      return true;
+    }
     if (modalEl.id === 'actDocsViewerModal') {
       document.getElementById('actDocsViewerCloseBtn')?.click();
       return true;
@@ -170,16 +180,12 @@
     return 'home';
   }
 
-  // =========================================================================
-  // 2. ROLE-SAFE HOME SNAPSHOT & RESTORE (NEVER EXPOSES STALE #viewCrew)
-  // =========================================================================
   function captureHomeSnapshotIfAtBase() {
     const activeMod = getActiveTopModule();
     if (activeMod === 'blueprints' || activeMod === 'calendar' || activeMod === 'documents') return;
 
     const role = getEffectiveRole();
     const baseIds = ['viewAdmin', 'viewPmPortal', 'viewOtherModule', 'roleWorkspaceQuickBar'];
-    // Never snapshot raw #viewCrew for Admins (prevents ever unhiding a default/wrong employee card)
     if (role !== 'admin') {
       baseIds.push('viewCrew');
     }
@@ -218,9 +224,8 @@
     nav.isHandlingPop = true;
     try {
       if (role === 'admin') {
-        // Admins always return via openAdminPage() so their proper workspace renders
         if (typeof window.openAdminPage === 'function') {
-          window.openAdminPage();
+          window.openAdminPage(getSafeAdminPageKey());
         } else {
           document.getElementById('viewAdmin')?.classList.remove('hidden');
           document.getElementById('roleWorkspaceQuickBar')?.classList.remove('hidden');
@@ -230,7 +235,6 @@
         const titleEl = document.getElementById('topBarPageTitle');
         if (titleEl && validSnapshot.title) titleEl.textContent = validSnapshot.title;
       } else if (typeof window.openMyPersonalCardView === 'function') {
-        // Non-admins re-render through openMyPersonalCardView() so the active employee's card is bound
         window.openMyPersonalCardView();
       } else if (validSnapshot) {
         validSnapshot.visibleIds.forEach((id) => document.getElementById(id)?.classList.remove('hidden'));
@@ -249,9 +253,6 @@
     }
   }
 
-  // =========================================================================
-  // 3. HISTORY STACK MANAGEMENT (USER-GESTURE SAFE)
-  // =========================================================================
   function initRootHistoryState() {
     try {
       const existing = window.history.state;
@@ -301,9 +302,6 @@
     }
   }
 
-  // =========================================================================
-  // 4. POPSTATE HANDLER (THE ACTUAL BACK BUTTON STEP-BACK)
-  // =========================================================================
   function handleNativeBack(event) {
     if (nav.suppressNextPop) {
       nav.suppressNextPop = false;
@@ -315,14 +313,12 @@
     nav.isHandlingPop = true;
 
     try {
-      // 1. Close topmost open modal
       const openModal = findTopOpenModal();
       if (openModal) {
         closeModalElement(openModal);
         return;
       }
 
-      // 2. Close Side Menu drawer
       if (isSideMenuOpen()) {
         if (typeof window.closeSideMenu === 'function') {
           window.closeSideMenu();
@@ -332,13 +328,11 @@
         return;
       }
 
-      // 3. Exit Blueprint Fullscreen mode
       if (isBlueprintFullscreen()) {
         window.ACTBlueprintMeasure?.setFullscreen?.(false);
         return;
       }
 
-      // 4. Close Measured Totals dropdown, or exit Blueprint Measure mode
       if (isBlueprintMeasureOpen()) {
         if (isMeasureTotalsDropdownOpen()) {
           document.getElementById('bpTotalsToggleBtn')?.click();
@@ -348,13 +342,11 @@
         return;
       }
 
-      // 5. Step from Calendar Day view back to Calendar Month view
       if (isCalendarDayViewOpen()) {
         document.getElementById('actCalModeMonthBtn')?.click();
         return;
       }
 
-      // 6. Step back through view stack (or exit current secondary module back to Home)
       if (nav.viewStack.length > 0) {
         nav.viewStack.pop();
         const prev = nav.viewStack[nav.viewStack.length - 1];
@@ -363,7 +355,7 @@
         } else if (prev.kind === 'feature' && typeof window.selectMenuFeature === 'function') {
           window.selectMenuFeature(prev.key);
         } else if (prev.kind === 'admin' && typeof window.openAdminPage === 'function') {
-          window.openAdminPage();
+          window.openAdminPage(getSafeAdminPageKey());
         } else {
           restoreHomeView();
         }
@@ -382,9 +374,6 @@
     }
   }
 
-  // =========================================================================
-  // 5. HOOK ACT NAVIGATION & OBSERVE MODALS / MENU / FULLSCREEN / DAY VIEW
-  // =========================================================================
   function computeLayerSignature() {
     const modal = findTopOpenModal();
     return [
@@ -430,8 +419,19 @@
     window.addEventListener('pointerdown', markGesture, { capture: true, passive: true });
     window.addEventListener('keydown', markGesture, { capture: true, passive: true });
 
-    const observer = new MutationObserver(() => {
+    const observer = new MutationObserver((mutations) => {
       if (nav.observerTimer) return;
+      // Ignore high-frequency inline transform updates during Blueprint/Receipt pan & zoom
+      const stageEl = document.getElementById('bpDrawingStage');
+      const hasRelevant = mutations.some((m) => {
+        if (m.type === 'attributes' && m.attributeName === 'style') {
+          if (stageEl && (m.target === stageEl || stageEl.contains(m.target))) return false;
+          if (m.target.id === 'fullscreenZoomImg') return false;
+        }
+        return true;
+      });
+      if (!hasRelevant) return;
+
       nav.observerTimer = requestAnimationFrame(() => {
         nav.observerTimer = null;
         onDomLayerMutation();
