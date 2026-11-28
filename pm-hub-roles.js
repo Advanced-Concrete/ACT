@@ -6,6 +6,14 @@
     let adminViewingPersonalCard = false;
     let lastLoggedInUserSessionKey = null;
 
+    // Reference-safe cache for applyStoredRolesSync() to avoid repeated JSON.parse in render loops
+    let _rolesCacheRaw = null;
+    let _rolesCacheMeta = null;
+    let _rolesCacheEmpsRef = null;
+    let _rolesCacheJobsRef = null;
+    let _rolesCacheEmpsLen = -1;
+    let _rolesCacheJobsLen = -1;
+
     const USER_ROLE_LABELS = {
       admin:      { label: 'Administrator',   short: 'Admin',      badgeClass: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40', textClass: 'text-emerald-400' },
       pm:         { label: 'Project Manager', short: 'PM',         badgeClass: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40',   textClass: 'text-indigo-400' },
@@ -20,16 +28,48 @@
       'grant gilbert': { role: 'supervisor', email: '' }
     };
 
-    function applyStoredRolesSync() {
+    function invalidateRolesSyncCache() {
+      _rolesCacheRaw = null;
+      _rolesCacheMeta = null;
+      _rolesCacheEmpsRef = null;
+      _rolesCacheJobsRef = null;
+      _rolesCacheEmpsLen = -1;
+      _rolesCacheJobsLen = -1;
+    }
+
+    function applyStoredRolesSync(force = false) {
       try {
-        const raw = localStorage.getItem('fieldops_roles_pm_meta');
-        let meta = raw ? JSON.parse(raw) : { empRoles: {}, jobPms: {} };
+        const raw = localStorage.getItem('fieldops_roles_pm_meta') || '';
+        const empsRef = Array.isArray(state?.employees) ? state.employees : null;
+        const jobsRef = Array.isArray(state?.jobs) ? state.jobs : null;
+        const empsLen = empsRef ? empsRef.length : 0;
+        const jobsLen = jobsRef ? jobsRef.length : 0;
+
+        if (
+          !force &&
+          raw === _rolesCacheRaw &&
+          empsRef === _rolesCacheEmpsRef &&
+          jobsRef === _rolesCacheJobsRef &&
+          empsLen === _rolesCacheEmpsLen &&
+          jobsLen === _rolesCacheJobsLen
+        ) {
+          return;
+        }
+
+        let meta;
+        if (raw === _rolesCacheRaw && _rolesCacheMeta) {
+          meta = _rolesCacheMeta;
+        } else {
+          meta = raw ? JSON.parse(raw) : { empRoles: {}, jobPms: {} };
+          _rolesCacheRaw = raw;
+          _rolesCacheMeta = meta;
+        }
 
         // Auto-heal stale 'crew' entries from the SQL DEFAULT 'crew' column migration
         if (!meta.v3_fixed) {
           meta.empRoles = meta.empRoles || {};
           Object.entries(APPOINTED_ROLE_DEFAULTS).forEach(([lowerName, cfg]) => {
-            (state?.employees || []).forEach(e => {
+            (empsRef || []).forEach(e => {
               if ((e.full_name || '').trim().toLowerCase() === lowerName) {
                 meta.empRoles[e.id] = { role: cfg.role, email: e.email || cfg.email || '', explicitly_saved: true };
                 meta.empRoles[e.full_name] = { role: cfg.role, email: e.email || cfg.email || '', explicitly_saved: true };
@@ -39,11 +79,16 @@
             });
           });
           meta.v3_fixed = true;
-          try { localStorage.setItem('fieldops_roles_pm_meta', JSON.stringify(meta)); } catch (e) {}
+          try {
+            const serialized = JSON.stringify(meta);
+            localStorage.setItem('fieldops_roles_pm_meta', serialized);
+            _rolesCacheRaw = serialized;
+            _rolesCacheMeta = meta;
+          } catch (e) {}
         }
 
-        if (meta.empRoles && Array.isArray(state?.employees)) {
-          state.employees.forEach(e => {
+        if (meta.empRoles && empsRef) {
+          empsRef.forEach(e => {
             const lowerName = (e.full_name || '').trim().toLowerCase();
             const saved = meta.empRoles[e.id] || meta.empRoles[e.full_name];
             if (saved && saved.role && (saved.role !== 'crew' || saved.explicitly_saved)) {
@@ -58,8 +103,8 @@
           });
         }
 
-        if (meta.jobPms && Array.isArray(state?.jobs)) {
-          state.jobs.forEach(j => {
+        if (meta.jobPms && jobsRef) {
+          jobsRef.forEach(j => {
             const saved = meta.jobPms[j.id] || meta.jobPms[j.name];
             if (saved) {
               if (saved.pm_name) j.pm_name = saved.pm_name;
@@ -68,6 +113,11 @@
             }
           });
         }
+
+        _rolesCacheEmpsRef = empsRef;
+        _rolesCacheJobsRef = jobsRef;
+        _rolesCacheEmpsLen = empsLen;
+        _rolesCacheJobsLen = jobsLen;
       } catch (e) {}
     }
 
@@ -272,10 +322,22 @@
           if (!metaRes.error && metaRes.data?.ocr_api_key) {
             try {
               localStorage.setItem('fieldops_roles_pm_meta', metaRes.data.ocr_api_key);
+              invalidateRolesSyncCache();
             } catch (e) {}
           }
           if (!jobsRes.error && jobsRes.data?.length) {
             state.jobs = jobsRes.data;
+            if (!Array.isArray(state.allJobs) || state.allJobs.length === 0) {
+              state.allJobs = jobsRes.data.map(j => ({ ...j, active: j.active !== false }));
+            } else {
+              const activeMap = new Map(jobsRes.data.map(j => [j.id, { ...j, active: true }]));
+              state.allJobs = state.allJobs.map(j => activeMap.get(j.id) || j);
+              jobsRes.data.forEach(j => {
+                if (!state.allJobs.some(aj => aj.id === j.id)) {
+                  state.allJobs.push({ ...j, active: true });
+                }
+              });
+            }
           }
           if (!empRes.error && empRes.data?.length) {
             state.employees = empRes.data;
@@ -287,7 +349,7 @@
         } catch (e) {}
       }
 
-      applyStoredRolesSync();
+      applyStoredRolesSync(true);
       refreshRoleUiVisibility();
     }
 
@@ -307,7 +369,10 @@
       });
 
       const payloadObj = { v3_fixed: true, empRoles, jobPms };
-      try { localStorage.setItem('fieldops_roles_pm_meta', JSON.stringify(payloadObj)); } catch (e) {}
+      try {
+        localStorage.setItem('fieldops_roles_pm_meta', JSON.stringify(payloadObj));
+        invalidateRolesSyncCache();
+      } catch (e) {}
 
       if (supabaseClient && isOnline) {
         try {
@@ -568,7 +633,7 @@
       window.loadStateFromDB = async function() {
         const loaded = await _baseLoadStateFromDB.apply(this, arguments);
         setTimeout(() => {
-          applyStoredRolesSync();
+          applyStoredRolesSync(true);
           refreshRoleUiVisibility();
         }, 30);
         return loaded;
@@ -1041,6 +1106,13 @@
           j.pm_name = pmName || null;
           j.pm_email = pmEmail || null;
           j.pm_employee_id = matchedEmp ? matchedEmp.id : (j.pm_employee_id || null);
+
+          const allMatch = Array.isArray(state.allJobs) ? state.allJobs.find(aj => aj.id === j.id) : null;
+          if (allMatch) {
+            allMatch.pm_name = j.pm_name;
+            allMatch.pm_email = j.pm_email;
+            allMatch.pm_employee_id = j.pm_employee_id;
+          }
           updatedJobs.push(j);
         }
       });
@@ -1378,6 +1450,11 @@
     }
 
     async function deleteTimeEntry(id) {
+      const target = jobTimeEntries.find(t => t.id === id);
+      if (!target) return;
+      const label = `${target.employee_name || 'Crew'} (${Number(target.hours || 0).toFixed(2)} hrs — ${target.job_name || 'Job'})`;
+      if (!confirm(`Delete time entry for ${label}? This cannot be undone.`)) return;
+
       jobTimeEntries = jobTimeEntries.filter(t => t.id !== id);
       try { localStorage.setItem('fieldops_job_time_entries', JSON.stringify(jobTimeEntries)); } catch (e) {}
       if (supabaseClient && isOnline) {
