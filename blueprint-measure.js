@@ -4,8 +4,8 @@
 // - Role guards:
 //     Supervisor / PM / Admin: Calibrate & Recalibrate sheets (shared in Supabase)
 //     Crew:                    Measure Distance & Area on calibrated sheets (read-only scale)
-// - Top "Measured Totals" dropdown: select any measurement to highlight its lines
-//   and individual segment lengths on screen
+// - Top-left "Measured Totals" dropdown: select any measurement to highlight its lines
+//   and individual segment lengths on screen (never overlaps Fullscreen Measure/Exit bar)
 // - Per-user saved measurements synced across devices via `blueprint_user_measurements`
 // - Phone Landscape: Auto-compacts Measure Dock into a single ~42px horizontal strip
 // - Collapsible Measure Dock (▾) + One-tap Fullscreen (⛶ Full)
@@ -663,7 +663,6 @@
     pop.setAttribute('data-bp-measure-ui', '1');
     pop.className = 'hidden';
 
-    // Auto-close popover right after a secondary tool inside it is clicked
     pop.addEventListener('click', (e) => {
       if (e.target.closest('button')) {
         setTimeout(() => {
@@ -703,7 +702,6 @@
     const menuBtn = document.getElementById('bpToolsMenuBtn');
     if (!pop || !menuBtn) return;
 
-    // Hide ⋯ button if all moved tools are hidden for this role
     const hasVisibleTool = Array.from(pop.children).some((el) => !el.classList.contains('hidden'));
     menuBtn.classList.toggle('hidden', !hasVisibleTool);
 
@@ -756,7 +754,6 @@
 
     const coreIds = new Set(['bpToggleMeasureBtn', 'bpToggleFullscreenBtn', 'bpToolsMenuBtn']);
 
-    // Move secondary controls (Re-Scan Links, Add/Edit Callout Link, Available Offline, Dropbox Browser) into popover
     Array.from(actionRow.children).forEach((child) => {
       if (child === zoomChild) return;
       if (coreIds.has(child.id)) return;
@@ -764,7 +761,6 @@
       pop.appendChild(child);
     });
 
-    // Keep clean consistent order: Zoom | Measure | Full | ⋯
     const measureBtn = document.getElementById('bpToggleMeasureBtn');
     const fsBtn = document.getElementById('bpToggleFullscreenBtn');
     if (measureBtn) actionRow.appendChild(measureBtn);
@@ -1015,6 +1011,12 @@
       body.bp-focus-fullscreen .bp-fs-chrome {
         display: none !important;
       }
+      body.bp-focus-fullscreen #bpMeasureTotalsWrap .bp-totals-trigger-row {
+        max-width: calc(100vw - 188px) !important;
+      }
+      body.bp-focus-fullscreen #bpMeasureTopBanner {
+        top: 46px !important;
+      }
 
       /* Collapsed Measure Dock Pill (Portrait & Landscape) */
       #bpMeasureDock.is-collapsed {
@@ -1105,13 +1107,11 @@
         #bpMeasureTotalsWrap {
           top: 6px !important;
           left: 8px !important;
-          transform: none !important;
-          width: auto !important;
-          max-width: min(360px, calc(100% - 175px)) !important;
-          align-items: flex-start !important;
+          right: 8px !important;
+          max-width: 380px !important;
         }
         #bpMeasureTotalsWrap #bpTotalsToggleBtn {
-          padding: 5px 10px !important;
+          padding: 0 10px !important;
           font-size: 11px !important;
           border-radius: 6px !important;
         }
@@ -1122,6 +1122,9 @@
           top: 6px !important;
           padding: 5px 10px !important;
           font-size: 11px !important;
+        }
+        body.bp-focus-fullscreen #bpMeasureTopBanner {
+          top: 44px !important;
         }
       }
     `;
@@ -1213,7 +1216,7 @@
       totalsWrap.id = 'bpMeasureTotalsWrap';
       totalsWrap.setAttribute('data-bp-measure-ui', '1');
       totalsWrap.className =
-        'hidden absolute top-3 left-1/2 -translate-x-1/2 z-40 w-[94%] max-w-md flex flex-col items-center';
+        'hidden absolute top-2 left-2 right-2 z-40 max-w-md flex flex-col items-start pointer-events-none';
       totalsWrap.addEventListener('wheel', (e) => e.stopPropagation(), { passive: true });
       viewport.appendChild(totalsWrap);
     }
@@ -1937,7 +1940,7 @@
         .join('');
 
       menuHtml = `
-        <div class="mt-1.5 w-full rounded-2xl bg-slate-900/95 border border-slate-700/90 shadow-2xl backdrop-blur p-2.5 text-slate-100 space-y-2">
+        <div class="pointer-events-auto mt-1.5 w-full rounded-2xl bg-slate-900/95 border border-slate-700/90 shadow-2xl backdrop-blur p-2.5 text-slate-100 space-y-2">
           <div class="flex items-center justify-between gap-2 px-1">
             <div class="text-[11px] text-slate-400 font-semibold">
               Tap to highlight • <span class="text-emerald-400">●</span> Saved (${savedCount})
@@ -1970,18 +1973,18 @@
     }
 
     wrap.innerHTML = `
-      <div class="flex items-center gap-1.5 max-w-full">
+      <div class="bp-totals-trigger-row pointer-events-auto flex items-center gap-1.5 max-w-full">
         <button id="bpTotalsToggleBtn" type="button"
-          class="px-3.5 py-2 rounded-xl bg-slate-900/95 hover:bg-slate-800 border ${
+          class="h-8 px-3 rounded-lg bg-slate-900/95 hover:bg-slate-800 border ${
             selectedShape ? 'border-amber-400/70' : 'border-slate-700'
-          } shadow-xl backdrop-blur text-xs font-bold text-slate-100 flex items-center gap-2 max-w-full">
+          } shadow-xl backdrop-blur text-xs font-bold text-slate-100 flex items-center gap-1.5 max-w-full min-w-0">
           ${triggerLabel}
           <span class="text-slate-400 text-[10px] shrink-0">${mState.totalsDropdownOpen ? '▲' : '▼'}</span>
         </button>
         ${
           selectedShape
             ? `<button id="bpTotalsQuickClearSelBtn" type="button" title="Clear highlight"
-                class="px-2.5 py-2 rounded-xl bg-slate-900/95 hover:bg-slate-800 border border-slate-700 shadow-xl text-xs font-bold text-slate-300 shrink-0">
+                class="h-8 px-2.5 rounded-lg bg-slate-900/95 hover:bg-slate-800 border border-slate-700 shadow-xl text-xs font-bold text-slate-300 shrink-0">
                 All
               </button>`
             : ''
