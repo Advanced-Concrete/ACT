@@ -1,6 +1,6 @@
 // =========================================================================
-// FIELD FORMS: ZOOMABLE DRAG-MAPPER, AI SCANNER, SIGNER, RULED-LINE WRAPPER
-// & SILENT BACKGROUND EMAILER (Merged pdf-forms.js + email-webhook.js)
+// FIELD FORMS: ZOOMABLE DRAG-MAPPER, AI SCANNER, SIGNER, RULED-LINE WRAPPER,
+// SILENT BACKGROUND EMAILER & INDEXEDDB LOCAL DRAFTS (pdf-forms.js)
 // =========================================================================
 let formTemplates = [];
 let formSubmissions = [];
@@ -20,6 +20,24 @@ let builderFields = [];
 let builderZoom = 1.0;
 let draggingFieldId = null;
 let justFinishedPinDrag = false;
+
+// Persistent Local Drafts state (IndexedDB-backed with automatic localStorage migration)
+const DRAFTS_IDB_NAME = 'ACT_FormDrafts_v1';
+const DRAFTS_IDB_STORE = 'drafts';
+const LEGACY_DRAFTS_LS_KEY = 'act_field_form_drafts_v1';
+const MAX_LOCAL_DRAFTS = 40;
+
+let formDraftsCache = [];
+let formDraftsReadyPromise = null;
+const draftState = {
+  activeTemplateId: null,
+  activeDraftId: null,
+  pendingResumeDraftId: null,
+  initialSnapshotJson: '',
+  currentSubView: 'list',
+  autosaveTimer: null,
+  isRestoring: false
+};
 
 function selectMenuFeature(featureKey) {
   if (currentRole !== 'admin' && currentRole !== 'pm' && currentRole !== 'supervisor' && featureKey !== 'receipts' && featureKey !== 'forms') {
@@ -85,10 +103,12 @@ function selectMenuFeature(featureKey) {
 }
 
 function showFormsSubView(subView) {
+  draftState.currentSubView = String(subView || 'list').toLowerCase();
   ['list', 'filler', 'admin_builder'].forEach(k => {
     const el = document.getElementById(`formsSubView_${k}`);
     if (el) el.classList.toggle('hidden', k !== subView);
   });
+  renderDraftsPanel();
 }
 
 function extractFormsStoragePath(publicUrl) {
@@ -98,6 +118,581 @@ function extractFormsStoragePath(publicUrl) {
   if (idx === -1) return null;
   return decodeURIComponent(publicUrl.slice(idx + marker.length).split('?')[0]);
 }
+
+function escapeFormHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+// =========================================================================
+// INDEXEDDB LOCAL DRAFTS ENGINE (WITH LEGACY LOCALSTORAGE MIGRATION)
+// =========================================================================
+function requestDraftPersistentStorage() {
+  try {
+    if (navigator.storage && typeof navigator.storage.persist === 'function') {
+      navigator.storage.persist().catch(() => {});
+    }
+  } catch {}
+}
+
+function openDraftsIdb() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('IndexedDB unavailable'));
+      return;
+    }
+    const req = indexedDB.open(DRAFTS_IDB_NAME, 1);
+    req.onupgradeneeded = (e) => {
+      const db = e.target.result;
+      if (!db.objectStoreNames.contains(DRAFTS_IDB_STORE)) {
+        db.createObjectStore(DRAFTS_IDB_STORE, { keyPath: 'id' });
+      }
+    };
+    req.onsuccess = (e) => resolve(e.target.result);
+    req.onerror = (e) => reject(e.target.error);
+  });
+}
+
+async function idbGetAllDrafts() {
+  const db = await openDraftsIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(DRAFTS_IDB_STORE, 'readonly');
+    const req = tx.objectStore(DRAFTS_IDB_STORE).getAll();
+    req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+    req.onerror = (e) => reject(e.target.error);
+  });
+}
+
+async function idbPutDraft(draft) {
+  const db = await openDraftsIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(DRAFTS_IDB_STORE, 'readwrite');
+    tx.objectStore(DRAFTS_IDB_STORE).put(draft);
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = (e) => reject(e.target.error);
+  });
+}
+
+async function idbDeleteDraft(id) {
+  const db = await openDraftsIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(DRAFTS_IDB_STORE, 'readwrite');
+    tx.objectStore(DRAFTS_IDB_STORE).delete(id);
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = (e) => reject(e.target.error);
+  });
+}
+
+function sortDraftsNewestFirst(list) {
+  return list.sort((a, b) => Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0));
+}
+
+function ensureDraftsLoaded() {
+  if (formDraftsReadyPromise) return formDraftsReadyPromise;
+  formDraftsReadyPromise = (async () => {
+    requestDraftPersistentStorage();
+    let legacyList = [];
+    try {
+      const raw = window.localStorage.getItem(LEGACY_DRAFTS_LS_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(parsed)) legacyList = parsed;
+    } catch {}
+
+    try {
+      const existing = await idbGetAllDrafts();
+      const mergedMap = new Map();
+      existing.forEach((d) => { if (d && d.id) mergedMap.set(d.id, d); });
+
+      if (legacyList.length > 0) {
+        for (const d of legacyList) {
+          if (d && d.id && !mergedMap.has(d.id)) {
+            mergedMap.set(d.id, d);
+            await idbPutDraft(d).catch(() => {});
+          }
+        }
+        try { window.localStorage.removeItem(LEGACY_DRAFTS_LS_KEY); } catch {}
+      }
+
+      formDraftsCache = sortDraftsNewestFirst(Array.from(mergedMap.values())).slice(0, MAX_LOCAL_DRAFTS);
+    } catch {
+      // Fallback to localStorage if IndexedDB is blocked in private mode
+      formDraftsCache = sortDraftsNewestFirst(legacyList).slice(0, MAX_LOCAL_DRAFTS);
+    }
+
+    renderDraftsPanel();
+    return formDraftsCache;
+  })();
+  return formDraftsReadyPromise;
+}
+
+function getDraftById(id) {
+  if (!id) return null;
+  return formDraftsCache.find((d) => d.id === id) || null;
+}
+
+function upsertDraftLocal(draft) {
+  const next = formDraftsCache.filter((d) => d.id !== draft.id);
+  next.unshift(draft);
+  const evicted = next.slice(MAX_LOCAL_DRAFTS);
+  formDraftsCache = next.slice(0, MAX_LOCAL_DRAFTS);
+
+  idbPutDraft(draft)
+    .then(() => {
+      evicted.forEach((old) => idbDeleteDraft(old.id).catch(() => {}));
+    })
+    .catch(() => {
+      try {
+        window.localStorage.setItem(LEGACY_DRAFTS_LS_KEY, JSON.stringify(formDraftsCache));
+      } catch {
+        showSimpleToast('Device storage is full — delete old drafts before saving more.', true);
+      }
+    });
+  return true;
+}
+
+function removeDraftByIdLocal(id) {
+  if (!id) return false;
+  const before = formDraftsCache.length;
+  formDraftsCache = formDraftsCache.filter((d) => d.id !== id);
+  if (formDraftsCache.length === before) return false;
+
+  idbDeleteDraft(id).catch(() => {
+    try {
+      window.localStorage.setItem(LEGACY_DRAFTS_LS_KEY, JSON.stringify(formDraftsCache));
+    } catch {}
+  });
+  return true;
+}
+
+function formatDraftStamp(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) {
+    return d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+  }
+  return d.toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit'
+  });
+}
+
+function getFillerContainerEl() {
+  return document.getElementById('formsSubView_filler');
+}
+
+function isFillerViewVisible() {
+  const filler = getFillerContainerEl();
+  const ws = document.getElementById('fieldFormsWorkspace');
+  if (!filler || !ws) return false;
+  if (filler.classList.contains('hidden') || ws.classList.contains('hidden')) return false;
+  const style = window.getComputedStyle(filler);
+  return style.display !== 'none' && style.visibility !== 'hidden';
+}
+
+function getDraftTrackableControls(container) {
+  if (!container) return [];
+  return Array.from(container.querySelectorAll('input, select, textarea')).filter((el) => {
+    if (el.closest('#actFormDraftBanner')) return false;
+    const type = String(el.type || '').toLowerCase();
+    if (type === 'file' || type === 'button' || type === 'submit' || type === 'reset') return false;
+    return Boolean(el.id || el.name);
+  });
+}
+
+function getDraftControlKey(el, idx) {
+  if (el.id) return `id::${el.id}`;
+  if (el.name && (el.type === 'radio' || el.type === 'checkbox')) {
+    return `name::${el.name}::${el.value || idx}`;
+  }
+  if (el.name) return `name::${el.name}`;
+  return `idx::${idx}`;
+}
+
+function captureDraftControls(container) {
+  const controls = getDraftTrackableControls(container);
+  const values = {};
+  let filledCount = 0;
+  let totalCount = 0;
+
+  controls.forEach((el, idx) => {
+    const key = getDraftControlKey(el, idx);
+    const type = String(el.type || '').toLowerCase();
+    if (type === 'checkbox' || type === 'radio') {
+      values[key] = { kind: 'checked', checked: Boolean(el.checked) };
+      totalCount += 1;
+      if (el.checked) filledCount += 1;
+    } else {
+      const val = String(el.value ?? '');
+      values[key] = { kind: 'value', value: val };
+      if (type !== 'hidden') {
+        totalCount += 1;
+        if (val.trim() !== '') filledCount += 1;
+      }
+    }
+  });
+
+  return { values, filledCount, totalCount };
+}
+
+function captureSignedDraftCanvases() {
+  const signed = {};
+  Object.entries(signaturePads).forEach(([fieldId, pad]) => {
+    if (pad && pad.canvas && pad.hasInk && pad.hasInk()) {
+      try {
+        signed[`id::sigCanvas_${fieldId}`] = pad.canvas.toDataURL('image/png');
+      } catch {}
+    }
+  });
+  return signed;
+}
+
+function extractDraftJobName(container, template) {
+  if (!container) return '';
+  if (template && Array.isArray(template.fields)) {
+    const jobField = template.fields.find(
+      (f) => f.type === 'job' || /\b(job\s*name|project\s*name|job\s*#?)\b/i.test(f.label || '')
+    );
+    if (jobField) {
+      const el = document.getElementById(`fill_${jobField.id}`);
+      if (el && String(el.value || '').trim()) return String(el.value).trim();
+    }
+  }
+  return '';
+}
+
+function buildCurrentDraft(forceCreate = false) {
+  const container = getFillerContainerEl();
+  if (!container || !draftState.activeTemplateId) return null;
+
+  const { values, filledCount, totalCount } = captureDraftControls(container);
+  const canvases = captureSignedDraftCanvases();
+  const signedCount = Object.keys(canvases).length;
+
+  const currentSignature = JSON.stringify({ values, canvases });
+  if (!forceCreate && currentSignature === draftState.initialSnapshotJson) return null;
+  if (!forceCreate && filledCount === 0 && signedCount === 0) return null;
+
+  const template = formTemplates.find((t) => String(t.id) === String(draftState.activeTemplateId)) || activeFillerTemplate;
+  const existing = getDraftById(draftState.activeDraftId);
+  const draftId =
+    draftState.activeDraftId ||
+    `draft_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+  draftState.activeDraftId = draftId;
+
+  const emp = (state.employees || []).find((e) => e.id === activeCrewEmployeeId);
+  const savedBy = emp ? emp.full_name : (currentRole === 'admin' ? 'Administrator' : '');
+
+  return {
+    id: draftId,
+    templateId: String(draftState.activeTemplateId),
+    templateTitle: template?.title || existing?.templateTitle || 'Field PDF Form',
+    jobName: extractDraftJobName(container, template) || existing?.jobName || '',
+    savedBy: savedBy || existing?.savedBy || '',
+    filledCount: filledCount + signedCount,
+    totalCount: Math.max(totalCount + signedCount, filledCount + signedCount),
+    hasSignature: signedCount > 0,
+    values,
+    canvases,
+    createdAt: existing?.createdAt || new Date().toISOString(),
+    updatedAt: new Date().toISOString()
+  };
+}
+
+function restoreDraftIntoFiller(draft) {
+  const container = getFillerContainerEl();
+  if (!container || !draft) return;
+
+  draftState.isRestoring = true;
+  try {
+    const controls = getDraftTrackableControls(container);
+    const savedValues = draft.values || {};
+    let recipientEmailEntry = null;
+
+    controls.forEach((el, idx) => {
+      const key = getDraftControlKey(el, idx);
+      const entry = savedValues[key];
+      if (!entry) return;
+
+      if (el.id === 'fillerRecipientEmail') {
+        recipientEmailEntry = { el, entry };
+        return;
+      }
+
+      if (entry.kind === 'checked') {
+        el.checked = Boolean(entry.checked);
+      } else if (entry.kind === 'value') {
+        el.value = entry.value ?? '';
+      }
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    if (recipientEmailEntry && recipientEmailEntry.entry.kind === 'value') {
+      recipientEmailEntry.el.value = recipientEmailEntry.entry.value ?? '';
+      recipientEmailEntry.el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+
+    // Restore drawn signature canvases directly through signaturePads so hasInk() becomes true
+    const savedCanvases = draft.canvases || {};
+    Object.entries(signaturePads).forEach(([fieldId, pad]) => {
+      const dataUrl = savedCanvases[`id::sigCanvas_${fieldId}`];
+      if (dataUrl && pad && typeof pad.loadDataUrl === 'function') {
+        pad.loadDataUrl(dataUrl);
+      }
+    });
+  } finally {
+    setTimeout(() => {
+      draftState.isRestoring = false;
+    }, 80);
+  }
+}
+
+function persistCurrentFormDraft(forceCreate = false, showToastMsg = false) {
+  if (draftState.isRestoring || !draftState.activeTemplateId || !isFillerViewVisible()) return null;
+  const draft = buildCurrentDraft(forceCreate);
+  if (!draft) {
+    if (showToastMsg) showSimpleToast('Fill in at least one field before saving a draft.', true);
+    return null;
+  }
+  upsertDraftLocal(draft);
+  updateFillerDraftBanner(draft);
+  renderDraftsPanel();
+  if (showToastMsg) {
+    showSimpleToast('Draft saved to this device — resume anytime.', false);
+  }
+  return draft;
+}
+
+function scheduleFormDraftAutosave() {
+  if (draftState.isRestoring || !draftState.activeTemplateId) return;
+  if (draftState.autosaveTimer) clearTimeout(draftState.autosaveTimer);
+  draftState.autosaveTimer = setTimeout(() => {
+    draftState.autosaveTimer = null;
+    persistCurrentFormDraft(false, false);
+  }, 450);
+}
+
+function clearActiveDraftAfterSend() {
+  if (draftState.autosaveTimer) {
+    clearTimeout(draftState.autosaveTimer);
+    draftState.autosaveTimer = null;
+  }
+  if (draftState.activeDraftId) {
+    removeDraftByIdLocal(draftState.activeDraftId);
+  }
+  draftState.activeDraftId = null;
+  draftState.activeTemplateId = null;
+  renderDraftsPanel();
+}
+
+function ensureDraftsPanelEl() {
+  const listView = document.getElementById('formsSubView_list') || document.getElementById('fieldFormsWorkspace');
+  if (!listView) return null;
+
+  let panel = document.getElementById('actFormDraftsPanel');
+  if (panel) return panel;
+
+  panel = document.createElement('div');
+  panel.id = 'actFormDraftsPanel';
+  panel.className = 'hidden mb-3';
+  listView.insertBefore(panel, listView.firstChild);
+  return panel;
+}
+
+function renderDraftsPanel() {
+  const panel = ensureDraftsPanelEl();
+  if (!panel) return;
+
+  const shouldShow =
+    draftState.currentSubView === 'list' &&
+    !isFillerViewVisible() &&
+    formDraftsCache.length > 0;
+
+  panel.classList.toggle('hidden', !shouldShow);
+  if (!shouldShow) return;
+
+  const rowsHtml = formDraftsCache
+    .map((draft) => {
+      const stamp = formatDraftStamp(draft.updatedAt);
+      const progress =
+        draft.totalCount > 0 ? `${draft.filledCount}/${draft.totalCount} filled` : 'In progress';
+      return `
+        <div class="flex items-center gap-2 px-3 py-2.5 border-b border-slate-800 last:border-b-0 hover:bg-slate-800/60 transition">
+          <button type="button" data-resume-draft="${escapeFormHtml(draft.id)}"
+            class="min-w-0 flex-1 text-left">
+            <div class="flex items-center gap-1.5 min-w-0">
+              <span class="w-2 h-2 rounded-full bg-amber-400 shrink-0"></span>
+              <span class="text-sm font-bold text-white truncate">${escapeFormHtml(draft.templateTitle)}</span>
+            </div>
+            <div class="text-[11px] text-slate-400 truncate mt-0.5">
+              ${draft.jobName ? `<span class="text-emerald-300 font-semibold">${escapeFormHtml(draft.jobName)}</span> • ` : ''}
+              <span>${escapeFormHtml(progress)}</span>${draft.hasSignature ? ' • Signed' : ' • Needs signature'}${stamp ? ` • ${escapeFormHtml(stamp)}` : ''}
+            </div>
+          </button>
+
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button type="button" data-resume-draft="${escapeFormHtml(draft.id)}"
+              class="h-8 px-3 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold">
+              Resume
+            </button>
+            <button type="button" data-delete-draft="${escapeFormHtml(draft.id)}" title="Delete draft"
+              class="w-8 h-8 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 border border-rose-500/30 text-rose-300 text-xs font-bold flex items-center justify-center">
+              ✕
+            </button>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  panel.innerHTML = `
+    <div class="rounded-xl bg-slate-900 border border-amber-500/40 overflow-hidden">
+      <div class="px-3 py-2 bg-amber-500/10 border-b border-slate-800 flex items-center justify-between gap-2">
+        <span class="text-xs font-extrabold uppercase tracking-wider text-amber-300 truncate">
+          In-Progress Drafts (${formDraftsCache.length})
+        </span>
+        <span class="text-[10px] font-semibold text-slate-400 shrink-0">Saved on this device</span>
+      </div>
+      <div>${rowsHtml}</div>
+    </div>
+  `;
+
+  panel.querySelectorAll('[data-resume-draft]').forEach((btn) => {
+    btn.onclick = () => resumeDraftById(btn.getAttribute('data-resume-draft'));
+  });
+
+  panel.querySelectorAll('[data-delete-draft]').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const id = btn.getAttribute('data-delete-draft');
+      const target = getDraftById(id);
+      if (!target) return;
+      const label = target.jobName
+        ? `${target.templateTitle} (${target.jobName})`
+        : target.templateTitle;
+      if (!confirm(`Delete saved draft "${label}" from this device? This cannot be undone.`)) return;
+      removeDraftByIdLocal(id);
+      if (draftState.activeDraftId === id) draftState.activeDraftId = null;
+      renderDraftsPanel();
+      showSimpleToast('Draft deleted from this device.', false);
+    };
+  });
+}
+
+function ensureFillerDraftBannerEl() {
+  const filler = getFillerContainerEl();
+  if (!filler) return null;
+
+  let bar = document.getElementById('actFormDraftBanner');
+  if (bar && filler.contains(bar)) return bar;
+  if (bar) bar.remove();
+
+  bar = document.createElement('div');
+  bar.id = 'actFormDraftBanner';
+  bar.className =
+    'mb-3 px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 flex items-center justify-between gap-2';
+  filler.insertBefore(bar, filler.firstChild);
+  return bar;
+}
+
+function updateFillerDraftBanner(draft) {
+  const bar = ensureFillerDraftBannerEl();
+  if (!bar) return;
+
+  const statusHtml = draft
+    ? `<span class="w-2 h-2 rounded-full bg-emerald-400 shrink-0"></span>
+       <span class="text-xs font-semibold text-slate-200 truncate">Saved on device • ${escapeFormHtml(formatDraftStamp(draft.updatedAt))}</span>`
+    : `<span class="w-2 h-2 rounded-full bg-amber-400 shrink-0"></span>
+       <span class="text-xs font-semibold text-slate-300 truncate">Autosaves on this device until sent</span>`;
+
+  bar.innerHTML = `
+    <div class="flex items-center gap-2 min-w-0 flex-1">${statusHtml}</div>
+    <div class="flex items-center gap-1.5 shrink-0">
+      <button id="actFormSaveDraftBtn" type="button"
+        class="h-8 px-3 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold">
+        Save Draft
+      </button>
+      ${
+        draft
+          ? `<button id="actFormDiscardDraftBtn" type="button" title="Delete this draft"
+              class="w-8 h-8 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 border border-rose-500/30 text-rose-300 text-xs font-bold flex items-center justify-center">
+              ✕
+            </button>`
+          : ''
+      }
+    </div>
+  `;
+
+  document.getElementById('actFormSaveDraftBtn').onclick = () => {
+    const saved = persistCurrentFormDraft(true, true);
+    if (saved) showFormsSubView('list');
+  };
+
+  const discardBtn = document.getElementById('actFormDiscardDraftBtn');
+  if (discardBtn && draft) {
+    discardBtn.onclick = () => {
+      if (!confirm(`Discard saved draft "${draft.templateTitle}" from this device?`)) return;
+      removeDraftByIdLocal(draft.id);
+      draftState.activeDraftId = null;
+      draftState.activeTemplateId = null;
+      showFormsSubView('list');
+      showSimpleToast('Draft discarded.', false);
+    };
+  }
+}
+
+function bindFillerAutosaveListeners() {
+  const filler = getFillerContainerEl();
+  if (!filler || filler.dataset.actDraftBound === '1') return;
+  filler.dataset.actDraftBound = '1';
+
+  filler.addEventListener('input', (e) => {
+    if (e.target.closest('#actFormDraftBanner')) return;
+    scheduleFormDraftAutosave();
+  });
+
+  filler.addEventListener('change', (e) => {
+    if (e.target.closest('#actFormDraftBanner')) return;
+    scheduleFormDraftAutosave();
+  });
+}
+
+function resumeDraftById(draftId) {
+  const draft = getDraftById(draftId);
+  if (!draft) {
+    showSimpleToast('That draft could not be found.', true);
+    renderDraftsPanel();
+    return;
+  }
+  const tpl = formTemplates.find((t) => String(t.id) === String(draft.templateId));
+  if (!tpl) {
+    showSimpleToast('That form template is no longer available.', true);
+    return;
+  }
+  draftState.pendingResumeDraftId = draft.id;
+  if (typeof window.openFormFiller === 'function') {
+    window.openFormFiller(draft.templateId);
+  }
+}
+
+window.ACTFormDrafts = {
+  list: () => [...formDraftsCache],
+  resume: resumeDraftById,
+  saveNow: () => persistCurrentFormDraft(true, true),
+  clearActive: clearActiveDraftAfterSend,
+  refresh: renderDraftsPanel
+};
 
 // =========================================================================
 // SILENT BACKGROUND EMAIL WEBHOOK CONFIG (GOOGLE APPS SCRIPT + SUPABASE)
@@ -244,6 +839,7 @@ function uint8ToBase64(uint8) {
 // TEMPLATES & SUBMISSIONS DATA LOADING
 // =========================================================================
 async function loadFormTemplatesFromSupabase() {
+  ensureDraftsLoaded();
   try {
     const cachedTpl = localStorage.getItem('fieldops_form_templates');
     if (cachedTpl) formTemplates = JSON.parse(cachedTpl);
@@ -280,6 +876,7 @@ async function loadFormTemplatesFromSupabase() {
 
 function renderAvailableFormsList() {
   injectEmailWebhookAdminButton();
+  renderDraftsPanel();
   const listEl = document.getElementById('availableFormsList');
   const subEl = document.getElementById('completedFormsList');
   if (!listEl || !subEl) return;
@@ -451,7 +1048,6 @@ function wrapPdfTextLines(rawText, font, fontSize, maxWidth) {
         currentLine = '';
       }
 
-      // If a single word is wider than maxWidth, split it cleanly across lines
       if (font.widthOfTextAtSize(word, fontSize) <= safeMaxW) {
         currentLine = word;
       } else {
@@ -478,7 +1074,6 @@ function autoFitWrappedLines(rawText, font, baseFontSize, maxWidth, maxLines) {
   let size = baseFontSize;
   let lines = wrapPdfTextLines(rawText, font, size, maxWidth);
 
-  // If a story slightly exceeds the form's ruled lines, step font down cleanly before overflowing
   if (maxLines > 0 && lines.length > maxLines) {
     while (size > 7.0 && lines.length > maxLines) {
       size = +(size - 0.5).toFixed(1);
@@ -771,7 +1366,6 @@ function renderBuilderPinsOnly() {
     const globalIdx = builderFields.indexOf(f) + 1;
     const safeLabel = (f.label || `Field ${globalIdx}`).replace(/"/g, '&quot;');
 
-    // 1. Signature Pad Preview
     if (f.type === 'signature') {
       return `
         <div
@@ -786,7 +1380,6 @@ function renderBuilderPinsOnly() {
         </div>`;
     }
 
-    // 2. Checkbox Preview
     if (f.type === 'checkbox') {
       return `
         <div
@@ -801,7 +1394,6 @@ function renderBuilderPinsOnly() {
         </div>`;
     }
 
-    // 3. Multi-line Note (textarea): Exact box width + dashed baseline guides for each ruled line
     if (f.type === 'textarea') {
       const m = getTextareaMetrics(f);
       const previewLines = m.maxLines > 0 ? Math.min(m.maxLines, 14) : 5;
@@ -832,7 +1424,6 @@ function renderBuilderPinsOnly() {
         </div>`;
     }
 
-    // 4. Single-Line Text / Date / Job / Employee Preview
     return `
       <div
         onmousedown="startPinDrag(event, '${f.id}')"
@@ -896,7 +1487,6 @@ function renderBuilderPinsAndList() {
           </select>
         </div>
 
-        <!-- Fine-Tune X / Y Coordinates -->
         <div class="grid grid-cols-2 gap-2 pt-1">
           <div class="flex items-center gap-1.5 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1">
             <span class="text-[10px] font-mono text-slate-400">X:</span>
@@ -1053,6 +1643,10 @@ function openFormFiller(templateId) {
   activeFillerTemplate = tpl;
   cleanupSignaturePads();
 
+  const resumeId = draftState.pendingResumeDraftId;
+  draftState.pendingResumeDraftId = null;
+  draftState.activeTemplateId = String(templateId);
+
   document.getElementById('fillerFormTitle').textContent = tpl.title;
   document.getElementById('fillerRecipientEmail').value = tpl.default_email || '';
 
@@ -1123,10 +1717,30 @@ function openFormFiller(templateId) {
   }).join('');
 
   showFormsSubView('filler');
+  bindFillerAutosaveListeners();
 
-  setTimeout(() => {
-    (tpl.fields || []).filter(f => f.type === 'signature').forEach(f => initSignaturePad(f.id));
-  }, 60);
+  // Initialize signature pads immediately, capture baseline, then restore draft if resuming
+  (tpl.fields || []).filter(f => f.type === 'signature').forEach(f => initSignaturePad(f.id));
+
+  const fillerEl = getFillerContainerEl();
+  const initControls = captureDraftControls(fillerEl);
+  draftState.initialSnapshotJson = JSON.stringify({ values: initControls.values, canvases: {} });
+
+  if (resumeId) {
+    const draft = getDraftById(resumeId);
+    if (draft) {
+      draftState.activeDraftId = draft.id;
+      restoreDraftIntoFiller(draft);
+      updateFillerDraftBanner(draft);
+      showSimpleToast(`Resumed draft: ${draft.templateTitle}`, false);
+    } else {
+      draftState.activeDraftId = null;
+      updateFillerDraftBanner(null);
+    }
+  } else {
+    draftState.activeDraftId = null;
+    updateFillerDraftBanner(null);
+  }
 }
 
 function initSignaturePad(fieldId) {
@@ -1166,7 +1780,11 @@ function initSignaturePad(fieldId) {
     ctx.lineTo(p.x, p.y);
     ctx.stroke();
   };
-  const end = () => { drawing = false; };
+  const end = () => {
+    if (!drawing) return;
+    drawing = false;
+    scheduleFormDraftAutosave();
+  };
 
   canvas.addEventListener('mousedown', start);
   canvas.addEventListener('mousemove', move);
@@ -1178,9 +1796,20 @@ function initSignaturePad(fieldId) {
   signaturePads[fieldId] = {
     canvas,
     hasInk: () => hasInk,
+    loadDataUrl: (dataUrl) => {
+      if (!dataUrl) return;
+      hasInk = true;
+      const img = new Image();
+      img.onload = () => {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      };
+      img.src = dataUrl;
+    },
     clear: () => {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       hasInk = false;
+      scheduleFormDraftAutosave();
     },
     destroy: () => {
       window.removeEventListener('mouseup', end);
@@ -1309,7 +1938,6 @@ async function generateAndSendFilledPdf(mode) {
     const pdfBlob = new Blob([pdfBytes], { type: 'application/pdf' });
     const safeFileName = `${activeFillerTemplate.title.replace(/[^a-zA-Z0-9_-]/g, '_')}_${new Date().toISOString().slice(0, 10)}.pdf`;
 
-    // Upload completed PDF to Supabase Storage ('forms' bucket)
     const subId = 'sub_' + Date.now();
     let publicPdfUrl = null;
     if (typeof supabaseClient !== 'undefined' && supabaseClient && isOnline) {
@@ -1351,7 +1979,6 @@ async function generateAndSendFilledPdf(mode) {
       a.click();
       showSimpleToast('Completed PDF Downloaded!', false);
     } else if (actEmailWebhookUrl && isOnline) {
-      // SILENT 1-CLICK BACKGROUND EMAIL WITH ATTACHED PDF
       const pdfBase64 = uint8ToBase64(pdfBytes);
       const summaryRows = Object.entries(answers)
         .map(([k, v]) => `<tr><td style="padding:4px 8px;border:1px solid #cbd5e1;font-weight:bold;">${k}</td><td style="padding:4px 8px;border:1px solid #cbd5e1;">${v}</td></tr>`)
@@ -1394,7 +2021,6 @@ async function generateAndSendFilledPdf(mode) {
       }
       showSimpleToast(`✉ PDF Emailed to ${recipientEmail}!`, false);
     } else {
-      // Offline / Unconfigured Fallback
       const pdfFile = new File([pdfBlob], safeFileName, { type: 'application/pdf' });
       if (navigator.canShare && navigator.canShare({ files: [pdfFile] })) {
         await navigator.share({
@@ -1411,6 +2037,7 @@ async function generateAndSendFilledPdf(mode) {
       showSimpleToast('Saved! (Configure Auto-Email Webhook for silent sending)', false);
     }
 
+    clearActiveDraftAfterSend();
     cleanupSignaturePads();
     showFormsSubView('list');
     renderAvailableFormsList();
@@ -1422,6 +2049,19 @@ async function generateAndSendFilledPdf(mode) {
   }
 }
 
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && isFillerViewVisible()) {
+    persistCurrentFormDraft(false, false);
+  }
+});
+
+window.addEventListener('pagehide', () => {
+  if (isFillerViewVisible()) {
+    persistCurrentFormDraft(false, false);
+  }
+});
+
 window.addEventListener('DOMContentLoaded', () => {
+  ensureDraftsLoaded();
   setTimeout(loadEmailWebhookFromSupabase, 700);
 });
