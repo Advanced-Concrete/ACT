@@ -1,20 +1,198 @@
-:root { --safe-bottom: env(safe-area-inset-bottom, 16px); }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-      background-color: #0f172a;
-      color: #f8fafc;
-      padding-bottom: calc(24px + var(--safe-bottom));
-      -webkit-tap-highlight-color: transparent;
-    }
-    .custom-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
-    .custom-scroll::-webkit-scrollbar-thumb { background: #334155; border-radius: 9999px; }
-    .zoom-Viewport {
-      touch-action: none;
-      user-select: none;
-      -webkit-user-select: none;
-    }
 /* =========================================================================
-   ACT BLUEPRINTS MODULE (STRICTLY SCOPED — ZERO GLOBAL OVERRIDES)
+   ACT MASTER - UNIFIED STYLESHEET (styles.css)
+   1. Base, Scrollbars & Industrial Utility Polish
+   2. Top Bar & Account Popover (ui-shell.js)
+   3. Company Calendar (calendar.js)
+   4. Blueprints & Reference Measurements (blueprints.js / blueprint-measure.js)
+   5. High-Contrast Outdoor Light Mode (html.act-light)
+   6. Phone Landscape Compaction
+   ========================================================================= */
+
+/* =========================================================================
+   1. BASE, SCROLLBARS & INDUSTRIAL UTILITY POLISH
+   ========================================================================= */
+:root {
+  --safe-bottom: env(safe-area-inset-bottom, 16px);
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  background-color: #0f172a;
+  color: #f8fafc;
+  padding-bottom: calc(24px + var(--safe-bottom));
+  -webkit-tap-highlight-color: transparent;
+}
+
+.custom-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
+.custom-scroll::-webkit-scrollbar-thumb { background: #334155; border-radius: 9999px; }
+
+.zoom-Viewport {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* Flat industrial corner radii & toned-down shadows */
+.rounded-lg { border-radius: 5px !important; }
+.rounded-xl { border-radius: 6px !important; }
+.rounded-2xl { border-radius: 8px !important; }
+.rounded-3xl { border-radius: 10px !important; }
+.rounded-t-2xl,
+.rounded-t-3xl {
+  border-top-left-radius: 10px !important;
+  border-top-right-radius: 10px !important;
+}
+
+.shadow-2xl { box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45) !important; }
+.shadow-xl  { box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35) !important; }
+
+/* Tighter Crew Card / Receipts spacing on phones */
+#viewCrew { padding-top: 2px; }
+#viewCrew > div { margin-bottom: 10px !important; }
+
+/* Prevent #appModal from clipping bottom buttons on short screens */
+#appModal > div {
+  max-height: 92dvh !important;
+  display: flex !important;
+  flex-direction: column !important;
+}
+#modalBody {
+  overflow-y: auto;
+  min-height: 0;
+}
+
+/* =========================================================================
+   2. TOP BAR & ACCOUNT POPOVER (ui-shell.js)
+   ========================================================================= */
+body > header.act-tb-enhanced {
+  min-height: 52px !important;
+  padding-top: 6px !important;
+  padding-bottom: 6px !important;
+  padding-left: 10px !important;
+  padding-right: 10px !important;
+}
+
+.act-tb-legacy-hidden {
+  display: none !important;
+}
+
+.act-tb-left-group {
+  flex: 1 1 0% !important;
+  min-width: 0 !important;
+  display: flex !important;
+  align-items: center !important;
+  gap: 10px !important;
+}
+
+.act-tb-right-group {
+  flex: 0 0 auto !important;
+  display: flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  margin-left: 8px !important;
+}
+
+.act-tb-menu-btn {
+  width: 36px !important;
+  height: 36px !important;
+  min-width: 36px !important;
+  padding: 0 !important;
+  border-radius: 8px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  flex-shrink: 0 !important;
+}
+.act-tb-menu-btn .act-tb-menu-label {
+  display: none !important;
+}
+
+#topBarPageTitle.act-tb-title {
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  font-size: 15px !important;
+  font-weight: 800 !important;
+  line-height: 1.2 !important;
+  letter-spacing: -0.01em !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+}
+
+#actTbUserBtn {
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background-color: rgba(30, 41, 59, 0.9);
+  border: 1px solid rgba(71, 85, 105, 0.75);
+  color: #f1f5f9;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+#actTbUserBtn:hover {
+  background-color: #334155;
+  border-color: #64748b;
+}
+#actTbUserBtn[aria-expanded="true"] {
+  border-color: #38bdf8;
+}
+
+#actTbUserPopover {
+  position: fixed;
+  right: 10px;
+  width: 248px;
+  max-width: calc(100vw - 20px);
+  z-index: 88;
+  border-radius: 10px;
+  background-color: #0f172a;
+  border: 1px solid #334155;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.6);
+  color: #f1f5f9;
+  overflow: hidden;
+}
+
+/* =========================================================================
+   3. COMPANY CALENDAR (calendar.js)
+   ========================================================================= */
+.act-cal-no-scrollbar::-webkit-scrollbar { display: none; }
+.act-cal-no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+
+.act-cal-month-bar {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: clip;
+  padding: 1px 3px;
+  border-radius: 3px;
+  font-size: 10px;
+  line-height: 1.3;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+@media (min-width: 640px) {
+  .act-cal-month-bar {
+    padding: 2px 5px;
+    border-radius: 4px;
+    font-size: 11px;
+    text-overflow: ellipsis;
+    letter-spacing: 0;
+  }
+}
+
+#viewCompanyCalendar {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* =========================================================================
+   4. BLUEPRINTS & REFERENCE MEASUREMENTS
    ========================================================================= */
 body.bp-viewer-open {
   overflow: hidden !important;
@@ -45,7 +223,6 @@ body.bp-viewer-open {
   box-sizing: border-box;
   transition: transform 0.12s ease, box-shadow 0.12s ease, background-color 0.12s ease;
 }
-
 .bp-callout-badge:hover,
 .bp-callout-badge:active {
   transform: scale(1.08);
@@ -57,19 +234,16 @@ body.bp-viewer-open {
   border: 1.5px solid #2563eb;
   box-shadow: 0 1px 4px rgba(37, 99, 235, 0.25);
 }
-
 .bp-callout-amber {
   background-color: rgba(217, 119, 6, 0.24);
   border: 1.5px solid #d97706;
   box-shadow: 0 1px 4px rgba(217, 119, 6, 0.25);
 }
-
 .bp-callout-emerald {
   background-color: rgba(5, 150, 105, 0.22);
   border: 1.5px solid #059669;
   box-shadow: 0 1px 4px rgba(5, 150, 105, 0.25);
 }
-
 .bp-callout-rubberband {
   position: absolute;
   background-color: rgba(245, 158, 11, 0.25);
@@ -78,8 +252,174 @@ body.bp-viewer-open {
   pointer-events: none;
   z-index: 30;
 }
+
+/* Blueprint Measure Mode & Cursors */
+#viewBlueprints.bp-measure-active #bpCalloutOverlayLayer {
+  pointer-events: none !important;
+}
+#viewBlueprints.bp-measure-active #bpCanvasViewport,
+#viewBlueprints.bp-measure-active #bpCanvasViewport.cursor-grab,
+#viewBlueprints.bp-measure-active #bpCanvasViewport.cursor-grabbing,
+#viewBlueprints.bp-measure-active #bpDrawingStage {
+  cursor: crosshair !important;
+}
+#viewBlueprints.bp-measure-active [data-bp-measure-ui] { cursor: default !important; }
+#viewBlueprints.bp-measure-active [data-bp-measure-ui] button { cursor: pointer !important; }
+#viewBlueprints.bp-measure-active [data-bp-measure-ui] input { cursor: text !important; }
+
+/* Blueprint Action Bar & Secondary Tools Popover */
+.bp-action-row {
+  display: flex !important;
+  flex-wrap: nowrap !important;
+  align-items: center !important;
+  gap: 6px !important;
+  overflow: visible !important;
+}
+.bp-action-row #bpToggleMeasureBtn {
+  margin-left: auto !important;
+}
+.bp-action-row.bp-action-row-empty {
+  display: none !important;
+}
+
+#bpToolsPopoverMenu {
+  position: fixed;
+  z-index: 88;
+  width: 244px;
+  max-width: calc(100vw - 16px);
+  padding: 6px;
+  border-radius: 10px;
+  background-color: #0f172a;
+  border: 1px solid #334155;
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.6);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+#bpToolsPopoverMenu.hidden {
+  display: none !important;
+}
+#bpToolsPopoverMenu > *:not(.hidden) {
+  width: 100% !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  gap: 8px !important;
+  padding: 8px 10px !important;
+  border-radius: 6px !important;
+  font-size: 12px !important;
+  text-align: left !important;
+  margin: 0 !important;
+}
+
+/* Measurement Stage Layer, Handles & Dimension Labels */
+#bpMeasureStageLayer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 30;
+  --bp-inv-zoom: 1;
+}
+#bpMeasureSvg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.bp-m-handle {
+  position: absolute;
+  width: 30px;
+  height: 30px;
+  transform: translate(-50%, -50%) scale(var(--bp-inv-zoom, 1));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: move;
+  pointer-events: auto;
+  touch-action: none;
+  z-index: 35;
+}
+.bp-m-handle.is-dimmed { opacity: 0.25; }
+.bp-m-handle.is-close-target { cursor: pointer !important; z-index: 38; }
+.bp-m-handle.is-dragging { cursor: crosshair !important; }
+
+.bp-m-handle-dot {
+  width: 11px;
+  height: 11px;
+  border-radius: 9999px;
+  border: 2px solid #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.75);
+  transition: transform 120ms ease;
+}
+.bp-m-handle.is-highlighted .bp-m-handle-dot {
+  width: 13px;
+  height: 13px;
+  box-shadow: 0 0 0 4px rgba(251, 191, 36, 0.45), 0 1px 6px rgba(0, 0, 0, 0.85);
+}
+.bp-m-handle.is-close-target .bp-m-handle-dot {
+  width: 14px;
+  height: 14px;
+  box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.45), 0 1px 6px rgba(0, 0, 0, 0.85);
+}
+.bp-m-handle.is-close-target:hover .bp-m-handle-dot { transform: scale(1.2); }
+.bp-m-handle.is-dragging .bp-m-handle-dot {
+  width: 15px;
+  height: 15px;
+  box-shadow: 0 0 0 6px rgba(16, 185, 129, 0.35), 0 1px 6px rgba(0, 0, 0, 0.8);
+}
+
+.bp-m-label {
+  position: absolute;
+  transform: translate(-50%, -50%) scale(var(--bp-inv-zoom, 1));
+  padding: 2px 7px;
+  border-radius: 9999px;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1.25;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.55);
+  z-index: 32;
+}
+.bp-m-label.is-highlighted {
+  z-index: 36;
+  padding: 3px 9px;
+  font-size: 12px;
+  box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.45), 0 3px 10px rgba(0, 0, 0, 0.75);
+}
+
+/* Blueprint Fullscreen Focus Mode */
+body.bp-focus-fullscreen > header { display: none !important; }
+body.bp-focus-fullscreen #viewBlueprints {
+  top: 0 !important;
+  height: 100dvh !important;
+  max-height: 100dvh !important;
+}
+body.bp-focus-fullscreen .bp-fs-chrome { display: none !important; }
+body.bp-focus-fullscreen #bpMeasureTotalsWrap .bp-totals-trigger-row {
+  max-width: calc(100vw - 188px) !important;
+}
+body.bp-focus-fullscreen #bpMeasureTopBanner {
+  top: 46px !important;
+}
+
+/* Collapsed Measure Dock Pill */
+#bpMeasureDock.is-collapsed {
+  left: auto !important;
+  right: 10px !important;
+  bottom: 10px !important;
+  transform: none !important;
+  width: auto !important;
+  max-width: calc(100% - 20px) !important;
+  padding: 6px 10px !important;
+  border-radius: 10px !important;
+}
+
 /* =========================================================================
-   ACT MASTER - HIGH-CONTRAST OUTDOOR LIGHT MODE (html.act-light)
+   5. HIGH-CONTRAST OUTDOOR LIGHT MODE (html.act-light)
    Tuned for direct sunlight: pure white surfaces, near-black ink, crisp borders
    ========================================================================= */
 html.act-light {
@@ -91,7 +431,7 @@ html.act-light body {
   color: #020617 !important;
 }
 
-/* 1. Core Surfaces (Dark Slate/Gray -> Crisp Outdoor Light) */
+/* Core Surfaces */
 html.act-light .bg-slate-950,
 html.act-light .bg-gray-950,
 html.act-light .bg-zinc-950,
@@ -137,6 +477,17 @@ html.act-light .bg-gray-700 {
   background-color: #cbd5e1 !important;
 }
 
+/* Catch non-modal translucent slate bars */
+html.act-light [class*="bg-slate-950/"]:not(.fixed):not(.bp-m-label),
+html.act-light [class*="bg-slate-900/"]:not(.fixed):not(.bp-m-label) {
+  background-color: #f8fafc !important;
+  border-color: #94a3b8 !important;
+}
+html.act-light [class*="bg-slate-800/"]:not(.fixed):not(.bp-m-label) {
+  background-color: #e2e8f0 !important;
+  border-color: #94a3b8 !important;
+}
+
 html.act-light .hover\:bg-slate-800:hover,
 html.act-light .hover\:bg-slate-800\/80:hover,
 html.act-light .hover\:bg-slate-800\/70:hover,
@@ -144,13 +495,12 @@ html.act-light .hover\:bg-slate-900\/80:hover,
 html.act-light .hover\:bg-slate-900\/50:hover {
   background-color: #dbe3ec !important;
 }
-
 html.act-light .hover\:bg-slate-700:hover,
 html.act-light .hover\:bg-gray-700:hover {
   background-color: #cbd5e1 !important;
 }
 
-/* Keep modal backdrop scrims translucent dark so popups stand out clearly */
+/* Keep modal backdrop scrims translucent dark */
 html.act-light .bg-slate-950\/80,
 html.act-light .bg-black\/70,
 html.act-light .bg-black\/75,
@@ -158,14 +508,29 @@ html.act-light .bg-black\/80 {
   background-color: rgba(15, 23, 42, 0.55) !important;
 }
 
-/* Keep top header bar crisp white with a clear separation line */
+/* Header & Popovers in Light Mode */
 html.act-light body > header {
   background-color: #ffffff !important;
   border-bottom-color: #94a3b8 !important;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1) !important;
 }
+html.act-light #actTbUserBtn {
+  background-color: #f1f5f9 !important;
+  border-color: #94a3b8 !important;
+  color: #020617 !important;
+}
+html.act-light #actTbUserBtn:hover {
+  background-color: #e2e8f0 !important;
+}
+html.act-light #actTbUserPopover,
+html.act-light #bpToolsPopoverMenu {
+  background-color: #ffffff !important;
+  border-color: #94a3b8 !important;
+  color: #020617 !important;
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.18) !important;
+}
 
-/* 2. Crisp Outdoor Borders (Darker than standard light themes for sun glare) */
+/* Outdoor Borders */
 html.act-light .border-slate-900,
 html.act-light .border-slate-800,
 html.act-light .border-slate-800\/90,
@@ -173,7 +538,6 @@ html.act-light .border-slate-800\/80,
 html.act-light .border-gray-800 {
   border-color: #cbd5e1 !important;
 }
-
 html.act-light .border-slate-700,
 html.act-light .border-slate-700\/90,
 html.act-light .border-slate-700\/80,
@@ -183,43 +547,23 @@ html.act-light .border-gray-700 {
   border-color: #94a3b8 !important;
 }
 
-/* 3. High-Contrast Ink Hierarchy */
+/* Ink Hierarchy */
 html.act-light .text-white,
 html.act-light .text-slate-50,
 html.act-light .text-slate-100,
-html.act-light .text-gray-100 {
-  color: #020617 !important;
-}
-
+html.act-light .text-gray-100 { color: #020617 !important; }
 html.act-light .text-slate-200,
-html.act-light .text-gray-200 {
-  color: #0f172a !important;
-}
-
+html.act-light .text-gray-200 { color: #0f172a !important; }
 html.act-light .text-slate-300,
-html.act-light .text-gray-300 {
-  color: #1e293b !important;
-}
-
+html.act-light .text-gray-300 { color: #1e293b !important; }
 html.act-light .text-slate-400,
-html.act-light .text-gray-400 {
-  color: #334155 !important;
-}
-
+html.act-light .text-gray-400 { color: #334155 !important; }
 html.act-light .text-slate-500,
-html.act-light .text-gray-500 {
-  color: #475569 !important;
-}
+html.act-light .text-gray-500 { color: #475569 !important; }
+html.act-light .text-slate-600 { color: #64748b !important; }
+html.act-light .hover\:text-white:hover { color: #020617 !important; }
 
-html.act-light .text-slate-600 {
-  color: #64748b !important;
-}
-
-html.act-light .hover\:text-white:hover {
-  color: #020617 !important;
-}
-
-/* 4. Form Inputs (Pure White + Strong Border + Black Text) */
+/* Form Inputs */
 html.act-light input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
 html.act-light select,
 html.act-light textarea {
@@ -227,119 +571,114 @@ html.act-light textarea {
   color: #020617 !important;
   border-color: #64748b !important;
 }
-
 html.act-light input::placeholder,
 html.act-light textarea::placeholder {
   color: #64748b !important;
 }
 
-/* 5. Remap Pastel Badge/Chip Text to High-Contrast Dark Shades */
+/* Remap Pastel Text to High-Contrast Shades */
 html.act-light .text-sky-200,
 html.act-light .text-sky-300,
-html.act-light .text-sky-400 {
-  color: #0369a1 !important;
-}
-
+html.act-light .text-sky-400     { color: #0369a1 !important; }
 html.act-light .text-blue-200,
 html.act-light .text-blue-300,
-html.act-light .text-blue-400 {
-  color: #1d4ed8 !important;
-}
-
+html.act-light .text-blue-400    { color: #1d4ed8 !important; }
 html.act-light .text-indigo-200,
 html.act-light .text-indigo-300,
-html.act-light .text-indigo-400 {
-  color: #3730a3 !important;
-}
-
+html.act-light .text-indigo-400  { color: #3730a3 !important; }
 html.act-light .text-emerald-200,
 html.act-light .text-emerald-300,
-html.act-light .text-emerald-400 {
-  color: #047857 !important;
-}
-
+html.act-light .text-emerald-400 { color: #047857 !important; }
 html.act-light .text-green-200,
 html.act-light .text-green-300,
-html.act-light .text-green-400 {
-  color: #15803d !important;
-}
-
+html.act-light .text-green-400   { color: #15803d !important; }
 html.act-light .text-amber-100,
 html.act-light .text-amber-200,
 html.act-light .text-amber-300,
-html.act-light .text-amber-400 {
+html.act-light .text-amber-400   { color: #92400e !important; }
+html.act-light .text-yellow-200,
+html.act-light .text-yellow-300,
+html.act-light .text-yellow-400  { color: #854d0e !important; }
+html.act-light .text-rose-200,
+html.act-light .text-rose-300,
+html.act-light .text-rose-400    { color: #be123c !important; }
+html.act-light .text-red-200,
+html.act-light .text-red-300,
+html.act-light .text-red-400     { color: #b91c1c !important; }
+html.act-light .text-violet-200,
+html.act-light .text-violet-300,
+html.act-light .text-violet-400  { color: #5b21b6 !important; }
+html.act-light .text-orange-200,
+html.act-light .text-orange-300,
+html.act-light .text-orange-400  { color: #9a3412 !important; }
+html.act-light .text-cyan-200,
+html.act-light .text-cyan-300,
+html.act-light .text-cyan-400    { color: #0e7490 !important; }
+
+/* Tinted Badges, Banners & Dark Accent Buttons */
+html.act-light .bg-sky-500\/20,
+html.act-light .bg-blue-500\/20,
+html.act-light [class*="bg-sky-9"],
+html.act-light [class*="bg-blue-9"] {
+  background-color: #e0f2fe !important;
+  border-color: #38bdf8 !important;
+  color: #0369a1 !important;
+}
+
+html.act-light .bg-indigo-500\/20,
+html.act-light [class*="bg-indigo-9"],
+html.act-light [class*="bg-indigo-8"],
+html.act-light [class*="bg-indigo-600/"],
+html.act-light [class*="bg-indigo-500/"] {
+  background-color: #e0e7ff !important;
+  border-color: #818cf8 !important;
+  color: #312e81 !important;
+}
+html.act-light [class*="bg-indigo-9"]:hover,
+html.act-light [class*="bg-indigo-8"]:hover,
+html.act-light [class*="bg-indigo-600/"]:hover,
+html.act-light [class*="bg-indigo-500/"]:hover {
+  background-color: #c7d2fe !important;
+}
+
+html.act-light .bg-emerald-500\/20,
+html.act-light .bg-emerald-500\/25,
+html.act-light [class*="bg-emerald-9"] {
+  background-color: #d1fae5 !important;
+  border-color: #34d399 !important;
+  color: #065f46 !important;
+}
+
+html.act-light .bg-amber-500\/15,
+html.act-light .bg-amber-500\/20,
+html.act-light .bg-amber-500\/25,
+html.act-light [class*="bg-amber-9"] {
+  background-color: #fef3c7 !important;
+  border-color: #f59e0b !important;
   color: #92400e !important;
 }
 
-html.act-light .text-yellow-200,
-html.act-light .text-yellow-300,
-html.act-light .text-yellow-400 {
-  color: #854d0e !important;
-}
-
-html.act-light .text-rose-200,
-html.act-light .text-rose-300,
-html.act-light .text-rose-400 {
-  color: #be123c !important;
-}
-
-html.act-light .text-red-200,
-html.act-light .text-red-300,
-html.act-light .text-red-400 {
-  color: #b91c1c !important;
-}
-
-html.act-light .text-violet-200,
-html.act-light .text-violet-300,
-html.act-light .text-violet-400 {
-  color: #5b21b6 !important;
-}
-
-html.act-light .text-orange-200,
-html.act-light .text-orange-300,
-html.act-light .text-orange-400 {
-  color: #9a3412 !important;
-}
-
-html.act-light .text-cyan-200,
-html.act-light .text-cyan-300,
-html.act-light .text-cyan-400 {
-  color: #0e7490 !important;
-}
-
-/* Strengthen tinted badge/banner backgrounds for sunlight */
-html.act-light .bg-sky-500\/20,
-html.act-light .bg-blue-500\/20 {
-  background-color: #e0f2fe !important;
-}
-html.act-light .bg-indigo-500\/20 {
-  background-color: #e0e7ff !important;
-}
-html.act-light .bg-emerald-500\/20,
-html.act-light .bg-emerald-500\/25,
-html.act-light .bg-emerald-950 {
-  background-color: #d1fae5 !important;
-}
-html.act-light .bg-amber-500\/15,
-html.act-light .bg-amber-500\/20,
-html.act-light .bg-amber-500\/25 {
-  background-color: #fef3c7 !important;
-}
 html.act-light .bg-rose-500\/15,
-html.act-light .bg-rose-500\/20 {
+html.act-light .bg-rose-500\/20,
+html.act-light [class*="bg-rose-9"],
+html.act-light [class*="bg-red-9"] {
   background-color: #ffe4e6 !important;
-}
-html.act-light .bg-violet-500\/20 {
-  background-color: #ede9fe !important;
-}
-html.act-light .bg-orange-500\/20 {
-  background-color: #ffedd5 !important;
-}
-html.act-light .bg-cyan-500\/20 {
-  background-color: #cffafe !important;
+  border-color: #fb7185 !important;
+  color: #9f1239 !important;
 }
 
-/* 6. Preserve White Text on Solid Saturated Buttons & Event Bars */
+html.act-light .bg-violet-500\/20,
+html.act-light [class*="bg-violet-9"],
+html.act-light [class*="bg-purple-9"] {
+  background-color: #ede9fe !important;
+  border-color: #a78bfa !important;
+  color: #4c1d95 !important;
+}
+
+html.act-light .bg-orange-500\/20 { background-color: #ffedd5 !important; }
+html.act-light .bg-cyan-500\/20   { background-color: #cffafe !important; }
+
+/* Preserve White Text on Solid Saturated Buttons & Event Bars */
 html.act-light .bg-sky-600.text-white,
 html.act-light .bg-blue-600.text-white,
 html.act-light .bg-indigo-600.text-white,
@@ -366,7 +705,6 @@ html.act-light .bp-callout-color-choice.bg-slate-900 {
   background-color: #0f172a !important;
 }
 
-/* Keep solid bright CTA pills high contrast */
 html.act-light .bg-sky-500.text-slate-950,
 html.act-light .bg-emerald-500.text-slate-950,
 html.act-light .bg-amber-500.text-slate-950,
@@ -374,44 +712,41 @@ html.act-light .bg-amber-400.text-slate-950 {
   color: #020617 !important;
 }
 
-/* 7. Module-Specific Polish (Calendar, Blueprints, Documents) */
-/* Calendar Month Grid: pure white active days, clear light-gray out-of-month, solid hairlines */
-html.act-light #viewCompanyCalendar [data-open-day].bg-slate-950 {
-  background-color: #ffffff !important;
-}
-html.act-light #viewCompanyCalendar [data-open-day].bg-slate-950\/60 {
-  background-color: #e2e8f0 !important;
-}
-html.act-light #viewCompanyCalendar [data-open-day].bg-slate-800\/75 {
-  background-color: #dbeafe !important;
-}
+/* Module-Specific Light Mode Polish */
+html.act-light #viewCompanyCalendar [data-open-day].bg-slate-950 { background-color: #ffffff !important; }
+html.act-light #viewCompanyCalendar [data-open-day].bg-slate-950\/60 { background-color: #e2e8f0 !important; }
+html.act-light #viewCompanyCalendar [data-open-day].bg-slate-800\/75 { background-color: #dbeafe !important; }
 html.act-light #viewCompanyCalendar .bg-sky-500.rounded-full {
   background-color: #0284c7 !important;
   color: #ffffff !important;
 }
 
-/* Blueprints Viewport: neutral mid-gray backdrop so white PDF paper edges stay crisp */
-html.act-light #bpCanvasViewport {
-  background-color: #cbd5e1 !important;
-}
+html.act-light #bpCanvasViewport { background-color: #cbd5e1 !important; }
+html.act-light #actDocsViewerModal { background-color: #e2e8f0 !important; }
 
-/* Keep Blueprint Measurement Labels dark & legible over white blueprint paper */
+/* Keep blueprint measurement labels dark & legible over white PDF paper */
 html.act-light .bp-m-label.bg-slate-900\/90 {
   background-color: #0f172a !important;
   color: #6ee7b7 !important;
 }
 
-/* Company Docs Full-Screen Viewer: light-gray backdrop behind white PDF pages */
-html.act-light #actDocsViewerModal {
-  background-color: #e2e8f0 !important;
-}
 /* =========================================================================
-   PHONE LANDSCAPE CHROME COMPACTION (max-height: 540px — phones only)
+   6. PHONE LANDSCAPE CHROME & MEASURE BAR COMPACTION (max-height: 540px)
    ========================================================================= */
 @media (orientation: landscape) and (max-height: 540px) {
-  body > header {
+  body > header,
+  body > header.act-tb-enhanced {
+    min-height: 44px !important;
     padding-top: 4px !important;
     padding-bottom: 4px !important;
+  }
+  .act-tb-menu-btn,
+  #actTbUserBtn {
+    height: 32px !important;
+  }
+  .act-tb-menu-btn {
+    width: 32px !important;
+    min-width: 32px !important;
   }
 
   #viewBlueprints .bp-fs-chrome {
@@ -419,122 +754,77 @@ html.act-light #actDocsViewerModal {
     padding-bottom: 4px !important;
     gap: 4px !important;
   }
-}
-/* =========================================================================
-   ACT MASTER - FLAT INDUSTRIAL UTILITY POLISH
-   Replaces bubbly SaaS radii with crisp CAD/field-ready corners & tighter spacing
-   ========================================================================= */
-.rounded-lg {
-  border-radius: 5px !important;
-}
-.rounded-xl {
-  border-radius: 6px !important;
-}
-.rounded-2xl {
-  border-radius: 8px !important;
-}
-.rounded-3xl {
-  border-radius: 10px !important;
-}
-.rounded-t-2xl,
-.rounded-t-3xl {
-  border-top-left-radius: 10px !important;
-  border-top-right-radius: 10px !important;
-}
 
-/* Tone down heavy glow/drop shadows for a flatter utility feel */
-.shadow-2xl {
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45) !important;
-}
-.shadow-xl {
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35) !important;
-}
+  #bpMeasureDock:not(.is-collapsed) {
+    left: 8px !important;
+    right: 8px !important;
+    bottom: 6px !important;
+    transform: none !important;
+    width: auto !important;
+    max-width: none !important;
+    padding: 5px 8px !important;
+    border-radius: 10px !important;
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    gap: 6px !important;
+    overflow-x: auto !important;
+    scrollbar-width: none;
+  }
+  #bpMeasureDock:not(.is-collapsed)::-webkit-scrollbar { display: none; }
+  #bpMeasureDock:not(.is-collapsed) > * { margin-top: 0 !important; }
+  #bpMeasureDock:not(.is-collapsed) .bp-mdock-header,
+  #bpMeasureDock:not(.is-collapsed) .bp-mdock-tools { display: contents !important; }
+  #bpMeasureDock:not(.is-collapsed) .bp-mdock-scale-info,
+  #bpMeasureDock:not(.is-collapsed) .bp-mdock-note,
+  #bpMeasureDock:not(.is-collapsed) .bp-mdock-eyebrow,
+  #bpMeasureDock:not(.is-collapsed) .bp-mdock-tool-lbl,
+  #bpMeasureDock:not(.is-collapsed) .bp-mdock-clear-extra,
+  #bpMeasureDock:not(.is-collapsed) .bp-mdock-land-full { display: none !important; }
+  #bpMeasureDock:not(.is-collapsed) .bp-mdock-land-short { display: inline !important; }
+  #bpMeasureDock:not(.is-collapsed) .bp-mdock-tools-left { order: 1; flex-shrink: 0; gap: 4px !important; }
+  #bpMeasureDock:not(.is-collapsed) .bp-mdock-readout {
+    order: 2;
+    flex: 1 1 auto;
+    min-width: 140px;
+    padding: 4px 8px !important;
+    border-radius: 6px !important;
+  }
+  #bpMeasureDock:not(.is-collapsed) .bp-mdock-readout-val {
+    font-size: 13px !important;
+    line-height: 1.2 !important;
+    white-space: nowrap;
+  }
+  #bpMeasureDock:not(.is-collapsed) .bp-mdock-tools-right { order: 3; flex-shrink: 0; gap: 4px !important; }
+  #bpMeasureDock:not(.is-collapsed) .bp-mdock-header-actions { order: 4; flex-shrink: 0; gap: 4px !important; }
+  #bpMeasureDock:not(.is-collapsed) button {
+    padding-top: 5px !important;
+    padding-bottom: 5px !important;
+    padding-left: 8px !important;
+    padding-right: 8px !important;
+    border-radius: 6px !important;
+    font-size: 11px !important;
+  }
 
-/* Tighter, cleaner My Personal Card / Receipts spacing on phones */
-#viewCrew {
-  padding-top: 2px;
-}
-#viewCrew > div {
-  margin-bottom: 10px !important;
-}
+  #bpMeasureTotalsWrap {
+    top: 6px !important;
+    left: 8px !important;
+    right: 8px !important;
+    max-width: 380px !important;
+  }
+  #bpMeasureTotalsWrap #bpTotalsToggleBtn {
+    padding: 0 10px !important;
+    font-size: 11px !important;
+    border-radius: 6px !important;
+  }
+  #bpMeasureTotalsWrap .bp-totals-scroll { max-height: 46dvh !important; }
 
-/* Prevent #appModal from ever clipping its bottom buttons on short phone screens */
-#appModal > div {
-  max-height: 92dvh !important;
-  display: flex !important;
-  flex-direction: column !important;
+  #bpMeasureTopBanner {
+    top: 6px !important;
+    padding: 5px 10px !important;
+    font-size: 11px !important;
+  }
+  body.bp-focus-fullscreen #bpMeasureTopBanner {
+    top: 44px !important;
+  }
 }
-#modalBody {
-  overflow-y: auto;
-  min-height: 0;
-}
-/* =========================================================================
-   LIGHT MODE CONTRAST PATCH (Translucent Slate Bars & Dark-Tinted Buttons)
-   ========================================================================= */
-/* Catch all non-modal translucent dark slate surfaces (fixes Blueprint selector bar) */
-html.act-light [class*="bg-slate-950/"]:not(.fixed):not(.bp-m-label),
-html.act-light [class*="bg-slate-900/"]:not(.fixed):not(.bp-m-label) {
-  background-color: #f8fafc !important;
-  border-color: #94a3b8 !important;
-}
-
-html.act-light [class*="bg-slate-800/"]:not(.fixed):not(.bp-m-label) {
-  background-color: #e2e8f0 !important;
-  border-color: #94a3b8 !important;
-}
-
-/* Remap dark indigo/violet/accent button tints (fixes Re-Scan Links in Light Mode) */
-html.act-light [class*="bg-indigo-9"],
-html.act-light [class*="bg-indigo-8"],
-html.act-light [class*="bg-indigo-600/"],
-html.act-light [class*="bg-indigo-500/"] {
-  background-color: #e0e7ff !important;
-  border-color: #818cf8 !important;
-  color: #312e81 !important;
-}
-html.act-light [class*="bg-indigo-9"]:hover,
-html.act-light [class*="bg-indigo-8"]:hover,
-html.act-light [class*="bg-indigo-600/"]:hover,
-html.act-light [class*="bg-indigo-500/"]:hover {
-  background-color: #c7d2fe !important;
-}
-
-html.act-light [class*="bg-violet-9"],
-html.act-light [class*="bg-purple-9"] {
-  background-color: #ede9fe !important;
-  border-color: #a78bfa !important;
-  color: #4c1d95 !important;
-}
-
-html.act-light [class*="bg-sky-9"],
-html.act-light [class*="bg-blue-9"] {
-  background-color: #e0f2fe !important;
-  border-color: #38bdf8 !important;
-  color: #0369a1 !important;
-}
-
-html.act-light [class*="bg-amber-9"] {
-  background-color: #fef3c7 !important;
-  border-color: #f59e0b !important;
-  color: #92400e !important;
-}
-
-html.act-light [class*="bg-emerald-9"] {
-  background-color: #d1fae5 !important;
-  border-color: #34d399 !important;
-  color: #065f46 !important;
-}
-
-html.act-light [class*="bg-rose-9"],
-html.act-light [class*="bg-red-9"] {
-  background-color: #ffe4e6 !important;
-  border-color: #fb7185 !important;
-  color: #9f1239 !important;
-}
-
-/* Keep blueprint measurement pills dark over white PDF paper */
-html.act-light .bp-m-label.bg-slate-900\/90 {
-  background-color: #0f172a !important;
-  color: #6ee7b7 !important;
-}
-
