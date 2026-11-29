@@ -110,11 +110,6 @@
     return SafeStorage.get('bp_admin_scan_mode', 'combined') || 'combined';
   }
 
-  /**
-   * Pulls Admin-configured Blueprint AI scanner settings (model, mode, auto-scan toggle)
-   * from Supabase `app_settings` so Crew/PM/Supervisor devices automatically use the
-   * exact Gemini model (e.g. Gemini 4 Hydrogen) selected by the Admin.
-   */
   async function loadScannerSettingsFromSupabase() {
     const sb = getSupabase();
     if (!sb || !isAppOnline()) return false;
@@ -245,10 +240,6 @@
     return String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
   }
 
-  /**
-   * Canonicalizes a sheet code for precise matching while preserving decimal points
-   * (e.g., "S-2.0" -> "S2.0", "A 101" -> "A101", "S2.00" -> "S2.00").
-   */
   function canonicalSheetCode(raw) {
     return String(raw || '')
       .toUpperCase()
@@ -421,7 +412,6 @@
     pdfProxies: new Map(),
     calloutLinks: [],
     historyStack: [],
-    // Auto-Scan & High-Tier Gemini Model Tracking
     scannedPagesCache: new Set(),
     inFlightScans: new Set(),
     isScanningNow: false,
@@ -876,7 +866,7 @@
       if (bpState.scannedPagesCache.has(key)) return true;
 
       const sb = getSupabase();
-      if (!sb || !isAppOnline()) return true; // Never burn OCR credits offline or without DB check
+      if (!sb || !isAppOnline()) return true;
 
       const { data, error } = await sb
         .from(SCANNED_PAGES_TABLE)
@@ -1031,11 +1021,6 @@
   // -----------------------------------------------------------------------
   // 7. DEDICATED HIGH-TIER GEMINI 4 / 3.1 PRO CALLOUT SCANNER (ADMIN-ONLY)
   // -----------------------------------------------------------------------
-
-  /**
-   * Queries /v1beta/models once per session to see which Gemini models are
-   * actually enabled for the configured API key, avoiding wasted 404 retries.
-   */
   async function discoverAvailableBlueprintModels(key) {
     if (Array.isArray(bpState.availableGeminiModels)) {
       return bpState.availableGeminiModels;
@@ -1059,12 +1044,6 @@
     return null;
   }
 
-  /**
-   * Dedicated Gemini Vision API caller exclusively for blueprint callout scanning.
-   * - Targets Gemini 4 (Neon → Carbon → Hydrogen → Argon), Gemini 3.1 Pro, and 2.5 Pro
-   * - Leaves ACT receipt OCR (app-core.js) completely untouched on fast Flash models
-   * - Uses Structured Outputs responseSchema + 45s timeout + smart 400 retry without thinkingConfig
-   */
   async function callGeminiForBlueprints(contents) {
     const key = typeof getCleanApiKey === 'function' ? getCleanApiKey() : '';
     if (!key) {
@@ -1080,7 +1059,6 @@
         ? [pref, ...BLUEPRINT_GEMINI_MODEL_CHAIN.filter((m) => m !== pref)]
         : [...BLUEPRINT_GEMINI_MODEL_CHAIN];
 
-    // Filter against live models enabled for this key (while always honoring an explicit user choice)
     const liveModels = await discoverAvailableBlueprintModels(key);
     if (Array.isArray(liveModels) && liveModels.length > 0) {
       const liveSet = new Set(liveModels);
@@ -1114,7 +1092,6 @@
         maxOutputTokens: 16384
       };
 
-      // Gemini 4 accepts thinkingLevel ('low'|'medium'|'high') and ignores temperature/topP/topK
       if (isGemini4 && includeThinking) {
         generationConfig.thinkingConfig = { thinkingLevel: 'medium' };
       }
@@ -1145,7 +1122,6 @@
       try {
         let { resp, data } = await postModel(modelName, true);
 
-        // If a model rejects thinkingConfig with HTTP 400, retry the same model once cleanly without it
         if (!resp.ok && resp.status === 400 && /thinking/i.test(String(data?.error?.message || ''))) {
           ({ resp, data } = await postModel(modelName, false));
         }
@@ -1173,10 +1149,6 @@
     return { ok: false, errorReason: errors.slice(0, 3).join(' | ') };
   }
 
-  /**
-   * Extracts normalized construction sheet identifiers from a PDF filename
-   * (e.g., "S2.0 - Footing Details.pdf" -> ["S2.0"], "03_A-101_Plan.pdf" -> ["A101"]).
-   */
   function extractSheetCodesFromFilename(filename) {
     const base = String(filename || '').replace(/\.pdf$/i, '').trim();
     const codes = new Set();
@@ -1206,9 +1178,6 @@
     return Array.from(codes);
   }
 
-  /**
-   * Builds a lookup index for all sibling PDFs in the same folder (excluding self).
-   */
   function buildSiblingSheetIndex(activeDocMeta, siblingDocs) {
     const selfCodes = new Set(extractSheetCodesFromFilename(activeDocMeta.name));
     const codeToDoc = new Map();
@@ -1300,9 +1269,6 @@
     return accepted;
   }
 
-  /**
-   * PASS 1: Fast, pixel-accurate PDF.js native vector text extraction.
-   */
   async function scanPageVectorText(page, siblingIndex) {
     const unscaled = page.getViewport({ scale: 1 });
     const textContent = await page.getTextContent();
@@ -1423,9 +1389,6 @@
     return { hasVectorText: items.length >= 15, detections };
   }
 
-  /**
-   * PASS 2: 2×2 Tiled High-Tier Gemini 4 / 3.1 Pro Vision OCR pass.
-   */
   async function scanPageGeminiVisionTiled(page, siblingIndex, onProgress) {
     if (typeof getCleanApiKey === 'function' && !getCleanApiKey()) {
       return {
@@ -1441,7 +1404,6 @@
       codes: extractSheetCodesFromFilename(doc.name).map((c) => c.replace(/^NUM:/, ''))
     }));
 
-    // Render full page at crisp high resolution for 2×2 tiled inspection
     const unscaled = page.getViewport({ scale: 1 });
     const maxDim = 2800;
     const renderScale = Math.min(2.5, maxDim / Math.max(unscaled.width, unscaled.height));
@@ -1453,7 +1415,6 @@
     const fullCtx = fullCanvas.getContext('2d', { alpha: false });
     await page.render({ canvasContext: fullCtx, viewport: vp }).promise;
 
-    // 2×2 grid with 8% overlap so callout bubbles on center seams are never sliced
     const overlap = 0.08;
     const tiles = [
       { x0: 0, y0: 0, x1: 0.5 + overlap / 2, y1: 0.5 + overlap / 2 },
@@ -1571,7 +1532,6 @@ STRICT RULES:
       }
     };
 
-    // Prime tile 1 first if model isn't cached yet so tiles 2-4 skip fallback retries cleanly
     if (!bpState.cachedBlueprintModel) {
       await scanSingleTile(tiles[0]);
       await Promise.all([scanSingleTile(tiles[1]), scanSingleTile(tiles[2])]);
@@ -1593,11 +1553,6 @@ STRICT RULES:
     return { ok: true, detections, modelUsed };
   }
 
-  /**
-   * Main page callout scanner:
-   * - First-open Auto-Scan triggers for ALL user roles (strictly once per doc+page across all devices)
-   * - Manual Re-Scan is restricted strictly to Administrators
-   */
   async function scanActivePageForCallouts({ isManualRescan = false } = {}) {
     if (isManualRescan && !isAdminUser()) {
       notify('Only Administrators can manually re-scan drawings for callout links.', 'warning');
@@ -1608,7 +1563,6 @@ STRICT RULES:
       return;
     }
 
-    // Ensure non-Admin devices have the Admin's chosen Gemini model & auto-scan settings before scanning
     if (!bpState.scannerSettingsLoaded) {
       await loadScannerSettingsFromSupabase();
     }
@@ -1639,7 +1593,6 @@ STRICT RULES:
     try {
       setBusy(isManualRescan ? 'Re-scanning folder & sheet callouts...' : 'First-open Auto-Scan: checking sibling drawings...');
 
-      // 1. Gather sibling PDFs strictly in the SAME folder as the parent drawing
       const folderPath = getDocFolderPath(docMeta);
       let folderEntries = [];
       if (docMeta.source === 'dropbox' && bpState.dropboxConnected) {
@@ -1675,21 +1628,19 @@ STRICT RULES:
       const siblingIndex = buildSiblingSheetIndex(docMeta, siblingDocs);
       const proxy = await getOrLoadPdfProxy(docMeta.docId);
       const page = await proxy.getPage(pageNum);
-      const scanMode = getBlueprintScanMode(); // 'combined' | 'hybrid' | 'vision_only'
+      const scanMode = getBlueprintScanMode();
 
       let vectorDetections = [];
       let ocrDetections = [];
       let ocrModelUsed = '';
       let scanMethod = 'vector_text';
 
-      // 2. Pass 1: Fast PDF.js vector text extraction (unless set to vision_only)
       if (scanMode !== 'vision_only') {
         setBusy('Scanning PDF vector text for callouts...');
         const vectorResult = await scanPageVectorText(page, siblingIndex);
         vectorDetections = vectorResult.detections || [];
       }
 
-      // 3. Pass 2: High-tier Gemini 4 / 3.1 Pro Vision OCR
       const shouldRunVision =
         scanMode === 'combined' ||
         scanMode === 'vision_only' ||
@@ -1714,11 +1665,8 @@ STRICT RULES:
         }
       }
 
-      // Vector matches go first so pixel-exact CAD coordinates win deduplication,
-      // while Gemini Vision catches graphical/stroked callout bubbles vector text misses.
       const combinedDetections = [...vectorDetections, ...ocrDetections];
 
-      // 4. Preserve manual callout links; replace only previous auto-scanned links on Re-Scan
       const manualLinksOnPage = bpState.calloutLinks.filter(
         (l) => l.sourceDocId === docMeta.docId && Number(l.sourcePage) === Number(pageNum) && !l.isAutoScanned
       );
@@ -1772,7 +1720,6 @@ STRICT RULES:
         }
       }
 
-      // 5. Mark page scanned in Supabase across all devices (skip marking if OCR completely failed with 0 links)
       if (scanMethod !== 'failed_ocr') {
         await CalloutRepo.markPageScanned({
           docId: docMeta.docId,
@@ -1904,7 +1851,6 @@ STRICT RULES:
       }
     }
 
-    // First-open automatic callout scan for all roles (runs strictly once per doc+page across all devices)
     if (openedOk && isAppOnline()) {
       scanActivePageForCallouts({ isManualRescan: false }).catch(() => {});
     }
@@ -2076,7 +2022,6 @@ STRICT RULES:
     if (!layer) return;
     layer.innerHTML = '';
     if (!bpState.activeDoc) return;
-   
 
     const pageLinks = bpState.calloutLinks.filter(
       (l) => l.sourceDocId === bpState.activeDoc.docId && Number(l.sourcePage) === Number(bpState.activePage)
@@ -2273,6 +2218,85 @@ STRICT RULES:
   // -----------------------------------------------------------------------
   // 9. DROPBOX BROWSER & OFFLINE LIBRARY MODAL UI
   // -----------------------------------------------------------------------
+  function ensureDropboxBackButton() {
+    let btn = document.getElementById('bpDbxModalBackBtn');
+    if (btn) return btn;
+
+    const modal = document.getElementById('bpDropboxModal');
+    const closeBtn = document.getElementById('bpCloseDropboxModalBtn');
+    const localBtn = document.getElementById('bpOpenLocalPdfPickerBtn');
+    const dot = document.getElementById('bpModalDbxStatusDot');
+    const sub = document.getElementById('bpModalDbxAccountSubtitle');
+    if (!modal || (!dot && !sub)) return null;
+
+    // Locate the top-left Dropbox link notifier block without touching right-side action buttons
+    let notifierBlock = dot || sub;
+    while (notifierBlock && notifierBlock.parentElement && notifierBlock.parentElement !== modal) {
+      const parent = notifierBlock.parentElement;
+      if (
+        (closeBtn && parent.contains(closeBtn)) ||
+        (localBtn && parent.contains(localBtn))
+      ) {
+        break;
+      }
+      notifierBlock = parent;
+    }
+
+    if (!notifierBlock || !notifierBlock.parentNode) return null;
+
+    // Hide the status notifier block (and sibling text block if dot had no shared wrapper)
+    notifierBlock.classList.add('hidden');
+    if (sub && !notifierBlock.contains(sub)) {
+      let subBlock = sub;
+      while (subBlock && subBlock.parentElement && subBlock.parentElement !== notifierBlock.parentElement) {
+        subBlock = subBlock.parentElement;
+      }
+      if (subBlock && subBlock !== notifierBlock) subBlock.classList.add('hidden');
+    }
+
+    btn = document.createElement('button');
+    btn.id = 'bpDbxModalBackBtn';
+    btn.type = 'button';
+    btn.innerHTML = `<span class="text-sm leading-none">←</span><span>Back</span>`;
+    btn.addEventListener('click', () => {
+      const onOfflineTab = !document.getElementById('bpModalPanelOffline')?.classList.contains('hidden');
+      if (onOfflineTab) {
+        document.getElementById('bpModalTabDropboxBtn')?.click();
+        return;
+      }
+      const curPath = clampPath(bpState.dbxPath || '');
+      const rootPath = getLockedRoot();
+      if (curPath && curPath.toLowerCase() !== rootPath.toLowerCase()) {
+        loadDropboxFolder(getParentFolderPath(curPath));
+      }
+    });
+
+    notifierBlock.parentNode.insertBefore(btn, notifierBlock);
+    return btn;
+  }
+
+  function updateDropboxBackButton() {
+    const btn = ensureDropboxBackButton();
+    if (!btn) return;
+
+    const onOfflineTab = !document.getElementById('bpModalPanelOffline')?.classList.contains('hidden');
+    const curPath = clampPath(bpState.dbxPath || '');
+    const rootPath = getLockedRoot();
+    const canGoUp = Boolean(curPath && curPath.toLowerCase() !== rootPath.toLowerCase());
+    const enabled = onOfflineTab || canGoUp;
+
+    btn.disabled = !enabled;
+    btn.title = onOfflineTab
+      ? 'Back to Dropbox Browser'
+      : canGoUp
+      ? `Back to ${getParentFolderPath(curPath)}`
+      : `At top folder (${rootPath})`;
+
+    btn.className = enabled
+      ? 'h-8 px-3 rounded-lg text-xs font-extrabold bg-sky-600 hover:bg-sky-700 active:scale-[0.98] text-white border border-sky-700 shadow-sm inline-flex items-center gap-1.5 shrink-0 transition cursor-pointer'
+      : 'h-8 px-3 rounded-lg text-xs font-bold bg-slate-100 text-slate-400 border border-slate-200 inline-flex items-center gap-1.5 shrink-0 opacity-50 cursor-not-allowed';
+  }
+
   function updateConnectionBadges() {
     const connected = bpState.dropboxConnected;
     const dot1 = document.getElementById('bpStatusDot');
@@ -2347,6 +2371,7 @@ STRICT RULES:
   async function loadDropboxFolder(path = '') {
     const targetPath = clampPath(path);
     bpState.dbxPath = targetPath;
+    updateDropboxBackButton();
 
     const container = document.getElementById('bpDbxEntriesContainer');
     const crumbBar = document.getElementById('bpDbxBreadcrumbBar');
@@ -2374,6 +2399,7 @@ STRICT RULES:
         btn.addEventListener('click', () => loadDropboxFolder(segPath));
         crumbBar.appendChild(btn);
       });
+      crumbBar.scrollLeft = crumbBar.scrollWidth;
     }
 
     if (!isAppOnline()) {
@@ -2521,6 +2547,7 @@ STRICT RULES:
     document.getElementById('bpDropboxModal')?.classList.remove('hidden');
     const adminBtn = document.getElementById('bpOpenAdminSetupShortcutBtn');
     if (adminBtn) adminBtn.classList.toggle('hidden', !isAdminUser());
+    ensureDropboxBackButton();
     updateConnectionBadges();
     renderOfflineModalList();
 
@@ -2952,7 +2979,6 @@ STRICT RULES:
   // 12. UI EVENT BINDINGS
   // -----------------------------------------------------------------------
   function bindUIEvents() {
-    // Open / Close Dropbox Browser Modal
     document.getElementById('bpOpenDropboxModalBtn')?.addEventListener('click', openDropboxModal);
     document.getElementById('bpActiveSheetPillBtn')?.addEventListener('click', openDropboxModal);
     document.getElementById('bpEmptyOpenDropboxBtn')?.addEventListener('click', openDropboxModal);
@@ -2972,6 +2998,7 @@ STRICT RULES:
         'px-3 py-1.5 rounded-t-lg text-xs font-bold bg-white text-slate-900 border-t border-x border-slate-200';
       document.getElementById('bpModalTabOfflineBtn').className =
         'px-3 py-1.5 rounded-t-lg text-xs font-semibold text-slate-600 hover:text-slate-900';
+      updateDropboxBackButton();
     });
     document.getElementById('bpModalTabOfflineBtn')?.addEventListener('click', () => {
       renderOfflineModalList();
@@ -2981,6 +3008,7 @@ STRICT RULES:
         'px-3 py-1.5 rounded-t-lg text-xs font-bold bg-white text-slate-900 border-t border-x border-slate-200';
       document.getElementById('bpModalTabDropboxBtn').className =
         'px-3 py-1.5 rounded-t-lg text-xs font-semibold text-slate-600 hover:text-slate-900';
+      updateDropboxBackButton();
     });
 
     // Local PDF Import
@@ -3315,6 +3343,7 @@ STRICT RULES:
     bpState.calloutLinks = SafeStorage.getJSON('prodraw_callout_links', []);
     bindViewportInteractions();
     bindUIEvents();
+    ensureDropboxBackButton();
     DropboxProxy.captureRedirectCodeOnBoot();
 
     const [offlineDocs, offlineOverlays] = await Promise.all([
@@ -3336,6 +3365,7 @@ STRICT RULES:
     updateConnectionBadges();
     updateViewerHeaderBar();
     renderOfflineModalList();
+    updateDropboxBackButton();
   }
 
   function installActNavigationHooks() {
@@ -3412,7 +3442,7 @@ STRICT RULES:
     syncRoleControls();
   }
 
-window.ACTBlueprints = {
+  window.ACTBlueprints = {
     open: openBlueprintsView,
     close: closeBlueprintsView,
     openAdminSetup: openAdminDropboxSetupPage,
