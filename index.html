@@ -208,10 +208,6 @@
           <span>Export Sage / CSV</span>
           <span class="text-[10px] text-slate-400">Page</span>
         </button>
-        <button id="navAdmin_network" onclick="openAdminPage('network')" class="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition">
-          <span>Network / Offline Mode</span>
-          <span id="drawerNetStatus" class="text-[10px] text-emerald-400 font-bold">Online</span>
-        </button>
       </div>
     </div>
 
@@ -219,9 +215,6 @@
     <div class="p-4 border-t border-slate-800 space-y-2">
       <button onclick="closeSideMenu(); logoutUser();" class="w-full py-2.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 font-bold text-xs transition">
         Switch User / Log Out
-      </button>
-      <button id="drawerResetDataBtn" onclick="openAdminPage('reset_data')" class="hidden w-full py-2 px-3 rounded-xl bg-red-950/60 hover:bg-red-900/70 text-red-300 border border-red-500/30 font-bold text-xs transition">
-        Reset App Data
       </button>
     </div>
   </aside>
@@ -795,37 +788,7 @@
         </div>
       </div>
 
-      <!-- PAGE 9: NETWORK / OFFLINE MODE -->
-      <div id="adminPage_network" class="hidden max-w-md mx-auto">
-        <div class="bg-slate-800 border border-slate-700 rounded-2xl p-5 space-y-4">
-          <div>
-            <h2 class="text-base font-bold text-white">Network &amp; Offline Mode</h2>
-            <p class="text-xs text-slate-400 mt-1">Simulate field connectivity or sync offline queued receipts to Supabase.</p>
-          </div>
-          <div class="p-3.5 rounded-xl bg-slate-900 border border-slate-700 flex items-center justify-between text-xs">
-            <span class="text-slate-300 font-semibold">Current Connection State</span>
-            <span id="networkPageBadge" class="px-2.5 py-1 rounded-lg font-bold text-emerald-300 bg-emerald-500/15 border border-emerald-500/30">Online</span>
-          </div>
-          <button onclick="toggleNetwork()" class="w-full py-3.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow transition">
-            Toggle Online / Offline Status
-          </button>
-        </div>
-      </div>
-
-      <!-- PAGE 10: RESET APP DATA -->
-      <div id="adminPage_reset_data" class="hidden max-w-md mx-auto">
-        <div class="bg-slate-800 border border-red-500/40 rounded-2xl p-5 space-y-4">
-          <div>
-            <h2 class="text-base font-bold text-red-300">Reset Local App Data</h2>
-            <p class="text-xs text-slate-300 mt-1">Clears the local device cache. If connected to Supabase, use Force Pull to reload live cloud records.</p>
-          </div>
-          <button onclick="confirmClearAllData()" class="w-full py-3.5 rounded-xl bg-red-600 hover:bg-red-500 text-white font-bold text-xs shadow transition">
-            Confirm &amp; Reset Local Cache
-          </button>
-        </div>
-      </div>
-
-      <!-- PAGE 11: ADMIN DROPBOX BLUEPRINTS SETUP & GEMINI CALLOUT SCANNER -->
+      <!-- PAGE 9: ADMIN DROPBOX BLUEPRINTS SETUP & GEMINI CALLOUT SCANNER -->
       <div id="adminPage_dropbox_setup" class="hidden max-w-xl mx-auto space-y-4">
         <div class="bg-slate-800 border border-slate-700 rounded-2xl p-5 space-y-4">
           <div class="flex items-start justify-between gap-2">
@@ -1267,7 +1230,7 @@
 
   <!-- ACT Application Modules (Loaded in dependency order) -->
   <script src="error-logger.js?v=1"></script>
-  <script src="app-core.js?v=5"></script>
+  <script src="app-core.js?v=6"></script>
   <script src="pdf-forms.js?v=6"></script>
   <script src="pm-hub-roles.js?v=8"></script>
   <script src="blueprints.js?v=13"></script>
@@ -1276,7 +1239,7 @@
   <script src="push-notify.js?v=2"></script>
   <script src="calendar.js?v=4"></script>
   <script src="documents.js?v=2"></script>
-<script src="calc.js?v=3"></script>
+  <script src="calc.js?v=5"></script>
   <script src="ui-shell.js?v=2"></script>
 </body>
 </html>
