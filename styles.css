@@ -828,3 +828,9 @@ html.act-light .bp-m-label.bg-slate-900\/90 {
     top: 44px !important;
   }
 }
+
+/* Hide right-side badge labels in Side Menu Drawer */
+#sideMenuDrawer button[id^="menuFeat"] > span:nth-child(2),
+#drawerOptionsSection button > span:nth-child(2) {
+  display: none !important;
+}
