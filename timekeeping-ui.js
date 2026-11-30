@@ -1,7 +1,8 @@
 // =========================================================================
 // ACT MASTER - TIMEKEEPING UI (timekeeping-ui.js)
 // Role-scoped Time Clock, Supervisor Crew + 80+ Roster Drawer, Kiosk Mode,
-// Weekly Timecards, Combined PTO Roster, Daily Field Log & Admin Setup.
+// Weekly Timecards, Combined PTO Roster, Daily Field Log (Edit/Delete w/
+// 2-step Double Confirmation) & Admin Setup.
 // - Hours-only (zero payroll, zero OT, zero wage rates / dollar amounts)
 // - Dark-first ACT styling (Outdoor Light Mode works automatically)
 // - Inline wireframe SVGs (100% offline, zero external icon/chart CDNs)
@@ -51,7 +52,8 @@
     wcScopeJobId: 'STANDARD',
 
     otherObserver: null,
-    timerHandle: null
+    timerHandle: null,
+    doubleConfirmTimer: null
   };
 
   function E() {
@@ -185,7 +187,7 @@
       modal.id = 'tkModalBackdrop';
       modal.className = 'hidden fixed inset-0 z-[85] bg-slate-950/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4';
       modal.innerHTML = `
-        <div class="w-full max-w-lg rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl overflow-hidden text-slate-100 max-h-[90dvh] flex flex-col">
+        <div id="tkModalCard" class="w-full max-w-lg rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl overflow-hidden text-slate-100 max-h-[90dvh] flex flex-col">
           <div class="px-4 py-3 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
             <h3 id="tkModalTitle" class="text-sm font-extrabold text-white truncate">Modal</h3>
             <button id="tkModalCloseBtn" type="button" aria-label="Close"
@@ -285,10 +287,14 @@
   }
 
   // =========================================================================
-  // 2. MODAL & ROSTER DRAWER HELPERS
+  // 2. MODAL, DOUBLE CONFIRMATION & ROSTER DRAWER HELPERS
   // =========================================================================
-  function openModal({ title, bodyHtml, footerHtml = '' }) {
+  function openModal({ title, bodyHtml, footerHtml = '', borderCls = 'border border-slate-700' }) {
     ensureShellDom();
+    const card = document.getElementById('tkModalCard');
+    if (card) {
+      card.className = `w-full max-w-lg rounded-t-3xl sm:rounded-2xl bg-slate-900 ${borderCls} shadow-2xl overflow-hidden text-slate-100 max-h-[90dvh] flex flex-col`;
+    }
     document.getElementById('tkModalTitle').textContent = title;
     document.getElementById('tkModalBody').innerHTML = bodyHtml;
     document.getElementById('tkModalFooter').innerHTML = footerHtml;
@@ -296,6 +302,10 @@
   }
 
   function closeModal() {
+    if (ui.doubleConfirmTimer) {
+      clearTimeout(ui.doubleConfirmTimer);
+      ui.doubleConfirmTimer = null;
+    }
     document.getElementById('tkModalBackdrop')?.classList.add('hidden');
   }
 
@@ -315,6 +325,84 @@
       closeModal();
       await onConfirm();
     };
+  }
+
+  // Dedicated 2-Step Double Confirmation (Step 1 of 2 -> Step 2 of 2 w/ 350ms tap guard)
+  function doubleConfirmModal({
+    step1Title,
+    step2Title = 'Final Confirmation',
+    entityLabel = 'Daily Field Log',
+    itemSummary = '',
+    itemDetail = '',
+    step1Message,
+    step2Message,
+    finalLabel = 'Confirm',
+    danger = false,
+    onConfirm
+  }) {
+    const renderStep = (step) => {
+      if (ui.doubleConfirmTimer) {
+        clearTimeout(ui.doubleConfirmTimer);
+        ui.doubleConfirmTimer = null;
+      }
+      const isStep2 = step === 2;
+      const badgeCls = danger
+        ? (isStep2 ? 'bg-rose-600 text-white border-rose-400' : 'bg-rose-500/20 text-rose-300 border-rose-500/40')
+        : (isStep2 ? 'bg-amber-500 text-slate-950 border-amber-400' : 'bg-amber-500/20 text-amber-300 border-amber-500/40');
+      const borderCls = isStep2
+        ? (danger ? 'border-2 border-rose-500' : 'border-2 border-amber-500')
+        : 'border border-slate-700';
+
+      openModal({
+        title: isStep2 ? step2Title : step1Title,
+        borderCls,
+        bodyHtml: `
+          <div class="flex items-center gap-2">
+            <span class="px-2 py-0.5 rounded border text-[10px] font-extrabold uppercase tracking-wider ${badgeCls}">
+              Step ${step} of 2
+            </span>
+          </div>
+          ${itemSummary ? `
+            <div class="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2.5 space-y-0.5">
+              <div class="text-[10px] font-bold uppercase tracking-wider text-slate-400">${esc(entityLabel)}</div>
+              <div class="text-xs font-extrabold text-white break-words">${esc(itemSummary)}</div>
+              ${itemDetail ? `<div class="text-[11px] text-slate-400 break-words pt-0.5">${esc(itemDetail)}</div>` : ''}
+            </div>
+          ` : ''}
+          <p class="text-xs text-slate-300 leading-relaxed">${isStep2 ? step2Message : step1Message}</p>
+        `,
+        footerHtml: `
+          <button id="tkDcCancel" type="button" class="h-10 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-slate-200">
+            Cancel
+          </button>
+          <button id="tkDcNext" type="button" ${isStep2 ? 'disabled' : ''}
+            class="h-10 px-4 rounded-xl text-xs font-extrabold transition disabled:opacity-50 ${
+              isStep2
+                ? (danger ? 'bg-rose-600 hover:bg-rose-500 text-white' : 'bg-amber-500 hover:bg-amber-400 text-slate-950')
+                : (danger ? 'bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/50 text-rose-200' : 'bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-amber-200')
+            }">
+            ${isStep2 ? esc(finalLabel) : 'Continue →'}
+          </button>
+        `
+      });
+
+      document.getElementById('tkDcCancel').onclick = closeModal;
+      const nextBtn = document.getElementById('tkDcNext');
+      if (!isStep2) {
+        nextBtn.onclick = () => renderStep(2);
+      } else {
+        ui.doubleConfirmTimer = setTimeout(() => {
+          ui.doubleConfirmTimer = null;
+          if (nextBtn) nextBtn.disabled = false;
+        }, 350);
+        nextBtn.onclick = async () => {
+          closeModal();
+          await onConfirm();
+        };
+      }
+    };
+
+    renderStep(1);
   }
 
   function openRosterDrawer() {
@@ -1026,7 +1114,7 @@
         }).join('');
   }
 
-  /* ---------- TAB 5: DAILY FIELD LOG ---------- */
+  /* ---------- TAB 5: DAILY FIELD LOG (WITH EDIT & DELETE) ---------- */
   function viewFieldLog() {
     const logs = E().state.dailyLogs.filter((dl) =>
       ui.logJobFilter === 'ALL' || dl.jobId === ui.logJobFilter
@@ -1049,19 +1137,40 @@
           ? `<div class="p-6 text-center text-xs text-slate-500">No daily field logs recorded yet.</div>`
           : logs.map((dl) => {
               const job = E().findJob(dl.jobId);
+              const canEdit = E().canEditDailyLog?.(dl) ?? roleInfo().isLead;
+              const canDel = E().canDeleteDailyLog?.(dl) ?? roleInfo().isLead;
+
               return `
-                <div class="p-4 space-y-1.5 text-xs">
-                  <div class="flex items-center justify-between gap-2">
-                    <span class="font-extrabold text-white">${esc(job ? job.name : dl.jobId)}</span>
-                    <span class="text-[11px] font-mono text-slate-400">${esc(dl.date)}</span>
+                <div class="p-4 space-y-2 text-xs">
+                  <div class="flex items-start justify-between gap-2">
+                    <div class="min-w-0">
+                      <div class="font-extrabold text-white truncate">${esc(job ? job.name : dl.jobId)}</div>
+                      <div class="flex flex-wrap items-center gap-2 text-[11px] text-sky-300 font-semibold mt-0.5">
+                        <span class="font-mono text-slate-400">${esc(dl.date)}</span>
+                        <span>• ${esc(dl.author)}</span>
+                        ${dl.weather ? `<span>• ${esc(dl.weather)}</span>` : ''}
+                        <span>• Crew: ${dl.crewCount}</span>
+                        <span class="px-2 py-0.5 rounded-full bg-slate-800 text-emerald-300 font-mono font-bold">Concrete: ${(Number(dl.concreteYards) || 0).toFixed(1)} CY</span>
+                      </div>
+                    </div>
+                    ${(canEdit || canDel) ? `
+                      <div class="flex items-center gap-1.5 shrink-0">
+                        ${canEdit ? `
+                          <button type="button" data-tk-act="edit-log" data-id="${esc(dl.id)}"
+                            class="h-7 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-[11px] font-bold text-slate-200 transition">
+                            Edit
+                          </button>
+                        ` : ''}
+                        ${canDel ? `
+                          <button type="button" data-tk-act="delete-log" data-id="${esc(dl.id)}"
+                            class="h-7 px-2.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-[11px] font-bold text-rose-300 transition">
+                            Delete
+                          </button>
+                        ` : ''}
+                      </div>
+                    ` : ''}
                   </div>
-                  <div class="flex flex-wrap items-center gap-2 text-[11px] text-sky-300 font-semibold">
-                    <span>${esc(dl.author)}</span>
-                    ${dl.weather ? `<span>• ${esc(dl.weather)}</span>` : ''}
-                    <span>• Crew: ${dl.crewCount}</span>
-                    <span class="px-2 py-0.5 rounded-full bg-slate-800 text-emerald-300 font-mono font-bold">Concrete: ${(Number(dl.concreteYards) || 0).toFixed(1)} CY</span>
-                  </div>
-                  <p class="text-slate-300 leading-relaxed">${esc(dl.notes)}</p>
+                  <p class="text-slate-300 leading-relaxed whitespace-pre-line">${esc(dl.notes)}</p>
                 </div>`;
             }).join('')}
       </div>
@@ -1189,7 +1298,6 @@
         </button>
       `)}
 
-      <!-- Sage 300 CRE Hours-Only Exports -->
       <div class="rounded-2xl bg-slate-900 border border-slate-800 p-4 space-y-3">
         <div>
           <h3 class="text-sm font-extrabold text-white">Sage 300 CRE Hours Exports</h3>
@@ -1202,7 +1310,6 @@
         </div>
       </div>
 
-      <!-- Field Compliance & Kiosk Settings -->
       <div class="rounded-2xl bg-slate-900 border border-slate-800 p-4 space-y-2.5">
         <h3 class="text-sm font-extrabold text-white">Clock-Out &amp; Kiosk Controls</h3>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
@@ -1223,7 +1330,6 @@
         </div>
       </div>
 
-      <!-- Jobs: Prevailing Wage Flag (Strictly controls Work Classification requirement) -->
       <div class="rounded-2xl bg-slate-900 border border-slate-800 p-4 space-y-3">
         <div>
           <h3 class="text-sm font-extrabold text-white">Jobs — Prevailing Wage Classification Requirement</h3>
@@ -1234,7 +1340,6 @@
         <div id="tkSetupJobsList" class="divide-y divide-slate-800 max-h-72 overflow-y-auto custom-scroll"></div>
       </div>
 
-      <!-- Prevailing Wage Work Classifications -->
       <div class="rounded-2xl bg-slate-900 border border-slate-800 p-4 space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <h3 class="text-sm font-extrabold text-white">Prevailing Wage Work Classifications</h3>
@@ -1269,7 +1374,6 @@
         </div>
       </div>
 
-      <!-- Crew Self-Clock Permissions -->
       <div class="rounded-2xl bg-slate-900 border border-slate-800 p-4 space-y-3">
         <div>
           <h3 class="text-sm font-extrabold text-white">Crew Self-Clock Privileges</h3>
@@ -1337,7 +1441,7 @@
   }
 
   // =========================================================================
-  // 5. FEATURE MODALS (CLOCK-OUT, DAILY LOG, MANUAL/EDIT, PTO, WORK CLASS)
+  // 5. FEATURE MODALS (CLOCK-OUT, DAILY LOG CREATE/EDIT/DELETE, MANUAL, PTO)
   // =========================================================================
   function openClockOutModal(empId) {
     const emp = E().findEmployee(empId);
@@ -1470,42 +1574,71 @@
     };
   }
 
-  function openDailyLogModal({ defaultJobId = '', authorObj = null, title = 'New Daily Field Report' } = {}) {
-    const jobs = E().getJobs(false);
-    const jobId = defaultJobId || jobs[0]?.id || '';
+  function openDailyLogModal({ defaultJobId = '', authorObj = null, title = '', existingLog = null } = {}) {
+    const isEdit = Boolean(existingLog);
+    const activeJobs = E().getJobs(false);
+    const jobPool = [...activeJobs];
+    if (isEdit && existingLog.jobId && !jobPool.some((j) => j.id === existingLog.jobId)) {
+      const existingJob = E().findJob(existingLog.jobId);
+      jobPool.unshift(existingJob || { id: existingLog.jobId, name: existingLog.jobId });
+    }
+
+    const jobId = isEdit ? existingLog.jobId : (defaultJobId || jobPool[0]?.id || '');
     const author = authorObj || E().getActiveEmployee();
+    const today = new Date().toISOString().slice(0, 10);
+    const defaultCrew = isEdit ? (existingLog.crewCount || 1) : Math.max(1, E().getSupervisorCrewIds(author?.id).length);
 
     openModal({
-      title,
+      title: title || (isEdit ? 'Edit Daily Field Report' : 'New Daily Field Report'),
       bodyHtml: `
-        <div>
-          <label class="block text-[11px] font-bold text-slate-300 mb-1">Job</label>
-          <select id="tkDlJob" class="w-full h-10 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white">
-            ${jobs.map((j) => `<option value="${esc(j.id)}" ${j.id === jobId ? 'selected' : ''}>${esc(j.name)}</option>`).join('')}
-          </select>
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          <div class="sm:col-span-2">
+            <label class="block text-[11px] font-bold text-slate-300 mb-1">Job</label>
+            <select id="tkDlJob" class="w-full h-10 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white">
+              ${jobPool.map((j) => `<option value="${esc(j.id)}" ${j.id === jobId ? 'selected' : ''}>${esc(j.name)}${j.active === false ? ' (Inactive)' : ''}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="block text-[11px] font-bold text-slate-300 mb-1">Date</label>
+            <input id="tkDlDate" type="date" value="${esc(isEdit ? existingLog.date : today)}"
+              class="w-full h-10 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white" />
+          </div>
         </div>
         <div class="grid grid-cols-3 gap-2">
           <div>
             <label class="block text-[11px] font-bold text-slate-300 mb-1">Concrete (CY)</label>
-            <input id="tkDlYards" type="text" inputmode="decimal" value="0" class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-white font-bold" />
+            <input id="tkDlYards" type="text" inputmode="decimal" value="${esc(isEdit ? (existingLog.concreteYards ?? 0) : 0)}"
+              class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-white font-bold" />
           </div>
           <div>
             <label class="block text-[11px] font-bold text-slate-300 mb-1">Crew Count</label>
-            <input id="tkDlCrew" type="text" inputmode="numeric" value="${Math.max(1, E().getSupervisorCrewIds(author?.id).length)}" class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-white font-bold" />
+            <input id="tkDlCrew" type="text" inputmode="numeric" value="${esc(defaultCrew)}"
+              class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-white font-bold" />
           </div>
           <div>
             <label class="block text-[11px] font-bold text-slate-300 mb-1">Weather</label>
-            <input id="tkDlWeather" type="text" value="Clear" class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-white" />
+            <input id="tkDlWeather" type="text" value="${esc(isEdit ? (existingLog.weather || '') : 'Clear')}"
+              class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-white" />
           </div>
         </div>
         <div>
           <label class="block text-[11px] font-bold text-slate-300 mb-1">Field Notes <span class="text-rose-400">*</span></label>
-          <textarea id="tkDlNotes" rows="3" placeholder="Pour progress, finish quality, inspections, delays..." class="w-full rounded-xl bg-slate-950 border border-slate-700 p-2.5 text-white"></textarea>
+          <textarea id="tkDlNotes" rows="3" placeholder="Pour progress, finish quality, inspections, delays..."
+            class="w-full rounded-xl bg-slate-950 border border-slate-700 p-2.5 text-white">${esc(isEdit ? (existingLog.notes || '') : '')}</textarea>
         </div>
+        ${isEdit ? `
+          <div>
+            <label class="block text-[11px] font-bold text-amber-300 mb-1">Reason for Edit (Optional)</label>
+            <input id="tkDlReason" type="text" placeholder="e.g., Corrected final concrete yardage"
+              class="w-full h-9 px-3 rounded-xl bg-slate-950 border border-amber-500/50 text-xs text-white" />
+          </div>
+        ` : ''}
       `,
       footerHtml: `
         <button id="tkDlCancel" type="button" class="h-9 px-3.5 rounded-xl bg-slate-800 text-xs font-bold text-slate-300">Cancel</button>
-        <button id="tkDlSave" type="button" class="h-9 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-extrabold">Save Daily Log</button>
+        <button id="tkDlSave" type="button" class="h-9 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-extrabold">
+          ${isEdit ? 'Review & Save Changes' : 'Save Daily Log'}
+        </button>
       `
     });
 
@@ -1513,13 +1646,46 @@
     document.getElementById('tkDlSave').onclick = async () => {
       const notes = document.getElementById('tkDlNotes').value.trim();
       if (!notes) return toast('Enter field notes before saving.', true);
+      const nextJobId = document.getElementById('tkDlJob').value;
+      const nextDate = document.getElementById('tkDlDate').value || today;
       const cy = Math.max(0, parseFloat(document.getElementById('tkDlYards').value) || 0);
+      const crewCount = Math.max(1, parseInt(document.getElementById('tkDlCrew').value, 10) || 1);
+      const weather = document.getElementById('tkDlWeather').value.trim();
+
+      if (isEdit) {
+        const reason = document.getElementById('tkDlReason')?.value.trim() || '';
+        const jobObj = E().findJob(nextJobId);
+        doubleConfirmModal({
+          step1Title: 'Edit Daily Field Log?',
+          step2Title: 'Confirm Daily Log Changes',
+          entityLabel: 'Daily Field Log',
+          itemSummary: `${jobObj ? jobObj.name : nextJobId} — ${nextDate}`,
+          itemDetail: `Crew: ${crewCount} • Concrete: ${cy.toFixed(1)} CY${weather ? ` • ${weather}` : ''}`,
+          step1Message: `You are about to update this daily field report originally logged by <strong>${esc(existingLog.author || 'Supervisor')}</strong>.`,
+          step2Message: `<strong>Final confirmation:</strong> Overwrite the existing daily field log and sync these edits across all devices?`,
+          finalLabel: 'Yes, Save Changes',
+          danger: false,
+          onConfirm: async () => {
+            const res = await E().updateDailyLog(
+              existingLog.id,
+              { date: nextDate, jobId: nextJobId, weather, crewCount, concreteYards: cy, notes },
+              reason
+            );
+            if (!res?.ok) return toast(res?.error || 'Could not update daily log.', true);
+            toast('Daily log updated.', false);
+            renderBody();
+          }
+        });
+        return;
+      }
+
       await E().addDailyLog({
-        jobId: document.getElementById('tkDlJob').value,
+        date: nextDate,
+        jobId: nextJobId,
         authorId: author?.id || '',
         author: author?.full_name || 'Supervisor',
-        weather: document.getElementById('tkDlWeather').value.trim(),
-        crewCount: parseInt(document.getElementById('tkDlCrew').value, 10) || 1,
+        weather,
+        crewCount,
         concreteYards: cy,
         notes
       });
@@ -1527,6 +1693,36 @@
       toast(`Daily log saved (${cy} CY).`, false);
       renderBody();
     };
+  }
+
+  function promptDeleteDailyLog(logId) {
+    const log = E().state.dailyLogs.find((dl) => dl.id === logId);
+    if (!log) return;
+    if (!E().canDeleteDailyLog(log)) {
+      toast('You do not have permission to delete this daily log.', true);
+      return;
+    }
+    const job = E().findJob(log.jobId);
+    const jobName = job ? job.name : log.jobId;
+    const previewNotes = (log.notes || '').length > 90 ? `${log.notes.slice(0, 90)}…` : (log.notes || '');
+
+    doubleConfirmModal({
+      step1Title: 'Delete Daily Field Log?',
+      step2Title: 'Final Confirmation',
+      entityLabel: 'Daily Field Log',
+      itemSummary: `${jobName} — ${log.date} (${log.author || 'Supervisor'})`,
+      itemDetail: previewNotes,
+      step1Message: 'You are about to <strong>permanently delete</strong> this daily field report from the job log and cloud history.',
+      step2Message: `<strong>Confirm permanent deletion:</strong> Delete this daily log for <strong>${esc(jobName)}</strong> on <strong>${esc(log.date)}</strong>? This cannot be undone.`,
+      finalLabel: 'Yes, Delete Permanently',
+      danger: true,
+      onConfirm: async () => {
+        const res = await E().deleteDailyLog(log.id, 'Deleted via Field Log');
+        if (!res?.ok) return toast(res?.error || 'Could not delete daily log.', true);
+        toast('Daily log permanently deleted.', true);
+        renderBody();
+      }
+    });
   }
 
   function openManualOrEditModal(existing = null) {
@@ -2026,10 +2222,24 @@
       return;
     }
 
-    // PTO & Field Log modals
+    // PTO & Field Log modals (including Edit & Double-Confirmed Delete)
     if (act === 'open-pto-policy' && r.isAdmin) { openPtoPolicyModal(); return; }
     if (act === 'open-emp-pto' && r.isAdmin) { openEmployeePtoModal(btn.getAttribute('data-id')); return; }
     if (act === 'open-add-log' && r.isLead) { openDailyLogModal(); return; }
+    if (act === 'edit-log') {
+      const log = E().state.dailyLogs.find((dl) => dl.id === btn.getAttribute('data-id'));
+      if (!log) return;
+      if (!E().canEditDailyLog(log)) {
+        toast('You do not have permission to edit this daily log.', true);
+        return;
+      }
+      openDailyLogModal({ existingLog: log });
+      return;
+    }
+    if (act === 'delete-log') {
+      promptDeleteDailyLog(btn.getAttribute('data-id'));
+      return;
+    }
 
     // Kiosk actions
     if (act === 'toggle-kiosk-photo' && r.isAdmin) {
@@ -2326,6 +2536,16 @@
         return res;
       };
     }
+
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') {
+        if (!document.getElementById('tkModalBackdrop')?.classList.contains('hidden')) {
+          closeModal();
+        } else if (ui.rosterOpen) {
+          closeRosterDrawer();
+        }
+      }
+    });
 
     // Prevent Android Back from escaping locked Kiosk Mode
     window.addEventListener('popstate', (ev) => {
