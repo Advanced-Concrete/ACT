@@ -1,17 +1,18 @@
 // =========================================================================
 // ACT MASTER - OFFLINE CONSTRUCTION CALCULATOR (calc.js)
-// Construction Master Pro replacement + Commercial Concrete Pour & Rebar Tools
-// - 100% offline (localStorage persistence for tape, memory & running pour tally)
+// Dimensional Field Calculator + Commercial Concrete Pour & Rebar Tools
+// - 100% offline (localStorage persistence for tape, memory, settings & pour tally)
 // - Dimensional Feet-Inch-Fraction, Decimal Feet, Area & Volume (CU YD) engine
 // - Right-triangle / Square-Up / Grade Slope (Pitch, Rise, Run, Diag)
 // - Circle / Pier (Circ), Commercial Stairs (Stair), O.C. Spacing, +5% / +10%
-// - Visible to all roles; auto-integrates with ui-shell.js Back Nav & Light Mode
+// - Responsive split-screen landscape keypad + configurable material weight (4,300 lb/CY default)
 // =========================================================================
 (function initACTCalc() {
   'use strict';
 
   const STORAGE_KEY = 'act_calc_state_v1';
   const MAX_TAPE = 50;
+  const DEFAULT_WEIGHT_LBS_PER_CY = 4300;
   const IN_PER_FT = 12;
   const IN_PER_YD = 36;
   const IN_PER_M = 39.37007874015748;
@@ -21,7 +22,15 @@
   const CUIN_PER_CUFT = 1728;
   const CUIN_PER_CUYD = 46656;
   const CUIN_PER_CUM = IN_PER_M * IN_PER_M * IN_PER_M;
-  const CONCRETE_LBS_PER_CY = 4050;
+
+  const WEIGHT_PRESETS = [
+    { label: 'Concrete (Std)', lbs: 4300 },
+    { label: 'Normal Conc', lbs: 4050 },
+    { label: 'Asphalt', lbs: 3900 },
+    { label: 'Gravel / Rock', lbs: 2800 },
+    { label: 'Sand', lbs: 2700 },
+    { label: 'Dirt / Fill', lbs: 2200 }
+  ];
 
   const REBAR_LB_PER_FT = {
     '#3': 0.376,
@@ -50,7 +59,8 @@
           pourTally: cState.pourTally,
           memory: cState.memory,
           fracDenom: cState.fracDenom,
-          ocInches: cState.ocInches
+          ocInches: cState.ocInches,
+          weightLbsPerCy: cState.weightLbsPerCy
         })
       );
     } catch {}
@@ -83,6 +93,8 @@
     convMode: false,
     fracDenom: [8, 16, 32, 64].includes(saved.fracDenom) ? saved.fracDenom : 16,
     ocInches: Number(saved.ocInches) > 0 ? Number(saved.ocInches) : 16,
+    weightLbsPerCy:
+      Number(saved.weightLbsPerCy) > 0 ? Number(saved.weightLbsPerCy) : DEFAULT_WEIGHT_LBS_PER_CY,
 
     // Current display value: { value (canonical in / in² / in³ / scalar), dim (0..3), unitHint }
     current: { value: 0, dim: 0, unitHint: 'scalar' },
@@ -430,7 +442,7 @@
   }
 
   // =========================================================================
-  // 3. KEYPAD ACTIONS (CM PRO WORKFLOW)
+  // 3. KEYPAD ACTIONS (DIMENSIONAL WORKFLOW)
   // =========================================================================
   function clearTransientMessages() {
     cState.errorMsg = '';
@@ -841,10 +853,11 @@
         cState.errorMsg = 'Compute volume (CU YD) first for weight';
       } else {
         const cy = q.value / CUIN_PER_CUYD;
-        const tons = (cy * CONCRETE_LBS_PER_CY) / 2000;
-        cState.exprLine = `${fmtFixed(cy, 2)} CU YD @ 4,050 lb/CY =`;
+        const lbsPerCy = cState.weightLbsPerCy;
+        const tons = (cy * lbsPerCy) / 2000;
+        cState.exprLine = `${fmtFixed(cy, 2)} CU YD @ ${fmtNum(lbsPerCy, 0)} lb/CY =`;
         cState.current = { value: tons, dim: 0, unitHint: 'tons' };
-        pushTape(`Weight of ${fmtFixed(cy, 2)} CY`, cState.current);
+        pushTape(`Weight of ${fmtFixed(cy, 2)} CY (${fmtNum(lbsPerCy, 0)} lb/CY)`, cState.current);
       }
       cState.isNewEntry = false;
       renderCalcBody();
@@ -1293,8 +1306,281 @@
   }
 
   // =========================================================================
-  // 7. DOM INJECTION (SIDE MENU BUTTON + VIEW INSIDE #viewOtherModule)
+  // 7. CALCULATOR SETTINGS MODAL (MATERIAL WEIGHT, PRECISION, DEFAULT O.C.)
   // =========================================================================
+  function ensureSettingsModal() {
+    let modal = document.getElementById('actCalcSettingsModal');
+    if (modal) return modal;
+
+    modal = document.createElement('div');
+    modal.id = 'actCalcSettingsModal';
+    modal.className =
+      'hidden fixed inset-0 z-[90] bg-slate-950/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4';
+    modal.innerHTML = `
+      <div class="w-full max-w-sm rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl overflow-hidden text-slate-100">
+        <div class="flex items-center justify-between px-4 py-3 border-b border-slate-800">
+          <div>
+            <h3 class="text-sm font-extrabold text-white">Calculator Settings</h3>
+            <p class="text-[11px] text-slate-400">Saved offline on this device</p>
+          </div>
+          <button id="actCalcSettingsCloseBtn" type="button"
+            class="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 text-lg leading-none text-slate-300">&times;</button>
+        </div>
+        <div id="actCalcSettingsBody" class="p-4 space-y-4 text-xs max-h-[82dvh] overflow-y-auto custom-scroll"></div>
+      </div>
+    `;
+    document.body.appendChild(modal);
+
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) modal.classList.add('hidden');
+    });
+    document.getElementById('actCalcSettingsCloseBtn').onclick = () => modal.classList.add('hidden');
+    return modal;
+  }
+
+  function openSettingsModal() {
+    const modal = ensureSettingsModal();
+    renderSettingsModalBody();
+    modal.classList.remove('hidden');
+  }
+
+  function renderSettingsModalBody() {
+    const body = document.getElementById('actCalcSettingsBody');
+    if (!body) return;
+
+    const curWt = cState.weightLbsPerCy;
+    const curFrac = cState.fracDenom;
+    const curOc = cState.ocInches;
+
+    body.innerHTML = `
+      <div class="space-y-2">
+        <div class="flex items-center justify-between">
+          <label for="actCalcSetWeight" class="font-bold text-slate-200">Material Weight (lbs / CY)</label>
+          <span class="text-[10px] font-mono text-emerald-400">Default: 4,300</span>
+        </div>
+        <input id="actCalcSetWeight" type="text" inputmode="decimal" value="${esc(curWt)}"
+          class="w-full h-10 px-3 rounded-lg bg-slate-950 border border-slate-700 text-sm font-mono font-extrabold text-white focus:outline-none focus:border-sky-500" />
+        <div class="grid grid-cols-2 gap-1.5 pt-0.5">
+          ${WEIGHT_PRESETS.map(
+            (p) => `
+              <button type="button" data-wt-preset="${p.lbs}"
+                class="h-8 px-2 rounded-lg border text-[11px] font-bold flex items-center justify-between gap-1 transition ${
+                  Number(curWt) === p.lbs
+                    ? 'bg-sky-500/20 text-sky-300 border-sky-400/60'
+                    : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-600'
+                }">
+                <span class="truncate">${esc(p.label)}</span>
+                <span class="font-mono shrink-0">${p.lbs.toLocaleString()}</span>
+              </button>`
+          ).join('')}
+        </div>
+      </div>
+
+      <div class="space-y-2 pt-3 border-t border-slate-800">
+        <label class="block font-bold text-slate-200">Fraction Precision</label>
+        <div class="grid grid-cols-4 gap-1.5">
+          ${[8, 16, 32, 64]
+            .map(
+              (d) => `
+                <button type="button" data-frac-opt="${d}"
+                  class="h-8 rounded-lg border font-mono text-xs font-bold transition ${
+                    curFrac === d
+                      ? 'bg-sky-500 text-slate-950 border-sky-400'
+                      : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-600'
+                  }">
+                  1/${d}"
+                </button>`
+            )
+            .join('')}
+        </div>
+      </div>
+
+      <div class="space-y-2 pt-3 border-t border-slate-800">
+        <label for="actCalcSetOc" class="block font-bold text-slate-200">Default O.C. Spacing (inches)</label>
+        <div class="flex items-center gap-1.5">
+          <input id="actCalcSetOc" type="text" inputmode="decimal" value="${esc(curOc)}"
+            class="w-20 h-8 px-2 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono font-bold text-white text-center" />
+          <div class="flex-1 grid grid-cols-4 gap-1">
+            ${[12, 16, 18, 24]
+              .map(
+                (v) => `
+                  <button type="button" data-oc-opt="${v}"
+                    class="h-8 rounded-lg border font-mono text-xs font-bold transition ${
+                      Number(curOc) === v
+                        ? 'bg-sky-500 text-slate-950 border-sky-400'
+                        : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-600'
+                    }">
+                    ${v}"
+                  </button>`
+              )
+              .join('')}
+          </div>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2 pt-3 border-t border-slate-800">
+        <button id="actCalcSetResetBtn" type="button"
+          class="px-3 h-10 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-slate-300">
+          Reset
+        </button>
+        <button id="actCalcSetSaveBtn" type="button"
+          class="flex-1 h-10 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold">
+          Save Settings
+        </button>
+      </div>
+    `;
+
+    body.querySelectorAll('[data-wt-preset]').forEach((btn) => {
+      btn.onclick = () => {
+        const val = btn.getAttribute('data-wt-preset');
+        const inp = document.getElementById('actCalcSetWeight');
+        if (inp) inp.value = val;
+        cState.weightLbsPerCy = Number(val);
+        renderSettingsModalBody();
+      };
+    });
+
+    body.querySelectorAll('[data-frac-opt]').forEach((btn) => {
+      btn.onclick = () => {
+        cState.fracDenom = Number(btn.getAttribute('data-frac-opt'));
+        renderSettingsModalBody();
+      };
+    });
+
+    body.querySelectorAll('[data-oc-opt]').forEach((btn) => {
+      btn.onclick = () => {
+        const val = Number(btn.getAttribute('data-oc-opt'));
+        cState.ocInches = val;
+        const inp = document.getElementById('actCalcSetOc');
+        if (inp) inp.value = String(val);
+        renderSettingsModalBody();
+      };
+    });
+
+    document.getElementById('actCalcSetResetBtn').onclick = () => {
+      cState.weightLbsPerCy = DEFAULT_WEIGHT_LBS_PER_CY;
+      cState.fracDenom = 16;
+      cState.ocInches = 16;
+      persistState();
+      renderSettingsModalBody();
+      renderCalcBody();
+      toast('Calculator defaults restored (4,300 lb/CY)', false);
+    };
+
+    document.getElementById('actCalcSetSaveBtn').onclick = () => {
+      const wtRaw = parseFloat(document.getElementById('actCalcSetWeight')?.value || '');
+      const ocRaw = parseFloat(document.getElementById('actCalcSetOc')?.value || '');
+
+      if (!isFinite(wtRaw) || wtRaw <= 0) {
+        toast('Enter a valid material weight (lbs / CY)', true);
+        return;
+      }
+      cState.weightLbsPerCy = Math.round(wtRaw);
+      if (isFinite(ocRaw) && ocRaw > 0) {
+        cState.ocInches = ocRaw;
+      }
+      persistState();
+      document.getElementById('actCalcSettingsModal')?.classList.add('hidden');
+      renderCalcBody();
+      toast(`Material weight set to ${fmtNum(cState.weightLbsPerCy, 0)} lb/CY`, false);
+    };
+  }
+
+  // =========================================================================
+  // 8. RESPONSIVE STYLES & DOM INJECTION (SIDE MENU + VIEW)
+  // =========================================================================
+  function injectCalcStyles() {
+    if (document.getElementById('actCalcStyles')) return;
+    const style = document.createElement('style');
+    style.id = 'actCalcStyles';
+    style.textContent = `
+      .act-calc-shell {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 8px;
+        flex: 1 1 0%;
+        min-height: 0;
+        width: 100%;
+        max-width: 28rem;
+        margin: 0 auto;
+      }
+      .act-calc-lcd {
+        flex: 0 0 auto;
+      }
+      .act-calc-fn-grid {
+        flex: 3 1 0%;
+        min-height: 0;
+        display: grid;
+        grid-template-columns: repeat(5, minmax(0, 1fr));
+        grid-template-rows: repeat(3, minmax(0, 1fr));
+        gap: 6px;
+      }
+      .act-calc-num-grid {
+        flex: 4 1 0%;
+        min-height: 0;
+        display: grid;
+        grid-template-columns: repeat(5, minmax(0, 1fr));
+        grid-template-rows: repeat(4, minmax(0, 1fr));
+        gap: 6px;
+      }
+
+      /* Clean 2-Column Split-Screen Layout on Phone Landscape */
+      @media (orientation: landscape) and (max-height: 540px) {
+        #actCalcTabsBar {
+          padding-top: 4px !important;
+          padding-bottom: 4px !important;
+        }
+        #actCalcTabsBar .act-calc-tabs-row {
+          max-width: 100% !important;
+        }
+        #actCalcTabsBar button {
+          height: 28px !important;
+        }
+        .act-calc-shell {
+          display: grid !important;
+          grid-template-columns: 1.05fr 1fr;
+          grid-template-rows: auto 1fr;
+          gap: 6px 8px;
+          padding: 6px 8px;
+          max-width: 100% !important;
+        }
+        .act-calc-lcd {
+          grid-column: 1;
+          grid-row: 1;
+          padding: 6px 10px !important;
+        }
+        .act-calc-lcd-val {
+          font-size: 1.6rem !important;
+          line-height: 1.15 !important;
+          padding-top: 0 !important;
+          padding-bottom: 0 !important;
+        }
+        .act-calc-fn-grid {
+          grid-column: 1;
+          grid-row: 2;
+          gap: 4px;
+        }
+        .act-calc-num-grid {
+          grid-column: 2;
+          grid-row: 1 / -1;
+          gap: 4px;
+        }
+        .act-calc-shell [data-k] .act-calc-k-sub {
+          font-size: 8.5px !important;
+          margin-bottom: 1px !important;
+        }
+        .act-calc-shell [data-k] .act-calc-k-main {
+          font-size: 13px !important;
+        }
+        .act-calc-scroll-inner {
+          max-width: 42rem !important;
+        }
+      }
+    `;
+    document.head.appendChild(style);
+  }
+
   function ensureMenuButton() {
     let btn = document.getElementById('menuFeatCalc');
     if (btn) return btn;
@@ -1315,7 +1601,7 @@
         <span class="text-base leading-none">🧮</span>
         <span class="truncate">Construction Calc</span>
       </span>
-      <span class="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px] font-mono">Pro</span>
+      <span class="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px] font-mono">Offline</span>
     `;
     btn.addEventListener('click', () => {
       if (typeof window.selectMenuFeature === 'function') {
@@ -1338,6 +1624,7 @@
   }
 
   function ensureCalcView() {
+    injectCalcStyles();
     let view = document.getElementById('viewConstructionCalc');
     if (view) return view;
 
@@ -1370,7 +1657,7 @@
   }
 
   // =========================================================================
-  // 8. RENDERING: TABS, CM PRO KEYPAD, CONCRETE TOOLS & TAPE
+  // 9. RENDERING: TABS, DIMENSIONAL KEYPAD, CONCRETE TOOLS & TAPE
   // =========================================================================
   function renderTabsBar() {
     const bar = document.getElementById('actCalcTabsBar');
@@ -1392,10 +1679,16 @@
     };
 
     bar.innerHTML = `
-      <div class="max-w-md mx-auto grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-slate-950 border border-slate-800">
-        ${tabBtn('keypad', 'CM Pro')}
-        ${tabBtn('concrete', `Concrete${pourCount ? ` (${pourCount})` : ''}`)}
-        ${tabBtn('tape', `Tape${tapeCount ? ` (${tapeCount})` : ''}`)}
+      <div class="act-calc-tabs-row max-w-md mx-auto flex items-center gap-1.5">
+        <div class="flex-1 grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-slate-950 border border-slate-800">
+          ${tabBtn('keypad', 'Calculator')}
+          ${tabBtn('concrete', `Concrete${pourCount ? ` (${pourCount})` : ''}`)}
+          ${tabBtn('tape', `Tape${tapeCount ? ` (${tapeCount})` : ''}`)}
+        </div>
+        <button id="actCalcSettingsBtn" type="button" title="Calculator Settings (${fmtNum(cState.weightLbsPerCy, 0)} lb/CY)"
+          class="w-9 h-9 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-sm font-bold flex items-center justify-center shrink-0 transition">
+          ⚙
+        </button>
       </div>
     `;
 
@@ -1406,6 +1699,9 @@
         renderCalcBody();
       };
     });
+
+    const setBtn = document.getElementById('actCalcSettingsBtn');
+    if (setBtn) setBtn.onclick = openSettingsModal;
   }
 
   function renderCalcBody() {
@@ -1426,23 +1722,32 @@
     const displayText = formatEntryLive(cState.entry);
     const convActive = cState.convMode;
 
-    const keyBtn = (action, main, sub = '', cls = 'bg-slate-800 hover:bg-slate-700 text-white border-slate-700', span2 = false) => {
-      const subCls = convActive && sub
+    const keyBtn = (
+      action,
+      main,
+      sub = '',
+      cls = 'bg-slate-800 hover:bg-slate-700 text-white border-slate-700',
+      span2 = false,
+      inheritSubColor = false
+    ) => {
+      const subCls = inheritSubColor
+        ? 'opacity-85 font-bold'
+        : convActive && sub
         ? 'text-amber-300 font-extrabold'
         : 'text-slate-400 font-semibold';
       return `
         <button type="button" data-k="${action}" style="touch-action:manipulation;"
           class="${span2 ? 'col-span-2 ' : ''}relative rounded-lg border flex flex-col items-center justify-center leading-none select-none active:scale-[0.97] transition ${cls}">
-          ${sub ? `<span class="text-[9px] leading-none mb-0.5 ${subCls}">${sub}</span>` : ''}
-          <span class="text-sm sm:text-base font-extrabold leading-tight">${main}</span>
+          ${sub ? `<span class="act-calc-k-sub text-[9px] leading-none mb-0.5 ${subCls}">${sub}</span>` : ''}
+          <span class="act-calc-k-main text-sm sm:text-base font-extrabold leading-tight">${main}</span>
         </button>
       `;
     };
 
     wrap.innerHTML = `
-      <div class="flex-1 min-h-0 w-full max-w-md mx-auto flex flex-col p-2 gap-1.5">
+      <div class="act-calc-shell">
         <!-- Clean LCD Readout Panel -->
-        <div class="shrink-0 rounded-xl bg-slate-900 border border-slate-700 px-3 py-2.5 flex flex-col justify-between gap-1">
+        <div class="act-calc-lcd rounded-xl bg-slate-900 border border-slate-700 px-3 py-2.5 flex flex-col justify-between gap-1">
           <div class="flex items-center justify-between gap-2 min-h-[16px]">
             <span class="text-[11px] font-mono text-slate-400 truncate">${esc(cState.exprLine || ' ')}</span>
             ${
@@ -1452,56 +1757,52 @@
             }
           </div>
 
-          <div class="text-right font-mono text-3xl sm:text-4xl font-extrabold text-white tracking-tight truncate py-0.5">
+          <div class="act-calc-lcd-val text-right font-mono text-3xl sm:text-4xl font-extrabold text-white tracking-tight truncate py-0.5">
             ${esc(displayText)}
           </div>
         </div>
 
-        <!-- 5x7 High-Contrast Construction Master Pro Keypad -->
-        <div class="flex-1 min-h-0 grid grid-cols-5 grid-rows-7 gap-1.5">
-          <!-- Row 1: Conv + Right Triangle / Grade -->
+        <!-- Specialty, Memory & Dimensional Unit Keys (5x3) -->
+        <div class="act-calc-fn-grid">
           ${keyBtn('conv', 'Conv', '', convActive ? 'bg-amber-500 text-slate-950 border-amber-400' : 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border-amber-500/40')}
           ${keyBtn('pitch', 'Pitch', '% Grade', 'bg-slate-900 hover:bg-slate-800 text-indigo-300 border-slate-700')}
           ${keyBtn('rise', 'Rise', 'Drop', 'bg-slate-900 hover:bg-slate-800 text-indigo-300 border-slate-700')}
           ${keyBtn('run', 'Run', 'Len', 'bg-slate-900 hover:bg-slate-800 text-indigo-300 border-slate-700')}
           ${keyBtn('diag', 'Diag', 'Angle°', 'bg-slate-900 hover:bg-slate-800 text-indigo-300 border-slate-700')}
 
-          <!-- Row 2: Specialty & Memory -->
           ${keyBtn('circ', 'Circ', 'Pier', 'bg-slate-900 hover:bg-slate-800 text-sky-300 border-slate-700')}
           ${keyBtn('stair', 'Stair', '7"/11"', 'bg-slate-900 hover:bg-slate-800 text-sky-300 border-slate-700')}
           ${keyBtn('oc', 'O.C.', 'Set O.C.', 'bg-slate-900 hover:bg-slate-800 text-sky-300 border-slate-700')}
           ${keyBtn('mplus', 'M+', 'M−', 'bg-slate-900 hover:bg-slate-800 text-slate-200 border-slate-700')}
           ${keyBtn('rcl', 'Rcl', 'MC', 'bg-slate-900 hover:bg-slate-800 text-slate-200 border-slate-700')}
 
-          <!-- Row 3: Units & Clear -->
           ${keyBtn('yd', 'Yds', 'CU YD', 'bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border-emerald-500/40')}
           ${keyBtn('ft', 'Feet', 'Dec Ft', 'bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border-emerald-500/40')}
           ${keyBtn('in', 'Inch', 'In Only', 'bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border-emerald-500/40')}
           ${keyBtn('frac', '/', '1/' + cState.fracDenom, 'bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border-emerald-500/40')}
-          ${keyBtn('ac', cState.entry.active ? 'CE' : 'AC', 'Clr All', 'bg-rose-600 hover:bg-rose-500 text-white border-rose-500')}
+          ${keyBtn('ac', cState.entry.active ? 'CE' : 'AC', 'Clr All', 'bg-rose-600 hover:bg-rose-500 text-white border-rose-500', false, true)}
+        </div>
 
-          <!-- Row 4 -->
+        <!-- Number Pad & Operators (5x4) -->
+        <div class="act-calc-num-grid">
           ${keyBtn('d:7', '7', 'm', 'bg-slate-800 hover:bg-slate-700 text-white border-slate-700')}
           ${keyBtn('d:8', '8', 'mm', 'bg-slate-800 hover:bg-slate-700 text-white border-slate-700')}
           ${keyBtn('d:9', '9', '√x', 'bg-slate-800 hover:bg-slate-700 text-white border-slate-700')}
           ${keyBtn('op:/', '÷', '', 'bg-sky-600/25 hover:bg-sky-600/40 text-sky-200 border-sky-500/40')}
           ${keyBtn('bs', '⌫', '', 'bg-slate-900 hover:bg-slate-800 text-slate-200 border-slate-700')}
 
-          <!-- Row 5 -->
           ${keyBtn('d:4', '4', 'Tons', 'bg-slate-800 hover:bg-slate-700 text-white border-slate-700')}
           ${keyBtn('d:5', '5', '+5%', 'bg-slate-800 hover:bg-slate-700 text-white border-slate-700')}
           ${keyBtn('d:6', '6', '+10%', 'bg-slate-800 hover:bg-slate-700 text-white border-slate-700')}
           ${keyBtn('op:*', '×', '', 'bg-sky-600/25 hover:bg-sky-600/40 text-sky-200 border-sky-500/40')}
           ${keyBtn('pct', '%', '', 'bg-slate-900 hover:bg-slate-800 text-slate-200 border-slate-700')}
 
-          <!-- Row 6 -->
           ${keyBtn('d:1', '1', '', 'bg-slate-800 hover:bg-slate-700 text-white border-slate-700')}
           ${keyBtn('d:2', '2', '', 'bg-slate-800 hover:bg-slate-700 text-white border-slate-700')}
           ${keyBtn('d:3', '3', '', 'bg-slate-800 hover:bg-slate-700 text-white border-slate-700')}
           ${keyBtn('op:-', '−', '', 'bg-sky-600/25 hover:bg-sky-600/40 text-sky-200 border-sky-500/40')}
           ${keyBtn('sign', '±', '', 'bg-slate-900 hover:bg-slate-800 text-slate-200 border-slate-700')}
 
-          <!-- Row 7 -->
           ${keyBtn('d:0', '0', '+Pour', 'bg-slate-800 hover:bg-slate-700 text-white border-slate-700', true)}
           ${keyBtn('d:.', '.', '', 'bg-slate-800 hover:bg-slate-700 text-white border-slate-700')}
           ${keyBtn('op:+', '+', '', 'bg-sky-600/25 hover:bg-sky-600/40 text-sky-200 border-sky-500/40')}
@@ -1544,7 +1845,7 @@
     const qty = Math.max(1, parseFloat(sf.qty) || 1);
     const areaSqFt = L * W * qty;
     const netCy = (areaSqFt * Tft) / 27;
-    const tons = (netCy * CONCRETE_LBS_PER_CY) / 2000;
+    const tons = (netCy * cState.weightLbsPerCy) / 2000;
 
     const out = document.getElementById('ccSlabResults');
     if (out) {
@@ -1555,7 +1856,7 @@
         </div>
         <div class="flex items-center justify-between text-[11px] text-slate-400 pt-1.5 border-t border-slate-800">
           <span>Area: <strong class="text-slate-200">${fmtNum(areaSqFt, 1)} SF</strong></span>
-          <span>Wt: <strong class="text-slate-200">${fmtFixed(tons, 1)} T</strong></span>
+          <span>Wt (@ ${fmtNum(cState.weightLbsPerCy, 0)}): <strong class="text-slate-200">${fmtFixed(tons, 1)} T</strong></span>
         </div>
       `;
     }
@@ -1576,7 +1877,7 @@
     const qty = Math.max(1, parseFloat(pf.qty) || 1);
     const perPierCy = (Math.PI * radFt * radFt * depthFt) / 27;
     const netCy = perPierCy * qty;
-    const tons = (netCy * CONCRETE_LBS_PER_CY) / 2000;
+    const tons = (netCy * cState.weightLbsPerCy) / 2000;
 
     const out = document.getElementById('ccPierResults');
     if (out) {
@@ -1587,7 +1888,7 @@
         </div>
         <div class="flex items-center justify-between text-[11px] text-slate-400 pt-1.5 border-t border-slate-800">
           <span>Each Pier: <strong class="text-slate-200">${fmtFixed(perPierCy, 3)} CY</strong></span>
-          <span>Wt: <strong class="text-slate-200">${fmtFixed(tons, 1)} T</strong></span>
+          <span>Wt (@ ${fmtNum(cState.weightLbsPerCy, 0)}): <strong class="text-slate-200">${fmtFixed(tons, 1)} T</strong></span>
         </div>
       `;
     }
@@ -1871,7 +2172,7 @@
 
     wrap.innerHTML = `
       <div class="flex-1 min-h-0 overflow-y-auto custom-scroll p-2.5">
-        <div class="max-w-md mx-auto space-y-3 pb-4">
+        <div class="act-calc-scroll-inner max-w-md mx-auto space-y-3 pb-4">
           ${tallyHtml}
           <div class="grid grid-cols-3 gap-1.5">
             ${subPill('slab', 'Slab / Footing')}
@@ -2012,7 +2313,7 @@
 
     wrap.innerHTML = `
       <div class="flex-1 min-h-0 overflow-y-auto custom-scroll p-2.5">
-        <div class="max-w-md mx-auto space-y-2.5 pb-4">
+        <div class="act-calc-scroll-inner max-w-md mx-auto space-y-2.5 pb-4">
           <div class="flex items-center justify-between px-1">
             <span class="text-xs font-bold text-slate-300">Tap any result to load into keypad</span>
             ${
@@ -2053,10 +2354,15 @@
   }
 
   // =========================================================================
-  // 9. DESKTOP KEYBOARD SUPPORT & ACT NAVIGATION HOOKS
+  // 10. DESKTOP KEYBOARD SUPPORT & ACT NAVIGATION HOOKS
   // =========================================================================
   document.addEventListener('keydown', (e) => {
     if (!cState.isOpen || cState.activeTab !== 'keypad') return;
+    const settingsModal = document.getElementById('actCalcSettingsModal');
+    if (settingsModal && !settingsModal.classList.contains('hidden')) {
+      if (e.key === 'Escape') settingsModal.classList.add('hidden');
+      return;
+    }
     const tag = (e.target && e.target.tagName) || '';
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
@@ -2109,6 +2415,7 @@
     cState.isOpen = false;
     cState.convMode = false;
     document.getElementById('viewConstructionCalc')?.classList.add('hidden');
+    document.getElementById('actCalcSettingsModal')?.classList.add('hidden');
   }
 
   function installNavigationHooks() {
