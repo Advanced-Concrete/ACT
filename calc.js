@@ -5,6 +5,7 @@
 // - Dimensional Feet-Inch-Fraction, Decimal Feet, Area & Volume (CU YD) engine
 // - Right-triangle / Square-Up / Grade Slope (Pitch, Rise, Run, Diag)
 // - Circle / Pier (Circ), Commercial Stairs (Stair), O.C. Spacing, +5% / +10%
+// - Paired ft / in inputs on Concrete tab (10-key friendly, zero decimal conversion)
 // - Responsive split-screen landscape keypad + configurable material weight (4,300 lb/CY default)
 // =========================================================================
 (function initACTCalc() {
@@ -127,11 +128,11 @@
     tape: Array.isArray(saved.tape) ? saved.tape : [],
     pourTally: Array.isArray(saved.pourTally) ? saved.pourTally : [],
 
-    // Concrete tab form state
+    // Concrete tab form state (paired ft / in inputs for fast 10-key mobile entry)
     concreteSub: 'slab', // 'slab' | 'pier' | 'rebar'
-    slabForm: { label: '', len: '40', wid: '30', thick: '6', qty: '1' },
-    pierForm: { label: '', diam: '24', depth: '8', qty: '4' },
-    rebarForm: { len: '40', wid: '30', oc: '16', bar: '#4', mats: '1', lap: '24', thick: '6' },
+    slabForm: { label: '', lenFt: '40', lenIn: '', widFt: '30', widIn: '', thick: '6', qty: '1' },
+    pierForm: { label: '', diam: '24', depthFt: '8', depthIn: '', qty: '4' },
+    rebarForm: { lenFt: '40', lenIn: '', widFt: '30', widIn: '', oc: '16', bar: '#4', mats: '1', lap: '24', thick: '6' },
 
     otherObserver: null
   };
@@ -361,34 +362,24 @@
     persistState();
   }
 
-  function parseSmartDimToFeet(raw, defaultUnit = 'ft') {
-    const s = String(raw || '').trim();
-    if (!s) return 0;
+  function parseNumericValue(raw) {
+    const clean = String(raw ?? '').replace(/,/g, '.').trim();
+    if (!clean) return 0;
+    const n = parseFloat(clean);
+    return isFinite(n) && n > 0 ? n : 0;
+  }
 
-    if (/^-?\d+(\.\d+)?$/.test(s)) {
-      const n = parseFloat(s);
-      return defaultUnit === 'in' ? n / 12 : n;
-    }
+  function combineFtInToFeet(ftRaw, inRaw) {
+    return parseNumericValue(ftRaw) + parseNumericValue(inRaw) / 12;
+  }
 
-    const ftIn = s.match(/^(-?\d+(?:\.\d+)?)\s*(?:'|ft)\s*[-]?\s*(?:(\d+(?:\.\d+)?)\s*)?(?:(\d+)\s*\/\s*(\d+))?\s*(?:"|in)?$/i);
-    if (ftIn) {
-      const ft = parseFloat(ftIn[1]) || 0;
-      const inc = parseFloat(ftIn[2]) || 0;
-      const frac = ftIn[3] && ftIn[4] && Number(ftIn[4]) > 0 ? Number(ftIn[3]) / Number(ftIn[4]) : 0;
-      const sign = ft < 0 ? -1 : 1;
-      return sign * (Math.abs(ft) + (inc + frac) / 12);
-    }
-
-    const inFrac = s.match(/^(-?\d+(?:\.\d+)?)?\s*(?:(\d+)\s*\/\s*(\d+))?\s*(?:"|in)?$/i);
-    if (inFrac && (inFrac[1] || inFrac[2])) {
-      const whole = parseFloat(inFrac[1]) || 0;
-      const frac = inFrac[2] && inFrac[3] && Number(inFrac[3]) > 0 ? Number(inFrac[2]) / Number(inFrac[3]) : 0;
-      const val = whole + (whole < 0 ? -frac : frac);
-      return defaultUnit === 'in' || /["i]/i.test(s) ? val / 12 : val;
-    }
-
-    const fallback = parseFloat(s);
-    return isFinite(fallback) ? (defaultUnit === 'in' ? fallback / 12 : fallback) : 0;
+  function formatDimPairLabel(ftRaw, inRaw) {
+    const ft = parseNumericValue(ftRaw);
+    const inc = parseNumericValue(inRaw);
+    if (ft > 0 && inc > 0) return `${fmtNum(ft, 2)}'${fmtNum(inc, 2)}"`;
+    if (ft > 0) return `${fmtNum(ft, 2)}'`;
+    if (inc > 0) return `${fmtNum(inc, 2)}"`;
+    return `0'`;
   }
 
   // =========================================================================
@@ -1836,13 +1827,34 @@
     });
   }
 
+  // Paired ft + in input helper (keeps big 10-key pad on mobile, zero decimal conversion)
+  function renderFtInField(label, ftId, ftVal, inId, inVal) {
+    return `
+      <div>
+        <label class="block text-[11px] font-bold text-slate-400 mb-1">${label}</label>
+        <div class="grid grid-cols-2 gap-1.5">
+          <div class="relative">
+            <input id="${ftId}" type="text" inputmode="decimal" placeholder="0" value="${esc(ftVal)}"
+              class="w-full h-9 pl-2.5 pr-7 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
+            <span class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400">ft</span>
+          </div>
+          <div class="relative">
+            <input id="${inId}" type="text" inputmode="decimal" placeholder="0" value="${esc(inVal)}"
+              class="w-full h-9 pl-2.5 pr-7 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
+            <span class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400">in</span>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   // Live in-place result updaters (never rebuild inputs while typing)
   function updateSlabResults() {
     const sf = cState.slabForm;
-    const L = Math.max(0, parseSmartDimToFeet(sf.len, 'ft'));
-    const W = Math.max(0, parseSmartDimToFeet(sf.wid, 'ft'));
-    const Tft = Math.max(0, parseSmartDimToFeet(sf.thick, 'in'));
-    const qty = Math.max(1, parseFloat(sf.qty) || 1);
+    const L = combineFtInToFeet(sf.lenFt, sf.lenIn);
+    const W = combineFtInToFeet(sf.widFt, sf.widIn);
+    const Tft = parseNumericValue(sf.thick) / 12;
+    const qty = Math.max(1, parseNumericValue(sf.qty) || 1);
     const areaSqFt = L * W * qty;
     const netCy = (areaSqFt * Tft) / 27;
     const tons = (netCy * cState.weightLbsPerCy) / 2000;
@@ -1871,10 +1883,10 @@
 
   function updatePierResults() {
     const pf = cState.pierForm;
-    const diamIn = Math.max(0, parseSmartDimToFeet(pf.diam, 'in') * 12);
+    const diamIn = parseNumericValue(pf.diam);
     const radFt = diamIn / 24;
-    const depthFt = Math.max(0, parseSmartDimToFeet(pf.depth, 'ft'));
-    const qty = Math.max(1, parseFloat(pf.qty) || 1);
+    const depthFt = combineFtInToFeet(pf.depthFt, pf.depthIn);
+    const qty = Math.max(1, parseNumericValue(pf.qty) || 1);
     const perPierCy = (Math.PI * radFt * radFt * depthFt) / 27;
     const netCy = perPierCy * qty;
     const tons = (netCy * cState.weightLbsPerCy) / 2000;
@@ -1903,11 +1915,11 @@
 
   function updateRebarResults() {
     const rf = cState.rebarForm;
-    const L = Math.max(0, parseSmartDimToFeet(rf.len, 'ft'));
-    const W = Math.max(0, parseSmartDimToFeet(rf.wid, 'ft'));
-    const ocFt = Math.max(0.25, (parseFloat(rf.oc) || 16) / 12);
+    const L = combineFtInToFeet(rf.lenFt, rf.lenIn);
+    const W = combineFtInToFeet(rf.widFt, rf.widIn);
+    const ocFt = Math.max(0.25, (parseNumericValue(rf.oc) || 16) / 12);
     const mats = Math.max(1, parseInt(rf.mats, 10) || 1);
-    const lapFt = Math.max(0, (parseFloat(rf.lap) || 24) / 12);
+    const lapFt = parseNumericValue(rf.lap) / 12;
     const effStick = Math.max(5, 20 - lapFt);
 
     const barsAlongL = L > 0 && W > 0 ? Math.floor(W / ocFt) + 1 : 0;
@@ -1937,7 +1949,7 @@
       `;
     }
 
-    const thickIn = Math.max(0, parseFloat(rf.thick) || 0);
+    const thickIn = parseNumericValue(rf.thick);
     const jointMinFt = (thickIn * 24) / 12;
     const jointMaxFt = (thickIn * 30) / 12;
     const targetJoint = jointMaxFt > 0 ? Math.min(15, jointMaxFt) : 0;
@@ -1986,18 +1998,8 @@
     if (cState.concreteSub === 'slab') {
       bodyHtml = `
         <div class="rounded-xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
-          <div class="grid grid-cols-2 gap-2.5">
-            <div>
-              <label class="block text-[11px] font-bold text-slate-400 mb-1">Length (ft or 40'6")</label>
-              <input id="ccSlabLen" type="text" inputmode="decimal" value="${esc(sf.len)}"
-                class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
-            </div>
-            <div>
-              <label class="block text-[11px] font-bold text-slate-400 mb-1">Width / Height (ft)</label>
-              <input id="ccSlabWid" type="text" inputmode="decimal" value="${esc(sf.wid)}"
-                class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
-            </div>
-          </div>
+          ${renderFtInField('Length', 'ccSlabLenFt', sf.lenFt, 'ccSlabLenIn', sf.lenIn)}
+          ${renderFtInField('Width / Height', 'ccSlabWidFt', sf.widFt, 'ccSlabWidIn', sf.widIn)}
 
           <div>
             <div class="flex items-center justify-between mb-1">
@@ -2010,8 +2012,11 @@
                   .join('')}
               </div>
             </div>
-            <input id="ccSlabThick" type="text" inputmode="decimal" value="${esc(sf.thick)}"
-              class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
+            <div class="relative">
+              <input id="ccSlabThick" type="text" inputmode="decimal" placeholder="0" value="${esc(sf.thick)}"
+                class="w-full h-9 pl-2.5 pr-7 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
+              <span class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400">in</span>
+            </div>
           </div>
 
           <div>
@@ -2046,21 +2051,19 @@
                   .join('')}
               </div>
             </div>
-            <input id="ccPierDiam" type="text" inputmode="decimal" value="${esc(pf.diam)}"
-              class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
+            <div class="relative">
+              <input id="ccPierDiam" type="text" inputmode="decimal" placeholder="0" value="${esc(pf.diam)}"
+                class="w-full h-9 pl-2.5 pr-7 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
+              <span class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400">in</span>
+            </div>
           </div>
 
-          <div class="grid grid-cols-2 gap-2.5">
-            <div>
-              <label class="block text-[11px] font-bold text-slate-400 mb-1">Depth / Height (ft)</label>
-              <input id="ccPierDepth" type="text" inputmode="decimal" value="${esc(pf.depth)}"
-                class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
-            </div>
-            <div>
-              <label class="block text-[11px] font-bold text-slate-400 mb-1"># of Piers</label>
-              <input id="ccPierQty" type="text" inputmode="numeric" value="${esc(pf.qty)}"
-                class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
-            </div>
+          ${renderFtInField('Depth / Height', 'ccPierDepthFt', pf.depthFt, 'ccPierDepthIn', pf.depthIn)}
+
+          <div>
+            <label class="block text-[11px] font-bold text-slate-400 mb-1"># of Piers</label>
+            <input id="ccPierQty" type="text" inputmode="numeric" value="${esc(pf.qty)}"
+              class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
           </div>
 
           <div id="ccPierResults" class="rounded-xl bg-slate-950 border border-emerald-500/40 p-3 space-y-2"></div>
@@ -2079,18 +2082,8 @@
       bodyHtml = `
         <div class="rounded-xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
           <div class="text-[11px] font-bold uppercase tracking-wider text-sky-400">Rebar Mat Grid Estimator (20' Sticks)</div>
-          <div class="grid grid-cols-2 gap-2">
-            <div>
-              <label class="block text-[11px] font-bold text-slate-400 mb-1">Slab Length (ft)</label>
-              <input id="ccRbLen" type="text" inputmode="decimal" value="${esc(rf.len)}"
-                class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
-            </div>
-            <div>
-              <label class="block text-[11px] font-bold text-slate-400 mb-1">Slab Width (ft)</label>
-              <input id="ccRbWid" type="text" inputmode="decimal" value="${esc(rf.wid)}"
-                class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
-            </div>
-          </div>
+          ${renderFtInField('Slab Length', 'ccRbLenFt', rf.lenFt, 'ccRbLenIn', rf.lenIn)}
+          ${renderFtInField('Slab Width', 'ccRbWidFt', rf.widFt, 'ccRbWidIn', rf.widIn)}
 
           <div class="grid grid-cols-4 gap-1.5">
             <div>
@@ -2202,8 +2195,10 @@
 
     if (cState.concreteSub === 'slab') {
       updateSlabResults();
-      bindLive('ccSlabLen', cState.slabForm, 'len', updateSlabResults);
-      bindLive('ccSlabWid', cState.slabForm, 'wid', updateSlabResults);
+      bindLive('ccSlabLenFt', cState.slabForm, 'lenFt', updateSlabResults);
+      bindLive('ccSlabLenIn', cState.slabForm, 'lenIn', updateSlabResults);
+      bindLive('ccSlabWidFt', cState.slabForm, 'widFt', updateSlabResults);
+      bindLive('ccSlabWidIn', cState.slabForm, 'widIn', updateSlabResults);
       bindLive('ccSlabThick', cState.slabForm, 'thick', updateSlabResults);
       bindLive('ccSlabQty', cState.slabForm, 'qty', updateSlabResults);
       bindLive('ccSlabLabel', cState.slabForm, 'label', null);
@@ -2218,13 +2213,14 @@
         };
       });
       document.getElementById('ccAddSlabPourBtn').onclick = () => {
-        const L = Math.max(0, parseSmartDimToFeet(sf.len, 'ft'));
-        const W = Math.max(0, parseSmartDimToFeet(sf.wid, 'ft'));
-        const Tft = Math.max(0, parseSmartDimToFeet(sf.thick, 'in'));
-        const qty = Math.max(1, parseFloat(sf.qty) || 1);
+        const L = combineFtInToFeet(sf.lenFt, sf.lenIn);
+        const W = combineFtInToFeet(sf.widFt, sf.widIn);
+        const Tft = parseNumericValue(sf.thick) / 12;
+        const qty = Math.max(1, parseNumericValue(sf.qty) || 1);
         const netCy = (L * W * Tft * qty) / 27;
         if (netCy <= 0) return toast('Enter valid dimensions first', true);
-        const lbl = sf.label.trim() || `${sf.len}'×${sf.wid}'×${sf.thick}"${qty > 1 ? ` (×${qty})` : ''}`;
+        const autoLbl = `${formatDimPairLabel(sf.lenFt, sf.lenIn)}×${formatDimPairLabel(sf.widFt, sf.widIn)}×${sf.thick || '0'}"${qty > 1 ? ` (×${qty})` : ''}`;
+        const lbl = sf.label.trim() || autoLbl;
         addPourItemToTally(lbl, netCy);
         cState.slabForm.label = '';
         toast('Added to Pour Tally', false);
@@ -2233,7 +2229,8 @@
     } else if (cState.concreteSub === 'pier') {
       updatePierResults();
       bindLive('ccPierDiam', cState.pierForm, 'diam', updatePierResults);
-      bindLive('ccPierDepth', cState.pierForm, 'depth', updatePierResults);
+      bindLive('ccPierDepthFt', cState.pierForm, 'depthFt', updatePierResults);
+      bindLive('ccPierDepthIn', cState.pierForm, 'depthIn', updatePierResults);
       bindLive('ccPierQty', cState.pierForm, 'qty', updatePierResults);
       bindLive('ccPierLabel', cState.pierForm, 'label', null);
 
@@ -2247,13 +2244,13 @@
         };
       });
       document.getElementById('ccAddPierPourBtn').onclick = () => {
-        const diamIn = Math.max(0, parseSmartDimToFeet(pf.diam, 'in') * 12);
+        const diamIn = parseNumericValue(pf.diam);
         const radFt = diamIn / 24;
-        const depthFt = Math.max(0, parseSmartDimToFeet(pf.depth, 'ft'));
-        const qty = Math.max(1, parseFloat(pf.qty) || 1);
+        const depthFt = combineFtInToFeet(pf.depthFt, pf.depthIn);
+        const qty = Math.max(1, parseNumericValue(pf.qty) || 1);
         const netCy = (Math.PI * radFt * radFt * depthFt * qty) / 27;
         if (netCy <= 0) return toast('Enter valid pier dimensions first', true);
-        const lbl = pf.label.trim() || `${qty}× Ø${pf.diam}" × ${pf.depth}' Piers`;
+        const lbl = pf.label.trim() || `${qty}× Ø${pf.diam || '0'}" × ${formatDimPairLabel(pf.depthFt, pf.depthIn)} Piers`;
         addPourItemToTally(lbl, netCy);
         cState.pierForm.label = '';
         toast('Added piers to Pour Tally', false);
@@ -2261,8 +2258,10 @@
       };
     } else {
       updateRebarResults();
-      bindLive('ccRbLen', cState.rebarForm, 'len', updateRebarResults);
-      bindLive('ccRbWid', cState.rebarForm, 'wid', updateRebarResults);
+      bindLive('ccRbLenFt', cState.rebarForm, 'lenFt', updateRebarResults);
+      bindLive('ccRbLenIn', cState.rebarForm, 'lenIn', updateRebarResults);
+      bindLive('ccRbWidFt', cState.rebarForm, 'widFt', updateRebarResults);
+      bindLive('ccRbWidIn', cState.rebarForm, 'widIn', updateRebarResults);
       bindLive('ccRbOc', cState.rebarForm, 'oc', updateRebarResults);
       bindLive('ccRbLap', cState.rebarForm, 'lap', updateRebarResults);
       bindLive('ccRbThick', cState.rebarForm, 'thick', updateRebarResults);
@@ -2386,6 +2385,7 @@
     window.ACTBlueprints?.close?.();
     window.ACTCalendar?.close?.();
     window.ACTDocuments?.close?.();
+    window.ACTTimekeeping?.close?.();
 
     [
       'viewCrew',
