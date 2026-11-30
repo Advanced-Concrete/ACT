@@ -416,7 +416,7 @@
     let currentRole = 'crew';
     let currentAdminPage = 'reconcile';
     let adminFilter = 'all';
-    let isOnline = true;
+    let isOnline = navigator.onLine !== false;
     let activeCrewEmployeeId = null;
     let stagedReceiptsList = [];
     let lastProcessedMedia = null;
@@ -694,17 +694,6 @@
       }
     }
 
-    async function confirmClearAllData() {
-      const preservedKey = state.ocrApiKey || '';
-      state = getDefaultRosterState();
-      state.ocrApiKey = preservedKey;
-      stagedReceiptsList = [];
-      lastProcessedMedia = null;
-      await saveState();
-      openAdminPage('reconcile');
-      showSimpleToast('Local Cache Cleared', true);
-    }
-
     // =========================================================================
     // SAGE ACCOUNTING CSV IMPORTER (JOBS, COST CODES, EMPLOYEES)
     // =========================================================================
@@ -969,7 +958,7 @@
       document.getElementById('viewCrew').classList.add('hidden');
       document.getElementById('viewAdmin').classList.remove('hidden');
 
-      const allPages = ['reconcile', 'employees', 'jobs', 'statement_csv', 'batch_receipts', 'supabase_sage', 'ocr_key', 'export_csv', 'network', 'reset_data'];
+      const allPages = ['reconcile', 'employees', 'jobs', 'statement_csv', 'batch_receipts', 'supabase_sage', 'ocr_key', 'export_csv'];
       const pageTitles = {
         reconcile: 'Statement Reconciler',
         employees: 'Employees & Cards',
@@ -978,9 +967,7 @@
         batch_receipts: 'Batch Upload Receipts',
         supabase_sage: 'Supabase & Sage Sync',
         ocr_key: 'OCR API Key Setup',
-        export_csv: 'Export Sage / CSV',
-        network: 'Network / Offline Mode',
-        reset_data: 'Reset App Data'
+        export_csv: 'Export Sage / CSV'
       };
 
       document.getElementById('topBarPageTitle').textContent = pageTitles[pageKey] || 'Admin';
@@ -2803,8 +2790,8 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       toastTimer = setTimeout(() => t.classList.add('hidden'), 2400);
     }
 
-    async function toggleNetwork() {
-      isOnline = !isOnline;
+    async function handleRealNetworkChange() {
+      isOnline = navigator.onLine !== false;
       if (isOnline && state.offlineQueue.length > 0) {
         state.offlineQueue.forEach(item => integrateUploadedReceipt(item));
         state.offlineQueue = [];
@@ -2813,6 +2800,8 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       }
       renderAll();
     }
+    window.addEventListener('online', handleRealNetworkChange);
+    window.addEventListener('offline', handleRealNetworkChange);
 
     function updateTopBarIndicators() {
       const k = getCleanApiKey();
@@ -2847,20 +2836,6 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           : 'hidden sm:inline-block cursor-pointer text-[10px] font-mono px-2 py-1 rounded-lg bg-slate-800 text-amber-400 border border-slate-700';
       }
 
-      const drawerNet = document.getElementById('drawerNetStatus');
-      if (drawerNet) {
-        drawerNet.textContent = isOnline ? 'Online' : 'Offline';
-        drawerNet.className = isOnline ? 'text-[10px] text-emerald-400 font-bold' : 'text-[10px] text-amber-400 font-bold';
-      }
-
-      const netBadge = document.getElementById('networkPageBadge');
-      if (netBadge) {
-        netBadge.textContent = isOnline ? 'Online' : 'Offline';
-        netBadge.className = isOnline
-          ? 'px-2.5 py-1 rounded-lg font-bold text-emerald-300 bg-emerald-500/15 border border-emerald-500/30'
-          : 'px-2.5 py-1 rounded-lg font-bold text-amber-300 bg-amber-500/15 border border-amber-500/30';
-      }
-
       const topDot = document.getElementById('topBarStatusDot');
       if (topDot) {
         topDot.className = isOnline ? 'w-2 h-2 rounded-full bg-emerald-400' : 'w-2 h-2 rounded-full bg-amber-400';
@@ -2879,7 +2854,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const canSeePmAndForms = (isAdmin || isPm || isSupv || isAssignedPmOnAnyJob);
 
       // Admin-only sections
-      ['drawerAdminSection', 'drawerOptionsSection', 'drawerResetDataBtn', 'menuFeatUserRoles'].forEach(id => {
+      ['drawerAdminSection', 'drawerOptionsSection', 'menuFeatUserRoles'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.classList.toggle('hidden', !isAdmin);
       });
