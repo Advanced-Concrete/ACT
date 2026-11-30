@@ -4,7 +4,7 @@
 // - 100% offline (localStorage persistence for tape, memory & running pour tally)
 // - Dimensional Feet-Inch-Fraction, Decimal Feet, Area & Volume (CU YD) engine
 // - Right-triangle / Square-Up / Grade Slope (Pitch, Rise, Run, Diag)
-// - Circle / Pier (Circ), Commercial Stairs (Stair), O.C. Spacing, +5% / +10% Waste
+// - Circle / Pier (Circ), Commercial Stairs (Stair), O.C. Spacing, +5% / +10%
 // - Visible to all roles; auto-integrates with ui-shell.js Back Nav & Light Mode
 // =========================================================================
 (function initACTCalc() {
@@ -95,20 +95,19 @@
     lastOp: null,
     lastOperand: null,
     exprLine: '',
-    statusBadge: '',
     errorMsg: '',
 
     // Construction registers
     reg: {
-      rise: null,  // inches
-      run: null,   // inches
-      diag: null,  // inches
-      pitch: null, // rise per 12 in run (slope * 12)
+      rise: null,     // inches
+      run: null,      // inches
+      diag: null,     // inches
+      pitch: null,    // rise per 12 in run (slope * 12)
       pitchCycle: 0,
       circDiam: null, // inches
       circCycle: 0,
       stairCycle: 0,
-      ocLen: null, // inches
+      ocLen: null,    // inches
       ocCycle: 0
     },
 
@@ -118,8 +117,8 @@
 
     // Concrete tab form state
     concreteSub: 'slab', // 'slab' | 'pier' | 'rebar'
-    slabForm: { label: '', len: '40', wid: '30', thick: '6', qty: '1', waste: '5' },
-    pierForm: { label: '', diam: '24', depth: '8', qty: '4', waste: '5' },
+    slabForm: { label: '', len: '40', wid: '30', thick: '6', qty: '1' },
+    pierForm: { label: '', diam: '24', depth: '8', qty: '4' },
     rebarForm: { len: '40', wid: '30', oc: '16', bar: '#4', mats: '1', lap: '24', thick: '6' },
 
     otherObserver: null
@@ -312,7 +311,6 @@
           totalIn += en.fracNum / den;
         }
       } else if (en.buf && en.hasFeet && !en.hasInch) {
-        // CM Pro shortcut: "12 [Feet] 6 [+]" treats trailing 6 as inches
         const trailingIn = parseFloat(en.buf);
         if (isFinite(trailingIn)) totalIn += trailingIn;
       }
@@ -328,10 +326,6 @@
 
     const num = parseFloat(en.buf || '0');
     return { value: sign * (isFinite(num) ? num : 0), dim: 0, unitHint: 'scalar' };
-  }
-
-  function getActiveQuantity() {
-    return cState.entry.active ? parseEntryToQuantity(cState.entry) : { ...cState.current };
   }
 
   function commitEntryToCurrent() {
@@ -355,18 +349,15 @@
     persistState();
   }
 
-  // Smart parser for Concrete tab inputs (accepts "40", "40.5", "40'6\"", "40' 6 1/2\"", "6\"")
   function parseSmartDimToFeet(raw, defaultUnit = 'ft') {
     const s = String(raw || '').trim();
     if (!s) return 0;
 
-    // Pure number
     if (/^-?\d+(\.\d+)?$/.test(s)) {
       const n = parseFloat(s);
       return defaultUnit === 'in' ? n / 12 : n;
     }
 
-    // Feet and inches pattern: e.g. 12' 6 1/2" or 12'-6"
     const ftIn = s.match(/^(-?\d+(?:\.\d+)?)\s*(?:'|ft)\s*[-]?\s*(?:(\d+(?:\.\d+)?)\s*)?(?:(\d+)\s*\/\s*(\d+))?\s*(?:"|in)?$/i);
     if (ftIn) {
       const ft = parseFloat(ftIn[1]) || 0;
@@ -376,7 +367,6 @@
       return sign * (Math.abs(ft) + (inc + frac) / 12);
     }
 
-    // Inches + fraction: e.g. 6 1/2" or 3/4"
     const inFrac = s.match(/^(-?\d+(?:\.\d+)?)?\s*(?:(\d+)\s*\/\s*(\d+))?\s*(?:"|in)?$/i);
     if (inFrac && (inFrac[1] || inFrac[2])) {
       const whole = parseFloat(inFrac[1]) || 0;
@@ -395,7 +385,7 @@
   function computeBinary(a, op, b) {
     if (op === '+' || op === '-') {
       if (a.dim !== b.dim) {
-        return { error: 'Units must match for + / − (e.g. Ft + Ft)' };
+        return { error: 'Units must match for + / −' };
       }
       const val = op === '+' ? a.value + b.value : a.value - b.value;
       return { q: { value: val, dim: a.dim, unitHint: a.unitHint } };
@@ -412,7 +402,6 @@
       } else if (newDim === 2) {
         hint = a.unitHint === 'yd' || b.unitHint === 'yd' ? 'sqyd' : a.unitHint === 'm' || b.unitHint === 'm' ? 'sqm' : 'sqft';
       } else if (newDim === 3) {
-        // Default 3D volume directly to Cubic Yards for concrete work
         hint = a.unitHint === 'm' || b.unitHint === 'm' || a.unitHint === 'sqm' || b.unitHint === 'sqm' ? 'cum' : 'cuyd';
       }
       return { q: { value: a.value * b.value, dim: newDim, unitHint: hint } };
@@ -445,7 +434,6 @@
   // =========================================================================
   function clearTransientMessages() {
     cState.errorMsg = '';
-    cState.statusBadge = '';
   }
 
   function pressDigit(ch) {
@@ -487,10 +475,8 @@
       return;
     }
 
-    // If user didn't start typing yet, allow converting current display directly when pressing a unit
     if (!cState.entry.active) {
       if (cState.current.dim === 0 && cState.current.value !== 0) {
-        // Tagging a dimensionless display value with a unit (e.g., result 40 -> tap Feet -> 40'-0")
         cState.entry = blankEntry();
         cState.entry.active = true;
         cState.entry.negative = cState.current.value < 0;
@@ -507,11 +493,12 @@
 
     const en = cState.entry;
 
-    // Repeated tap on same unit with empty buffer cycles Linear -> Area -> Volume (CM Pro behavior!)
     if (en.buf === '' && en.lastUnitKey === unitKey && !en.hasFrac) {
-      if ((unitKey === 'ft' && en.hasFeet && !en.hasInch && !en.hasYds) ||
-          (unitKey === 'yd' && en.hasYds && !en.hasFeet && !en.hasInch) ||
-          (unitKey === 'in' && en.hasInch && !en.hasFeet && !en.hasYds)) {
+      if (
+        (unitKey === 'ft' && en.hasFeet && !en.hasInch && !en.hasYds) ||
+        (unitKey === 'yd' && en.hasYds && !en.hasFeet && !en.hasInch) ||
+        (unitKey === 'in' && en.hasInch && !en.hasFeet && !en.hasYds)
+      ) {
         en.dim = en.dim === 1 ? 2 : en.dim === 2 ? 3 : 1;
         cState.isNewEntry = true;
         renderCalcBody();
@@ -539,7 +526,6 @@
       }
     } else if (unitKey === 'in') {
       if (en.hasFrac) {
-        // User typed "3 / 8 [Inch]" — finalize denominator without overwriting inchVal
         if (num !== null && isFinite(num) && num > 0) {
           en.fracDen = num;
           en.buf = '';
@@ -567,7 +553,7 @@
       const nextIdx = (steps.indexOf(cState.fracDenom) + 1) % steps.length;
       cState.fracDenom = steps[nextIdx];
       persistState();
-      cState.statusBadge = `Precision: 1/${cState.fracDenom}"`;
+      cState.exprLine = `PRECISION: 1/${cState.fracDenom}"`;
       renderCalcBody();
       return;
     }
@@ -645,7 +631,7 @@
 
     cState.current = res.q;
     cState.exprLine = `${expr} =`;
-    cState.isNewEntry = true; // Allows immediately storing a calculated result into Rise/Run/Diag
+    cState.isNewEntry = true;
     pushTape(expr, res.q);
     renderCalcBody();
   }
@@ -656,7 +642,7 @@
 
     const b = commitEntryToCurrent();
     if (b.dim !== 0) {
-      cState.errorMsg = 'Enter a percentage number (e.g. 10 then %)';
+      cState.errorMsg = 'Enter a percentage number first';
       renderCalcBody();
       return;
     }
@@ -749,7 +735,6 @@
     cState.convMode = false;
 
     if (cState.entry.active) {
-      // First tap clears current entry (CE)
       cState.entry = blankEntry();
       cState.isNewEntry = false;
       renderCalcBody();
@@ -777,7 +762,7 @@
         ocLen: null,
         ocCycle: 0
       };
-      cState.statusBadge = 'All Registers Cleared';
+      cState.exprLine = 'ALL REGISTERS CLEARED';
     }
     renderCalcBody();
   }
@@ -815,8 +800,6 @@
       else if (targetKey === 'ft' || targetKey === 'cuft') q.unitHint = 'cuft';
       else if (targetKey === 'in' || targetKey === 'cuin') q.unitHint = 'cuin';
       else if (targetKey === 'm' || targetKey === 'cum') q.unitHint = 'cum';
-    } else {
-      cState.statusBadge = 'Enter a dimension first (Ft / In / Yds)';
     }
 
     renderCalcBody();
@@ -832,12 +815,10 @@
     }
     if (ch === '8') {
       if (q.dim === 1) convertDisplayUnit('mm');
-      else cState.statusBadge = 'mm applies to linear lengths';
       renderCalcBody();
       return;
     }
     if (ch === '9') {
-      // Square root
       if (q.value < 0) {
         cState.errorMsg = 'Cannot take √ of negative number';
       } else if (q.dim === 2) {
@@ -856,15 +837,13 @@
       return;
     }
     if (ch === '4') {
-      // Concrete weight in tons from CU YD
       if (q.dim !== 3) {
-        cState.errorMsg = 'Calculate volume (CU YD) first for concrete weight';
+        cState.errorMsg = 'Compute volume (CU YD) first for weight';
       } else {
         const cy = q.value / CUIN_PER_CUYD;
         const tons = (cy * CONCRETE_LBS_PER_CY) / 2000;
         cState.exprLine = `${fmtFixed(cy, 2)} CU YD @ 4,050 lb/CY =`;
         cState.current = { value: tons, dim: 0, unitHint: 'tons' };
-        cState.statusBadge = `${Math.round(cy * CONCRETE_LBS_PER_CY).toLocaleString()} lbs`;
         pushTape(`Weight of ${fmtFixed(cy, 2)} CY`, cState.current);
       }
       cState.isNewEntry = false;
@@ -872,26 +851,23 @@
       return;
     }
     if (ch === '5' || ch === '6') {
-      // +5% or +10% waste shortcut
       const pct = ch === '5' ? 5 : 10;
       const mult = 1 + pct / 100;
-      const expr = `${formatQuantity(q)} + ${pct}% waste`;
+      const expr = `${formatQuantity(q)} + ${pct}%`;
       cState.current = { value: q.value * mult, dim: q.dim, unitHint: q.unitHint };
       cState.exprLine = `${expr} =`;
-      cState.statusBadge = `+${pct}% Waste Applied`;
       pushTape(expr, cState.current);
       cState.isNewEntry = true;
       renderCalcBody();
       return;
     }
     if (ch === '0') {
-      // Send CU YD result directly to Running Pour Tally
       if (q.dim === 3 && q.value > 0) {
         const cy = q.value / CUIN_PER_CUYD;
-        addPourItemToTally(`Keypad Calc (${cState.exprLine.replace(/=$/, '').trim() || 'Volume'})`, cy, 0);
+        addPourItemToTally(`Keypad Calc (${cState.exprLine.replace(/=$/, '').trim() || 'Volume'})`, cy);
         toast(`Added ${fmtFixed(cy, 2)} CY to Pour Tally`, false);
       } else {
-        cState.statusBadge = 'Compute a CU YD volume first to add to Pour Tally';
+        cState.errorMsg = 'Compute a CU YD volume first';
       }
       renderCalcBody();
       return;
@@ -917,14 +893,12 @@
     const q = commitEntryToCurrent();
     const r = cState.reg;
 
-    // 1. Conv + Pitch -> store % grade; Conv + Diag -> store degrees
     if (isConv && key === 'pitch') {
       if (cState.isNewEntry || q.value !== 0) {
         r.pitch = (q.value / 100) * 12;
         r.pitchCycle = 2;
         cState.current = { value: q.value, dim: 0, unitHint: 'pct' };
         cState.exprLine = `PITCH = ${fmtFixed(q.value, 2)}% (${fmtFixed(r.pitch, 2)}"/ft)`;
-        cState.statusBadge = 'Grade % Stored';
         cState.isNewEntry = false;
         renderCalcBody();
         return;
@@ -937,22 +911,19 @@
         r.pitchCycle = 1;
         cState.current = { value: q.value, dim: 0, unitHint: 'deg' };
         cState.exprLine = `ANGLE = ${fmtFixed(q.value, 2)}° (${fmtFixed(r.pitch, 2)}"/ft)`;
-        cState.statusBadge = 'Angle Stored';
         cState.isNewEntry = false;
         renderCalcBody();
         return;
       }
     }
 
-    // 2. Store into register if user just entered/calculated a new value
     if (cState.isNewEntry) {
       if (key === 'pitch') {
-        const pitchVal = q.dim === 1 ? q.value : q.value; // inches per foot
+        const pitchVal = q.value;
         r.pitch = pitchVal;
         r.pitchCycle = 0;
         cState.current = { value: pitchVal, dim: 0, unitHint: 'pitch' };
         cState.exprLine = `PITCH = ${fmtFixed(pitchVal, 2)}"/ft`;
-        cState.statusBadge = 'Pitch Stored';
         cState.isNewEntry = false;
         renderCalcBody();
         return;
@@ -966,20 +937,17 @@
       }
 
       r[key] = inches;
-      // Clear conflicting 3rd leg so next solve is always deterministic
       if (key === 'rise' && r.run !== null && r.diag !== null) r.diag = null;
       if (key === 'run' && r.rise !== null && r.diag !== null) r.diag = null;
       if (key === 'diag' && r.rise !== null && r.run !== null) r.pitch = null;
 
       cState.current = { value: inches, dim: 1, unitHint: q.dim === 1 ? q.unitHint : 'ft-in' };
       cState.exprLine = `${key.toUpperCase()} = ${formatInchesToFtIn(inches)}`;
-      cState.statusBadge = `${key.toUpperCase()} Stored`;
       cState.isNewEntry = false;
       renderCalcBody();
       return;
     }
 
-    // 3. Solve for requested key from the other stored registers
     let solved = null;
     if (key === 'diag') {
       if (r.rise !== null && r.run !== null) {
@@ -997,7 +965,6 @@
         r.diag = solved;
         cState.current = { value: solved, dim: 1, unitHint: 'ft-in' };
         cState.exprLine = `DIAG (Square-Up)`;
-        cState.statusBadge = 'Solved Diagonal';
         pushTape(`Diag (R:${formatInchesToFtIn(r.rise)} × Run:${formatInchesToFtIn(r.run)})`, cState.current);
       } else {
         cState.errorMsg = 'Enter any 2: Rise, Run, or Pitch first';
@@ -1020,7 +987,6 @@
         r.rise = solved;
         cState.current = { value: solved, dim: 1, unitHint: 'ft-in' };
         cState.exprLine = `RISE / DROP`;
-        cState.statusBadge = `${fmtNum(solved / 12, 3)} FT drop`;
         pushTape(`Rise / Drop`, cState.current);
       } else {
         cState.errorMsg = 'Enter Run + Pitch, or Diag + Run first';
@@ -1043,7 +1009,6 @@
         r.run = solved;
         cState.current = { value: solved, dim: 1, unitHint: 'ft-in' };
         cState.exprLine = `RUN`;
-        cState.statusBadge = 'Solved Run';
         pushTape(`Run`, cState.current);
       } else {
         cState.errorMsg = 'Enter Rise + Pitch, or Diag + Rise first';
@@ -1069,9 +1034,8 @@
           cState.current = { value: deg, dim: 0, unitHint: 'deg' };
           cState.exprLine = `SLOPE ANGLE (${fmtFixed(pct, 2)}% • ${fmtFixed(pitchInPerFt, 2)}"/ft)`;
         }
-        cState.statusBadge = 'Tap Pitch to cycle "/ft • % • °';
       } else {
-        cState.errorMsg = 'Enter Rise + Run first, or type slope then tap Pitch';
+        cState.errorMsg = 'Enter Rise + Run first';
       }
     }
 
@@ -1085,8 +1049,7 @@
     const r = cState.reg;
 
     if (cState.isNewEntry && q.value > 0) {
-      // Bare number assumes inches (standard for 18"/24"/36" piers/sonotubes)
-      r.circDiam = q.dim === 1 ? q.value : q.value;
+      r.circDiam = q.value;
       r.circCycle = 0;
       cState.isNewEntry = false;
     }
@@ -1107,20 +1070,16 @@
     if (step === 0) {
       cState.current = { value: areaSqIn, dim: 2, unitHint: 'sqft' };
       cState.exprLine = `CIRCLE AREA (Ø ${formatInchesOnly(d)})`;
-      cState.statusBadge = 'Multiply by Depth for Pier CY';
       pushTape(`Circle Area Ø${formatInchesOnly(d)}`, cState.current);
     } else if (step === 1) {
       cState.current = { value: circIn, dim: 1, unitHint: 'ft-in' };
       cState.exprLine = `CIRCUMFERENCE (Ø ${formatInchesOnly(d)})`;
-      cState.statusBadge = 'Tap Circ to cycle Area/Circ/Rad';
     } else if (step === 2) {
       cState.current = { value: rad, dim: 1, unitHint: 'ft-in' };
       cState.exprLine = `RADIUS (Ø ${formatInchesOnly(d)})`;
-      cState.statusBadge = 'Radius';
     } else {
       cState.current = { value: d, dim: 1, unitHint: 'ft-in' };
       cState.exprLine = `DIAMETER`;
-      cState.statusBadge = 'Diameter';
     }
 
     renderCalcBody();
@@ -1142,12 +1101,11 @@
     }
 
     if (!r.rise || r.rise <= 0) {
-      cState.errorMsg = 'Enter total floor-to-floor Rise first, then tap Stair';
+      cState.errorMsg = 'Enter total Rise first, then tap Stair';
       renderCalcBody();
       return;
     }
 
-    // Commercial IBC concrete stair targets: max 7" riser, min 11" tread
     const targetRiser = 7.0;
     const risers = Math.max(1, Math.ceil(r.rise / targetRiser));
     const riserHt = r.rise / risers;
@@ -1161,19 +1119,18 @@
     r.stairCycle += 1;
 
     const steps = [
-      { expr: `STAIRS: # OF RISERS (Total ${formatInchesToFtIn(r.rise)})`, q: { value: risers, dim: 0, unitHint: 'scalar' }, badge: `IBC ≤7" max • Tap Stair for next` },
-      { expr: `STAIRS: EXACT RISER HEIGHT (${risers} risers)`, q: { value: riserHt, dim: 1, unitHint: 'in' }, badge: `${fmtFixed(riserHt, 2)}" each` },
-      { expr: `STAIRS: # OF TREADS`, q: { value: treads, dim: 0, unitHint: 'scalar' }, badge: `${treads} treads` },
-      { expr: `STAIRS: TREAD DEPTH`, q: { value: treadDepth, dim: 1, unitHint: 'in' }, badge: r.run ? 'From stored Run' : '11" commercial std' },
-      { expr: `STAIRS: TOTAL RUN`, q: { value: totalRun, dim: 1, unitHint: 'ft-in' }, badge: `${treads} × ${formatInchesOnly(treadDepth)}` },
-      { expr: `STAIRS: STRINGER LENGTH`, q: { value: stringer, dim: 1, unitHint: 'ft-in' }, badge: 'Diagonal carriage' },
-      { expr: `STAIRS: INCLINE ANGLE`, q: { value: angle, dim: 0, unitHint: 'deg' }, badge: 'Slope angle' }
+      { expr: `STAIRS: # OF RISERS (Total ${formatInchesToFtIn(r.rise)})`, q: { value: risers, dim: 0, unitHint: 'scalar' } },
+      { expr: `STAIRS: RISER HEIGHT (${risers} risers)`, q: { value: riserHt, dim: 1, unitHint: 'in' } },
+      { expr: `STAIRS: # OF TREADS`, q: { value: treads, dim: 0, unitHint: 'scalar' } },
+      { expr: `STAIRS: TREAD DEPTH`, q: { value: treadDepth, dim: 1, unitHint: 'in' } },
+      { expr: `STAIRS: TOTAL RUN`, q: { value: totalRun, dim: 1, unitHint: 'ft-in' } },
+      { expr: `STAIRS: STRINGER LENGTH`, q: { value: stringer, dim: 1, unitHint: 'ft-in' } },
+      { expr: `STAIRS: INCLINE ANGLE`, q: { value: angle, dim: 0, unitHint: 'deg' } }
     ];
 
     const item = steps[step];
     cState.current = item.q;
     cState.exprLine = item.expr;
-    cState.statusBadge = item.badge;
     renderCalcBody();
   }
 
@@ -1186,12 +1143,16 @@
 
     if (isConv) {
       if (q.value > 0) {
-        cState.ocInches = q.dim === 1 ? q.value : q.value;
+        cState.ocInches = q.value;
         persistState();
-        cState.statusBadge = `O.C. Spacing Set: ${formatInchesOnly(cState.ocInches)}`;
+        cState.exprLine = `O.C. SPACING = ${formatInchesOnly(cState.ocInches)}`;
         cState.isNewEntry = false;
       } else {
-        cyclePresetOC();
+        const presets = [12, 16, 18, 24];
+        const idx = presets.indexOf(cState.ocInches);
+        cState.ocInches = presets[(idx + 1) % presets.length];
+        persistState();
+        cState.exprLine = `O.C. SPACING = ${cState.ocInches}"`;
       }
       renderCalcBody();
       return;
@@ -1226,26 +1187,14 @@
     if (step === 0) {
       cState.current = { value: pieces, dim: 0, unitHint: 'scalar' };
       cState.exprLine = `PIECES @ ${formatInchesOnly(oc)} O.C. (${formatInchesToFtIn(len)})`;
-      cState.statusBadge = `${spaces} spaces + 1 end piece`;
       pushTape(`Pieces in ${formatInchesToFtIn(len)} @ ${formatInchesOnly(oc)} O.C.`, cState.current);
     } else if (step === 1) {
       cState.current = { value: evenSpacing, dim: 1, unitHint: 'in' };
       cState.exprLine = `EVEN SPACING (${spaces} equal bays)`;
-      cState.statusBadge = 'Equalized O.C.';
     } else {
       cState.current = { value: rem, dim: 1, unitHint: 'in' };
       cState.exprLine = `REMAINDER (${fullSpaces} full @ ${formatInchesOnly(oc)})`;
-      cState.statusBadge = 'End bay remainder';
     }
-    renderCalcBody();
-  }
-
-  function cyclePresetOC() {
-    const presets = [12, 16, 18, 24];
-    const idx = presets.indexOf(cState.ocInches);
-    cState.ocInches = presets[(idx + 1) % presets.length];
-    persistState();
-    cState.statusBadge = `O.C. Spacing: ${cState.ocInches}"`;
     renderCalcBody();
   }
 
@@ -1263,7 +1212,7 @@
       cState.memory = { value: isSub ? -q.value : q.value, dim: q.dim, unitHint: q.unitHint };
     }
 
-    cState.statusBadge = `${isSub ? 'M−' : 'M+'}: ${formatQuantity(cState.memory)}`;
+    cState.exprLine = `${isSub ? 'M−' : 'M+'}: ${formatQuantity(cState.memory)}`;
     cState.isNewEntry = false;
     persistState();
     renderCalcBody();
@@ -1274,14 +1223,14 @@
     if (cState.convMode) {
       cState.convMode = false;
       cState.memory = null;
-      cState.statusBadge = 'Memory Cleared';
+      cState.exprLine = 'MEMORY CLEARED';
       persistState();
       renderCalcBody();
       return;
     }
 
     if (!cState.memory) {
-      cState.statusBadge = 'Memory is empty';
+      cState.exprLine = 'MEMORY EMPTY';
       renderCalcBody();
       return;
     }
@@ -1289,39 +1238,31 @@
     cState.entry = blankEntry();
     cState.current = { ...cState.memory };
     cState.isNewEntry = true;
-    cState.statusBadge = 'Recalled Memory';
+    cState.exprLine = 'RECALLED MEMORY';
     renderCalcBody();
   }
 
   // =========================================================================
   // 6. COMMERCIAL CONCRETE POUR TALLY
   // =========================================================================
-  function addPourItemToTally(label, netCy, wastePct) {
-    if (!isFinite(netCy) || netCy <= 0) return;
-    const w = Number(wastePct) || 0;
-    const orderCy = netCy * (1 + w / 100);
+  function addPourItemToTally(label, cy) {
+    if (!isFinite(cy) || cy <= 0) return;
     cState.pourTally.unshift({
       id: `pour_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
       label: label || 'Concrete Pour',
-      netCy,
-      wastePct: w,
-      orderCy
+      netCy: cy,
+      orderCy: cy
     });
     persistState();
   }
 
   function copyPourTallySummary() {
     if (!cState.pourTally.length) return;
-    const netSum = cState.pourTally.reduce((s, x) => s + x.netCy, 0);
-    const orderSum = cState.pourTally.reduce((s, x) => s + x.orderCy, 0);
-    const roundedOrder = Math.ceil(orderSum * 4) / 4;
+    const totalCy = cState.pourTally.reduce((s, x) => s + (x.netCy ?? x.orderCy ?? 0), 0);
     const lines = [
       'ACT Concrete Pour Takeoff:',
-      ...cState.pourTally.map(
-        (p) => `- ${p.label}: ${p.orderCy.toFixed(2)} CY${p.wastePct ? ` (net ${p.netCy.toFixed(2)} + ${p.wastePct}%)` : ''}`
-      ),
-      `Net Total: ${netSum.toFixed(2)} CY`,
-      `Order Total (w/ waste): ${orderSum.toFixed(2)} CY (Order: ${roundedOrder.toFixed(2)} CY)`
+      ...cState.pourTally.map((p) => `- ${p.label}: ${(p.netCy ?? p.orderCy ?? 0).toFixed(2)} CY`),
+      `Total: ${totalCy.toFixed(2)} CY`
     ];
     const text = lines.join('\n');
 
@@ -1416,7 +1357,6 @@
       if (cState.isOpen) positionCalcSection();
     });
 
-    // If ui-shell.js restores Home by hiding #viewOtherModule, keep calcState synced cleanly
     if (host.id === 'viewOtherModule' && !cState.otherObserver) {
       cState.otherObserver = new MutationObserver(() => {
         if (host.classList.contains('hidden') && cState.isOpen) {
@@ -1483,44 +1423,9 @@
   }
 
   function renderKeypadTab(wrap) {
-    const q = getActiveQuantity();
     const displayText = formatEntryLive(cState.entry);
-    const r = cState.reg;
-
-    // Build active register pills
-    const regPills = [];
-    if (r.rise !== null) regPills.push(`RISE ${formatInchesToFtIn(r.rise)}`);
-    if (r.run !== null) regPills.push(`RUN ${formatInchesToFtIn(r.run)}`);
-    if (r.diag !== null) regPills.push(`DIAG ${formatInchesToFtIn(r.diag)}`);
-    if (r.pitch !== null) regPills.push(`PITCH ${fmtFixed(r.pitch, 2)}"/ft`);
-    if (cState.memory) regPills.push(`MEM ${formatQuantity(cState.memory)}`);
-
-    // Live 1-tap unit conversion strip based on current dimension
-    let convChips = [];
-    if (q.dim === 1) {
-      convChips = [
-        { k: 'ft-in', lbl: formatInchesToFtIn(q.value), on: q.unitHint === 'ft-in' },
-        { k: 'dec-ft', lbl: `${fmtNum(q.value / IN_PER_FT, 3)} FT`, on: q.unitHint === 'dec-ft' },
-        { k: 'in', lbl: formatInchesOnly(q.value), on: q.unitHint === 'in' },
-        { k: 'yd', lbl: `${fmtNum(q.value / IN_PER_YD, 3)} YD`, on: q.unitHint === 'yd' },
-        { k: 'm', lbl: `${fmtNum(q.value / IN_PER_M, 3)} m`, on: q.unitHint === 'm' }
-      ];
-    } else if (q.dim === 2) {
-      convChips = [
-        { k: 'sqft', lbl: `${fmtFixed(q.value / SQIN_PER_SQFT, 2)} SQ FT`, on: q.unitHint === 'sqft' },
-        { k: 'sqyd', lbl: `${fmtFixed(q.value / SQIN_PER_SQYD, 2)} SQ YD`, on: q.unitHint === 'sqyd' },
-        { k: 'sqm', lbl: `${fmtFixed(q.value / SQIN_PER_SQM, 2)} SQ M`, on: q.unitHint === 'sqm' }
-      ];
-    } else if (q.dim === 3) {
-      const cy = q.value / CUIN_PER_CUYD;
-      convChips = [
-        { k: 'cuyd', lbl: `${fmtFixed(cy, 2)} CU YD`, on: q.unitHint === 'cuyd' },
-        { k: 'cuft', lbl: `${fmtFixed(q.value / CUIN_PER_CUFT, 2)} CU FT`, on: q.unitHint === 'cuft' },
-        { k: 'add_pour', lbl: `+ Pour (${(Math.ceil(cy * 4) / 4).toFixed(2)} CY)`, on: false, accent: true }
-      ];
-    }
-
     const convActive = cState.convMode;
+
     const keyBtn = (action, main, sub = '', cls = 'bg-slate-800 hover:bg-slate-700 text-white border-slate-700', span2 = false) => {
       const subCls = convActive && sub
         ? 'text-amber-300 font-extrabold'
@@ -1536,73 +1441,20 @@
 
     wrap.innerHTML = `
       <div class="flex-1 min-h-0 w-full max-w-md mx-auto flex flex-col p-2 gap-1.5">
-        <!-- LCD Readout Panel -->
-        <div class="shrink-0 rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 flex flex-col justify-between gap-1">
-          <div class="flex items-center justify-between gap-2 min-h-[16px]">
-            <div class="flex items-center gap-1.5 min-w-0 overflow-x-auto act-cal-no-scrollbar">
-              ${
-                convActive
-                  ? `<span class="px-1.5 py-0.5 rounded bg-amber-500 text-slate-950 text-[9px] font-extrabold shrink-0">CONV</span>`
-                  : ''
-              }
-              <button id="actCalcOcChip" type="button" title="Tap to cycle O.C. spacing"
-                class="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[9px] font-mono font-bold text-slate-300 shrink-0">
-                O.C. ${esc(formatInchesOnly(cState.ocInches))}
-              </button>
-              <button id="actCalcFracChip" type="button" title="Tap to cycle fraction precision"
-                class="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[9px] font-mono font-bold text-slate-300 shrink-0">
-                1/${cState.fracDenom}"
-              </button>
-              ${regPills
-                .map((p) => `<span class="px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-400/30 text-[9px] font-mono font-bold text-indigo-300 shrink-0">${esc(p)}</span>`)
-                .join('')}
-            </div>
-            ${
-              regPills.length
-                ? `<button id="actCalcClearRegsBtn" type="button" class="text-[10px] font-bold text-slate-400 hover:text-rose-300 shrink-0">Clr Reg</button>`
-                : ''
-            }
-          </div>
-
+        <!-- Clean LCD Readout Panel -->
+        <div class="shrink-0 rounded-xl bg-slate-900 border border-slate-700 px-3 py-2.5 flex flex-col justify-between gap-1">
           <div class="flex items-center justify-between gap-2 min-h-[16px]">
             <span class="text-[11px] font-mono text-slate-400 truncate">${esc(cState.exprLine || ' ')}</span>
             ${
               cState.errorMsg
                 ? `<span class="text-[10px] font-bold text-rose-400 shrink-0">${esc(cState.errorMsg)}</span>`
-                : cState.statusBadge
-                ? `<span class="text-[10px] font-bold text-emerald-400 shrink-0">${esc(cState.statusBadge)}</span>`
                 : ''
             }
           </div>
 
-          <div class="text-right font-mono text-2xl sm:text-3xl font-extrabold text-white tracking-tight truncate py-0.5">
+          <div class="text-right font-mono text-3xl sm:text-4xl font-extrabold text-white tracking-tight truncate py-0.5">
             ${esc(displayText)}
           </div>
-
-          ${
-            convChips.length
-              ? `<div class="flex items-center gap-1 overflow-x-auto act-cal-no-scrollbar pt-1 border-t border-slate-800">
-                  ${convChips
-                    .map(
-                      (c) => `
-                        <button type="button" data-conv-chip="${c.k}"
-                          class="px-2 py-0.5 rounded text-[10px] font-mono font-bold border shrink-0 transition ${
-                            c.accent
-                              ? 'bg-emerald-600 text-white border-emerald-500'
-                              : c.on
-                              ? 'bg-sky-500/20 text-sky-300 border-sky-400/50'
-                              : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-white'
-                          }">
-                          ${esc(c.lbl)}
-                        </button>`
-                    )
-                    .join('')}
-                </div>`
-              : `<div class="pt-1 border-t border-slate-800 text-[10px] text-slate-500 flex items-center justify-between">
-                  <span>Tap Ft/In/Yds 2× Area • 3× Vol</span>
-                  <span>Conv + 5/6 = +5%/+10%</span>
-                </div>`
-          }
         </div>
 
         <!-- 5x7 High-Contrast Construction Master Pro Keypad -->
@@ -1658,39 +1510,6 @@
       </div>
     `;
 
-    // Bind quick readout chips
-    document.getElementById('actCalcOcChip').onclick = cyclePresetOC;
-    document.getElementById('actCalcFracChip').onclick = () => {
-      cState.convMode = true;
-      pressFractionSlash();
-    };
-    const clrRegsBtn = document.getElementById('actCalcClearRegsBtn');
-    if (clrRegsBtn) {
-      clrRegsBtn.onclick = () => {
-        cState.convMode = true;
-        cState.entry = blankEntry();
-        pressAllClear();
-      };
-    }
-
-    wrap.querySelectorAll('[data-conv-chip]').forEach((btn) => {
-      btn.onclick = () => {
-        const k = btn.getAttribute('data-conv-chip');
-        if (k === 'add_pour') {
-          const curQ = commitEntryToCurrent();
-          if (curQ.dim === 3 && curQ.value > 0) {
-            const cy = curQ.value / CUIN_PER_CUYD;
-            addPourItemToTally(`Keypad (${cState.exprLine.replace(/=$/, '').trim() || 'Pour'})`, cy, 0);
-            toast(`Added ${fmtFixed(cy, 2)} CY to Pour Tally`, false);
-            renderCalcBody();
-          }
-          return;
-        }
-        convertDisplayUnit(k);
-      };
-    });
-
-    // Bind keypad buttons
     wrap.querySelectorAll('[data-k]').forEach((btn) => {
       btn.onclick = () => {
         const k = btn.getAttribute('data-k');
@@ -1716,14 +1535,139 @@
     });
   }
 
+  // Live in-place result updaters (never rebuild inputs while typing)
+  function updateSlabResults() {
+    const sf = cState.slabForm;
+    const L = Math.max(0, parseSmartDimToFeet(sf.len, 'ft'));
+    const W = Math.max(0, parseSmartDimToFeet(sf.wid, 'ft'));
+    const Tft = Math.max(0, parseSmartDimToFeet(sf.thick, 'in'));
+    const qty = Math.max(1, parseFloat(sf.qty) || 1);
+    const areaSqFt = L * W * qty;
+    const netCy = (areaSqFt * Tft) / 27;
+    const tons = (netCy * CONCRETE_LBS_PER_CY) / 2000;
+
+    const out = document.getElementById('ccSlabResults');
+    if (out) {
+      out.innerHTML = `
+        <div>
+          <div class="text-[10px] font-bold uppercase text-emerald-400">Concrete Volume</div>
+          <div class="text-2xl font-extrabold text-white font-mono">${fmtFixed(netCy, 2)} <span class="text-sm text-emerald-400">CY</span></div>
+        </div>
+        <div class="flex items-center justify-between text-[11px] text-slate-400 pt-1.5 border-t border-slate-800">
+          <span>Area: <strong class="text-slate-200">${fmtNum(areaSqFt, 1)} SF</strong></span>
+          <span>Wt: <strong class="text-slate-200">${fmtFixed(tons, 1)} T</strong></span>
+        </div>
+      `;
+    }
+
+    document.querySelectorAll('[data-quick-thick]').forEach((b) => {
+      const on = b.getAttribute('data-quick-thick') === String(sf.thick).trim();
+      b.className = `px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+        on ? 'bg-sky-500 text-slate-950 border-sky-400' : 'bg-slate-800 text-slate-300 border-slate-700'
+      }`;
+    });
+  }
+
+  function updatePierResults() {
+    const pf = cState.pierForm;
+    const diamIn = Math.max(0, parseSmartDimToFeet(pf.diam, 'in') * 12);
+    const radFt = diamIn / 24;
+    const depthFt = Math.max(0, parseSmartDimToFeet(pf.depth, 'ft'));
+    const qty = Math.max(1, parseFloat(pf.qty) || 1);
+    const perPierCy = (Math.PI * radFt * radFt * depthFt) / 27;
+    const netCy = perPierCy * qty;
+    const tons = (netCy * CONCRETE_LBS_PER_CY) / 2000;
+
+    const out = document.getElementById('ccPierResults');
+    if (out) {
+      out.innerHTML = `
+        <div>
+          <div class="text-[10px] font-bold uppercase text-emerald-400">Concrete Volume</div>
+          <div class="text-2xl font-extrabold text-white font-mono">${fmtFixed(netCy, 2)} <span class="text-sm text-emerald-400">CY</span></div>
+        </div>
+        <div class="flex items-center justify-between text-[11px] text-slate-400 pt-1.5 border-t border-slate-800">
+          <span>Each Pier: <strong class="text-slate-200">${fmtFixed(perPierCy, 3)} CY</strong></span>
+          <span>Wt: <strong class="text-slate-200">${fmtFixed(tons, 1)} T</strong></span>
+        </div>
+      `;
+    }
+
+    document.querySelectorAll('[data-quick-diam]').forEach((b) => {
+      const on = b.getAttribute('data-quick-diam') === String(pf.diam).trim();
+      b.className = `px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+        on ? 'bg-sky-500 text-slate-950 border-sky-400' : 'bg-slate-800 text-slate-300 border-slate-700'
+      }`;
+    });
+  }
+
+  function updateRebarResults() {
+    const rf = cState.rebarForm;
+    const L = Math.max(0, parseSmartDimToFeet(rf.len, 'ft'));
+    const W = Math.max(0, parseSmartDimToFeet(rf.wid, 'ft'));
+    const ocFt = Math.max(0.25, (parseFloat(rf.oc) || 16) / 12);
+    const mats = Math.max(1, parseInt(rf.mats, 10) || 1);
+    const lapFt = Math.max(0, (parseFloat(rf.lap) || 24) / 12);
+    const effStick = Math.max(5, 20 - lapFt);
+
+    const barsAlongL = L > 0 && W > 0 ? Math.floor(W / ocFt) + 1 : 0;
+    const barsAlongW = L > 0 && W > 0 ? Math.floor(L / ocFt) + 1 : 0;
+    const sticksL = barsAlongL * Math.ceil(L / effStick) * mats;
+    const sticksW = barsAlongW * Math.ceil(W / effStick) * mats;
+    const totalSticks = sticksL + sticksW;
+    const totalLinFt = (barsAlongL * L + barsAlongW * W) * mats;
+    const lbPerFt = REBAR_LB_PER_FT[rf.bar] || 0.668;
+    const totalLbs = totalSticks * 20 * lbPerFt;
+
+    const rebarOut = document.getElementById('ccRebarResults');
+    if (rebarOut) {
+      rebarOut.innerHTML = `
+        <div>
+          <div class="text-[10px] font-bold uppercase text-slate-400">20' Sticks</div>
+          <div class="text-lg font-extrabold text-white font-mono">${totalSticks}</div>
+        </div>
+        <div>
+          <div class="text-[10px] font-bold uppercase text-slate-400">Net LF</div>
+          <div class="text-lg font-extrabold text-sky-400 font-mono">${fmtNum(totalLinFt, 0)}'</div>
+        </div>
+        <div>
+          <div class="text-[10px] font-bold uppercase text-slate-400">Est. Weight</div>
+          <div class="text-lg font-extrabold text-emerald-400 font-mono">${fmtNum(totalLbs, 0)} lb</div>
+        </div>
+      `;
+    }
+
+    const thickIn = Math.max(0, parseFloat(rf.thick) || 0);
+    const jointMinFt = (thickIn * 24) / 12;
+    const jointMaxFt = (thickIn * 30) / 12;
+    const targetJoint = jointMaxFt > 0 ? Math.min(15, jointMaxFt) : 0;
+    const baysL = L > 0 && targetJoint > 0 ? Math.ceil(L / targetJoint) : 0;
+    const baysW = W > 0 && targetJoint > 0 ? Math.ceil(W / targetJoint) : 0;
+
+    const jointOut = document.getElementById('ccJointResults');
+    if (jointOut) {
+      jointOut.innerHTML = `
+        <div class="flex justify-between">
+          <span class="text-slate-400">Recommended Max Spacing (24–30×t):</span>
+          <strong class="text-amber-300 font-mono">${thickIn > 0 ? `${fmtNum(jointMinFt, 1)}' – ${fmtNum(jointMaxFt, 1)}'` : '--'}</strong>
+        </div>
+        ${
+          baysL > 0 && baysW > 0
+            ? `<div class="flex justify-between">
+                <span class="text-slate-400">Suggested Panel Grid (${baysL} × ${baysW}):</span>
+                <strong class="text-white font-mono">${formatInchesToFtIn((L / baysL) * 12)} × ${formatInchesToFtIn((W / baysW) * 12)}</strong>
+              </div>`
+            : ''
+        }
+      `;
+    }
+  }
+
   function renderConcreteTab(wrap) {
     const sf = cState.slabForm;
     const pf = cState.pierForm;
     const rf = cState.rebarForm;
 
-    const netTally = cState.pourTally.reduce((s, p) => s + p.netCy, 0);
-    const orderTally = cState.pourTally.reduce((s, p) => s + p.orderCy, 0);
-    const roundedTally = Math.ceil(orderTally * 4) / 4;
+    const totalTallyCy = cState.pourTally.reduce((s, p) => s + (p.netCy ?? p.orderCy ?? 0), 0);
 
     const subPill = (key, label) => `
       <button type="button" data-conc-sub="${key}"
@@ -1739,17 +1683,6 @@
     let bodyHtml = '';
 
     if (cState.concreteSub === 'slab') {
-      const L = Math.max(0, parseSmartDimToFeet(sf.len, 'ft'));
-      const W = Math.max(0, parseSmartDimToFeet(sf.wid, 'ft'));
-      const Tft = Math.max(0, parseSmartDimToFeet(sf.thick, 'in'));
-      const qty = Math.max(1, parseFloat(sf.qty) || 1);
-      const waste = Math.max(0, parseFloat(sf.waste) || 0);
-      const areaSqFt = L * W * qty;
-      const netCy = (areaSqFt * Tft) / 27;
-      const orderCy = netCy * (1 + waste / 100);
-      const roundedOrder = Math.ceil(orderCy * 4) / 4;
-      const tons = (orderCy * CONCRETE_LBS_PER_CY) / 2000;
-
       bodyHtml = `
         <div class="rounded-xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
           <div class="grid grid-cols-2 gap-2.5">
@@ -1771,7 +1704,7 @@
               <div class="flex items-center gap-1">
                 ${['4', '5', '6', '8', '12', '24']
                   .map(
-                    (t) => `<button type="button" data-quick-thick="${t}" class="px-1.5 py-0.5 rounded text-[10px] font-bold border ${sf.thick === t ? 'bg-sky-500 text-slate-950 border-sky-400' : 'bg-slate-800 text-slate-300 border-slate-700'}">${t}"</button>`
+                    (t) => `<button type="button" data-quick-thick="${t}" class="px-1.5 py-0.5 rounded text-[10px] font-bold border">${t}"</button>`
                   )
                   .join('')}
               </div>
@@ -1780,41 +1713,13 @@
               class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
           </div>
 
-          <div class="grid grid-cols-3 gap-2">
-            <div>
-              <label class="block text-[11px] font-bold text-slate-400 mb-1">Qty</label>
-              <input id="ccSlabQty" type="number" min="1" step="1" value="${esc(sf.qty)}"
-                class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
-            </div>
-            <div class="col-span-2">
-              <label class="block text-[11px] font-bold text-slate-400 mb-1">Waste %</label>
-              <div class="grid grid-cols-4 gap-1">
-                ${['0', '5', '10', '15']
-                  .map(
-                    (w) => `<button type="button" data-slab-waste="${w}" class="h-9 rounded-lg text-xs font-bold border ${sf.waste === w ? 'bg-amber-500 text-slate-950 border-amber-400' : 'bg-slate-800 text-slate-300 border-slate-700'}">${w}%</button>`
-                  )
-                  .join('')}
-              </div>
-            </div>
+          <div>
+            <label class="block text-[11px] font-bold text-slate-400 mb-1">Qty</label>
+            <input id="ccSlabQty" type="text" inputmode="numeric" value="${esc(sf.qty)}"
+              class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
           </div>
 
-          <div class="rounded-xl bg-slate-950 border border-emerald-500/40 p-3 space-y-2">
-            <div class="flex items-baseline justify-between gap-2">
-              <div>
-                <div class="text-[10px] font-bold uppercase text-emerald-400">Order Concrete (${waste}% Waste)</div>
-                <div class="text-2xl font-extrabold text-white font-mono">${fmtFixed(orderCy, 2)} <span class="text-sm text-emerald-400">CY</span></div>
-              </div>
-              <div class="text-right">
-                <div class="text-[10px] font-bold uppercase text-slate-400">1/4 CY Order</div>
-                <div class="text-lg font-extrabold text-sky-400 font-mono">${fmtFixed(roundedOrder, 2)} CY</div>
-              </div>
-            </div>
-            <div class="flex items-center justify-between text-[11px] text-slate-400 pt-1.5 border-t border-slate-800">
-              <span>Net: <strong class="text-slate-200">${fmtFixed(netCy, 2)} CY</strong></span>
-              <span>Area: <strong class="text-slate-200">${fmtNum(areaSqFt, 1)} SF</strong></span>
-              <span>Wt: <strong class="text-slate-200">${fmtFixed(tons, 1)} T</strong></span>
-            </div>
-          </div>
+          <div id="ccSlabResults" class="rounded-xl bg-slate-950 border border-emerald-500/40 p-3 space-y-2"></div>
 
           <div class="flex gap-2">
             <input id="ccSlabLabel" type="text" placeholder="Label (e.g. Main Slab, North Footing)" value="${esc(sf.label)}"
@@ -1827,16 +1732,6 @@
         </div>
       `;
     } else if (cState.concreteSub === 'pier') {
-      const diamIn = Math.max(0, parseSmartDimToFeet(pf.diam, 'in') * 12);
-      const radFt = diamIn / 24;
-      const depthFt = Math.max(0, parseSmartDimToFeet(pf.depth, 'ft'));
-      const qty = Math.max(1, parseFloat(pf.qty) || 1);
-      const waste = Math.max(0, parseFloat(pf.waste) || 0);
-      const perPierCy = (Math.PI * radFt * radFt * depthFt) / 27;
-      const netCy = perPierCy * qty;
-      const orderCy = netCy * (1 + waste / 100);
-      const roundedOrder = Math.ceil(orderCy * 4) / 4;
-
       bodyHtml = `
         <div class="rounded-xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
           <div>
@@ -1845,7 +1740,7 @@
               <div class="flex items-center gap-1">
                 ${['12', '18', '24', '30', '36', '48']
                   .map(
-                    (d) => `<button type="button" data-quick-diam="${d}" class="px-1.5 py-0.5 rounded text-[10px] font-bold border ${pf.diam === d ? 'bg-sky-500 text-slate-950 border-sky-400' : 'bg-slate-800 text-slate-300 border-slate-700'}">${d}"</button>`
+                    (d) => `<button type="button" data-quick-diam="${d}" class="px-1.5 py-0.5 rounded text-[10px] font-bold border">${d}"</button>`
                   )
                   .join('')}
               </div>
@@ -1862,38 +1757,12 @@
             </div>
             <div>
               <label class="block text-[11px] font-bold text-slate-400 mb-1"># of Piers</label>
-              <input id="ccPierQty" type="number" min="1" step="1" value="${esc(pf.qty)}"
+              <input id="ccPierQty" type="text" inputmode="numeric" value="${esc(pf.qty)}"
                 class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
             </div>
           </div>
 
-          <div>
-            <label class="block text-[11px] font-bold text-slate-400 mb-1">Waste % (Overbreak)</label>
-            <div class="grid grid-cols-4 gap-1">
-              ${['0', '5', '10', '15']
-                .map(
-                  (w) => `<button type="button" data-pier-waste="${w}" class="h-9 rounded-lg text-xs font-bold border ${pf.waste === w ? 'bg-amber-500 text-slate-950 border-amber-400' : 'bg-slate-800 text-slate-300 border-slate-700'}">${w}%</button>`
-                )
-                .join('')}
-            </div>
-          </div>
-
-          <div class="rounded-xl bg-slate-950 border border-emerald-500/40 p-3 space-y-2">
-            <div class="flex items-baseline justify-between gap-2">
-              <div>
-                <div class="text-[10px] font-bold uppercase text-emerald-400">Total Order (${waste}% Waste)</div>
-                <div class="text-2xl font-extrabold text-white font-mono">${fmtFixed(orderCy, 2)} <span class="text-sm text-emerald-400">CY</span></div>
-              </div>
-              <div class="text-right">
-                <div class="text-[10px] font-bold uppercase text-slate-400">1/4 CY Order</div>
-                <div class="text-lg font-extrabold text-sky-400 font-mono">${fmtFixed(roundedOrder, 2)} CY</div>
-              </div>
-            </div>
-            <div class="flex items-center justify-between text-[11px] text-slate-400 pt-1.5 border-t border-slate-800">
-              <span>Each Pier: <strong class="text-slate-200">${fmtFixed(perPierCy, 3)} CY</strong></span>
-              <span>Net Total: <strong class="text-slate-200">${fmtFixed(netCy, 2)} CY</strong></span>
-            </div>
-          </div>
+          <div id="ccPierResults" class="rounded-xl bg-slate-950 border border-emerald-500/40 p-3 space-y-2"></div>
 
           <div class="flex gap-2">
             <input id="ccPierLabel" type="text" placeholder="Label (e.g. Grid A Piers)" value="${esc(pf.label)}"
@@ -1906,30 +1775,6 @@
         </div>
       `;
     } else {
-      // Rebar Grid & ACI Saw-Cut Spacing Helper
-      const L = Math.max(0, parseSmartDimToFeet(rf.len, 'ft'));
-      const W = Math.max(0, parseSmartDimToFeet(rf.wid, 'ft'));
-      const ocFt = Math.max(0.25, (parseFloat(rf.oc) || 16) / 12);
-      const mats = Math.max(1, parseInt(rf.mats, 10) || 1);
-      const lapFt = Math.max(0, (parseFloat(rf.lap) || 24) / 12);
-      const effStick = Math.max(5, 20 - lapFt);
-
-      const barsAlongL = L > 0 && W > 0 ? Math.floor(W / ocFt) + 1 : 0;
-      const barsAlongW = L > 0 && W > 0 ? Math.floor(L / ocFt) + 1 : 0;
-      const sticksL = barsAlongL * Math.ceil(L / effStick) * mats;
-      const sticksW = barsAlongW * Math.ceil(W / effStick) * mats;
-      const totalSticks = sticksL + sticksW;
-      const totalLinFt = (barsAlongL * L + barsAlongW * W) * mats;
-      const lbPerFt = REBAR_LB_PER_FT[rf.bar] || 0.668;
-      const totalLbs = totalSticks * 20 * lbPerFt;
-
-      const thickIn = Math.max(2, parseFloat(rf.thick) || 6);
-      const jointMinFt = (thickIn * 24) / 12;
-      const jointMaxFt = (thickIn * 30) / 12;
-      const targetJoint = Math.min(15, jointMaxFt);
-      const baysL = L > 0 ? Math.ceil(L / targetJoint) : 0;
-      const baysW = W > 0 ? Math.ceil(W / targetJoint) : 0;
-
       bodyHtml = `
         <div class="rounded-xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
           <div class="text-[11px] font-bold uppercase tracking-wider text-sky-400">Rebar Mat Grid Estimator (20' Sticks)</div>
@@ -1955,7 +1800,7 @@
             </div>
             <div>
               <label class="block text-[10px] font-bold text-slate-400 mb-1">O.C. (in)</label>
-              <input id="ccRbOc" type="number" min="4" max="48" value="${esc(rf.oc)}"
+              <input id="ccRbOc" type="text" inputmode="decimal" value="${esc(rf.oc)}"
                 class="w-full h-9 px-2 rounded-lg bg-slate-950 border border-slate-700 text-xs font-bold text-white" />
             </div>
             <div>
@@ -1967,50 +1812,24 @@
             </div>
             <div>
               <label class="block text-[10px] font-bold text-slate-400 mb-1">Lap (in)</label>
-              <input id="ccRbLap" type="number" min="0" max="72" value="${esc(rf.lap)}"
+              <input id="ccRbLap" type="text" inputmode="decimal" value="${esc(rf.lap)}"
                 class="w-full h-9 px-2 rounded-lg bg-slate-950 border border-slate-700 text-xs font-bold text-white" />
             </div>
           </div>
 
-          <div class="rounded-xl bg-slate-950 border border-sky-500/40 p-3 grid grid-cols-3 gap-2 text-center">
-            <div>
-              <div class="text-[10px] font-bold uppercase text-slate-400">20' Sticks</div>
-              <div class="text-lg font-extrabold text-white font-mono">${totalSticks}</div>
-            </div>
-            <div>
-              <div class="text-[10px] font-bold uppercase text-slate-400">Net LF</div>
-              <div class="text-lg font-extrabold text-sky-400 font-mono">${fmtNum(totalLinFt, 0)}'</div>
-            </div>
-            <div>
-              <div class="text-[10px] font-bold uppercase text-slate-400">Est. Weight</div>
-              <div class="text-lg font-extrabold text-emerald-400 font-mono">${fmtNum(totalLbs, 0)} lb</div>
-            </div>
-          </div>
+          <div id="ccRebarResults" class="rounded-xl bg-slate-950 border border-sky-500/40 p-3 grid grid-cols-3 gap-2 text-center"></div>
 
           <div class="pt-2 border-t border-slate-800 space-y-2">
             <div class="flex items-center justify-between gap-2">
               <span class="text-[11px] font-bold uppercase tracking-wider text-amber-400">ACI Saw-Cut Joint Spacing</span>
               <div class="flex items-center gap-1.5">
                 <span class="text-[10px] text-slate-400">Slab Depth:</span>
-                <input id="ccRbThick" type="number" min="3" max="18" step="0.5" value="${esc(rf.thick)}"
+                <input id="ccRbThick" type="text" inputmode="decimal" value="${esc(rf.thick)}"
                   class="w-16 h-7 px-2 rounded bg-slate-950 border border-slate-700 text-xs font-bold text-white text-center" />
                 <span class="text-[10px] text-slate-400">in</span>
               </div>
             </div>
-            <div class="rounded-xl bg-slate-950 border border-slate-800 p-2.5 text-xs space-y-1">
-              <div class="flex justify-between">
-                <span class="text-slate-400">Recommended Max Spacing (24–30×t):</span>
-                <strong class="text-amber-300 font-mono">${fmtNum(jointMinFt, 1)}' – ${fmtNum(jointMaxFt, 1)}'</strong>
-              </div>
-              ${
-                baysL > 0 && baysW > 0
-                  ? `<div class="flex justify-between">
-                      <span class="text-slate-400">Suggested Panel Grid (${baysL} × ${baysW}):</span>
-                      <strong class="text-white font-mono">${formatInchesToFtIn((L / baysL) * 12)} × ${formatInchesToFtIn((W / baysW) * 12)}</strong>
-                    </div>`
-                  : ''
-              }
-            </div>
+            <div id="ccJointResults" class="rounded-xl bg-slate-950 border border-slate-800 p-2.5 text-xs space-y-1"></div>
           </div>
         </div>
       `;
@@ -2021,10 +1840,10 @@
         <div class="rounded-xl bg-slate-900 border border-emerald-500/40 p-3 space-y-2">
           <div class="flex items-center justify-between gap-2">
             <div>
-              <div class="text-[10px] font-bold uppercase tracking-wider text-emerald-400">Running Pour Order (${cState.pourTally.length})</div>
+              <div class="text-[10px] font-bold uppercase tracking-wider text-emerald-400">Running Pour Tally (${cState.pourTally.length})</div>
               <div class="text-lg font-extrabold text-white font-mono">
-                ${fmtFixed(orderTally, 2)} CY
-                <span class="text-xs font-semibold text-sky-400 ml-1">(Order ${fmtFixed(roundedTally, 2)} CY • ~${Math.ceil(roundedTally / 10)} truck${Math.ceil(roundedTally / 10) === 1 ? '' : 's'})</span>
+                ${fmtFixed(totalTallyCy, 2)} CY
+                <span class="text-xs font-semibold text-sky-400 ml-1">(~${Math.ceil(totalTallyCy / 10)} truck${Math.ceil(totalTallyCy / 10) === 1 ? '' : 's'})</span>
               </div>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
@@ -2037,21 +1856,14 @@
               .map(
                 (p) => `
                   <div class="py-1.5 flex items-center justify-between gap-2 text-xs">
-                    <div class="min-w-0">
-                      <div class="font-bold text-slate-200 truncate">${esc(p.label)}</div>
-                      <div class="text-[10px] text-slate-400">Net ${fmtFixed(p.netCy, 2)} CY${p.wastePct ? ` + ${p.wastePct}%` : ''}</div>
-                    </div>
+                    <div class="font-bold text-slate-200 truncate min-w-0">${esc(p.label)}</div>
                     <div class="flex items-center gap-2 shrink-0">
-                      <span class="font-mono font-extrabold text-emerald-400">${fmtFixed(p.orderCy, 2)} CY</span>
+                      <span class="font-mono font-extrabold text-emerald-400">${fmtFixed(p.netCy ?? p.orderCy ?? 0, 2)} CY</span>
                       <button type="button" data-del-pour="${esc(p.id)}" class="w-6 h-6 rounded bg-slate-800 hover:bg-rose-500/25 text-slate-400 hover:text-rose-300 text-xs font-bold">✕</button>
                     </div>
                   </div>`
               )
               .join('')}
-          </div>
-          <div class="text-[10px] text-slate-400 flex justify-between pt-1 border-t border-slate-800">
-            <span>Net Sum: ${fmtFixed(netTally, 2)} CY</span>
-            <span>Trucks est. @ 10 CY/load</span>
           </div>
         </div>
       `
@@ -2078,40 +1890,30 @@
       };
     });
 
-    const bindInput = (id, obj, key, reRender = true) => {
+    const bindLive = (id, obj, key, onUpdate) => {
       const el = document.getElementById(id);
       if (!el) return;
       el.oninput = (e) => {
         obj[key] = e.target.value;
-        if (reRender) {
-          const pos = e.target.selectionStart;
-          renderConcreteTab(wrap);
-          const next = document.getElementById(id);
-          if (next) {
-            next.focus();
-            try { next.setSelectionRange(pos, pos); } catch {}
-          }
-        }
+        if (onUpdate) onUpdate();
       };
     };
 
     if (cState.concreteSub === 'slab') {
-      bindInput('ccSlabLen', cState.slabForm, 'len');
-      bindInput('ccSlabWid', cState.slabForm, 'wid');
-      bindInput('ccSlabThick', cState.slabForm, 'thick');
-      bindInput('ccSlabQty', cState.slabForm, 'qty');
-      bindInput('ccSlabLabel', cState.slabForm, 'label', false);
+      updateSlabResults();
+      bindLive('ccSlabLen', cState.slabForm, 'len', updateSlabResults);
+      bindLive('ccSlabWid', cState.slabForm, 'wid', updateSlabResults);
+      bindLive('ccSlabThick', cState.slabForm, 'thick', updateSlabResults);
+      bindLive('ccSlabQty', cState.slabForm, 'qty', updateSlabResults);
+      bindLive('ccSlabLabel', cState.slabForm, 'label', null);
 
       wrap.querySelectorAll('[data-quick-thick]').forEach((b) => {
         b.onclick = () => {
-          cState.slabForm.thick = b.getAttribute('data-quick-thick');
-          renderConcreteTab(wrap);
-        };
-      });
-      wrap.querySelectorAll('[data-slab-waste]').forEach((b) => {
-        b.onclick = () => {
-          cState.slabForm.waste = b.getAttribute('data-slab-waste');
-          renderConcreteTab(wrap);
+          const val = b.getAttribute('data-quick-thick');
+          cState.slabForm.thick = val;
+          const inp = document.getElementById('ccSlabThick');
+          if (inp) inp.value = val;
+          updateSlabResults();
         };
       });
       document.getElementById('ccAddSlabPourBtn').onclick = () => {
@@ -2122,27 +1924,25 @@
         const netCy = (L * W * Tft * qty) / 27;
         if (netCy <= 0) return toast('Enter valid dimensions first', true);
         const lbl = sf.label.trim() || `${sf.len}'×${sf.wid}'×${sf.thick}"${qty > 1 ? ` (×${qty})` : ''}`;
-        addPourItemToTally(lbl, netCy, sf.waste);
+        addPourItemToTally(lbl, netCy);
         cState.slabForm.label = '';
         toast('Added to Pour Tally', false);
         renderCalcBody();
       };
     } else if (cState.concreteSub === 'pier') {
-      bindInput('ccPierDiam', cState.pierForm, 'diam');
-      bindInput('ccPierDepth', cState.pierForm, 'depth');
-      bindInput('ccPierQty', cState.pierForm, 'qty');
-      bindInput('ccPierLabel', cState.pierForm, 'label', false);
+      updatePierResults();
+      bindLive('ccPierDiam', cState.pierForm, 'diam', updatePierResults);
+      bindLive('ccPierDepth', cState.pierForm, 'depth', updatePierResults);
+      bindLive('ccPierQty', cState.pierForm, 'qty', updatePierResults);
+      bindLive('ccPierLabel', cState.pierForm, 'label', null);
 
       wrap.querySelectorAll('[data-quick-diam]').forEach((b) => {
         b.onclick = () => {
-          cState.pierForm.diam = b.getAttribute('data-quick-diam');
-          renderConcreteTab(wrap);
-        };
-      });
-      wrap.querySelectorAll('[data-pier-waste]').forEach((b) => {
-        b.onclick = () => {
-          cState.pierForm.waste = b.getAttribute('data-pier-waste');
-          renderConcreteTab(wrap);
+          const val = b.getAttribute('data-quick-diam');
+          cState.pierForm.diam = val;
+          const inp = document.getElementById('ccPierDiam');
+          if (inp) inp.value = val;
+          updatePierResults();
         };
       });
       document.getElementById('ccAddPierPourBtn').onclick = () => {
@@ -2153,21 +1953,23 @@
         const netCy = (Math.PI * radFt * radFt * depthFt * qty) / 27;
         if (netCy <= 0) return toast('Enter valid pier dimensions first', true);
         const lbl = pf.label.trim() || `${qty}× Ø${pf.diam}" × ${pf.depth}' Piers`;
-        addPourItemToTally(lbl, netCy, pf.waste);
+        addPourItemToTally(lbl, netCy);
         cState.pierForm.label = '';
         toast('Added piers to Pour Tally', false);
         renderCalcBody();
       };
     } else {
-      bindInput('ccRbLen', cState.rebarForm, 'len');
-      bindInput('ccRbWid', cState.rebarForm, 'wid');
-      bindInput('ccRbOc', cState.rebarForm, 'oc');
-      bindInput('ccRbLap', cState.rebarForm, 'lap');
-      bindInput('ccRbThick', cState.rebarForm, 'thick');
+      updateRebarResults();
+      bindLive('ccRbLen', cState.rebarForm, 'len', updateRebarResults);
+      bindLive('ccRbWid', cState.rebarForm, 'wid', updateRebarResults);
+      bindLive('ccRbOc', cState.rebarForm, 'oc', updateRebarResults);
+      bindLive('ccRbLap', cState.rebarForm, 'lap', updateRebarResults);
+      bindLive('ccRbThick', cState.rebarForm, 'thick', updateRebarResults);
+
       const barSel = document.getElementById('ccRbBar');
-      if (barSel) barSel.onchange = (e) => { cState.rebarForm.bar = e.target.value; renderConcreteTab(wrap); };
+      if (barSel) barSel.onchange = (e) => { cState.rebarForm.bar = e.target.value; updateRebarResults(); };
       const matSel = document.getElementById('ccRbMats');
-      if (matSel) matSel.onchange = (e) => { cState.rebarForm.mats = e.target.value; renderConcreteTab(wrap); };
+      if (matSel) matSel.onchange = (e) => { cState.rebarForm.mats = e.target.value; updateRebarResults(); };
     }
 
     const copyBtn = document.getElementById('ccCopyTallyBtn');
@@ -2243,7 +2045,7 @@
         cState.entry = blankEntry();
         cState.current = { ...hit.q };
         cState.isNewEntry = true;
-        cState.statusBadge = 'Loaded from Tape';
+        cState.exprLine = hit.expr || '';
         cState.activeTab = 'keypad';
         renderCalcBody();
       };
