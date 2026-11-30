@@ -1,0 +1,1609 @@
+// =========================================================================
+// ACT MASTER - TIMEKEEPING ENGINE (timekeeping-engine.js)
+// Hours-only field timekeeping, Prevailing Wage classification enforcement,
+// tiered anniversary PTO tracking, offline IndexedDB outbox & Supabase Realtime.
+// - Zero payroll math, zero OT tiers, zero wage rates / dollar figures
+// - Exact punch-to-punch / minute-accurate hours with manual breaks only
+// - Reads live employees, jobs & job-scoped cost codes from ACT `state`
+// =========================================================================
+(function initACTTimekeepingEngine() {
+  'use strict';
+
+  const IDB_NAME = 'ACT_Timekeeping_DB_v1';
+  const IDB_VERSION = 1;
+  const LS_CACHE_KEY = 'act_timekeeping_cache_v1';
+  const RULES_SETTINGS_ID = 'timekeeping_rules';
+
+  const DEFAULT_RULES = {
+    requireInjurySignOff: true,
+    kioskRequirePhoto: true,
+    ptoPolicy: {
+      annualGrantHours: 40,
+      tier1Rate: 0.02,
+      tier1MaxYears: 5,
+      tier2Rate: 0.04
+    }
+  };
+
+  const DEFAULT_WORK_CLASSES = [
+    { id: 'WC-FIN', code: 'CONC-FIN', name: 'Concrete Finisher' },
+    { id: 'WC-CARP', code: 'CARP-FRM', name: 'Carpenter / Form Setter' },
+    { id: 'WC-OPER', code: 'OPER-HVY', name: 'Heavy Equipment Operator' },
+    { id: 'WC-LAB', code: 'LAB-GEN', name: 'Construction Laborer' },
+    { id: 'WC-IRON', code: 'IRON-RBR', name: 'Ironworker / Rebar' }
+  ];
+
+  // =========================================================================
+  // 1. SAFE ACT BRIDGES & RBAC
+  // =========================================================================
+  function getSupabase() {
+    return typeof supabaseClient !== 'undefined' ? supabaseClient : null;
+  }
+
+  function isAppOnline() {
+    const coreOnline = typeof isOnline !== 'undefined' ? Boolean(isOnline) : true;
+    return coreOnline && navigator.onLine !== false;
+  }
+
+  function getCoreState() {
+    return typeof state !== 'undefined' && state ? state : { employees: [], jobs: [], allJobs: [], costCodes: [] };
+  }
+
+  function getEffectiveRole() {
+    if (typeof getActiveUserEffectiveRole === 'function') {
+      return String(getActiveUserEffectiveRole() || 'crew').toLowerCase();
+    }
+    return typeof currentRole !== 'undefined' ? String(currentRole || 'crew').toLowerCase() : 'crew';
+  }
+
+  function getEmployees(activeOnly = false) {
+    const list = Array.isArray(getCoreState().employees) ? getCoreState().employees : [];
+    return activeOnly ? list.filter((e) => e.active !== false) : list;
+  }
+
+  function getJobs(includeInactive = false) {
+    const st = getCoreState();
+    const pool = includeInactive
+      ? (Array.isArray(st.allJobs) && st.allJobs.length ? st.allJobs : (st.jobs || []))
+      : (Array.isArray(st.jobs) ? st.jobs : []);
+    return pool;
+  }
+
+  function findJob(jobId) {
+    if (!jobId) return null;
+    if (typeof window.findJobAnywhere === 'function') {
+      return window.findJobAnywhere(jobId);
+    }
+    return getJobs(true).find((j) => j.id === jobId) || null;
+  }
+
+  function findEmployee(empId) {
+    if (!empId) return null;
+    if (empId === 'ADMIN') {
+      return {
+        id: 'ADMIN',
+        full_name: 'Administrator',
+        role: 'admin',
+        active: true,
+        can_self_clock: true,
+        pto_bal: 0
+      };
+    }
+    return getEmployees(false).find((e) => e.id === empId) || null;
+  }
+
+  function getActiveEmployee() {
+    const id = typeof activeCrewEmployeeId !== 'undefined' && activeCrewEmployeeId ? activeCrewEmployeeId : null;
+    if (id) {
+      const found = findEmployee(id);
+      if (found) return found;
+    }
+    if (getEffectiveRole() === 'admin') {
+      return findEmployee('ADMIN');
+    }
+    return getEmployees(true)[0] || findEmployee('ADMIN');
+  }
+
+  function getEmployeeRole(emp) {
+    if (!emp) return 'crew';
+    if (emp.id === 'ADMIN') return 'admin';
+    if (typeof resolveCoreEmployeeRole === 'function') {
+      return String(resolveCoreEmployeeRole(emp) || 'crew').toLowerCase();
+    }
+    return String(emp.role || 'crew').toLowerCase();
+  }
+
+  function canSelfClock(emp = getActiveEmployee()) {
+    if (!emp) return false;
+    const role = getEmployeeRole(emp);
+    if (role === 'admin' || role === 'pm' || role === 'supervisor') return true;
+    return Boolean(emp.can_self_clock);
+  }
+
+  function getCostCodesForJob(jobId) {
+    if (!jobId) return [];
+    if (typeof window.getCostCodesForJob === 'function') {
+      return window.getCostCodesForJob(jobId) || [];
+    }
+    const st = getCoreState();
+    return (st.costCodes || []).filter((c) => c.job_id === jobId);
+  }
+
+  function findCostCode(costCodeId) {
+    if (!costCodeId) return null;
+    const st = getCoreState();
+    return (st.costCodes || []).find((c) => c.id === costCodeId) || null;
+  }
+
+  function notify(msg, isWarn = false) {
+    if (typeof showSimpleToast === 'function') {
+      showSimpleToast(msg, isWarn);
+    } else {
+      console.log(`[Timekeeping] ${msg}`);
+    }
+  }
+
+  function makeId(prefix) {
+    return `${prefix}-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+  }
+
+  // =========================================================================
+  // 2. INDEXEDDB LOCAL CACHE & OFFLINE OUTBOX
+  // =========================================================================
+  const LocalStore = {
+    db: null,
+    async open() {
+      if (this.db) return this.db;
+      return new Promise((resolve) => {
+        try {
+          if (!window.indexedDB) return resolve(null);
+          const req = window.indexedDB.open(IDB_NAME, IDB_VERSION);
+          req.onupgradeneeded = (e) => {
+            const db = e.target.result;
+            if (!db.objectStoreNames.contains('kv')) {
+              db.createObjectStore('kv', { keyPath: 'key' });
+            }
+          };
+          req.onsuccess = (e) => {
+            this.db = e.target.result;
+            resolve(this.db);
+          };
+          req.onerror = () => resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+    },
+
+    async load() {
+      const db = await this.open();
+      if (db) {
+        try {
+          const val = await new Promise((resolve) => {
+            const req = db.transaction('kv', 'readonly').objectStore('kv').get('snapshot');
+            req.onsuccess = () => resolve(req.result ? req.result.value : null);
+            req.onerror = () => resolve(null);
+          });
+          if (val) return val;
+        } catch {}
+      }
+      try {
+        const raw = window.localStorage.getItem(LS_CACHE_KEY);
+        return raw ? JSON.parse(raw) : null;
+      } catch {
+        return null;
+      }
+    },
+
+    async save(snapshot) {
+      const clean = JSON.parse(JSON.stringify(snapshot));
+      const db = await this.open();
+      if (db) {
+        try {
+          await new Promise((resolve) => {
+            const tx = db.transaction('kv', 'readwrite');
+            tx.objectStore('kv').put({ key: 'snapshot', value: clean, updatedAt: Date.now() });
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+          });
+        } catch {}
+      }
+      try {
+        window.localStorage.setItem(LS_CACHE_KEY, JSON.stringify(clean));
+      } catch {}
+    }
+  };
+
+  // =========================================================================
+  // 3. ENGINE STATE & LISTENERS
+  // =========================================================================
+  const tkState = {
+    initialized: false,
+    syncing: false,
+    lastSyncedAt: null,
+    kioskLocked: false,
+    rules: JSON.parse(JSON.stringify(DEFAULT_RULES)),
+    workClassifications: JSON.parse(JSON.stringify(DEFAULT_WORK_CLASSES)),
+    activeClocks: {},      // { [employeeId]: activeClockObj }
+    timeEntries: [],       // newest first
+    dailyLogs: [],         // newest first
+    supervisorCrews: {},   // { [supervisorId]: [empId, ...] }
+    auditLogs: [],         // newest first
+    outbox: []             // queued offline mutations
+  };
+
+  const listeners = new Set();
+  let realtimeChannel = null;
+  let realtimePullTimer = null;
+  let flushInFlight = false;
+
+  function emitChange() {
+    listeners.forEach((fn) => {
+      try { fn(tkState); } catch (err) { console.error('[Timekeeping] listener error:', err); }
+    });
+  }
+
+  function persistLocal() {
+    return LocalStore.save({
+      kioskLocked: tkState.kioskLocked,
+      rules: tkState.rules,
+      workClassifications: tkState.workClassifications,
+      activeClocks: tkState.activeClocks,
+      timeEntries: tkState.timeEntries,
+      dailyLogs: tkState.dailyLogs,
+      supervisorCrews: tkState.supervisorCrews,
+      auditLogs: tkState.auditLogs.slice(0, 150),
+      outbox: tkState.outbox
+    });
+  }
+
+  function queueOutboxOp(op) {
+    tkState.outbox.push({
+      opId: makeId('OP'),
+      idempotencyKey: op.idempotencyKey || makeId('IDEM'),
+      createdAt: new Date().toISOString(),
+      ...op
+    });
+  }
+
+  function recordAudit(entity, action, summary) {
+    const actor = getActiveEmployee()?.full_name || 'System';
+    const row = {
+      id: makeId('AL'),
+      ts: new Date().toISOString(),
+      actor,
+      entity: String(entity || ''),
+      action: String(action || ''),
+      summary: String(summary || '')
+    };
+    tkState.auditLogs.unshift(row);
+    if (tkState.auditLogs.length > 150) tkState.auditLogs.length = 150;
+    queueOutboxOp({ type: 'UPSERT_AUDIT', row });
+    return row;
+  }
+
+  // =========================================================================
+  // 4. DATE, PAY WEEK & MINUTE-ACCURATE HOURS MATH
+  // =========================================================================
+  function pad2(n) {
+    return String(n).padStart(2, '0');
+  }
+
+  function formatIsoDateLocal(d) {
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  }
+
+  function getWeekBounds(offsetWeeks = 0, refDate = new Date()) {
+    const base = new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate());
+    const dayOfWeek = base.getDay(); // 0=Sun..6=Sat
+    const diffToMon = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
+    const mon = new Date(base);
+    mon.setDate(base.getDate() + diffToMon + (Number(offsetWeeks) || 0) * 7);
+    const sun = new Date(mon);
+    sun.setDate(mon.getDate() + 6);
+
+    const fmtShort = (dt) =>
+      dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+    const label = `${fmtShort(mon)} – ${fmtShort(sun)}, ${sun.getFullYear()}`;
+    return {
+      startDate: formatIsoDateLocal(mon),
+      endDate: formatIsoDateLocal(sun),
+      label,
+      isCurrentWeek: (Number(offsetWeeks) || 0) === 0
+    };
+  }
+
+  function parseTimeToMinutes(hhmm) {
+    if (!hhmm || !String(hhmm).includes(':')) return 0;
+    const [h, m] = String(hhmm).split(':').map(Number);
+    return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
+  }
+
+  // Exact punch-to-punch / minute-accurate hours (manual breaks only, zero rounding)
+  function calcEntryHours(entry) {
+    if (!entry) return 0;
+    const start = parseTimeToMinutes(entry.startTime);
+    const end = parseTimeToMinutes(entry.endTime);
+    const rawMin = end >= start ? end - start : (1440 - start) + end;
+
+    if (entry.payId === 'PTO' || entry.payId === 'VAC' || entry.payId === 'SICK') {
+      return Math.max(0, +(rawMin / 60).toFixed(2));
+    }
+
+    const unpaidBreak = Math.max(0, Number(entry.unpaidBreakMin) || 0);
+    const netMin = Math.max(0, rawMin - unpaidBreak);
+    return +(netMin / 60).toFixed(2);
+  }
+
+  function getActiveClockHours(ac) {
+    if (!ac || !ac.clockInIso) return 0;
+    const now = Date.now();
+    const elapsedMin = Math.max(0, (now - new Date(ac.clockInIso).getTime()) / 60000);
+    let unpaidBreakMin = (ac.breaks || [])
+      .filter((b) => !b.paid)
+      .reduce((sum, b) => sum + (Number(b.minutes) || 0), 0);
+    if (ac.onBreak && !ac.currentBreakPaid && ac.currentBreakStart) {
+      unpaidBreakMin += Math.max(0, (now - new Date(ac.currentBreakStart).getTime()) / 60000);
+    }
+    const netMin = Math.max(0, elapsedMin - unpaidBreakMin);
+    return +(netMin / 60).toFixed(2);
+  }
+
+  function getEntriesForWeek(weekOffset = 0) {
+    const { startDate, endDate } = getWeekBounds(weekOffset);
+    return tkState.timeEntries.filter((te) => te.date >= startDate && te.date <= endDate);
+  }
+
+  // =========================================================================
+  // 5. PREVAILING WAGE & JOB -> WORK CLASS -> COST CODE HIERARCHY
+  // =========================================================================
+  function getWorkClassificationsForJob(jobId) {
+    const job = findJob(jobId);
+    if (job && Array.isArray(job.work_class_overrides) && job.work_class_overrides.length > 0) {
+      return job.work_class_overrides;
+    }
+    return tkState.workClassifications;
+  }
+
+  function findWorkClass(jobId, workClassId) {
+    if (!workClassId) return null;
+    const jobList = getWorkClassificationsForJob(jobId);
+    return (
+      jobList.find((w) => w.id === workClassId) ||
+      tkState.workClassifications.find((w) => w.id === workClassId) ||
+      null
+    );
+  }
+
+  function validateHierarchy({ jobId, workClassId, costCodeId }) {
+    const errors = [];
+    const job = findJob(jobId);
+    if (!job) {
+      return { ok: false, errors: ['Select a valid Job.'], job: null };
+    }
+
+    const isPW = Boolean(job.is_prevailing_wage);
+    if (isPW) {
+      if (!workClassId) {
+        errors.push(`"${job.name}" is a Prevailing Wage job — select a Work Classification.`);
+      } else if (!getWorkClassificationsForJob(jobId).some((w) => w.id === workClassId)) {
+        errors.push('Selected Work Classification is not valid for this job.');
+      }
+    }
+
+    const validCodes = getCostCodesForJob(jobId);
+    if (validCodes.length > 0) {
+      if (!costCodeId || !validCodes.some((c) => c.id === costCodeId)) {
+        errors.push('Select a valid Cost Code for this job.');
+      }
+    }
+
+    return { ok: errors.length === 0, errors, job };
+  }
+
+  // =========================================================================
+  // 6. COMBINED PTO ENGINE (ANNIVERSARY GRANT + TIERED ACCRUAL)
+  // =========================================================================
+  function getEmployeePtoPolicy(emp) {
+    const std = (tkState.rules && tkState.rules.ptoPolicy) ? tkState.rules.ptoPolicy : DEFAULT_RULES.ptoPolicy;
+    return emp && emp.pto_override ? { ...std, ...emp.pto_override } : { ...std };
+  }
+
+  function getYearsOfService(hireDateStr, refDate = new Date()) {
+    if (!hireDateStr) return 0;
+    const hd = new Date(`${hireDateStr}T00:00:00`);
+    if (Number.isNaN(hd.getTime())) return 0;
+    const diffMs = refDate.getTime() - hd.getTime();
+    return Math.max(0, +(diffMs / (365.25 * 24 * 3600 * 1000)).toFixed(2));
+  }
+
+  function getNextAnniversary(hireDateStr, refDate = new Date()) {
+    if (!hireDateStr) return '';
+    const parts = String(hireDateStr).split('-').map(Number);
+    if (parts.length !== 3) return '';
+    const [, m, d] = parts;
+    const today = new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate());
+    let next = new Date(today.getFullYear(), m - 1, d);
+    if (next <= today) next = new Date(today.getFullYear() + 1, m - 1, d);
+    return formatIsoDateLocal(next);
+  }
+
+  function calcEmployeePtoStatus(emp) {
+    if (!emp) {
+      return {
+        policy: DEFAULT_RULES.ptoPolicy,
+        isCustom: false,
+        yearsOfService: 0,
+        activeRate: 0.02,
+        workedHours: 0,
+        accruedHours: 0,
+        usedHours: 0,
+        baseBalance: 0,
+        availableHours: 0,
+        nextAnniversary: ''
+      };
+    }
+
+    const pol = getEmployeePtoPolicy(emp);
+    const years = getYearsOfService(emp.hire_date);
+    const activeRate = years < (Number(pol.tier1MaxYears) || 5)
+      ? (Number(pol.tier1Rate) || 0.02)
+      : (Number(pol.tier2Rate) || 0.04);
+
+    let workedHours = 0;
+    let usedHours = 0;
+
+    tkState.timeEntries.forEach((te) => {
+      if (te.employeeId !== emp.id) return;
+      const hrs = calcEntryHours(te);
+      if (te.payId === 'PTO' || te.payId === 'VAC' || te.payId === 'SICK') {
+        usedHours += hrs;
+      } else {
+        workedHours += hrs;
+      }
+    });
+
+    const ac = tkState.activeClocks[emp.id];
+    if (ac) workedHours += getActiveClockHours(ac);
+
+    const accruedHours = +(workedHours * activeRate).toFixed(2);
+    const baseBalance = +(Number(emp.pto_bal ?? 40) || 0).toFixed(2);
+    const availableHours = Math.max(0, +(baseBalance + accruedHours - usedHours).toFixed(2));
+
+    return {
+      policy: pol,
+      isCustom: Boolean(emp.pto_override),
+      yearsOfService: years,
+      activeRate,
+      workedHours: +workedHours.toFixed(2),
+      accruedHours,
+      usedHours: +usedHours.toFixed(2),
+      baseBalance,
+      availableHours,
+      nextAnniversary: getNextAnniversary(emp.hire_date)
+    };
+  }
+
+  async function applyAnniversaryPtoGrants(refDate = new Date()) {
+    const curYear = refDate.getFullYear();
+    const today = new Date(curYear, refDate.getMonth(), refDate.getDate());
+    const updatedEmps = [];
+
+    getEmployees(true).forEach((emp) => {
+      if (!emp.hire_date) return;
+      const parts = String(emp.hire_date).split('-').map(Number);
+      if (parts.length !== 3) return;
+      const [hy, hm, hd] = parts;
+      if (curYear <= hy) return;
+      const thisYearAnniv = new Date(curYear, hm - 1, hd);
+      const lastGrantYear = Number(emp.last_anniversary_grant_year) || hy;
+      if (today >= thisYearAnniv && lastGrantYear < curYear) {
+        const pol = getEmployeePtoPolicy(emp);
+        const grant = Number(pol.annualGrantHours) || 0;
+        emp.pto_bal = +((Number(emp.pto_bal) || 0) + grant).toFixed(2);
+        emp.last_anniversary_grant_year = curYear;
+        updatedEmps.push(emp);
+      }
+    });
+
+    for (const emp of updatedEmps) {
+      queueOutboxOp({
+        type: 'UPDATE_EMPLOYEE',
+        empId: emp.id,
+        patch: {
+          pto_bal: emp.pto_bal,
+          last_anniversary_grant_year: emp.last_anniversary_grant_year
+        }
+      });
+    }
+
+    if (updatedEmps.length > 0) {
+      await persistLocal();
+      flushOutbox();
+    }
+    return updatedEmps.length;
+  }
+
+  // =========================================================================
+  // 7. WEEKLY HOURS SUMMARY & PM HUB DATA BRIDGE (HOURS ONLY)
+  // =========================================================================
+  function computeWeeklyHoursSummary(weekOffset = 0) {
+    const bounds = getWeekBounds(weekOffset);
+    const entries = getEntriesForWeek(weekOffset);
+    const byEmp = new Map();
+
+    getEmployees(true).forEach((emp) => {
+      byEmp.set(emp.id, {
+        employee: emp,
+        workedHours: 0,
+        ptoHours: 0,
+        pwHours: 0,
+        totalHours: 0,
+        entryCount: 0,
+        unsignedCount: 0,
+        unapprovedCount: 0,
+        isLive: false
+      });
+    });
+
+    const pwLines = [];
+
+    const addLine = (empId, jobId, wcId, ccId, payId, hrs, date, status, signed, entryId) => {
+      let bucket = byEmp.get(empId);
+      if (!bucket) {
+        const emp = findEmployee(empId) || { id: empId, full_name: empId };
+        bucket = {
+          employee: emp,
+          workedHours: 0,
+          ptoHours: 0,
+          pwHours: 0,
+          totalHours: 0,
+          entryCount: 0,
+          unsignedCount: 0,
+          unapprovedCount: 0,
+          isLive: false
+        };
+        byEmp.set(empId, bucket);
+      }
+
+      bucket.entryCount += 1;
+      if (!signed) bucket.unsignedCount += 1;
+      if (status !== 'Approved' && status !== 'Locked' && status !== 'Live') bucket.unapprovedCount += 1;
+      if (status === 'Live') bucket.isLive = true;
+
+      if (payId === 'PTO' || payId === 'VAC' || payId === 'SICK') {
+        bucket.ptoHours = +(bucket.ptoHours + hrs).toFixed(2);
+        bucket.totalHours = +(bucket.totalHours + hrs).toFixed(2);
+        return;
+      }
+
+      bucket.workedHours = +(bucket.workedHours + hrs).toFixed(2);
+      bucket.totalHours = +(bucket.totalHours + hrs).toFixed(2);
+
+      const job = findJob(jobId);
+      if (job && job.is_prevailing_wage) {
+        const wc = findWorkClass(jobId, wcId);
+        const cc = findCostCode(ccId);
+        bucket.pwHours = +(bucket.pwHours + hrs).toFixed(2);
+        pwLines.push({
+          entryId,
+          date,
+          employeeId: empId,
+          sageEmpId: bucket.employee.sage_emp_id || empId,
+          employeeName: bucket.employee.full_name || empId,
+          jobId,
+          sageJobNumber: job.sage_job_number || job.id,
+          jobName: job.name,
+          workClassCode: wc ? wc.code : 'MISSING',
+          workClassName: wc ? wc.name : 'Unassigned',
+          costCode: cc ? (cc.sage_cost_code || cc.name) : '',
+          hours: hrs
+        });
+      }
+    };
+
+    entries.forEach((te) => {
+      const hrs = calcEntryHours(te);
+      addLine(te.employeeId, te.jobId, te.workClassId, te.costCodeId, te.payId, hrs, te.date, te.status, te.signedByEmp, te.id);
+    });
+
+    if (bounds.isCurrentWeek) {
+      Object.values(tkState.activeClocks).forEach((ac) => {
+        const hrs = getActiveClockHours(ac);
+        const dateStr = ac.clockInIso ? formatIsoDateLocal(new Date(ac.clockInIso)) : bounds.endDate;
+        addLine(ac.employeeId, ac.jobId, ac.workClassId, ac.costCodeId, 'REG', hrs, dateStr, 'Live', true, ac.entryId);
+      });
+    }
+
+    const rows = Array.from(byEmp.values())
+      .filter((r) => r.entryCount > 0 || r.employee.active !== false)
+      .sort((a, b) => (b.totalHours - a.totalHours) || String(a.employee.full_name).localeCompare(String(b.employee.full_name)));
+
+    return { bounds, rows, pwLines, entries };
+  }
+
+  function getJobHoursSummary(jobId) {
+    let totalHours = 0;
+    const jobEntries = tkState.timeEntries.filter((te) => te.jobId === jobId);
+    jobEntries.forEach((te) => { totalHours += calcEntryHours(te); });
+    const liveClocks = Object.values(tkState.activeClocks).filter((ac) => ac.jobId === jobId);
+    liveClocks.forEach((ac) => { totalHours += getActiveClockHours(ac); });
+    const logs = tkState.dailyLogs.filter((dl) => dl.jobId === jobId);
+    return {
+      jobId,
+      totalHours: +totalHours.toFixed(2),
+      entryCount: jobEntries.length,
+      activeCount: liveClocks.length,
+      dailyLogs: logs
+    };
+  }
+
+  // =========================================================================
+  // 8. SUPABASE MAPPERS, SYNC & REALTIME
+  // =========================================================================
+  function toDbTimeEntry(te) {
+    return {
+      id: te.id,
+      employee_id: te.employeeId,
+      work_date: te.date,
+      start_time: te.startTime,
+      end_time: te.endTime,
+      unpaid_break_min: Number(te.unpaidBreakMin) || 0,
+      paid_break_min: Number(te.paidBreakMin) || 0,
+      pay_id: te.payId || 'REG',
+      job_id: te.jobId,
+      work_class_id: te.workClassId || null,
+      cost_code_id: te.costCodeId || null,
+      status: te.status || 'Draft',
+      signed_by_emp: Boolean(te.signedByEmp),
+      injury_reported: Boolean(te.injuryReported),
+      injury_notes: te.injuryNotes || '',
+      gps_in: te.gpsIn || null,
+      notes: te.notes || '',
+      version: Number(te.version) || 1,
+      idempotency_key: te.idempotencyKey || te.id,
+      updated_at: new Date().toISOString()
+    };
+  }
+
+  function fromDbTimeEntry(r) {
+    return {
+      id: r.id,
+      employeeId: r.employee_id,
+      date: r.work_date,
+      startTime: r.start_time,
+      endTime: r.end_time,
+      unpaidBreakMin: Number(r.unpaid_break_min) || 0,
+      paidBreakMin: Number(r.paid_break_min) || 0,
+      payId: r.pay_id === 'VAC' || r.pay_id === 'SICK' ? 'PTO' : (r.pay_id || 'REG'),
+      jobId: r.job_id,
+      workClassId: r.work_class_id || '',
+      costCodeId: r.cost_code_id || '',
+      status: r.status || 'Draft',
+      signedByEmp: Boolean(r.signed_by_emp),
+      injuryReported: Boolean(r.injury_reported),
+      injuryNotes: r.injury_notes || '',
+      gpsIn: r.gps_in || null,
+      notes: r.notes || '',
+      version: Number(r.version) || 1,
+      idempotencyKey: r.idempotency_key || r.id,
+      syncStatus: 'synced'
+    };
+  }
+
+  function toDbActiveClock(ac) {
+    return {
+      employee_id: ac.employeeId,
+      entry_id: ac.entryId,
+      job_id: ac.jobId,
+      work_class_id: ac.workClassId || null,
+      cost_code_id: ac.costCodeId || null,
+      clock_in_iso: ac.clockInIso,
+      breaks: Array.isArray(ac.breaks) ? ac.breaks : [],
+      on_break: Boolean(ac.onBreak),
+      current_break_start: ac.currentBreakStart || null,
+      current_break_paid: Boolean(ac.currentBreakPaid),
+      gps_in: ac.gpsIn || null,
+      updated_at: new Date().toISOString()
+    };
+  }
+
+  function fromDbActiveClock(r) {
+    return {
+      employeeId: r.employee_id,
+      entryId: r.entry_id,
+      jobId: r.job_id,
+      workClassId: r.work_class_id || '',
+      costCodeId: r.cost_code_id || '',
+      clockInIso: r.clock_in_iso,
+      breaks: Array.isArray(r.breaks) ? r.breaks : [],
+      onBreak: Boolean(r.on_break),
+      currentBreakStart: r.current_break_start || null,
+      currentBreakPaid: Boolean(r.current_break_paid),
+      gpsIn: r.gps_in || null
+    };
+  }
+
+  async function flushOutbox({ silent = true } = {}) {
+    if (flushInFlight || !isAppOnline() || tkState.outbox.length === 0) return { ok: true, flushed: 0 };
+    const sb = getSupabase();
+    if (!sb) return { ok: false, flushed: 0 };
+
+    flushInFlight = true;
+    let flushed = 0;
+    const remaining = [];
+
+    try {
+      for (let i = 0; i < tkState.outbox.length; i++) {
+        const op = tkState.outbox[i];
+        try {
+          let err = null;
+          if (op.type === 'UPSERT_ACTIVE_CLOCK') {
+            ({ error: err } = await sb.from('active_clocks').upsert(toDbActiveClock(op.clock), { onConflict: 'employee_id' }));
+          } else if (op.type === 'DELETE_ACTIVE_CLOCK') {
+            ({ error: err } = await sb.from('active_clocks').delete().eq('employee_id', op.employeeId));
+          } else if (op.type === 'UPSERT_TIME_ENTRY') {
+            ({ error: err } = await sb.from('time_entries').upsert(toDbTimeEntry(op.entry), { onConflict: 'id' }));
+            if (!err) {
+              const local = tkState.timeEntries.find((t) => t.id === op.entry.id);
+              if (local) local.syncStatus = 'synced';
+            }
+          } else if (op.type === 'DELETE_TIME_ENTRY') {
+            ({ error: err } = await sb.from('time_entries').delete().eq('id', op.entryId));
+          } else if (op.type === 'UPSERT_DAILY_LOG') {
+            ({ error: err } = await sb.from('daily_logs').upsert({
+              id: op.log.id,
+              log_date: op.log.date,
+              job_id: op.log.jobId,
+              author_id: op.log.authorId || null,
+              author: op.log.author,
+              weather: op.log.weather || '',
+              crew_count: Number(op.log.crewCount) || 1,
+              concrete_yards: Number(op.log.concreteYards) || 0,
+              notes: op.log.notes || ''
+            }, { onConflict: 'id' }));
+          } else if (op.type === 'UPSERT_SUPERVISOR_CREW') {
+            ({ error: err } = await sb.from('supervisor_crews').upsert({
+              supervisor_id: op.supervisorId,
+              member_ids: op.memberIds,
+              updated_at: new Date().toISOString()
+            }, { onConflict: 'supervisor_id' }));
+          } else if (op.type === 'UPDATE_EMPLOYEE') {
+            ({ error: err } = await sb.from('employees').update(op.patch).eq('id', op.empId));
+          } else if (op.type === 'UPDATE_JOB') {
+            ({ error: err } = await sb.from('jobs').update(op.patch).eq('id', op.jobId));
+          } else if (op.type === 'UPSERT_WORK_CLASS') {
+            ({ error: err } = await sb.from('work_classifications').upsert({
+              id: op.wc.id,
+              code: op.wc.code,
+              name: op.wc.name,
+              updated_at: new Date().toISOString()
+            }, { onConflict: 'id' }));
+          } else if (op.type === 'DELETE_WORK_CLASS') {
+            ({ error: err } = await sb.from('work_classifications').delete().eq('id', op.wcId));
+          } else if (op.type === 'UPSERT_RULES') {
+            ({ error: err } = await sb.from('app_settings').upsert({
+              id: RULES_SETTINGS_ID,
+              ocr_api_key: JSON.stringify(op.rules),
+              updated_at: new Date().toISOString()
+            }, { onConflict: 'id' }));
+          } else if (op.type === 'UPSERT_AUDIT') {
+            ({ error: err } = await sb.from('time_audit_logs').upsert(op.row, { onConflict: 'id' }));
+          }
+
+          if (err) throw err;
+          flushed += 1;
+        } catch (opErr) {
+          console.warn('[Timekeeping] Outbox op deferred:', op.type, opErr?.message || opErr);
+          remaining.push(op);
+        }
+      }
+
+      tkState.outbox = remaining;
+      if (flushed > 0) {
+        tkState.lastSyncedAt = new Date().toISOString();
+        await persistLocal();
+        emitChange();
+        if (!silent) notify(`Synced ${flushed} queued time update(s)`, false);
+      }
+      return { ok: remaining.length === 0, flushed };
+    } finally {
+      flushInFlight = false;
+    }
+  }
+
+  async function syncFromSupabase({ includeAll = true } = {}) {
+    const sb = getSupabase();
+    if (!sb || !isAppOnline()) return false;
+    if (tkState.outbox.length > 0) {
+      await flushOutbox({ silent: true });
+    }
+
+    tkState.syncing = true;
+    try {
+      const pendingEntryIds = new Set(
+        tkState.outbox
+          .filter((o) => o.type === 'UPSERT_TIME_ENTRY' && o.entry)
+          .map((o) => o.entry.id)
+      );
+      const pendingClockEmps = new Set(
+        tkState.outbox
+          .filter((o) => o.type === 'UPSERT_ACTIVE_CLOCK' || o.type === 'DELETE_ACTIVE_CLOCK')
+          .map((o) => o.employeeId || o.clock?.employeeId)
+      );
+
+      const calls = [
+        sb.from('active_clocks').select('*'),
+        sb.from('time_entries').select('*').order('work_date', { ascending: false }).order('start_time', { ascending: false }).limit(500)
+      ];
+
+      if (includeAll) {
+        calls.push(
+          sb.from('work_classifications').select('*').order('code'),
+          sb.from('daily_logs').select('*').order('log_date', { ascending: false }).order('created_at', { ascending: false }).limit(150),
+          sb.from('supervisor_crews').select('*'),
+          sb.from('app_settings').select('ocr_api_key').eq('id', RULES_SETTINGS_ID).maybeSingle()
+        );
+      }
+
+      const results = await Promise.all(calls);
+      const [clocksRes, entriesRes, wcRes, logsRes, crewsRes, rulesRes] = results;
+
+      if (!clocksRes.error && Array.isArray(clocksRes.data)) {
+        const nextClocks = {};
+        clocksRes.data.forEach((r) => {
+          nextClocks[r.employee_id] = fromDbActiveClock(r);
+        });
+        // Preserve any locally-queued offline clock mutations
+        pendingClockEmps.forEach((eid) => {
+          if (tkState.activeClocks[eid]) nextClocks[eid] = tkState.activeClocks[eid];
+          else delete nextClocks[eid];
+        });
+        tkState.activeClocks = nextClocks;
+      }
+
+      if (!entriesRes.error && Array.isArray(entriesRes.data)) {
+        const merged = new Map();
+        entriesRes.data.forEach((r) => {
+          const item = fromDbTimeEntry(r);
+          merged.set(item.id, item);
+        });
+        tkState.timeEntries.forEach((localTe) => {
+          if (pendingEntryIds.has(localTe.id)) merged.set(localTe.id, localTe);
+        });
+        tkState.timeEntries = Array.from(merged.values()).sort((a, b) =>
+          `${b.date}T${b.startTime}`.localeCompare(`${a.date}T${a.startTime}`)
+        );
+      }
+
+      if (includeAll) {
+        if (wcRes && !wcRes.error && Array.isArray(wcRes.data) && wcRes.data.length > 0) {
+          tkState.workClassifications = wcRes.data.map((w) => ({ id: w.id, code: w.code, name: w.name }));
+        }
+        if (logsRes && !logsRes.error && Array.isArray(logsRes.data)) {
+          tkState.dailyLogs = logsRes.data.map((r) => ({
+            id: r.id,
+            date: r.log_date,
+            jobId: r.job_id,
+            authorId: r.author_id || '',
+            author: r.author || '',
+            weather: r.weather || '',
+            crewCount: Number(r.crew_count) || 1,
+            concreteYards: Number(r.concrete_yards) || 0,
+            notes: r.notes || ''
+          }));
+        }
+        if (crewsRes && !crewsRes.error && Array.isArray(crewsRes.data)) {
+          const map = {};
+          crewsRes.data.forEach((r) => {
+            map[r.supervisor_id] = Array.isArray(r.member_ids) ? r.member_ids : [];
+          });
+          tkState.supervisorCrews = map;
+        }
+        if (rulesRes && !rulesRes.error && rulesRes.data?.ocr_api_key) {
+          try {
+            const parsed = JSON.parse(rulesRes.data.ocr_api_key);
+            tkState.rules = {
+              ...DEFAULT_RULES,
+              ...parsed,
+              ptoPolicy: { ...DEFAULT_RULES.ptoPolicy, ...(parsed.ptoPolicy || {}) }
+            };
+          } catch {}
+        }
+      }
+
+      tkState.lastSyncedAt = new Date().toISOString();
+      await persistLocal();
+      emitChange();
+      return true;
+    } catch (err) {
+      console.warn('[Timekeeping] Supabase pull skipped/error:', err?.message || err);
+      return false;
+    } finally {
+      tkState.syncing = false;
+    }
+  }
+
+  function subscribeRealtime() {
+    const sb = getSupabase();
+    if (!sb || realtimeChannel) return;
+    try {
+      const schedulePull = () => {
+        clearTimeout(realtimePullTimer);
+        realtimePullTimer = setTimeout(() => syncFromSupabase({ includeAll: false }), 350);
+      };
+      realtimeChannel = sb
+        .channel('act-timekeeping-live')
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'active_clocks' }, schedulePull)
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'time_entries' }, schedulePull)
+        .subscribe();
+    } catch {}
+  }
+
+  // =========================================================================
+  // 9. PUNCHING, CREW ROSTER, TIMECARD & SETUP MUTATIONS
+  // =========================================================================
+  function captureGpsNonBlocking() {
+    return new Promise((resolve) => {
+      if (!navigator.geolocation) return resolve(null);
+      let settled = false;
+      const timer = setTimeout(() => { if (!settled) { settled = true; resolve(null); } }, 1800);
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve({
+            lat: +pos.coords.latitude.toFixed(5),
+            lng: +pos.coords.longitude.toFixed(5),
+            accuracyM: Math.round(pos.coords.accuracy || 0)
+          });
+        },
+        () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(null);
+        },
+        { enableHighAccuracy: false, timeout: 1600, maximumAge: 120000 }
+      );
+    });
+  }
+
+  async function clockIn(empId, { jobId, workClassId = '', costCodeId = '' }) {
+    const check = validateHierarchy({ jobId, workClassId, costCodeId });
+    if (!check.ok) {
+      return { ok: false, error: check.errors[0] };
+    }
+    const gps = await captureGpsNonBlocking();
+    const clockObj = {
+      employeeId: empId,
+      entryId: makeId('TE'),
+      jobId,
+      workClassId: check.job.is_prevailing_wage ? workClassId : '',
+      costCodeId: costCodeId || '',
+      clockInIso: new Date().toISOString(),
+      breaks: [],
+      onBreak: false,
+      currentBreakStart: null,
+      currentBreakPaid: false,
+      gpsIn: gps
+    };
+    tkState.activeClocks[empId] = clockObj;
+    queueOutboxOp({ type: 'UPSERT_ACTIVE_CLOCK', clock: clockObj });
+    recordAudit(empId, 'CLOCK_IN', `Clocked in on ${check.job.name}`);
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return { ok: true, clock: clockObj };
+  }
+
+  async function startBreak(empId, paid = false) {
+    const ac = tkState.activeClocks[empId];
+    if (!ac || ac.onBreak) return false;
+    ac.onBreak = true;
+    ac.currentBreakStart = new Date().toISOString();
+    ac.currentBreakPaid = Boolean(paid);
+    queueOutboxOp({ type: 'UPSERT_ACTIVE_CLOCK', clock: { ...ac } });
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return true;
+  }
+
+  async function endBreak(empId) {
+    const ac = tkState.activeClocks[empId];
+    if (!ac || !ac.onBreak) return 0;
+    const mins = Math.max(1, Math.round((Date.now() - new Date(ac.currentBreakStart).getTime()) / 60000));
+    ac.breaks = Array.isArray(ac.breaks) ? ac.breaks : [];
+    ac.breaks.push({
+      start: ac.currentBreakStart,
+      end: new Date().toISOString(),
+      minutes: mins,
+      paid: Boolean(ac.currentBreakPaid)
+    });
+    ac.onBreak = false;
+    ac.currentBreakStart = null;
+    ac.currentBreakPaid = false;
+    queueOutboxOp({ type: 'UPSERT_ACTIVE_CLOCK', clock: { ...ac } });
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return mins;
+  }
+
+  async function clockOut(empId, { injuryReported = false, injuryNotes = '', notes = '', signed = true } = {}) {
+    const ac = tkState.activeClocks[empId];
+    if (!ac) return null;
+
+    if (ac.onBreak && ac.currentBreakStart) {
+      const mins = Math.max(1, Math.round((Date.now() - new Date(ac.currentBreakStart).getTime()) / 60000));
+      ac.breaks = Array.isArray(ac.breaks) ? ac.breaks : [];
+      ac.breaks.push({
+        start: ac.currentBreakStart,
+        end: new Date().toISOString(),
+        minutes: mins,
+        paid: Boolean(ac.currentBreakPaid)
+      });
+    }
+
+    const startD = new Date(ac.clockInIso);
+    const endD = new Date();
+    // Preserve exact minute punch; if punched out within the same minute, step +1 min so punch isn't 0
+    if (formatIsoDateLocal(startD) === formatIsoDateLocal(endD) &&
+        startD.getHours() === endD.getHours() &&
+        startD.getMinutes() === endD.getMinutes()) {
+      endD.setMinutes(endD.getMinutes() + 1);
+    }
+
+    const startTime = `${pad2(startD.getHours())}:${pad2(startD.getMinutes())}`;
+    const endTime = `${pad2(endD.getHours())}:${pad2(endD.getMinutes())}`;
+    const unpaidBreakMin = (ac.breaks || []).filter((b) => !b.paid).reduce((s, b) => s + (Number(b.minutes) || 0), 0);
+    const paidBreakMin = (ac.breaks || []).filter((b) => b.paid).reduce((s, b) => s + (Number(b.minutes) || 0), 0);
+
+    const entry = {
+      id: ac.entryId || makeId('TE'),
+      employeeId: empId,
+      date: formatIsoDateLocal(startD),
+      startTime,
+      endTime,
+      unpaidBreakMin,
+      paidBreakMin,
+      payId: 'REG',
+      jobId: ac.jobId,
+      workClassId: ac.workClassId || '',
+      costCodeId: ac.costCodeId || '',
+      status: signed ? 'Signed' : 'Draft',
+      signedByEmp: Boolean(signed),
+      injuryReported: Boolean(injuryReported),
+      injuryNotes: injuryNotes || '',
+      gpsIn: ac.gpsIn || null,
+      notes: notes || (injuryReported ? `INJURY REPORTED: ${injuryNotes}` : ''),
+      version: 1,
+      idempotencyKey: makeId('IDEM'),
+      syncStatus: isAppOnline() ? 'synced' : 'pending'
+    };
+
+    tkState.timeEntries.unshift(entry);
+    delete tkState.activeClocks[empId];
+
+    queueOutboxOp({ type: 'UPSERT_TIME_ENTRY', entry });
+    queueOutboxOp({ type: 'DELETE_ACTIVE_CLOCK', employeeId: empId });
+    recordAudit(entry.id, 'CLOCK_OUT', `Clocked out ${startTime}–${endTime}${injuryReported ? ' (INJURY FLAGGED)' : ''}`);
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return entry;
+  }
+
+  async function switchJobCode(empId, payload, note = 'Job / Cost Code switch') {
+    const check = validateHierarchy(payload);
+    if (!check.ok) return { ok: false, error: check.errors[0] };
+    await clockOut(empId, { notes: note, signed: false });
+    return clockIn(empId, payload);
+  }
+
+  async function addManualEntry(data) {
+    const payId = data.payId === 'PTO' ? 'PTO' : 'REG';
+    let jobId = data.jobId || '';
+    let workClassId = data.workClassId || '';
+    let costCodeId = data.costCodeId || '';
+
+    if (payId !== 'PTO') {
+      const check = validateHierarchy({ jobId, workClassId, costCodeId });
+      if (!check.ok) return { ok: false, error: check.errors[0] };
+      if (!check.job.is_prevailing_wage) workClassId = '';
+    } else if (!jobId) {
+      jobId = getJobs(false)[0]?.id || 'PTO';
+      workClassId = '';
+      costCodeId = '';
+    }
+
+    const entry = {
+      id: makeId('TE'),
+      employeeId: data.employeeId,
+      date: data.date || formatIsoDateLocal(new Date()),
+      startTime: data.startTime || '07:00',
+      endTime: data.endTime || '15:30',
+      unpaidBreakMin: payId === 'PTO' ? 0 : Math.max(0, Number(data.unpaidBreakMin) || 0),
+      paidBreakMin: 0,
+      payId,
+      jobId,
+      workClassId,
+      costCodeId,
+      status: 'Draft',
+      signedByEmp: false,
+      injuryReported: false,
+      injuryNotes: '',
+      gpsIn: null,
+      notes: (data.notes || '').trim(),
+      version: 1,
+      idempotencyKey: makeId('IDEM'),
+      syncStatus: isAppOnline() ? 'synced' : 'pending'
+    };
+
+    tkState.timeEntries.unshift(entry);
+    queueOutboxOp({ type: 'UPSERT_TIME_ENTRY', entry });
+    recordAudit(entry.id, 'CREATE', `Added manual ${payId} entry (${calcEntryHours(entry).toFixed(2)}h)`);
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return { ok: true, entry };
+  }
+
+  async function updateTimeEntry(entryId, updates, reason) {
+    const entry = tkState.timeEntries.find((t) => t.id === entryId);
+    if (!entry) return { ok: false, error: 'Time entry not found.' };
+    if (entry.status === 'Locked') return { ok: false, error: 'Locked entries cannot be edited.' };
+
+    const nextPay = updates.payId === 'PTO' ? 'PTO' : 'REG';
+    if (nextPay !== 'PTO') {
+      const check = validateHierarchy({
+        jobId: updates.jobId,
+        workClassId: updates.workClassId,
+        costCodeId: updates.costCodeId
+      });
+      if (!check.ok) return { ok: false, error: check.errors[0] };
+      if (!check.job.is_prevailing_wage) updates.workClassId = '';
+    }
+
+    Object.assign(entry, {
+      employeeId: updates.employeeId || entry.employeeId,
+      date: updates.date || entry.date,
+      startTime: updates.startTime || entry.startTime,
+      endTime: updates.endTime || entry.endTime,
+      unpaidBreakMin: nextPay === 'PTO' ? 0 : Math.max(0, Number(updates.unpaidBreakMin) || 0),
+      payId: nextPay,
+      jobId: updates.jobId || entry.jobId,
+      workClassId: updates.workClassId || '',
+      costCodeId: updates.costCodeId || '',
+      notes: updates.notes != null ? String(updates.notes).trim() : entry.notes,
+      version: (Number(entry.version) || 1) + 1,
+      syncStatus: isAppOnline() ? 'synced' : 'pending'
+    });
+
+    queueOutboxOp({ type: 'UPSERT_TIME_ENTRY', entry: { ...entry } });
+    recordAudit(entry.id, 'EDIT', `Edited timecard: ${reason || 'Adjusted hours'}`);
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return { ok: true, entry };
+  }
+
+  async function setEntryStatus(entryId, nextStatus) {
+    const entry = tkState.timeEntries.find((t) => t.id === entryId);
+    if (!entry) return false;
+    entry.status = nextStatus;
+    if (nextStatus === 'Signed') entry.signedByEmp = true;
+    entry.version = (Number(entry.version) || 1) + 1;
+    queueOutboxOp({ type: 'UPSERT_TIME_ENTRY', entry: { ...entry } });
+    recordAudit(entry.id, nextStatus.toUpperCase(), `Timecard marked ${nextStatus}`);
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return true;
+  }
+
+  async function bulkAdvanceStatus(weekOffset, fromStatus, toStatus) {
+    const targets = getEntriesForWeek(weekOffset).filter((te) => te.status === fromStatus);
+    if (targets.length === 0) return 0;
+    targets.forEach((te) => {
+      te.status = toStatus;
+      te.version = (Number(te.version) || 1) + 1;
+      queueOutboxOp({ type: 'UPSERT_TIME_ENTRY', entry: { ...te } });
+    });
+    recordAudit('BULK', toStatus.toUpperCase(), `Bulk moved ${targets.length} entries to ${toStatus}`);
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return targets.length;
+  }
+
+  async function deleteTimeEntry(entryId, reason = '') {
+    const idx = tkState.timeEntries.findIndex((t) => t.id === entryId);
+    if (idx === -1) return false;
+    if (tkState.timeEntries[idx].status === 'Locked') return false;
+    tkState.timeEntries.splice(idx, 1);
+    queueOutboxOp({ type: 'DELETE_TIME_ENTRY', entryId });
+    recordAudit(entryId, 'DELETE', reason || 'Deleted time entry');
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return true;
+  }
+
+  function getSupervisorCrewIds(supId = getActiveEmployee()?.id) {
+    if (!supId) return [];
+    const saved = tkState.supervisorCrews[supId];
+    if (Array.isArray(saved)) return saved;
+    return getEmployees(true).slice(0, 6).map((e) => e.id);
+  }
+
+  async function saveSupervisorCrew(supId, memberIds) {
+    const clean = Array.from(new Set(Array.isArray(memberIds) ? memberIds : []));
+    tkState.supervisorCrews[supId] = clean;
+    queueOutboxOp({ type: 'UPSERT_SUPERVISOR_CREW', supervisorId: supId, memberIds: clean });
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+  }
+
+  async function addDailyLog({ date, jobId, authorId, author, weather, crewCount, concreteYards, notes }) {
+    const log = {
+      id: makeId('DL'),
+      date: date || formatIsoDateLocal(new Date()),
+      jobId,
+      authorId: authorId || getActiveEmployee()?.id || '',
+      author: author || getActiveEmployee()?.full_name || 'Supervisor',
+      weather: (weather || '').trim(),
+      crewCount: Math.max(1, Number(crewCount) || 1),
+      concreteYards: Math.max(0, Number(concreteYards) || 0),
+      notes: (notes || '').trim()
+    };
+    tkState.dailyLogs.unshift(log);
+    queueOutboxOp({ type: 'UPSERT_DAILY_LOG', log });
+    recordAudit(log.id, 'DAILY_LOG', `Daily field log (${log.concreteYards} CY)`);
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return log;
+  }
+
+  async function toggleEmployeeSelfClock(empId) {
+    const emp = findEmployee(empId);
+    if (!emp || emp.id === 'ADMIN') return false;
+    emp.can_self_clock = !emp.can_self_clock;
+    queueOutboxOp({ type: 'UPDATE_EMPLOYEE', empId, patch: { can_self_clock: emp.can_self_clock } });
+    recordAudit(empId, 'PERM_CHANGE', `${emp.full_name} self-clock set to ${emp.can_self_clock}`);
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return emp.can_self_clock;
+  }
+
+  async function saveEmployeePto(empId, { ptoBal, hireDate, ptoOverride }) {
+    const emp = findEmployee(empId);
+    if (!emp || emp.id === 'ADMIN') return false;
+    emp.pto_bal = Math.max(0, +(Number(ptoBal) || 0).toFixed(2));
+    emp.hire_date = hireDate || null;
+    emp.pto_override = ptoOverride || null;
+    queueOutboxOp({
+      type: 'UPDATE_EMPLOYEE',
+      empId,
+      patch: {
+        pto_bal: emp.pto_bal,
+        hire_date: emp.hire_date,
+        pto_override: emp.pto_override
+      }
+    });
+    recordAudit(empId, 'PTO_UPDATE', `Updated PTO balance (${emp.pto_bal}h) for ${emp.full_name}`);
+    await applyAnniversaryPtoGrants();
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return true;
+  }
+
+  async function saveTimeRules(partialRules) {
+    tkState.rules = {
+      ...tkState.rules,
+      ...partialRules,
+      ptoPolicy: {
+        ...(tkState.rules.ptoPolicy || DEFAULT_RULES.ptoPolicy),
+        ...(partialRules.ptoPolicy || {})
+      }
+    };
+    queueOutboxOp({ type: 'UPSERT_RULES', rules: tkState.rules });
+    recordAudit('RULES', 'UPDATE_RULES', 'Updated timekeeping & PTO settings');
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+  }
+
+  async function toggleJobPrevailingWage(jobId) {
+    const job = findJob(jobId);
+    if (!job) return false;
+    job.is_prevailing_wage = !job.is_prevailing_wage;
+    // Sync across both state.jobs and state.allJobs
+    getJobs(true).forEach((j) => {
+      if (j.id === jobId) j.is_prevailing_wage = job.is_prevailing_wage;
+    });
+    queueOutboxOp({ type: 'UPDATE_JOB', jobId, patch: { is_prevailing_wage: job.is_prevailing_wage } });
+    recordAudit(jobId, 'PW_TOGGLE', `${job.name} Prevailing Wage set to ${job.is_prevailing_wage}`);
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return job.is_prevailing_wage;
+  }
+
+  async function saveJobWorkClassOverrides(jobId, listOrNull) {
+    const job = findJob(jobId);
+    if (!job) return false;
+    const clean = Array.isArray(listOrNull) ? listOrNull.map((w) => ({ id: w.id, code: w.code, name: w.name })) : null;
+    job.work_class_overrides = clean;
+    getJobs(true).forEach((j) => {
+      if (j.id === jobId) j.work_class_overrides = clean;
+    });
+    queueOutboxOp({ type: 'UPDATE_JOB', jobId, patch: { work_class_overrides: clean } });
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return true;
+  }
+
+  async function upsertWorkClassification(wc, scopeJobId = 'STANDARD') {
+    const clean = { id: wc.id || makeId('WC'), code: wc.code.trim(), name: wc.name.trim() };
+    if (scopeJobId && scopeJobId !== 'STANDARD') {
+      const job = findJob(scopeJobId);
+      if (!job) return false;
+      const list = Array.isArray(job.work_class_overrides)
+        ? job.work_class_overrides.map((w) => ({ ...w }))
+        : tkState.workClassifications.map((w) => ({ ...w }));
+      const idx = list.findIndex((w) => w.id === clean.id);
+      if (idx >= 0) list[idx] = clean;
+      else list.push(clean);
+      return saveJobWorkClassOverrides(scopeJobId, list);
+    }
+
+    const idx = tkState.workClassifications.findIndex((w) => w.id === clean.id);
+    if (idx >= 0) tkState.workClassifications[idx] = clean;
+    else tkState.workClassifications.push(clean);
+    queueOutboxOp({ type: 'UPSERT_WORK_CLASS', wc: clean });
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return true;
+  }
+
+  async function deleteWorkClassification(wcId, scopeJobId = 'STANDARD') {
+    if (scopeJobId && scopeJobId !== 'STANDARD') {
+      const job = findJob(scopeJobId);
+      if (!job || !Array.isArray(job.work_class_overrides)) return false;
+      const next = job.work_class_overrides.filter((w) => w.id !== wcId);
+      return saveJobWorkClassOverrides(scopeJobId, next);
+    }
+    tkState.workClassifications = tkState.workClassifications.filter((w) => w.id !== wcId);
+    queueOutboxOp({ type: 'DELETE_WORK_CLASS', wcId });
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return true;
+  }
+
+  async function setKioskLocked(locked) {
+    tkState.kioskLocked = Boolean(locked);
+    document.body.classList.toggle('act-kiosk-locked', tkState.kioskLocked);
+    await persistLocal();
+    emitChange();
+  }
+
+  // =========================================================================
+  // 10. SAGE 300 CRE HOURS-ONLY EXPORTS (ZERO DOLLARS, ZERO OT)
+  // =========================================================================
+  function downloadTextFile(filename, content, mime = 'text/plain;charset=utf-8') {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function exportSageTimeTxt(weekOffset = 0) {
+    const { bounds, entries } = computeWeeklyHoursSummary(weekOffset);
+    const lines = entries.map((te) => {
+      const emp = findEmployee(te.employeeId);
+      const job = findJob(te.jobId);
+      const cc = findCostCode(te.costCodeId);
+      const wc = findWorkClass(te.jobId, te.workClassId);
+      const hrs = calcEntryHours(te);
+      const [y, m, d] = String(te.date || '').split('-');
+      const sageDate = (m && d && y) ? `${m}/${d}/${y}` : te.date;
+      const sageEmp = emp?.sage_emp_id || te.employeeId || '';
+      const sageJob = job?.sage_job_number || te.jobId || '';
+      const sageCc = cc?.sage_cost_code || (cc?.name ? cc.name.split(/\s+/)[0] : '');
+      const cleanNote = String(te.notes || '').replace(/,/g, ';').replace(/\r?\n/g, ' ');
+      return [
+        sageEmp,
+        sageJob,
+        '',
+        sageCc,
+        'L',
+        te.payId || 'REG',
+        hrs.toFixed(2),
+        '',
+        sageDate,
+        (job && job.is_prevailing_wage && wc) ? wc.code : '',
+        '',
+        cleanNote
+      ].join(',');
+    });
+    downloadTextFile(`Sage300_Hours_${bounds.startDate}_to_${bounds.endDate}.txt`, lines.join('\r\n'));
+    return lines.length;
+  }
+
+  function exportWeeklyHoursCsv(weekOffset = 0) {
+    const { bounds, rows } = computeWeeklyHoursSummary(weekOffset);
+    const header = ['Sage_Emp_ID', 'Employee_Name', 'Worked_Hrs', 'PTO_Hrs', 'Prevailing_Wage_Hrs', 'Total_Hrs'];
+    const body = rows.map((r) => [
+      `"${r.employee.sage_emp_id || r.employee.id}"`,
+      `"${String(r.employee.full_name || '').replace(/"/g, '""')}"`,
+      r.workedHours.toFixed(2),
+      r.ptoHours.toFixed(2),
+      r.pwHours.toFixed(2),
+      r.totalHours.toFixed(2)
+    ].join(','));
+    downloadTextFile(
+      `ACT_Weekly_Hours_${bounds.startDate}_to_${bounds.endDate}.csv`,
+      [header.join(','), ...body].join('\r\n'),
+      'text/csv;charset=utf-8'
+    );
+    return rows.length;
+  }
+
+  function exportCertifiedPwCsv(weekOffset = 0) {
+    const { bounds, pwLines } = computeWeeklyHoursSummary(weekOffset);
+    const header = ['Date', 'Sage_Job_Number', 'Job_Name', 'Sage_Emp_ID', 'Employee_Name', 'Work_Class_Code', 'Work_Class_Name', 'Cost_Code', 'Hours'];
+    const body = pwLines.map((l) => [
+      l.date,
+      `"${l.sageJobNumber}"`,
+      `"${String(l.jobName || '').replace(/"/g, '""')}"`,
+      `"${l.sageEmpId}"`,
+      `"${String(l.employeeName || '').replace(/"/g, '""')}"`,
+      l.workClassCode,
+      `"${String(l.workClassName || '').replace(/"/g, '""')}"`,
+      `"${l.costCode}"`,
+      l.hours.toFixed(2)
+    ].join(','));
+    downloadTextFile(
+      `ACT_PrevailingWage_Hours_${bounds.startDate}_to_${bounds.endDate}.csv`,
+      [header.join(','), ...body].join('\r\n'),
+      'text/csv;charset=utf-8'
+    );
+    return pwLines.length;
+  }
+
+  // =========================================================================
+  // 11. BOOTSTRAP & PUBLIC API
+  // =========================================================================
+  async function init() {
+    if (tkState.initialized) return;
+    tkState.initialized = true;
+
+    const cached = await LocalStore.load();
+    if (cached && typeof cached === 'object') {
+      if (cached.rules) {
+        tkState.rules = {
+          ...DEFAULT_RULES,
+          ...cached.rules,
+          ptoPolicy: { ...DEFAULT_RULES.ptoPolicy, ...(cached.rules.ptoPolicy || {}) }
+        };
+      }
+      if (Array.isArray(cached.workClassifications) && cached.workClassifications.length) {
+        tkState.workClassifications = cached.workClassifications;
+      }
+      if (cached.activeClocks && typeof cached.activeClocks === 'object') tkState.activeClocks = cached.activeClocks;
+      if (Array.isArray(cached.timeEntries)) tkState.timeEntries = cached.timeEntries;
+      if (Array.isArray(cached.dailyLogs)) tkState.dailyLogs = cached.dailyLogs;
+      if (cached.supervisorCrews && typeof cached.supervisorCrews === 'object') tkState.supervisorCrews = cached.supervisorCrews;
+      if (Array.isArray(cached.auditLogs)) tkState.auditLogs = cached.auditLogs;
+      if (Array.isArray(cached.outbox)) tkState.outbox = cached.outbox;
+      tkState.kioskLocked = Boolean(cached.kioskLocked);
+      document.body.classList.toggle('act-kiosk-locked', tkState.kioskLocked);
+    }
+
+    emitChange();
+
+    if (isAppOnline()) {
+      await flushOutbox({ silent: true });
+      await syncFromSupabase({ includeAll: true });
+      await applyAnniversaryPtoGrants();
+      subscribeRealtime();
+    }
+  }
+
+  window.addEventListener('online', () => {
+    flushOutbox({ silent: false }).then(() => syncFromSupabase({ includeAll: false }));
+    subscribeRealtime();
+  });
+
+  setInterval(() => {
+    if (isAppOnline() && tkState.outbox.length > 0) {
+      flushOutbox({ silent: true });
+    }
+  }, 10000);
+
+  window.ACTTimeEngine = {
+    state: tkState,
+    init,
+    syncFromSupabase,
+    flushOutbox,
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+
+    // Bridges & RBAC
+    isOnline: isAppOnline,
+    getEffectiveRole,
+    getEmployees,
+    getJobs,
+    findJob,
+    findEmployee,
+    getActiveEmployee,
+    getEmployeeRole,
+    canSelfClock,
+    getCostCodesForJob,
+    findCostCode,
+
+    // Math & Validation
+    getWeekBounds,
+    getEntriesForWeek,
+    calcEntryHours,
+    getActiveClockHours,
+    getWorkClassificationsForJob,
+    findWorkClass,
+    validateHierarchy,
+    getEmployeePtoPolicy,
+    calcEmployeePtoStatus,
+    computeWeeklyHoursSummary,
+    getJobHoursSummary,
+
+    // Mutations
+    clockIn,
+    clockOut,
+    startBreak,
+    endBreak,
+    switchJobCode,
+    addManualEntry,
+    updateTimeEntry,
+    setEntryStatus,
+    bulkAdvanceStatus,
+    deleteTimeEntry,
+    getSupervisorCrewIds,
+    saveSupervisorCrew,
+    addDailyLog,
+    toggleEmployeeSelfClock,
+    saveEmployeePto,
+    saveTimeRules,
+    toggleJobPrevailingWage,
+    saveJobWorkClassOverrides,
+    upsertWorkClassification,
+    deleteWorkClassification,
+    setKioskLocked,
+
+    // Exports (Hours Only)
+    exportSageTimeTxt,
+    exportWeeklyHoursCsv,
+    exportCertifiedPwCsv
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => setTimeout(init, 250));
+  } else {
+    setTimeout(init, 250);
+  }
+})();
