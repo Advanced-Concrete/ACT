@@ -5,6 +5,7 @@
 //   2. Compact Top Bar & Account Popover                    [window.ACTTopBar]
 //   3. 2-Step Confirmation Guard (Jobs & Cost Codes)        [window.ACTDoubleConfirm]
 //   4. Native Back Button & History Controller              [window.ACTBackNav]
+//   5. Unified Wireframe Drawer Icons
 // =========================================================================
 (function initACTUiShell() {
   'use strict';
@@ -46,9 +47,49 @@
   }
 
   // =========================================================================
-  // 1. THEME TOGGLE (DARK / OUTDOOR LIGHT MODE)
+  // 1. THEME TOGGLE (DARK / OUTDOOR LIGHT MODE) & WIREFRAME DRAWER ICONS
   // =========================================================================
   const THEME_KEY = 'act_theme_mode';
+
+  const DRAWER_WIREFRAME_ICONS = {
+    menuFeatCalendar: `<svg class="w-4 h-4 text-cyan-400 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/></svg>`,
+    menuFeatCalc: `<svg class="w-4 h-4 text-amber-400 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="2" stroke-linecap="round" stroke-linejoin="round"/><path stroke-linecap="round" stroke-linejoin="round" d="M9 7h6M9 11h.01M12 11h.01M15 11h.01M9 14h.01M12 14h.01M15 14v3M9 17h.01M12 17h.01"/></svg>`,
+    menuFeatDocuments: `<svg class="w-4 h-4 text-violet-400 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M8 7v8a2 2 0 002 2h6M8 7V5a2 2 0 012-2h4.586a1 1 0 01.707.293l4.414 4.414a1 1 0 01.293.707V15a2 2 0 01-2 2h-2M8 7H6a2 2 0 00-2 2v10a2 2 0 002 2h8a2 2 0 002-2v-2"/></svg>`
+  };
+
+  function upgradeDrawerIcons() {
+    Object.entries(DRAWER_WIREFRAME_ICONS).forEach(([btnId, svgHtml]) => {
+      const btn = document.getElementById(btnId);
+      if (!btn || btn.dataset.actIconUpgraded === '1') return;
+
+      const leftWrap = btn.querySelector('span') || btn;
+      const tpl = document.createElement('template');
+      tpl.innerHTML = svgHtml.trim();
+      const svgEl = tpl.content.firstElementChild;
+      if (!svgEl) return;
+
+      const existingSvg = leftWrap.querySelector('svg');
+      if (existingSvg) {
+        existingSvg.replaceWith(svgEl);
+      } else {
+        const firstChild = leftWrap.firstElementChild;
+        if (firstChild && !/[a-z0-9]/i.test((firstChild.textContent || '').trim())) {
+          firstChild.replaceWith(svgEl);
+        } else {
+          // Strip any leading emoji text node before prepending the SVG
+          for (const node of Array.from(leftWrap.childNodes)) {
+            if (node.nodeType === Node.TEXT_NODE && node.textContent.trim()) {
+              node.textContent = node.textContent.replace(/^[^\w]+/, '').trimStart();
+              break;
+            }
+          }
+          leftWrap.insertBefore(svgEl, leftWrap.firstChild);
+        }
+      }
+
+      btn.dataset.actIconUpgraded = '1';
+    });
+  }
 
   function getSavedTheme() {
     try {
@@ -122,10 +163,12 @@
       </div>
       <div class="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-950 border border-slate-800">
         <button id="actThemeBtnDark" type="button">
-          <span>🌙</span><span>Dark</span>
+          <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z"/></svg>
+          <span>Dark</span>
         </button>
         <button id="actThemeBtnLight" type="button">
-          <span>☀️</span><span>Light</span>
+          <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z"/></svg>
+          <span>Light</span>
         </button>
       </div>
     `;
@@ -966,6 +1009,7 @@
   // =========================================================================
   const KNOWN_MODALS = [
     'actDoubleConfirmModal',
+    'actCalcSettingsModal',
     'fullscreenZoomModal',
     'bpCalLengthModal',
     'bpScaleModal',
@@ -1153,6 +1197,7 @@
     window.ACTBlueprints?.close?.();
     window.ACTCalendar?.close?.();
     window.ACTDocuments?.close?.();
+    window.ACTCalc?.close?.();
 
     const baseIds = ['viewCrew', 'viewAdmin', 'viewOtherModule', 'viewPmPortal', 'roleWorkspaceQuickBar'];
     baseIds.forEach((id) => document.getElementById(id)?.classList.add('hidden'));
@@ -1402,6 +1447,7 @@
   // =========================================================================
   function syncShellUi() {
     ensureSidebarThemeToggle();
+    upgradeDrawerIcons();
     if (!tb.mounted) applyTopBarUpgrade();
     else renderTopBarUserChip();
     syncNavUserChange();
@@ -1440,6 +1486,7 @@
     if (typeof prevOpenMenu === 'function') {
       window.openSideMenu = function () {
         closeTopBarPopover();
+        upgradeDrawerIcons();
         return prevOpenMenu.apply(this, arguments);
       };
     }
@@ -1455,7 +1502,8 @@
           const isSubModule =
             featureKey === 'blueprints' ||
             featureKey === 'calendar' ||
-            featureKey === 'documents';
+            featureKey === 'documents' ||
+            featureKey === 'calc';
 
           if (isSubModule) {
             const top = nav.viewStack[nav.viewStack.length - 1];
@@ -1549,6 +1597,7 @@
   function bootShell() {
     applyTheme(getSavedTheme(), false);
     ensureSidebarThemeToggle();
+    upgradeDrawerIcons();
     applyTopBarUpgrade();
     initRootHistoryState();
     nav.activeUserKey = getActiveUserKey();
@@ -1556,7 +1605,10 @@
     installBackNavObservers();
     nav.lastSignature = computeLayerSignature();
     window.addEventListener('popstate', handleNativeBack);
-    setTimeout(applyTopBarUpgrade, 350);
+    setTimeout(() => {
+      applyTopBarUpgrade();
+      upgradeDrawerIcons();
+    }, 350);
   }
 
   if (document.readyState === 'loading') {
