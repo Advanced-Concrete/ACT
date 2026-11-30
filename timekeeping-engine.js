@@ -762,6 +762,8 @@
               concrete_yards: Number(op.log.concreteYards) || 0,
               notes: op.log.notes || ''
             }, { onConflict: 'id' }));
+          } else if (op.type === 'DELETE_DAILY_LOG') {
+            ({ error: err } = await sb.from('daily_logs').delete().eq('id', op.logId));
           } else if (op.type === 'UPSERT_SUPERVISOR_CREW') {
             ({ error: err } = await sb.from('supervisor_crews').upsert({
               supervisor_id: op.supervisorId,
@@ -826,10 +828,25 @@
           .filter((o) => o.type === 'UPSERT_TIME_ENTRY' && o.entry)
           .map((o) => o.entry.id)
       );
+      const pendingDeletedEntryIds = new Set(
+        tkState.outbox
+          .filter((o) => o.type === 'DELETE_TIME_ENTRY' && o.entryId)
+          .map((o) => o.entryId)
+      );
       const pendingClockEmps = new Set(
         tkState.outbox
           .filter((o) => o.type === 'UPSERT_ACTIVE_CLOCK' || o.type === 'DELETE_ACTIVE_CLOCK')
           .map((o) => o.employeeId || o.clock?.employeeId)
+      );
+      const pendingLogIds = new Set(
+        tkState.outbox
+          .filter((o) => o.type === 'UPSERT_DAILY_LOG' && o.log)
+          .map((o) => o.log.id)
+      );
+      const pendingDeletedLogIds = new Set(
+        tkState.outbox
+          .filter((o) => o.type === 'DELETE_DAILY_LOG' && o.logId)
+          .map((o) => o.logId)
       );
 
       const calls = [
@@ -854,7 +871,6 @@
         clocksRes.data.forEach((r) => {
           nextClocks[r.employee_id] = fromDbActiveClock(r);
         });
-        // Preserve any locally-queued offline clock mutations
         pendingClockEmps.forEach((eid) => {
           if (tkState.activeClocks[eid]) nextClocks[eid] = tkState.activeClocks[eid];
           else delete nextClocks[eid];
@@ -865,6 +881,7 @@
       if (!entriesRes.error && Array.isArray(entriesRes.data)) {
         const merged = new Map();
         entriesRes.data.forEach((r) => {
+          if (pendingDeletedEntryIds.has(r.id)) return;
           const item = fromDbTimeEntry(r);
           merged.set(item.id, item);
         });
@@ -881,17 +898,27 @@
           tkState.workClassifications = wcRes.data.map((w) => ({ id: w.id, code: w.code, name: w.name }));
         }
         if (logsRes && !logsRes.error && Array.isArray(logsRes.data)) {
-          tkState.dailyLogs = logsRes.data.map((r) => ({
-            id: r.id,
-            date: r.log_date,
-            jobId: r.job_id,
-            authorId: r.author_id || '',
-            author: r.author || '',
-            weather: r.weather || '',
-            crewCount: Number(r.crew_count) || 1,
-            concreteYards: Number(r.concrete_yards) || 0,
-            notes: r.notes || ''
-          }));
+          const mergedLogs = new Map();
+          logsRes.data.forEach((r) => {
+            if (pendingDeletedLogIds.has(r.id)) return;
+            mergedLogs.set(r.id, {
+              id: r.id,
+              date: r.log_date,
+              jobId: r.job_id,
+              authorId: r.author_id || '',
+              author: r.author || '',
+              weather: r.weather || '',
+              crewCount: Number(r.crew_count) || 1,
+              concreteYards: Number(r.concrete_yards) || 0,
+              notes: r.notes || ''
+            });
+          });
+          tkState.dailyLogs.forEach((localLog) => {
+            if (pendingLogIds.has(localLog.id)) mergedLogs.set(localLog.id, localLog);
+          });
+          tkState.dailyLogs = Array.from(mergedLogs.values()).sort((a, b) =>
+            String(b.date || '').localeCompare(String(a.date || ''))
+          );
         }
         if (crewsRes && !crewsRes.error && Array.isArray(crewsRes.data)) {
           const map = {};
@@ -941,7 +968,7 @@
   }
 
   // =========================================================================
-  // 9. PUNCHING, CREW ROSTER, TIMECARD & SETUP MUTATIONS
+  // 9. PUNCHING, CREW ROSTER, TIMECARD, DAILY LOG & SETUP MUTATIONS
   // =========================================================================
   function captureGpsNonBlocking() {
     return new Promise((resolve) => {
@@ -1049,7 +1076,6 @@
 
     const startD = new Date(ac.clockInIso);
     const endD = new Date();
-    // Preserve exact minute punch; if punched out within the same minute, step +1 min so punch isn't 0
     if (formatIsoDateLocal(startD) === formatIsoDateLocal(endD) &&
         startD.getHours() === endD.getHours() &&
         startD.getMinutes() === endD.getMinutes()) {
@@ -1261,6 +1287,7 @@
       notes: (notes || '').trim()
     };
     tkState.dailyLogs.unshift(log);
+    tkState.dailyLogs.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
     queueOutboxOp({ type: 'UPSERT_DAILY_LOG', log });
     recordAudit(log.id, 'DAILY_LOG', `Daily field log (${log.concreteYards} CY)`);
     await persistLocal();
@@ -1269,341 +1296,16 @@
     return log;
   }
 
-  async function toggleEmployeeSelfClock(empId) {
-    const emp = findEmployee(empId);
-    if (!emp || emp.id === 'ADMIN') return false;
-    emp.can_self_clock = !emp.can_self_clock;
-    queueOutboxOp({ type: 'UPDATE_EMPLOYEE', empId, patch: { can_self_clock: emp.can_self_clock } });
-    recordAudit(empId, 'PERM_CHANGE', `${emp.full_name} self-clock set to ${emp.can_self_clock}`);
-    await persistLocal();
-    emitChange();
-    flushOutbox();
-    return emp.can_self_clock;
-  }
+  async function updateDailyLog(logId, { date, jobId, weather, crewCount, concreteYards, notes }) {
+    const log = tkState.dailyLogs.find((dl) => dl.id === logId);
+    if (!log) return { ok: false, error: 'Daily log not found.' };
 
-  async function saveEmployeePto(empId, { ptoBal, hireDate, ptoOverride }) {
-    const emp = findEmployee(empId);
-    if (!emp || emp.id === 'ADMIN') return false;
-    emp.pto_bal = Math.max(0, +(Number(ptoBal) || 0).toFixed(2));
-    emp.hire_date = hireDate || null;
-    emp.pto_override = ptoOverride || null;
-    queueOutboxOp({
-      type: 'UPDATE_EMPLOYEE',
-      empId,
-      patch: {
-        pto_bal: emp.pto_bal,
-        hire_date: emp.hire_date,
-        pto_override: emp.pto_override
-      }
-    });
-    recordAudit(empId, 'PTO_UPDATE', `Updated PTO balance (${emp.pto_bal}h) for ${emp.full_name}`);
-    await applyAnniversaryPtoGrants();
-    await persistLocal();
-    emitChange();
-    flushOutbox();
-    return true;
-  }
+    log.date = date || log.date;
+    log.jobId = jobId || log.jobId;
+    log.weather = weather != null ? String(weather).trim() : log.weather;
+    log.crewCount = Math.max(1, Number(crewCount) || 1);
+    log.concreteYards = Math.max(0, Number(concreteYards) || 0);
+    log.notes = notes != null ? String(notes).trim() : log.notes;
 
-  async function saveTimeRules(partialRules) {
-    tkState.rules = {
-      ...tkState.rules,
-      ...partialRules,
-      ptoPolicy: {
-        ...(tkState.rules.ptoPolicy || DEFAULT_RULES.ptoPolicy),
-        ...(partialRules.ptoPolicy || {})
-      }
-    };
-    queueOutboxOp({ type: 'UPSERT_RULES', rules: tkState.rules });
-    recordAudit('RULES', 'UPDATE_RULES', 'Updated timekeeping & PTO settings');
-    await persistLocal();
-    emitChange();
-    flushOutbox();
-  }
-
-  async function toggleJobPrevailingWage(jobId) {
-    const job = findJob(jobId);
-    if (!job) return false;
-    job.is_prevailing_wage = !job.is_prevailing_wage;
-    // Sync across both state.jobs and state.allJobs
-    getJobs(true).forEach((j) => {
-      if (j.id === jobId) j.is_prevailing_wage = job.is_prevailing_wage;
-    });
-    queueOutboxOp({ type: 'UPDATE_JOB', jobId, patch: { is_prevailing_wage: job.is_prevailing_wage } });
-    recordAudit(jobId, 'PW_TOGGLE', `${job.name} Prevailing Wage set to ${job.is_prevailing_wage}`);
-    await persistLocal();
-    emitChange();
-    flushOutbox();
-    return job.is_prevailing_wage;
-  }
-
-  async function saveJobWorkClassOverrides(jobId, listOrNull) {
-    const job = findJob(jobId);
-    if (!job) return false;
-    const clean = Array.isArray(listOrNull) ? listOrNull.map((w) => ({ id: w.id, code: w.code, name: w.name })) : null;
-    job.work_class_overrides = clean;
-    getJobs(true).forEach((j) => {
-      if (j.id === jobId) j.work_class_overrides = clean;
-    });
-    queueOutboxOp({ type: 'UPDATE_JOB', jobId, patch: { work_class_overrides: clean } });
-    await persistLocal();
-    emitChange();
-    flushOutbox();
-    return true;
-  }
-
-  async function upsertWorkClassification(wc, scopeJobId = 'STANDARD') {
-    const clean = { id: wc.id || makeId('WC'), code: wc.code.trim(), name: wc.name.trim() };
-    if (scopeJobId && scopeJobId !== 'STANDARD') {
-      const job = findJob(scopeJobId);
-      if (!job) return false;
-      const list = Array.isArray(job.work_class_overrides)
-        ? job.work_class_overrides.map((w) => ({ ...w }))
-        : tkState.workClassifications.map((w) => ({ ...w }));
-      const idx = list.findIndex((w) => w.id === clean.id);
-      if (idx >= 0) list[idx] = clean;
-      else list.push(clean);
-      return saveJobWorkClassOverrides(scopeJobId, list);
-    }
-
-    const idx = tkState.workClassifications.findIndex((w) => w.id === clean.id);
-    if (idx >= 0) tkState.workClassifications[idx] = clean;
-    else tkState.workClassifications.push(clean);
-    queueOutboxOp({ type: 'UPSERT_WORK_CLASS', wc: clean });
-    await persistLocal();
-    emitChange();
-    flushOutbox();
-    return true;
-  }
-
-  async function deleteWorkClassification(wcId, scopeJobId = 'STANDARD') {
-    if (scopeJobId && scopeJobId !== 'STANDARD') {
-      const job = findJob(scopeJobId);
-      if (!job || !Array.isArray(job.work_class_overrides)) return false;
-      const next = job.work_class_overrides.filter((w) => w.id !== wcId);
-      return saveJobWorkClassOverrides(scopeJobId, next);
-    }
-    tkState.workClassifications = tkState.workClassifications.filter((w) => w.id !== wcId);
-    queueOutboxOp({ type: 'DELETE_WORK_CLASS', wcId });
-    await persistLocal();
-    emitChange();
-    flushOutbox();
-    return true;
-  }
-
-  async function setKioskLocked(locked) {
-    tkState.kioskLocked = Boolean(locked);
-    document.body.classList.toggle('act-kiosk-locked', tkState.kioskLocked);
-    await persistLocal();
-    emitChange();
-  }
-
-  // =========================================================================
-  // 10. SAGE 300 CRE HOURS-ONLY EXPORTS (ZERO DOLLARS, ZERO OT)
-  // =========================================================================
-  function downloadTextFile(filename, content, mime = 'text/plain;charset=utf-8') {
-    const blob = new Blob([content], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }
-
-  function exportSageTimeTxt(weekOffset = 0) {
-    const { bounds, entries } = computeWeeklyHoursSummary(weekOffset);
-    const lines = entries.map((te) => {
-      const emp = findEmployee(te.employeeId);
-      const job = findJob(te.jobId);
-      const cc = findCostCode(te.costCodeId);
-      const wc = findWorkClass(te.jobId, te.workClassId);
-      const hrs = calcEntryHours(te);
-      const [y, m, d] = String(te.date || '').split('-');
-      const sageDate = (m && d && y) ? `${m}/${d}/${y}` : te.date;
-      const sageEmp = emp?.sage_emp_id || te.employeeId || '';
-      const sageJob = job?.sage_job_number || te.jobId || '';
-      const sageCc = cc?.sage_cost_code || (cc?.name ? cc.name.split(/\s+/)[0] : '');
-      const cleanNote = String(te.notes || '').replace(/,/g, ';').replace(/\r?\n/g, ' ');
-      return [
-        sageEmp,
-        sageJob,
-        '',
-        sageCc,
-        'L',
-        te.payId || 'REG',
-        hrs.toFixed(2),
-        '',
-        sageDate,
-        (job && job.is_prevailing_wage && wc) ? wc.code : '',
-        '',
-        cleanNote
-      ].join(',');
-    });
-    downloadTextFile(`Sage300_Hours_${bounds.startDate}_to_${bounds.endDate}.txt`, lines.join('\r\n'));
-    return lines.length;
-  }
-
-  function exportWeeklyHoursCsv(weekOffset = 0) {
-    const { bounds, rows } = computeWeeklyHoursSummary(weekOffset);
-    const header = ['Sage_Emp_ID', 'Employee_Name', 'Worked_Hrs', 'PTO_Hrs', 'Prevailing_Wage_Hrs', 'Total_Hrs'];
-    const body = rows.map((r) => [
-      `"${r.employee.sage_emp_id || r.employee.id}"`,
-      `"${String(r.employee.full_name || '').replace(/"/g, '""')}"`,
-      r.workedHours.toFixed(2),
-      r.ptoHours.toFixed(2),
-      r.pwHours.toFixed(2),
-      r.totalHours.toFixed(2)
-    ].join(','));
-    downloadTextFile(
-      `ACT_Weekly_Hours_${bounds.startDate}_to_${bounds.endDate}.csv`,
-      [header.join(','), ...body].join('\r\n'),
-      'text/csv;charset=utf-8'
-    );
-    return rows.length;
-  }
-
-  function exportCertifiedPwCsv(weekOffset = 0) {
-    const { bounds, pwLines } = computeWeeklyHoursSummary(weekOffset);
-    const header = ['Date', 'Sage_Job_Number', 'Job_Name', 'Sage_Emp_ID', 'Employee_Name', 'Work_Class_Code', 'Work_Class_Name', 'Cost_Code', 'Hours'];
-    const body = pwLines.map((l) => [
-      l.date,
-      `"${l.sageJobNumber}"`,
-      `"${String(l.jobName || '').replace(/"/g, '""')}"`,
-      `"${l.sageEmpId}"`,
-      `"${String(l.employeeName || '').replace(/"/g, '""')}"`,
-      l.workClassCode,
-      `"${String(l.workClassName || '').replace(/"/g, '""')}"`,
-      `"${l.costCode}"`,
-      l.hours.toFixed(2)
-    ].join(','));
-    downloadTextFile(
-      `ACT_PrevailingWage_Hours_${bounds.startDate}_to_${bounds.endDate}.csv`,
-      [header.join(','), ...body].join('\r\n'),
-      'text/csv;charset=utf-8'
-    );
-    return pwLines.length;
-  }
-
-  // =========================================================================
-  // 11. BOOTSTRAP & PUBLIC API
-  // =========================================================================
-  async function init() {
-    if (tkState.initialized) return;
-    tkState.initialized = true;
-
-    const cached = await LocalStore.load();
-    if (cached && typeof cached === 'object') {
-      if (cached.rules) {
-        tkState.rules = {
-          ...DEFAULT_RULES,
-          ...cached.rules,
-          ptoPolicy: { ...DEFAULT_RULES.ptoPolicy, ...(cached.rules.ptoPolicy || {}) }
-        };
-      }
-      if (Array.isArray(cached.workClassifications) && cached.workClassifications.length) {
-        tkState.workClassifications = cached.workClassifications;
-      }
-      if (cached.activeClocks && typeof cached.activeClocks === 'object') tkState.activeClocks = cached.activeClocks;
-      if (Array.isArray(cached.timeEntries)) tkState.timeEntries = cached.timeEntries;
-      if (Array.isArray(cached.dailyLogs)) tkState.dailyLogs = cached.dailyLogs;
-      if (cached.supervisorCrews && typeof cached.supervisorCrews === 'object') tkState.supervisorCrews = cached.supervisorCrews;
-      if (Array.isArray(cached.auditLogs)) tkState.auditLogs = cached.auditLogs;
-      if (Array.isArray(cached.outbox)) tkState.outbox = cached.outbox;
-      tkState.kioskLocked = Boolean(cached.kioskLocked);
-      document.body.classList.toggle('act-kiosk-locked', tkState.kioskLocked);
-    }
-
-    emitChange();
-
-    if (isAppOnline()) {
-      await flushOutbox({ silent: true });
-      await syncFromSupabase({ includeAll: true });
-      await applyAnniversaryPtoGrants();
-      subscribeRealtime();
-    }
-  }
-
-  window.addEventListener('online', () => {
-    flushOutbox({ silent: false }).then(() => syncFromSupabase({ includeAll: false }));
-    subscribeRealtime();
-  });
-
-  setInterval(() => {
-    if (isAppOnline() && tkState.outbox.length > 0) {
-      flushOutbox({ silent: true });
-    }
-  }, 10000);
-
-  window.ACTTimeEngine = {
-    state: tkState,
-    init,
-    syncFromSupabase,
-    flushOutbox,
-    subscribe(fn) {
-      listeners.add(fn);
-      return () => listeners.delete(fn);
-    },
-
-    // Bridges & RBAC
-    isOnline: isAppOnline,
-    getEffectiveRole,
-    getEmployees,
-    getJobs,
-    findJob,
-    findEmployee,
-    getActiveEmployee,
-    getEmployeeRole,
-    canSelfClock,
-    getCostCodesForJob,
-    findCostCode,
-
-    // Math & Validation
-    getWeekBounds,
-    getEntriesForWeek,
-    calcEntryHours,
-    getActiveClockHours,
-    getWorkClassificationsForJob,
-    findWorkClass,
-    validateHierarchy,
-    getEmployeePtoPolicy,
-    calcEmployeePtoStatus,
-    computeWeeklyHoursSummary,
-    getJobHoursSummary,
-
-    // Mutations
-    clockIn,
-    clockOut,
-    startBreak,
-    endBreak,
-    switchJobCode,
-    addManualEntry,
-    updateTimeEntry,
-    setEntryStatus,
-    bulkAdvanceStatus,
-    deleteTimeEntry,
-    getSupervisorCrewIds,
-    saveSupervisorCrew,
-    addDailyLog,
-    toggleEmployeeSelfClock,
-    saveEmployeePto,
-    saveTimeRules,
-    toggleJobPrevailingWage,
-    saveJobWorkClassOverrides,
-    upsertWorkClassification,
-    deleteWorkClassification,
-    setKioskLocked,
-
-    // Exports (Hours Only)
-    exportSageTimeTxt,
-    exportWeeklyHoursCsv,
-    exportCertifiedPwCsv
-  };
-
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => setTimeout(init, 250));
-  } else {
-    setTimeout(init, 250);
-  }
-})();
+    tkState.dailyLogs.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+    queueOutboxOp({ type: 'UPSERT_DAILY_LOG', log: {
