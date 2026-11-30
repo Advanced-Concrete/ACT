@@ -6,7 +6,8 @@
 // - First-open Auto-Scan runs for ALL roles (strictly once per page across all
 //   devices via `blueprint_scanned_pages`); manual Re-Scan & AI Model Settings
 //   are Admin-only and sync to all devices via `app_settings`
-// - Offline PDFs + overlay snapshots + linked target sheets cached in IndexedDB
+// - Device-local Pinned Drawing Sets + Recursive Whole-Folder Offline Downloads
+// - Offline Folder Browser mirroring `/Current Jobs/...` with search & sorting
 // - Role guards:
 //     Admin:      Dropbox setup, Re-Scan Links, Model Settings, Add/Edit/Delete links, View/Offline
 //     PM/Supv:    Add/Edit/Delete links, View/Offline (triggers first-open Auto-Scan)
@@ -25,6 +26,8 @@
   const SCANNER_SETTINGS_ROW_ID = 'blueprint_scanner_settings';
   const PROXY_FN = 'dropbox-proxy';
   const DEFAULT_LOCKED_ROOT = '/Current Jobs';
+  const PINNED_STORAGE_KEY = 'bp_pinned_sets_v1';
+  const LOCAL_IMPORTS_VIRTUAL_PATH = '__local_imports__';
 
   // High-tier Gemini model fallback chain (used ONLY for blueprint callout scanning;
   // ACT receipt OCR in app-core.js remains untouched on fast Flash models)
@@ -222,6 +225,14 @@
     }
   };
 
+  function requestPersistentDeviceStorage() {
+    try {
+      if (navigator.storage && typeof navigator.storage.persist === 'function') {
+        navigator.storage.persist().catch(() => {});
+      }
+    } catch {}
+  }
+
   function escapeHtml(str) {
     return String(str || '')
       .replace(/&/g, '&amp;')
@@ -231,9 +242,12 @@
   }
 
   function formatBytes(bytes) {
-    if (!bytes || bytes <= 0) return '0.0 MB';
-    const mb = bytes / (1024 * 1024);
-    return mb < 0.1 ? `${Math.round(bytes / 1024)} KB` : `${mb.toFixed(1)} MB`;
+    const n = Number(bytes) || 0;
+    if (n <= 0) return '0.0 MB';
+    const gb = n / (1024 * 1024 * 1024);
+    if (gb >= 1) return `${gb.toFixed(2)} GB`;
+    const mb = n / (1024 * 1024);
+    return mb < 0.1 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${mb.toFixed(1)} MB`;
   }
 
   function normalizeSheetToken(name) {
@@ -419,6 +433,13 @@
     availableGeminiModels: null,
     scannerSettingsLoaded: false,
 
+    // Device-local pins & offline folder browser state
+    pinnedSets: [],
+    offlineBrowserPath: '',
+    offlineSearchQuery: '',
+    offlineSortBy: 'name_asc',
+    folderSyncOp: null,
+
     stageW: 1500,
     stageH: 1000,
     zoom: 1,
@@ -458,7 +479,7 @@
   };
 
   // -----------------------------------------------------------------------
-  // 4. PATH HELPERS (Client mirror of server-enforced locked root)
+  // 4. PATH HELPERS & DEVICE-LOCAL PIN MANAGEMENT
   // -----------------------------------------------------------------------
   function getLockedRoot() {
     const base = (bpState.lockedRoot || DEFAULT_LOCKED_ROOT).trim();
@@ -494,6 +515,72 @@
     return clampPath(folder);
   }
 
+  function getOfflineDocFolderPath(docMeta) {
+    if (!docMeta) return LOCAL_IMPORTS_VIRTUAL_PATH;
+    const raw = docMeta.dropboxDisplayPath || docMeta.dropboxPath || '';
+    if (!raw || docMeta.source === 'local') return LOCAL_IMPORTS_VIRTUAL_PATH;
+    const idx = raw.lastIndexOf('/');
+    const folder = idx > 0 ? raw.slice(0, idx) : '';
+    return clampPath(folder);
+  }
+
+  function getOfflineDocsInFolder(folderPath) {
+    const targetLower = String(folderPath || '').toLowerCase();
+    const out = [];
+    bpState.offlineSets.forEach((doc) => {
+      const docFolder = getOfflineDocFolderPath(doc).toLowerCase();
+      if (targetLower === LOCAL_IMPORTS_VIRTUAL_PATH) {
+        if (docFolder === LOCAL_IMPORTS_VIRTUAL_PATH) out.push(doc);
+      } else if (docFolder === targetLower || docFolder.startsWith(`${targetLower}/`)) {
+        out.push(doc);
+      }
+    });
+    return out;
+  }
+
+  function loadPinnedSets() {
+    const raw = SafeStorage.getJSON(PINNED_STORAGE_KEY, []);
+    bpState.pinnedSets = Array.isArray(raw) ? raw.filter((p) => p && p.key && p.name) : [];
+  }
+
+  function savePinnedSets() {
+    SafeStorage.setJSON(PINNED_STORAGE_KEY, bpState.pinnedSets);
+  }
+
+  function makePinKey(kind, identifier) {
+    return `${kind}::${String(identifier || '').trim().toLowerCase()}`;
+  }
+
+  function isPinned(kind, identifier) {
+    const key = makePinKey(kind, identifier);
+    return bpState.pinnedSets.some((p) => p.key === key);
+  }
+
+  function togglePinItem({ kind, name, path = '', docId = '' }) {
+    const identifier = kind === 'folder' ? clampPath(path) : docId || path;
+    const key = makePinKey(kind, identifier);
+    const existsIdx = bpState.pinnedSets.findIndex((p) => p.key === key);
+    if (existsIdx >= 0) {
+      bpState.pinnedSets.splice(existsIdx, 1);
+      savePinnedSets();
+      notify(`Unpinned "${name}"`, 'info');
+    } else {
+      bpState.pinnedSets.unshift({
+        key,
+        kind,
+        name: String(name || 'Drawing Set').trim(),
+        path: kind === 'folder' ? clampPath(path) : path,
+        pathLower: String(path || '').toLowerCase(),
+        docId: kind === 'file' ? docId : '',
+        pinnedAt: new Date().toISOString()
+      });
+      savePinnedSets();
+      notify(`Pinned "${name}" on this device`, 'success');
+    }
+    renderDropboxEntries();
+    renderOfflineModalList();
+  }
+
   function registerProjectSiblingFiles(entries, folderPath) {
     const rootLower = getLockedRoot().toLowerCase();
     if (folderPath) {
@@ -517,8 +604,13 @@
             numPages: 1,
             isOffline: bpState.offlineSets.has(docId)
           });
-        } else if (!existing.dropboxDisplayPath && entry.path_display) {
-          existing.dropboxDisplayPath = entry.path_display;
+        } else {
+          if (!existing.dropboxDisplayPath && entry.path_display) {
+            existing.dropboxDisplayPath = entry.path_display;
+          }
+          if (!existing.size && entry.size) {
+            existing.size = entry.size;
+          }
         }
       }
     });
@@ -973,13 +1065,34 @@
     return synthesized;
   }
 
-  async function saveDocAndOverlaysOffline(docMeta, includeLinkedTargets = true) {
+  async function saveDocAndOverlaysOffline(docMeta, includeLinkedTargets = true, { silent = false, retainInRam = true } = {}) {
     if (!docMeta) return;
-    const buf = await getDocumentBuffer(docMeta);
+    requestPersistentDeviceStorage();
+
+    let buf = null;
+    if (bpState.memoryBlobs.has(docMeta.docId)) {
+      buf = bpState.memoryBlobs.get(docMeta.docId);
+    } else {
+      buf = await ProDrawOfflineDB.getBlob(docMeta.docId);
+      if (!buf) {
+        if (docMeta.source === 'dropbox' && docMeta.dropboxPath) {
+          if (!isAppOnline()) {
+            throw new Error(`"${docMeta.name}" is not saved offline on this device.`);
+          }
+          buf = await DropboxProxy.downloadFile(docMeta.dropboxPath);
+          if (retainInRam) {
+            bpState.memoryBlobs.set(docMeta.docId, buf);
+          }
+        }
+      }
+    }
     if (!buf) throw new Error(`Could not download "${docMeta.name}".`);
 
     const docLinks = await syncDocOverlays(docMeta.docId);
     docMeta.isOffline = true;
+    docMeta.savedAt = new Date().toISOString();
+    if (!docMeta.size && buf.byteLength) docMeta.size = buf.byteLength;
+
     await ProDrawOfflineDB.saveDocument(docMeta, buf);
     await ProDrawOfflineDB.saveOverlays(docMeta.docId, docLinks);
     bpState.offlineSets.set(docMeta.docId, docMeta);
@@ -997,25 +1110,403 @@
         try {
           const targetMeta = ensureDocMetaRegistered(targetId, linkRef);
           if (targetMeta) {
-            await saveDocAndOverlaysOffline(targetMeta, false);
+            await saveDocAndOverlaysOffline(targetMeta, false, { silent: true, retainInRam: false });
             linkedSaved += 1;
           }
         } catch {}
       }
     }
 
-    const suffix = linkedSaved > 0
-      ? ` + ${linkedSaved} linked sheet(s) & overlays saved offline`
-      : ` & ${docLinks.length} overlay(s) saved offline`;
-    notify(`"${docMeta.name}"${suffix}`, 'success');
+    if (!silent) {
+      const suffix = linkedSaved > 0
+        ? ` + ${linkedSaved} linked sheet(s) & overlays saved offline`
+        : ` & ${docLinks.length} overlay(s) saved offline`;
+      notify(`"${docMeta.name}"${suffix}`, 'success');
+    }
   }
 
-  async function removeDocAndOverlaysOffline(docId) {
+  async function removeDocAndOverlaysOffline(docId, { silent = false } = {}) {
     const meta = bpState.projectFiles.get(docId) || bpState.offlineSets.get(docId);
     await ProDrawOfflineDB.removeDocument(docId);
     if (meta) meta.isOffline = false;
     bpState.offlineSets.delete(docId);
-    notify(`Removed "${meta?.name || 'drawing'}" from offline cache`, 'info');
+    if (!silent) {
+      notify(`Removed "${meta?.name || 'drawing'}" from offline cache`, 'info');
+    }
+  }
+
+  async function removeFolderOffline(folderPath, folderLabel) {
+    const docs = getOfflineDocsInFolder(folderPath);
+    if (docs.length === 0) return;
+    const totalBytes = docs.reduce((s, d) => s + (Number(d.size) || 0), 0);
+    const ok = confirm(
+      `Remove offline folder "${folderLabel}" from this device?\n\nDocuments: ${docs.length} PDF(s)\nSpace Freed: ${formatBytes(totalBytes)}`
+    );
+    if (!ok) return;
+
+    for (const d of docs) {
+      await removeDocAndOverlaysOffline(d.docId, { silent: true });
+    }
+    notify(`Removed ${docs.length} offline PDF(s) (${formatBytes(totalBytes)}) from this device`, 'info');
+    renderOfflineModalList();
+    renderDropboxEntries();
+    updateViewerHeaderBar();
+  }
+
+  // -----------------------------------------------------------------------
+  // 6B. RECURSIVE WHOLE-FOLDER OFFLINE DOWNLOAD (WITH UNIFORM CONFIRM MODAL)
+  // -----------------------------------------------------------------------
+  function ensureFolderOfflineModal() {
+    let modal = document.getElementById('bpFolderOfflineModal');
+    if (modal) return modal;
+
+    modal = document.createElement('div');
+    modal.id = 'bpFolderOfflineModal';
+    modal.className =
+      'hidden fixed inset-0 z-[72] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-3 text-slate-900';
+    modal.innerHTML = `
+      <div class="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-md overflow-hidden flex flex-col">
+        <div class="px-4 py-3 bg-slate-900 text-white flex items-center justify-between gap-2">
+          <div class="min-w-0">
+            <h3 id="bpFolderOfflineTitle" class="font-bold text-sm truncate">Download Folder Offline</h3>
+            <p id="bpFolderOfflinePathSub" class="text-[11px] text-slate-400 font-mono truncate"></p>
+          </div>
+          <button id="bpFolderOfflineCloseX" type="button" aria-label="Close"
+            class="text-slate-400 hover:text-white p-1 rounded-lg">✕</button>
+        </div>
+        <div id="bpFolderOfflineBody" class="p-4 space-y-3.5 text-xs"></div>
+      </div>
+    `;
+    document.body.appendChild(modal);
+
+    const cancelOrClose = () => {
+      if (bpState.folderSyncOp && !bpState.folderSyncOp.done) {
+        bpState.folderSyncOp.cancelled = true;
+      }
+      modal.classList.add('hidden');
+    };
+
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) cancelOrClose();
+    });
+    document.getElementById('bpFolderOfflineCloseX').onclick = cancelOrClose;
+    return modal;
+  }
+
+  async function collectFolderPdfsRecursive(rootFolderPath, token, onScanUpdate) {
+    const startPath = clampPath(rootFolderPath);
+    const visited = new Set();
+    const queue = [startPath];
+    const pdfMetas = [];
+    const seenDocIds = new Set();
+    let foldersScanned = 0;
+    let totalBytes = 0;
+
+    while (queue.length > 0) {
+      if (token.cancelled) return { cancelled: true, pdfMetas, foldersScanned, totalBytes };
+
+      const batch = [];
+      while (queue.length > 0 && batch.length < 3) {
+        const next = queue.shift();
+        const key = next.toLowerCase();
+        if (!visited.has(key)) {
+          visited.add(key);
+          batch.push(next);
+        }
+      }
+      if (batch.length === 0) break;
+
+      const results = await Promise.all(
+        batch.map(async (dirPath) => {
+          const entries = await DropboxProxy.listFolder(dirPath);
+          registerProjectSiblingFiles(entries, dirPath);
+          return { dirPath, entries };
+        })
+      );
+
+      for (const { entries } of results) {
+        foldersScanned += 1;
+        for (const entry of entries) {
+          if (entry['.tag'] === 'folder') {
+            const subPath = clampPath(entry.path_display || entry.path_lower);
+            if (!visited.has(subPath.toLowerCase())) {
+              queue.push(subPath);
+            }
+          } else if (entry['.tag'] === 'file' && String(entry.name || '').toLowerCase().endsWith('.pdf')) {
+            const pLower = String(entry.path_lower || '').toLowerCase();
+            const docId = `dbx_${pLower}`;
+            if (seenDocIds.has(docId)) continue;
+            seenDocIds.add(docId);
+            const meta = bpState.projectFiles.get(docId) || {
+              docId,
+              name: entry.name,
+              source: 'dropbox',
+              dropboxPath: pLower,
+              dropboxDisplayPath: entry.path_display || entry.path_lower,
+              size: Number(entry.size) || 0,
+              numPages: 1
+            };
+            if (!meta.size && entry.size) meta.size = Number(entry.size) || 0;
+            pdfMetas.push(meta);
+            totalBytes += Number(meta.size) || 0;
+          }
+        }
+      }
+
+      if (typeof onScanUpdate === 'function') {
+        onScanUpdate({ foldersScanned, queued: queue.length, pdfCount: pdfMetas.length, totalBytes });
+      }
+    }
+
+    pdfMetas.sort((a, b) =>
+      String(a.dropboxDisplayPath || a.name).localeCompare(String(b.dropboxDisplayPath || b.name), undefined, {
+        numeric: true,
+        sensitivity: 'base'
+      })
+    );
+
+    return { cancelled: false, pdfMetas, foldersScanned, totalBytes };
+  }
+
+  async function startFolderOfflineDownloadFlow(folderPath, folderName) {
+    if (!isAppOnline()) {
+      notify('Connect to the internet to download folders for offline use.', 'warning');
+      return;
+    }
+
+    const targetPath = clampPath(folderPath);
+    const displayName = folderName || targetPath.split('/').filter(Boolean).pop() || getLockedRoot();
+
+    const modal = ensureFolderOfflineModal();
+    const titleEl = document.getElementById('bpFolderOfflineTitle');
+    const pathEl = document.getElementById('bpFolderOfflinePathSub');
+    const bodyEl = document.getElementById('bpFolderOfflineBody');
+
+    if (titleEl) titleEl.textContent = `Download "${displayName}" Offline`;
+    if (pathEl) pathEl.textContent = targetPath;
+
+    const token = { cancelled: false, done: false };
+    bpState.folderSyncOp = token;
+
+    const renderScanning = (info) => {
+      bodyEl.innerHTML = `
+        <div class="py-4 text-center space-y-2.5">
+          <div class="w-7 h-7 mx-auto border-2 border-sky-600 border-t-transparent rounded-full animate-spin"></div>
+          <div class="text-xs font-bold text-slate-900">Scanning folder and subfolders...</div>
+          <div class="text-[11px] font-mono text-slate-500">
+            ${info.foldersScanned} folder(s) scanned • ${info.pdfCount} PDF(s) found (${formatBytes(info.totalBytes)})
+          </div>
+        </div>
+        <div class="flex justify-end pt-1 border-t border-slate-200">
+          <button id="bpFolderOfflineCancelBtn" type="button"
+            class="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs">
+            Cancel
+          </button>
+        </div>
+      `;
+      document.getElementById('bpFolderOfflineCancelBtn').onclick = () => {
+        token.cancelled = true;
+        modal.classList.add('hidden');
+      };
+    };
+
+    renderScanning({ foldersScanned: 0, queued: 1, pdfCount: 0, totalBytes: 0 });
+    modal.classList.remove('hidden');
+
+    let scan;
+    try {
+      scan = await collectFolderPdfsRecursive(targetPath, token, renderScanning);
+    } catch (err) {
+      token.done = true;
+      bodyEl.innerHTML = `
+        <div class="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold">
+          Error scanning folder: ${escapeHtml(err.message)}
+        </div>
+        <div class="flex justify-end">
+          <button id="bpFolderOfflineCancelBtn" type="button"
+            class="px-3.5 py-2 rounded-xl bg-slate-900 text-white font-bold text-xs">Close</button>
+        </div>
+      `;
+      document.getElementById('bpFolderOfflineCancelBtn').onclick = () => modal.classList.add('hidden');
+      return;
+    }
+
+    if (scan.cancelled) {
+      token.done = true;
+      modal.classList.add('hidden');
+      return;
+    }
+
+    const allPdfs = scan.pdfMetas;
+    const toDownload = allPdfs.filter((m) => !bpState.offlineSets.has(m.docId));
+    const alreadyOfflineCount = allPdfs.length - toDownload.length;
+    const downloadBytes = toDownload.reduce((s, m) => s + (Number(m.size) || 0), 0);
+    const largeWarning = downloadBytes > 150 * 1024 * 1024;
+
+    if (allPdfs.length === 0) {
+      token.done = true;
+      bodyEl.innerHTML = `
+        <div class="p-3.5 rounded-xl bg-slate-100 border border-slate-200 text-slate-700 text-xs text-center">
+          No PDF drawings were found inside <strong>${escapeHtml(displayName)}</strong> or its subfolders.
+        </div>
+        <div class="flex justify-end">
+          <button id="bpFolderOfflineCancelBtn" type="button"
+            class="px-3.5 py-2 rounded-xl bg-slate-900 text-white font-bold text-xs">Close</button>
+        </div>
+      `;
+      document.getElementById('bpFolderOfflineCancelBtn').onclick = () => modal.classList.add('hidden');
+      return;
+    }
+
+    // Uniform confirmation prompt (identical layout for single folders or massive nested trees)
+    bodyEl.innerHTML = `
+      <div class="grid grid-cols-2 gap-2.5">
+        <div class="p-3 rounded-xl bg-slate-100 border border-slate-200">
+          <div class="text-[10px] font-bold uppercase tracking-wider text-slate-500">Documents to Download</div>
+          <div class="text-xl font-extrabold font-mono text-slate-900 mt-0.5">${toDownload.length} <span class="text-xs font-bold text-slate-600">PDF${toDownload.length === 1 ? '' : 's'}</span></div>
+        </div>
+        <div class="p-3 rounded-xl bg-slate-100 border border-slate-200">
+          <div class="text-[10px] font-bold uppercase tracking-wider text-slate-500">Overall Download Size</div>
+          <div class="text-xl font-extrabold font-mono text-sky-700 mt-0.5">${escapeHtml(formatBytes(downloadBytes))}</div>
+        </div>
+      </div>
+
+      <div class="text-[11px] text-slate-600 space-y-1">
+        <div>
+          Includes <strong>${scan.foldersScanned}</strong> folder${scan.foldersScanned === 1 ? '' : 's'} (${allPdfs.length} total PDF${allPdfs.length === 1 ? '' : 's'})${
+            alreadyOfflineCount > 0 ? ` • <strong>${alreadyOfflineCount}</strong> already saved on this device` : ''
+          }.
+        </div>
+        <div>Saved strictly to this device with folder structure &amp; callout links preserved for offline browsing.</div>
+      </div>
+
+      ${
+        largeWarning
+          ? `<div class="p-2.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-[11px] font-semibold">
+              Large download (${escapeHtml(formatBytes(downloadBytes))}) — Wi-Fi recommended.
+            </div>`
+          : ''
+      }
+
+      <div class="flex items-center justify-between gap-2 pt-2 border-t border-slate-200">
+        ${
+          alreadyOfflineCount > 0
+            ? `<button id="bpFolderOfflineRemoveBtn" type="button"
+                class="px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-xs">
+                Remove Offline
+              </button>`
+            : '<span></span>'
+        }
+        <div class="flex items-center gap-2">
+          <button id="bpFolderOfflineCancelBtn" type="button"
+            class="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs">
+            ${toDownload.length === 0 ? 'Close' : 'Cancel'}
+          </button>
+          ${
+            toDownload.length > 0
+              ? `<button id="bpFolderOfflineConfirmBtn" type="button"
+                  class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs shadow-sm">
+                  Download ${toDownload.length} PDF${toDownload.length === 1 ? '' : 's'}
+                </button>`
+              : ''
+          }
+        </div>
+      </div>
+    `;
+
+    document.getElementById('bpFolderOfflineCancelBtn').onclick = () => {
+      token.done = true;
+      modal.classList.add('hidden');
+    };
+
+    const removeBtn = document.getElementById('bpFolderOfflineRemoveBtn');
+    if (removeBtn) {
+      removeBtn.onclick = async () => {
+        token.done = true;
+        modal.classList.add('hidden');
+        await removeFolderOffline(targetPath, displayName);
+      };
+    }
+
+    const confirmBtn = document.getElementById('bpFolderOfflineConfirmBtn');
+    if (!confirmBtn) {
+      token.done = true;
+      return;
+    }
+
+    confirmBtn.onclick = async () => {
+      requestPersistentDeviceStorage();
+      let completed = 0;
+      let downloadedBytes = 0;
+      let failedCount = 0;
+      let activeName = toDownload[0]?.name || '';
+
+      const renderProgress = () => {
+        const pct = toDownload.length > 0 ? Math.round((completed / toDownload.length) * 100) : 100;
+        bodyEl.innerHTML = `
+          <div class="space-y-2.5">
+            <div class="flex items-center justify-between text-xs font-bold text-slate-900">
+              <span>Downloading ${completed} of ${toDownload.length} PDFs...</span>
+              <span class="font-mono text-sky-700">${pct}%</span>
+            </div>
+            <div class="w-full h-2.5 rounded-full bg-slate-200 overflow-hidden">
+              <div class="h-full bg-emerald-500 transition-all duration-150" style="width:${pct}%"></div>
+            </div>
+            <div class="flex items-center justify-between gap-2 text-[11px] font-mono text-slate-500">
+              <span class="truncate">${escapeHtml(activeName)}</span>
+              <span class="shrink-0">${formatBytes(downloadedBytes)} / ${formatBytes(downloadBytes)}</span>
+            </div>
+          </div>
+          <div class="flex justify-end pt-2 border-t border-slate-200">
+            <button id="bpFolderOfflineCancelBtn" type="button"
+              class="px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-xs">
+              Cancel Download
+            </button>
+          </div>
+        `;
+        document.getElementById('bpFolderOfflineCancelBtn').onclick = () => {
+          token.cancelled = true;
+        };
+      };
+
+      renderProgress();
+
+      let cursor = 0;
+      const workerCount = Math.min(2, toDownload.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (cursor < toDownload.length && !token.cancelled) {
+          const meta = toDownload[cursor++];
+          activeName = meta.name;
+          renderProgress();
+          try {
+            await saveDocAndOverlaysOffline(meta, false, { silent: true, retainInRam: false });
+            downloadedBytes += Number(meta.size) || 0;
+          } catch (err) {
+            failedCount += 1;
+            console.warn(`Failed offline download for ${meta.name}:`, err);
+          }
+          completed += 1;
+          renderProgress();
+        }
+      });
+
+      await Promise.all(workers);
+      token.done = true;
+      modal.classList.add('hidden');
+
+      renderDropboxEntries();
+      renderOfflineModalList();
+      updateViewerHeaderBar();
+
+      const savedOk = completed - failedCount;
+      if (token.cancelled) {
+        notify(`Download cancelled — ${savedOk} PDF(s) saved offline.`, 'info');
+      } else if (failedCount > 0) {
+        notify(`Saved ${savedOk} PDF(s) offline (${failedCount} failed — tap folder again to retry).`, 'warning');
+      } else {
+        notify(`Saved "${displayName}" offline (${savedOk} PDF${savedOk === 1 ? '' : 's'} • ${formatBytes(downloadedBytes)})`, 'success');
+      }
+    };
   }
 
   // -----------------------------------------------------------------------
@@ -2216,8 +2707,38 @@ STRICT RULES:
   }
 
   // -----------------------------------------------------------------------
-  // 9. DROPBOX BROWSER & OFFLINE LIBRARY MODAL UI
+  // 9. DROPBOX BROWSER, PINNED SETS STRIP & OFFLINE FOLDER BROWSER UI
   // -----------------------------------------------------------------------
+  function switchDropboxModalTab(tabName) {
+    const isOffline = tabName === 'offline';
+    const dropboxPanel = document.getElementById('bpModalPanelDropbox');
+    const offlinePanel = document.getElementById('bpModalPanelOffline');
+    const dropboxBtn = document.getElementById('bpModalTabDropboxBtn');
+    const offlineBtn = document.getElementById('bpModalTabOfflineBtn');
+
+    if (isOffline) {
+      dropboxPanel?.classList.add('hidden');
+      offlinePanel?.classList.remove('hidden');
+      if (offlineBtn) {
+        offlineBtn.className = 'px-3 py-1.5 rounded-t-lg text-xs font-bold bg-white text-slate-900 border-t border-x border-slate-200';
+      }
+      if (dropboxBtn) {
+        dropboxBtn.className = 'px-3 py-1.5 rounded-t-lg text-xs font-semibold text-slate-600 hover:text-slate-900';
+      }
+      renderOfflineModalList();
+    } else {
+      offlinePanel?.classList.add('hidden');
+      dropboxPanel?.classList.remove('hidden');
+      if (dropboxBtn) {
+        dropboxBtn.className = 'px-3 py-1.5 rounded-t-lg text-xs font-bold bg-white text-slate-900 border-t border-x border-slate-200';
+      }
+      if (offlineBtn) {
+        offlineBtn.className = 'px-3 py-1.5 rounded-t-lg text-xs font-semibold text-slate-600 hover:text-slate-900';
+      }
+    }
+    updateDropboxBackButton();
+  }
+
   function ensureDropboxBackButton() {
     let btn = document.getElementById('bpDbxModalBackBtn');
     if (btn) return btn;
@@ -2229,14 +2750,10 @@ STRICT RULES:
     const sub = document.getElementById('bpModalDbxAccountSubtitle');
     if (!modal || (!dot && !sub)) return null;
 
-    // Locate the top-left Dropbox link notifier block without touching right-side action buttons
     let notifierBlock = dot || sub;
     while (notifierBlock && notifierBlock.parentElement && notifierBlock.parentElement !== modal) {
       const parent = notifierBlock.parentElement;
-      if (
-        (closeBtn && parent.contains(closeBtn)) ||
-        (localBtn && parent.contains(localBtn))
-      ) {
+      if ((closeBtn && parent.contains(closeBtn)) || (localBtn && parent.contains(localBtn))) {
         break;
       }
       notifierBlock = parent;
@@ -2244,7 +2761,6 @@ STRICT RULES:
 
     if (!notifierBlock || !notifierBlock.parentNode) return null;
 
-    // Hide the status notifier block (and sibling text block if dot had no shared wrapper)
     notifierBlock.classList.add('hidden');
     if (sub && !notifierBlock.contains(sub)) {
       let subBlock = sub;
@@ -2260,12 +2776,32 @@ STRICT RULES:
     btn.innerHTML = `<span class="text-sm leading-none">←</span><span>Back</span>`;
     btn.addEventListener('click', () => {
       const onOfflineTab = !document.getElementById('bpModalPanelOffline')?.classList.contains('hidden');
+      const rootPath = getLockedRoot();
+
       if (onOfflineTab) {
-        document.getElementById('bpModalTabDropboxBtn')?.click();
+        const curOff = bpState.offlineBrowserPath || '';
+        if (curOff === LOCAL_IMPORTS_VIRTUAL_PATH) {
+          bpState.offlineBrowserPath = '';
+          renderOfflineModalList();
+          return;
+        }
+        if (curOff && curOff.toLowerCase() !== rootPath.toLowerCase()) {
+          bpState.offlineBrowserPath = getParentFolderPath(curOff);
+          renderOfflineModalList();
+          return;
+        }
+        if (curOff && curOff.toLowerCase() === rootPath.toLowerCase() && getOfflineDocsInFolder(LOCAL_IMPORTS_VIRTUAL_PATH).length > 0) {
+          bpState.offlineBrowserPath = '';
+          renderOfflineModalList();
+          return;
+        }
+        if (isAppOnline()) {
+          switchDropboxModalTab('dropbox');
+        }
         return;
       }
+
       const curPath = clampPath(bpState.dbxPath || '');
-      const rootPath = getLockedRoot();
       if (curPath && curPath.toLowerCase() !== rootPath.toLowerCase()) {
         loadDropboxFolder(getParentFolderPath(curPath));
       }
@@ -2280,21 +2816,162 @@ STRICT RULES:
     if (!btn) return;
 
     const onOfflineTab = !document.getElementById('bpModalPanelOffline')?.classList.contains('hidden');
-    const curPath = clampPath(bpState.dbxPath || '');
     const rootPath = getLockedRoot();
-    const canGoUp = Boolean(curPath && curPath.toLowerCase() !== rootPath.toLowerCase());
-    const enabled = onOfflineTab || canGoUp;
+
+    let enabled = false;
+    let tooltip = `At top folder (${rootPath})`;
+
+    if (onOfflineTab) {
+      const curOff = bpState.offlineBrowserPath || '';
+      const hasLocal = getOfflineDocsInFolder(LOCAL_IMPORTS_VIRTUAL_PATH).length > 0;
+      const canStepUpOffline =
+        curOff === LOCAL_IMPORTS_VIRTUAL_PATH ||
+        Boolean(curOff && curOff.toLowerCase() !== rootPath.toLowerCase()) ||
+        Boolean(curOff && curOff.toLowerCase() === rootPath.toLowerCase() && hasLocal);
+
+      if (canStepUpOffline) {
+        enabled = true;
+        tooltip = 'Up one offline folder';
+      } else if (isAppOnline()) {
+        enabled = true;
+        tooltip = 'Back to Dropbox Browser';
+      }
+    } else {
+      const curPath = clampPath(bpState.dbxPath || '');
+      const canGoUp = Boolean(curPath && curPath.toLowerCase() !== rootPath.toLowerCase());
+      enabled = canGoUp;
+      if (canGoUp) tooltip = `Back to ${getParentFolderPath(curPath)}`;
+    }
 
     btn.disabled = !enabled;
-    btn.title = onOfflineTab
-      ? 'Back to Dropbox Browser'
-      : canGoUp
-      ? `Back to ${getParentFolderPath(curPath)}`
-      : `At top folder (${rootPath})`;
-
+    btn.title = tooltip;
     btn.className = enabled
       ? 'h-8 px-3 rounded-lg text-xs font-extrabold bg-sky-600 hover:bg-sky-700 active:scale-[0.98] text-white border border-sky-700 shadow-sm inline-flex items-center gap-1.5 shrink-0 transition cursor-pointer'
       : 'h-8 px-3 rounded-lg text-xs font-bold bg-slate-100 text-slate-400 border border-slate-200 inline-flex items-center gap-1.5 shrink-0 opacity-50 cursor-not-allowed';
+  }
+
+  function buildPinnedSetsStrip(mode) {
+    if (!bpState.pinnedSets.length) return null;
+
+    const box = document.createElement('div');
+    box.className = 'rounded-xl bg-amber-50/80 border border-amber-300/80 p-2.5 space-y-2';
+    box.innerHTML = `
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-[10px] font-extrabold uppercase tracking-wider text-amber-900">★ Pinned Drawing Sets (${bpState.pinnedSets.length})</span>
+        <span class="text-[10px] font-semibold text-amber-800/80">This device</span>
+      </div>
+      <div class="flex flex-wrap gap-1.5" data-pin-chips="1"></div>
+    `;
+
+    const chipsWrap = box.querySelector('[data-pin-chips]');
+    bpState.pinnedSets.forEach((pin) => {
+      const isFolder = pin.kind === 'folder';
+      const offlineCount = isFolder ? getOfflineDocsInFolder(pin.path).length : bpState.offlineSets.has(pin.docId) ? 1 : 0;
+      const chip = document.createElement('div');
+      chip.className =
+        'inline-flex items-center rounded-lg bg-white border border-amber-300 shadow-2xs overflow-hidden max-w-full';
+      chip.innerHTML = `
+        <button type="button" data-open-pin="1"
+          class="px-2.5 py-1.5 text-xs font-bold text-slate-900 hover:bg-amber-100/60 flex items-center gap-1.5 min-w-0 transition">
+          <span class="shrink-0">${isFolder ? '📁' : '📄'}</span>
+          <span class="truncate max-w-[180px]">${escapeHtml(pin.name)}</span>
+          ${
+            offlineCount > 0
+              ? `<span class="text-[9px] font-mono px-1 py-0.2 rounded bg-emerald-100 text-emerald-800 shrink-0">${isFolder ? `${offlineCount} off` : '✓'}</span>`
+              : ''
+          }
+        </button>
+        <button type="button" data-unpin="1" title="Unpin"
+          class="px-2 py-1.5 text-[11px] font-bold text-slate-400 hover:text-rose-600 hover:bg-rose-50 border-l border-amber-200 transition">
+          ✕
+        </button>
+      `;
+
+      chip.querySelector('[data-open-pin]').addEventListener('click', async () => {
+        if (isFolder) {
+          if (mode === 'offline' || !isAppOnline()) {
+            bpState.offlineBrowserPath = clampPath(pin.path);
+            bpState.offlineSearchQuery = '';
+            switchDropboxModalTab('offline');
+          } else {
+            loadDropboxFolder(pin.path);
+          }
+        } else {
+          if (!isAppOnline() && !bpState.offlineSets.has(pin.docId)) {
+            notify(`"${pin.name}" is not saved offline on this device.`, 'warning');
+            return;
+          }
+          document.getElementById('bpDropboxModal')?.classList.add('hidden');
+          await openBlueprintDocument(pin.docId, 1, false, { targetPath: pin.path, targetDocName: pin.name });
+        }
+      });
+
+      chip.querySelector('[data-unpin]').addEventListener('click', (e) => {
+        e.stopPropagation();
+        togglePinItem(pin);
+      });
+
+      chipsWrap.appendChild(chip);
+    });
+
+    return box;
+  }
+
+  function ensureDropboxFolderActionBar() {
+    let bar = document.getElementById('bpDbxFolderActionBar');
+    if (bar) return bar;
+
+    const crumbBar = document.getElementById('bpDbxBreadcrumbBar');
+    if (!crumbBar || !crumbBar.parentNode) return null;
+
+    bar = document.createElement('div');
+    bar.id = 'bpDbxFolderActionBar';
+    bar.className = 'px-3 py-1.5 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0';
+    crumbBar.parentNode.insertBefore(bar, crumbBar.nextSibling);
+    return bar;
+  }
+
+  function renderDropboxFolderActionBar() {
+    const bar = ensureDropboxFolderActionBar();
+    if (!bar) return;
+
+    const curPath = clampPath(bpState.dbxPath || '');
+    const curName = curPath.split('/').filter(Boolean).pop() || getLockedRoot();
+    const pinned = isPinned('folder', curPath);
+    const offlineDocs = getOfflineDocsInFolder(curPath);
+    const offlineBytes = offlineDocs.reduce((s, d) => s + (Number(d.size) || 0), 0);
+
+    bar.innerHTML = `
+      <div class="text-[11px] font-semibold text-slate-600 truncate min-w-0">
+        ${
+          offlineDocs.length > 0
+            ? `<span class="text-emerald-700 font-bold">✓ ${offlineDocs.length} PDF${offlineDocs.length === 1 ? '' : 's'} offline</span> (${formatBytes(offlineBytes)})`
+            : `<span>Folder actions for <strong class="text-slate-800">${escapeHtml(curName)}</strong></span>`
+        }
+      </div>
+      <div class="flex items-center gap-1.5 shrink-0">
+        <button id="bpCurFolderPinBtn" type="button"
+          class="px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${
+            pinned
+              ? 'bg-amber-100 text-amber-900 border-amber-400'
+              : 'bg-white hover:bg-amber-50 text-slate-700 border-slate-300'
+          }">
+          ${pinned ? '★ Pinned' : '☆ Pin Set'}
+        </button>
+        <button id="bpCurFolderOfflineBtn" type="button" ${!isAppOnline() ? 'disabled' : ''}
+          class="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white border border-emerald-700 shadow-2xs transition">
+          ⬇ Download Folder Offline
+        </button>
+      </div>
+    `;
+
+    document.getElementById('bpCurFolderPinBtn').onclick = () => {
+      togglePinItem({ kind: 'folder', name: curName, path: curPath });
+      renderDropboxFolderActionBar();
+    };
+    document.getElementById('bpCurFolderOfflineBtn').onclick = () => {
+      startFolderOfflineDownloadFlow(curPath, curName);
+    };
   }
 
   function updateConnectionBadges() {
@@ -2402,9 +3079,17 @@ STRICT RULES:
       crumbBar.scrollLeft = crumbBar.scrollWidth;
     }
 
+    renderDropboxFolderActionBar();
+
     if (!isAppOnline()) {
       if (container) {
-        container.innerHTML = `<div class="p-6 text-center text-xs text-slate-500">Device is offline. Switch to the <strong>Offline Saved PDFs</strong> tab above to view cached drawings.</div>`;
+        container.innerHTML = '';
+        const pinStrip = buildPinnedSetsStrip('offline');
+        if (pinStrip) container.appendChild(pinStrip);
+        const msg = document.createElement('div');
+        msg.className = 'p-6 text-center text-xs text-slate-500';
+        msg.innerHTML = `Device is offline. Switch to the <strong>Offline Saved PDFs</strong> tab above to browse your cached folders.`;
+        container.appendChild(msg);
       }
       return;
     }
@@ -2430,52 +3115,118 @@ STRICT RULES:
     const container = document.getElementById('bpDbxEntriesContainer');
     if (!container) return;
 
+    renderDropboxFolderActionBar();
+
     const filtered = (bpState.dbxEntries || [])
       .filter((e) => e['.tag'] === 'folder' || (e['.tag'] === 'file' && e.name.toLowerCase().endsWith('.pdf')))
       .sort((a, b) => (a['.tag'] !== b['.tag']
         ? (a['.tag'] === 'folder' ? -1 : 1)
         : a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })));
 
+    container.innerHTML = '';
+    const pinStrip = buildPinnedSetsStrip('dropbox');
+    if (pinStrip) container.appendChild(pinStrip);
+
     if (filtered.length === 0) {
-      container.innerHTML = `<div class="p-6 text-center text-xs text-slate-500">No subfolders or PDF blueprints found in this folder.</div>`;
+      const empty = document.createElement('div');
+      empty.className = 'p-6 text-center text-xs text-slate-500';
+      empty.textContent = 'No subfolders or PDF blueprints found in this folder.';
+      container.appendChild(empty);
       return;
     }
 
-    container.innerHTML = '';
     filtered.forEach((entry) => {
       const isFolder = entry['.tag'] === 'folder';
       const row = document.createElement('div');
       row.className = 'p-2.5 rounded-xl bg-white hover:bg-sky-50/60 border border-slate-200 flex items-center justify-between gap-2 cursor-pointer transition';
 
       if (isFolder) {
-        row.innerHTML = `
-          <div class="flex items-center gap-2.5 min-w-0">
-            <span class="text-amber-500 font-bold text-sm">📁</span>
-            <span class="text-xs font-bold text-slate-900 truncate">${escapeHtml(entry.name)}</span>
-          </div>
-          <span class="text-xs text-slate-400">→</span>
-        `;
-        row.addEventListener('click', () => loadDropboxFolder(entry.path_display || entry.path_lower));
-      } else {
-        const docId = `dbx_${String(entry.path_lower || '').toLowerCase()}`;
-        const isOff = bpState.offlineSets.has(docId);
+        const folderDisplayPath = clampPath(entry.path_display || entry.path_lower);
+        const pinned = isPinned('folder', folderDisplayPath);
+        const offlineDocs = getOfflineDocsInFolder(folderDisplayPath);
+
         row.innerHTML = `
           <div class="flex items-center gap-2.5 min-w-0 flex-1">
-            <span class="text-sky-600 font-bold text-sm">📄</span>
+            <span class="text-amber-500 font-bold text-sm shrink-0">📁</span>
+            <div class="min-w-0 flex-1">
+              <div class="text-xs font-bold text-slate-900 truncate">${escapeHtml(entry.name)}</div>
+              ${
+                offlineDocs.length > 0
+                  ? `<div class="text-[10px] font-mono text-emerald-700 font-semibold">${offlineDocs.length} PDF${offlineDocs.length === 1 ? '' : 's'} saved offline</div>`
+                  : ''
+              }
+            </div>
+          </div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button type="button" data-pin-folder="1" title="${pinned ? 'Unpin drawing set' : 'Pin drawing set'}"
+              class="w-7 h-7 rounded-lg text-sm font-bold border flex items-center justify-center transition ${
+                pinned
+                  ? 'bg-amber-100 text-amber-600 border-amber-400'
+                  : 'bg-slate-50 hover:bg-amber-50 text-slate-400 hover:text-amber-600 border-slate-200'
+              }">
+              ${pinned ? '★' : '☆'}
+            </button>
+            <button type="button" data-dl-folder="1" title="Download entire folder & subfolders offline"
+              class="px-2 py-1 rounded-lg text-[11px] font-bold border transition ${
+                offlineDocs.length > 0
+                  ? 'bg-emerald-100 hover:bg-emerald-200 text-emerald-800 border-emerald-300'
+                  : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300'
+              }">
+              ${offlineDocs.length > 0 ? '⬇ Sync' : '⬇ Offline'}
+            </button>
+            <span class="text-xs text-slate-400 pl-0.5">→</span>
+          </div>
+        `;
+
+        row.addEventListener('click', (e) => {
+          if (e.target.closest('[data-pin-folder]') || e.target.closest('[data-dl-folder]')) return;
+          loadDropboxFolder(folderDisplayPath);
+        });
+        row.querySelector('[data-pin-folder]').addEventListener('click', (e) => {
+          e.stopPropagation();
+          togglePinItem({ kind: 'folder', name: entry.name, path: folderDisplayPath });
+        });
+        row.querySelector('[data-dl-folder]').addEventListener('click', (e) => {
+          e.stopPropagation();
+          startFolderOfflineDownloadFlow(folderDisplayPath, entry.name);
+        });
+      } else {
+        const docId = `dbx_${String(entry.path_lower || '').toLowerCase()}`;
+        const filePath = entry.path_display || entry.path_lower || '';
+        const isOff = bpState.offlineSets.has(docId);
+        const pinned = isPinned('file', docId);
+
+        row.innerHTML = `
+          <div class="flex items-center gap-2.5 min-w-0 flex-1">
+            <span class="text-sky-600 font-bold text-sm shrink-0">📄</span>
             <div class="min-w-0 flex-1">
               <div class="text-xs font-bold text-slate-900 truncate">${escapeHtml(entry.name)}</div>
               <div class="text-[10px] font-mono text-slate-500">${formatBytes(entry.size)} ${isOff ? '• Available Offline' : ''}</div>
             </div>
           </div>
-          <button type="button" data-off-btn="1"
-            class="px-2.5 py-1 rounded-lg text-[11px] font-bold border shrink-0 ${isOff ? 'bg-emerald-100 text-emerald-800 border-emerald-300' : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300'}">
-            ${isOff ? '✓ Offline' : 'Make Offline'}
-          </button>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button type="button" data-pin-file="1" title="${pinned ? 'Unpin PDF' : 'Pin PDF'}"
+              class="w-7 h-7 rounded-lg text-sm font-bold border flex items-center justify-center transition ${
+                pinned
+                  ? 'bg-amber-100 text-amber-600 border-amber-400'
+                  : 'bg-slate-50 hover:bg-amber-50 text-slate-400 hover:text-amber-600 border-slate-200'
+              }">
+              ${pinned ? '★' : '☆'}
+            </button>
+            <button type="button" data-off-btn="1"
+              class="px-2.5 py-1 rounded-lg text-[11px] font-bold border shrink-0 ${isOff ? 'bg-emerald-100 text-emerald-800 border-emerald-300' : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300'}">
+              ${isOff ? '✓ Offline' : 'Make Offline'}
+            </button>
+          </div>
         `;
         row.addEventListener('click', async (e) => {
-          if (e.target.closest('[data-off-btn]')) return;
+          if (e.target.closest('[data-off-btn]') || e.target.closest('[data-pin-file]')) return;
           document.getElementById('bpDropboxModal')?.classList.add('hidden');
           await openBlueprintDocument(docId, 1);
+        });
+        row.querySelector('[data-pin-file]').addEventListener('click', (e) => {
+          e.stopPropagation();
+          togglePinItem({ kind: 'file', name: entry.name, path: filePath, docId });
         });
         row.querySelector('[data-off-btn]')?.addEventListener('click', async (e) => {
           e.stopPropagation();
@@ -2499,48 +3250,389 @@ STRICT RULES:
     });
   }
 
+  function sortOfflineItems(list, isFolderList = false) {
+    const mode = bpState.offlineSortBy || 'name_asc';
+    return [...list].sort((a, b) => {
+      if (mode === 'name_desc') {
+        return b.name.localeCompare(a.name, undefined, { numeric: true, sensitivity: 'base' });
+      }
+      if (mode === 'size_desc') {
+        return (Number(b.size || b.totalBytes) || 0) - (Number(a.size || a.totalBytes) || 0);
+      }
+      if (mode === 'size_asc') {
+        return (Number(a.size || a.totalBytes) || 0) - (Number(b.size || b.totalBytes) || 0);
+      }
+      if (mode === 'recent') {
+        const ta = Date.parse(a.savedAt || a.latestSavedAt || 0) || 0;
+        const tb = Date.parse(b.savedAt || b.latestSavedAt || 0) || 0;
+        if (tb !== ta) return tb - ta;
+      }
+      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+    });
+  }
+
+  function buildOfflineViewForPath(currentPath) {
+    const allDocs = Array.from(bpState.offlineSets.values());
+    const root = getLockedRoot();
+    const rootLower = root.toLowerCase();
+
+    const dropboxDocs = allDocs.filter((d) => getOfflineDocFolderPath(d) !== LOCAL_IMPORTS_VIRTUAL_PATH);
+    const localDocs = allDocs.filter((d) => getOfflineDocFolderPath(d) === LOCAL_IMPORTS_VIRTUAL_PATH);
+
+    // Virtual top level when both Dropbox folders and Local Imports exist
+    if (!currentPath) {
+      const folders = [];
+      if (dropboxDocs.length > 0) {
+        const totalBytes = dropboxDocs.reduce((s, d) => s + (Number(d.size) || 0), 0);
+        const latestSavedAt = dropboxDocs.reduce((m, d) => ((d.savedAt || '') > m ? d.savedAt : m), '');
+        folders.push({
+          name: root.replace(/^\//, ''),
+          path: root,
+          count: dropboxDocs.length,
+          totalBytes,
+          latestSavedAt
+        });
+      }
+      if (localDocs.length > 0) {
+        const totalBytes = localDocs.reduce((s, d) => s + (Number(d.size) || 0), 0);
+        const latestSavedAt = localDocs.reduce((m, d) => ((d.savedAt || '') > m ? d.savedAt : m), '');
+        folders.push({
+          name: 'Local Imports',
+          path: LOCAL_IMPORTS_VIRTUAL_PATH,
+          count: localDocs.length,
+          totalBytes,
+          latestSavedAt
+        });
+      }
+      return { folders, files: [] };
+    }
+
+    if (currentPath === LOCAL_IMPORTS_VIRTUAL_PATH) {
+      return { folders: [], files: localDocs };
+    }
+
+    const curClamped = clampPath(currentPath);
+    const curLower = curClamped.toLowerCase();
+    const prefix = `${curLower}/`;
+
+    const childFoldersMap = new Map();
+    const directFiles = [];
+
+    dropboxDocs.forEach((doc) => {
+      const docFolder = getOfflineDocFolderPath(doc);
+      const docFolderLower = docFolder.toLowerCase();
+
+      if (docFolderLower === curLower) {
+        directFiles.push(doc);
+      } else if (docFolderLower.startsWith(prefix)) {
+        const rel = docFolder.slice(curClamped.length + 1);
+        const nextSeg = rel.split('/')[0];
+        if (!nextSeg) return;
+        const childPath = `${curClamped}/${nextSeg}`;
+        const childKey = childPath.toLowerCase();
+        const existing = childFoldersMap.get(childKey);
+        if (!existing) {
+          childFoldersMap.set(childKey, {
+            name: nextSeg,
+            path: childPath,
+            count: 1,
+            totalBytes: Number(doc.size) || 0,
+            latestSavedAt: doc.savedAt || ''
+          });
+        } else {
+          existing.count += 1;
+          existing.totalBytes += Number(doc.size) || 0;
+          if ((doc.savedAt || '') > existing.latestSavedAt) {
+            existing.latestSavedAt = doc.savedAt || '';
+          }
+        }
+      }
+    });
+
+    // If currentPath is valid root but has nothing yet, fall back cleanly
+    if (curLower !== rootLower && childFoldersMap.size === 0 && directFiles.length === 0) {
+      return { folders: [], files: [], isEmptySubfolder: true };
+    }
+
+    return {
+      folders: Array.from(childFoldersMap.values()),
+      files: directFiles
+    };
+  }
+
   function renderOfflineModalList() {
     const modalList = document.getElementById('bpModalPanelOffline');
-    const docs = Array.from(bpState.offlineSets.values()).sort((a, b) =>
-      a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
-    );
+    const allDocs = Array.from(bpState.offlineSets.values());
     const countEl = document.getElementById('bpModalOfflineCount');
-    if (countEl) countEl.textContent = String(docs.length);
-
+    if (countEl) countEl.textContent = String(allDocs.length);
     if (!modalList) return;
-    if (docs.length === 0) {
-      modalList.innerHTML = `<div class="p-6 text-center text-xs text-slate-500">No blueprints saved offline on this device yet.</div>`;
+
+    const root = getLockedRoot();
+    const hasDropbox = allDocs.some((d) => getOfflineDocFolderPath(d) !== LOCAL_IMPORTS_VIRTUAL_PATH);
+    const hasLocal = allDocs.some((d) => getOfflineDocFolderPath(d) === LOCAL_IMPORTS_VIRTUAL_PATH);
+
+    // Initialize default offline path cleanly
+    if (!bpState.offlineBrowserPath) {
+      if (hasDropbox && !hasLocal) {
+        bpState.offlineBrowserPath = root;
+      } else if (!hasDropbox && hasLocal) {
+        bpState.offlineBrowserPath = LOCAL_IMPORTS_VIRTUAL_PATH;
+      }
+    } else if (bpState.offlineBrowserPath === LOCAL_IMPORTS_VIRTUAL_PATH && !hasLocal) {
+      bpState.offlineBrowserPath = hasDropbox ? root : '';
+    }
+
+    updateDropboxBackButton();
+
+    modalList.innerHTML = '';
+
+    // 1. Pinned Sets Strip
+    const pinStrip = buildPinnedSetsStrip('offline');
+    if (pinStrip) modalList.appendChild(pinStrip);
+
+    if (allDocs.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'p-6 text-center text-xs text-slate-500';
+      empty.innerHTML = `No blueprints saved offline on this device yet.<br><span class="text-[11px] text-slate-400">Open the Dropbox Browser tab to save individual PDFs or whole folders offline.</span>`;
+      modalList.appendChild(empty);
       return;
     }
 
-    modalList.innerHTML = '';
-    docs.forEach((doc) => {
+    const totalOfflineBytes = allDocs.reduce((s, d) => s + (Number(d.size) || 0), 0);
+
+    // 2. Offline Breadcrumb + Storage Summary Bar
+    const navBar = document.createElement('div');
+    navBar.className = 'p-2 rounded-xl bg-white border border-slate-200 space-y-2';
+
+    const crumbRow = document.createElement('div');
+    crumbRow.className = 'flex items-center justify-between gap-2';
+
+    const crumbs = document.createElement('div');
+    crumbs.className = 'flex items-center gap-1 text-xs font-semibold overflow-x-auto min-w-0';
+
+    const addCrumb = (label, targetPath) => {
+      if (crumbs.children.length > 0) {
+        const sep = document.createElement('span');
+        sep.className = 'text-slate-400 shrink-0';
+        sep.textContent = '/';
+        crumbs.appendChild(sep);
+      }
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-900 shrink-0';
+      b.textContent = label;
+      b.addEventListener('click', () => {
+        bpState.offlineBrowserPath = targetPath;
+        bpState.offlineSearchQuery = '';
+        renderOfflineModalList();
+      });
+      crumbs.appendChild(b);
+    };
+
+    if (hasDropbox && hasLocal) {
+      addCrumb('Offline', '');
+    }
+
+    const curPath = bpState.offlineBrowserPath || '';
+    if (curPath === LOCAL_IMPORTS_VIRTUAL_PATH) {
+      addCrumb('Local Imports', LOCAL_IMPORTS_VIRTUAL_PATH);
+    } else if (curPath) {
+      const parts = clampPath(curPath).split('/').filter(Boolean);
+      let running = '';
+      parts.forEach((seg) => {
+        running += '/' + seg;
+        const segPath = running;
+        if (segPath.toLowerCase().length < root.toLowerCase().length) return;
+        addCrumb(seg, segPath);
+      });
+    }
+
+    const storagePill = document.createElement('span');
+    storagePill.className = 'text-[10px] font-mono font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-1 rounded-lg shrink-0';
+    storagePill.textContent = `${allDocs.length} PDF${allDocs.length === 1 ? '' : 's'} • ${formatBytes(totalOfflineBytes)}`;
+
+    crumbRow.appendChild(crumbs);
+    crumbRow.appendChild(storagePill);
+    navBar.appendChild(crumbRow);
+
+    // 3. Search & Sort Controls
+    const controlsRow = document.createElement('div');
+    controlsRow.className = 'flex items-center gap-1.5';
+    controlsRow.innerHTML = `
+      <input id="bpOfflineSearchInput" type="text" placeholder="Search all offline folders & PDFs..."
+        value="${escapeHtml(bpState.offlineSearchQuery || '')}"
+        class="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-300 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500" />
+      <select id="bpOfflineSortSelect" aria-label="Sort offline blueprints"
+        class="px-2 py-1.5 rounded-lg bg-slate-50 border border-slate-300 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-sky-500 shrink-0">
+        <option value="name_asc" ${bpState.offlineSortBy === 'name_asc' ? 'selected' : ''}>Name A–Z</option>
+        <option value="name_desc" ${bpState.offlineSortBy === 'name_desc' ? 'selected' : ''}>Name Z–A</option>
+        <option value="size_desc" ${bpState.offlineSortBy === 'size_desc' ? 'selected' : ''}>Largest</option>
+        <option value="size_asc" ${bpState.offlineSortBy === 'size_asc' ? 'selected' : ''}>Smallest</option>
+        <option value="recent" ${bpState.offlineSortBy === 'recent' ? 'selected' : ''}>Newest</option>
+      </select>
+    `;
+    navBar.appendChild(controlsRow);
+    modalList.appendChild(navBar);
+
+    const listWrap = document.createElement('div');
+    listWrap.id = 'bpOfflineEntriesListWrap';
+    listWrap.className = 'space-y-2';
+    modalList.appendChild(listWrap);
+
+    const renderOfflineRows = () => {
+      listWrap.innerHTML = '';
+      const q = (bpState.offlineSearchQuery || '').trim().toLowerCase();
+
+      if (q) {
+        // Global offline search across all cached PDFs & folder paths
+        const matches = sortOfflineItems(
+          allDocs.filter(
+            (d) =>
+              d.name.toLowerCase().includes(q) ||
+              String(d.dropboxDisplayPath || d.dropboxPath || '').toLowerCase().includes(q)
+          )
+        );
+        if (matches.length === 0) {
+          listWrap.innerHTML = `<div class="p-6 text-center text-xs text-slate-500">No offline PDFs match "${escapeHtml(bpState.offlineSearchQuery)}".</div>`;
+          return;
+        }
+        matches.forEach((doc) => listWrap.appendChild(createOfflineFileRow(doc, true)));
+        return;
+      }
+
+      const view = buildOfflineViewForPath(bpState.offlineBrowserPath || '');
+      const folders = sortOfflineItems(view.folders, true);
+      const files = sortOfflineItems(view.files, false);
+
+      if (folders.length === 0 && files.length === 0) {
+        listWrap.innerHTML = `<div class="p-6 text-center text-xs text-slate-500">No offline PDFs saved in this folder yet.</div>`;
+        return;
+      }
+
+      folders.forEach((folder) => {
+        const isVirtualLocal = folder.path === LOCAL_IMPORTS_VIRTUAL_PATH;
+        const pinned = !isVirtualLocal && isPinned('folder', folder.path);
+
+        const row = document.createElement('div');
+        row.className = 'p-2.5 rounded-xl bg-white hover:bg-sky-50/60 border border-slate-200 flex items-center justify-between gap-2 cursor-pointer transition';
+        row.innerHTML = `
+          <div class="flex items-center gap-2.5 min-w-0 flex-1">
+            <span class="text-amber-500 font-bold text-sm shrink-0">📁</span>
+            <div class="min-w-0 flex-1">
+              <div class="text-xs font-bold text-slate-900 truncate">${escapeHtml(folder.name)}</div>
+              <div class="text-[10px] font-mono text-slate-500">${folder.count} PDF${folder.count === 1 ? '' : 's'} • ${formatBytes(folder.totalBytes)}</div>
+            </div>
+          </div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            ${
+              !isVirtualLocal
+                ? `<button type="button" data-pin-off-folder="1" title="${pinned ? 'Unpin set' : 'Pin set'}"
+                    class="w-7 h-7 rounded-lg text-sm font-bold border flex items-center justify-center transition ${
+                      pinned
+                        ? 'bg-amber-100 text-amber-600 border-amber-400'
+                        : 'bg-slate-50 hover:bg-amber-50 text-slate-400 hover:text-amber-600 border-slate-200'
+                    }">
+                    ${pinned ? '★' : '☆'}
+                  </button>`
+                : ''
+            }
+            <button type="button" data-rm-off-folder="1" title="Remove entire folder from offline cache"
+              class="px-2 py-1 rounded-lg text-[10px] font-bold bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200">
+              Remove
+            </button>
+            <span class="text-xs text-slate-400 pl-0.5">→</span>
+          </div>
+        `;
+
+        row.addEventListener('click', (e) => {
+          if (e.target.closest('[data-pin-off-folder]') || e.target.closest('[data-rm-off-folder]')) return;
+          bpState.offlineBrowserPath = folder.path;
+          renderOfflineModalList();
+        });
+        row.querySelector('[data-pin-off-folder]')?.addEventListener('click', (e) => {
+          e.stopPropagation();
+          togglePinItem({ kind: 'folder', name: folder.name, path: folder.path });
+        });
+        row.querySelector('[data-rm-off-folder]')?.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          await removeFolderOffline(folder.path, folder.name);
+        });
+        listWrap.appendChild(row);
+      });
+
+      files.forEach((doc) => listWrap.appendChild(createOfflineFileRow(doc, false)));
+    };
+
+    const createOfflineFileRow = (doc, showFolderSub) => {
+      const pinned = isPinned('file', doc.docId);
+      const folderSub = showFolderSub ? getOfflineDocFolderPath(doc) : '';
       const row = document.createElement('div');
       row.className = 'p-2.5 rounded-xl bg-white hover:bg-sky-50/60 border border-slate-200 flex items-center justify-between gap-2 cursor-pointer transition';
       row.innerHTML = `
-        <div class="min-w-0 flex-1">
-          <div class="text-xs font-bold truncate text-slate-900">${escapeHtml(doc.name)}</div>
-          <div class="text-[10px] font-mono text-slate-500">Offline Ready • ${formatBytes(doc.size)}</div>
+        <div class="flex items-center gap-2.5 min-w-0 flex-1">
+          <span class="text-sky-600 font-bold text-sm shrink-0">📄</span>
+          <div class="min-w-0 flex-1">
+            <div class="text-xs font-bold truncate text-slate-900">${escapeHtml(doc.name)}</div>
+            <div class="text-[10px] font-mono text-slate-500 truncate">
+              Offline Ready • ${formatBytes(doc.size)}${folderSub && folderSub !== LOCAL_IMPORTS_VIRTUAL_PATH ? ` • ${escapeHtml(folderSub)}` : ''}
+            </div>
+          </div>
         </div>
-        <button type="button" data-rm-off="1"
-          class="px-2 py-1 rounded-lg text-[10px] font-bold shrink-0 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200">
-          Remove
-        </button>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button type="button" data-pin-off-file="1" title="${pinned ? 'Unpin PDF' : 'Pin PDF'}"
+            class="w-7 h-7 rounded-lg text-sm font-bold border flex items-center justify-center transition ${
+              pinned
+                ? 'bg-amber-100 text-amber-600 border-amber-400'
+                : 'bg-slate-50 hover:bg-amber-50 text-slate-400 hover:text-amber-600 border-slate-200'
+            }">
+            ${pinned ? '★' : '☆'}
+          </button>
+          <button type="button" data-rm-off="1"
+            class="px-2 py-1 rounded-lg text-[10px] font-bold shrink-0 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200">
+            Remove
+          </button>
+        </div>
       `;
       row.addEventListener('click', async (e) => {
-        if (e.target.closest('[data-rm-off]')) return;
+        if (e.target.closest('[data-rm-off]') || e.target.closest('[data-pin-off-file]')) return;
         document.getElementById('bpDropboxModal')?.classList.add('hidden');
         await openBlueprintDocument(doc.docId, 1);
       });
-      row.querySelector('[data-rm-off]')?.addEventListener('click', async (e) => {
+      row.querySelector('[data-pin-off-file]').addEventListener('click', (e) => {
+        e.stopPropagation();
+        togglePinItem({
+          kind: 'file',
+          name: doc.name,
+          path: doc.dropboxDisplayPath || doc.dropboxPath || '',
+          docId: doc.docId
+        });
+      });
+      row.querySelector('[data-rm-off]').addEventListener('click', async (e) => {
         e.stopPropagation();
         await removeDocAndOverlaysOffline(doc.docId);
         renderOfflineModalList();
         renderDropboxEntries();
         updateViewerHeaderBar();
       });
-      modalList.appendChild(row);
-    });
+      return row;
+    };
+
+    const searchInput = document.getElementById('bpOfflineSearchInput');
+    if (searchInput) {
+      searchInput.addEventListener('input', (e) => {
+        bpState.offlineSearchQuery = e.target.value;
+        renderOfflineRows();
+      });
+    }
+    const sortSelect = document.getElementById('bpOfflineSortSelect');
+    if (sortSelect) {
+      sortSelect.addEventListener('change', (e) => {
+        bpState.offlineSortBy = e.target.value;
+        renderOfflineRows();
+      });
+    }
+
+    renderOfflineRows();
   }
 
   function openDropboxModal() {
@@ -2551,6 +3643,12 @@ STRICT RULES:
     updateConnectionBadges();
     renderOfflineModalList();
 
+    if (!isAppOnline()) {
+      switchDropboxModalTab('offline');
+      return;
+    }
+
+    switchDropboxModalTab('dropbox');
     const startPath = bpState.dbxPath || getDocFolderPath(bpState.activeDoc) || getLockedRoot();
     loadDropboxFolder(startPath);
   }
@@ -2910,10 +4008,14 @@ STRICT RULES:
   function closeBlueprintsView() {
     bpState.isOpen = false;
     setAddLinkMode(false);
+    if (bpState.folderSyncOp && !bpState.folderSyncOp.done) {
+      bpState.folderSyncOp.cancelled = true;
+    }
     window.ACTBlueprintMeasure?.onViewerClosed?.();
     document.getElementById('viewBlueprints')?.classList.add('hidden');
     document.getElementById('bpDropboxModal')?.classList.add('hidden');
     document.getElementById('bpCalloutModal')?.classList.add('hidden');
+    document.getElementById('bpFolderOfflineModal')?.classList.add('hidden');
     document.body.classList.remove('bp-viewer-open');
     clearTimeout(bpState.detailDebounceTimer);
     if (bpState.activeBaseRenderTask) {
@@ -2992,23 +4094,10 @@ STRICT RULES:
 
     // Dropbox Modal Tabs
     document.getElementById('bpModalTabDropboxBtn')?.addEventListener('click', () => {
-      document.getElementById('bpModalPanelOffline')?.classList.add('hidden');
-      document.getElementById('bpModalPanelDropbox')?.classList.remove('hidden');
-      document.getElementById('bpModalTabDropboxBtn').className =
-        'px-3 py-1.5 rounded-t-lg text-xs font-bold bg-white text-slate-900 border-t border-x border-slate-200';
-      document.getElementById('bpModalTabOfflineBtn').className =
-        'px-3 py-1.5 rounded-t-lg text-xs font-semibold text-slate-600 hover:text-slate-900';
-      updateDropboxBackButton();
+      switchDropboxModalTab('dropbox');
     });
     document.getElementById('bpModalTabOfflineBtn')?.addEventListener('click', () => {
-      renderOfflineModalList();
-      document.getElementById('bpModalPanelDropbox')?.classList.add('hidden');
-      document.getElementById('bpModalPanelOffline')?.classList.remove('hidden');
-      document.getElementById('bpModalTabOfflineBtn').className =
-        'px-3 py-1.5 rounded-t-lg text-xs font-bold bg-white text-slate-900 border-t border-x border-slate-200';
-      document.getElementById('bpModalTabDropboxBtn').className =
-        'px-3 py-1.5 rounded-t-lg text-xs font-semibold text-slate-600 hover:text-slate-900';
-      updateDropboxBackButton();
+      switchDropboxModalTab('offline');
     });
 
     // Local PDF Import
@@ -3026,7 +4115,8 @@ STRICT RULES:
           source: 'local',
           size: file.size,
           numPages: 1,
-          isOffline: true
+          isOffline: true,
+          savedAt: new Date().toISOString()
         };
         bpState.memoryBlobs.set(docId, buf);
         await ProDrawOfflineDB.saveDocument(meta, buf);
@@ -3341,6 +4431,7 @@ STRICT RULES:
     bpState.initialized = true;
 
     bpState.calloutLinks = SafeStorage.getJSON('prodraw_callout_links', []);
+    loadPinnedSets();
     bindViewportInteractions();
     bindUIEvents();
     ensureDropboxBackButton();
