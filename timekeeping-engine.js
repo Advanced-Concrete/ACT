@@ -2,6 +2,7 @@
 // ACT MASTER - TIMEKEEPING ENGINE (timekeeping-engine.js)
 // Hours-only field timekeeping, Prevailing Wage classification enforcement,
 // tiered anniversary PTO tracking, Daily Field Logs (CRUD + audit),
+// hardwired "Not Listed" manual Job & Cost Code support,
 // offline IndexedDB outbox & Supabase Realtime.
 // - Zero payroll math, zero OT tiers, zero wage rates / dollar figures
 // - Exact punch-to-punch / minute-accurate hours with manual breaks only
@@ -14,6 +15,22 @@
   const IDB_VERSION = 1;
   const LS_CACHE_KEY = 'act_timekeeping_cache_v1';
   const RULES_SETTINGS_ID = 'timekeeping_rules';
+
+  const NOT_LISTED_JOB_ID = window.NOT_LISTED_JOB_ID || '__NOT_LISTED__';
+  const CUSTOM_ENTRY_PREFIX = window.CUSTOM_ENTRY_PREFIX || 'CUSTOM::';
+
+  function isCustomEntryId(val) {
+    return typeof val === 'string' && val.startsWith(CUSTOM_ENTRY_PREFIX);
+  }
+
+  function getCustomEntryText(val) {
+    return isCustomEntryId(val) ? val.slice(CUSTOM_ENTRY_PREFIX.length).trim() : '';
+  }
+
+  function makeCustomEntryId(text) {
+    const clean = String(text || '').trim();
+    return clean ? `${CUSTOM_ENTRY_PREFIX}${clean}` : '';
+  }
 
   const DEFAULT_RULES = {
     requireInjurySignOff: true,
@@ -72,6 +89,18 @@
 
   function findJob(jobId) {
     if (!jobId) return null;
+    if (isCustomEntryId(jobId)) {
+      const name = getCustomEntryText(jobId);
+      if (!name) return null;
+      return {
+        id: jobId,
+        name,
+        sage_job_number: null,
+        active: true,
+        isCustom: true,
+        is_prevailing_wage: false
+      };
+    }
     if (typeof window.findJobAnywhere === 'function') {
       return window.findJobAnywhere(jobId);
     }
@@ -137,7 +166,7 @@
   }
 
   function getCostCodesForJob(jobId) {
-    if (!jobId) return [];
+    if (!jobId || jobId === NOT_LISTED_JOB_ID || isCustomEntryId(jobId)) return [];
     if (typeof window.getCostCodesForJob === 'function') {
       return window.getCostCodesForJob(jobId) || [];
     }
@@ -147,8 +176,34 @@
 
   function findCostCode(costCodeId) {
     if (!costCodeId) return null;
+    if (isCustomEntryId(costCodeId)) {
+      const name = getCustomEntryText(costCodeId);
+      if (!name) return null;
+      return {
+        id: costCodeId,
+        name,
+        sage_cost_code: null,
+        isCustom: true
+      };
+    }
+    if (typeof window.findCostCodeAnywhere === 'function') {
+      return window.findCostCodeAnywhere(costCodeId);
+    }
     const st = getCoreState();
     return (st.costCodes || []).find((c) => c.id === costCodeId) || null;
+  }
+
+  function getCustomJobsFromHistory() {
+    const map = new Map();
+    const collect = (jobId) => {
+      if (!isCustomEntryId(jobId)) return;
+      const job = findJob(jobId);
+      if (job && !map.has(job.id)) map.set(job.id, job);
+    };
+    tkState.timeEntries.forEach((te) => collect(te.jobId));
+    tkState.dailyLogs.forEach((dl) => collect(dl.jobId));
+    Object.values(tkState.activeClocks).forEach((ac) => collect(ac.jobId));
+    return Array.from(map.values()).sort((a, b) => String(a.name).localeCompare(String(b.name)));
   }
 
   function notify(msg, isWarn = false) {
@@ -399,8 +454,37 @@
     );
   }
 
+  function normalizeCustomCostCode(jobId, costCodeId) {
+    if (!isCustomEntryId(jobId)) return costCodeId || '';
+    if (isCustomEntryId(costCodeId)) return makeCustomEntryId(getCustomEntryText(costCodeId));
+    return makeCustomEntryId(costCodeId);
+  }
+
   function validateHierarchy({ jobId, workClassId, costCodeId }) {
     const errors = [];
+
+    if (jobId === NOT_LISTED_JOB_ID) {
+      return { ok: false, errors: ['Enter a Job Name for "Not Listed".'], job: null };
+    }
+
+    if (isCustomEntryId(jobId)) {
+      const customJobName = getCustomEntryText(jobId);
+      if (!customJobName) {
+        errors.push('Enter a Job Name.');
+      }
+      const customCcText = isCustomEntryId(costCodeId)
+        ? getCustomEntryText(costCodeId)
+        : String(costCodeId || '').trim();
+      if (!customCcText) {
+        errors.push('Enter a Cost Code.');
+      }
+      return {
+        ok: errors.length === 0,
+        errors,
+        job: customJobName ? findJob(jobId) : null
+      };
+    }
+
     const job = findJob(jobId);
     if (!job) {
       return { ok: false, errors: ['Select a valid Job.'], job: null };
@@ -1024,7 +1108,8 @@
   }
 
   async function clockIn(empId, { jobId, workClassId = '', costCodeId = '' }) {
-    const check = validateHierarchy({ jobId, workClassId, costCodeId });
+    const normCc = normalizeCustomCostCode(jobId, costCodeId);
+    const check = validateHierarchy({ jobId, workClassId, costCodeId: normCc });
     if (!check.ok) {
       return { ok: false, error: check.errors[0] };
     }
@@ -1034,7 +1119,7 @@
       entryId: makeId('TE'),
       jobId,
       workClassId: check.job.is_prevailing_wage ? workClassId : '',
-      costCodeId: costCodeId || '',
+      costCodeId: normCc || '',
       clockInIso: new Date().toISOString(),
       breaks: [],
       onBreak: false,
@@ -1149,17 +1234,21 @@
   }
 
   async function switchJobCode(empId, payload, note = 'Job / Cost Code switch') {
-    const check = validateHierarchy(payload);
+    const normPayload = {
+      ...payload,
+      costCodeId: normalizeCustomCostCode(payload.jobId, payload.costCodeId)
+    };
+    const check = validateHierarchy(normPayload);
     if (!check.ok) return { ok: false, error: check.errors[0] };
     await clockOut(empId, { notes: note, signed: false });
-    return clockIn(empId, payload);
+    return clockIn(empId, normPayload);
   }
 
   async function addManualEntry(data) {
     const payId = data.payId === 'PTO' ? 'PTO' : 'REG';
     let jobId = data.jobId || '';
     let workClassId = data.workClassId || '';
-    let costCodeId = data.costCodeId || '';
+    let costCodeId = normalizeCustomCostCode(jobId, data.costCodeId || '');
 
     if (payId !== 'PTO') {
       const check = validateHierarchy({ jobId, workClassId, costCodeId });
@@ -1209,14 +1298,20 @@
     if (entry.status === 'Locked') return { ok: false, error: 'Locked entries cannot be edited.' };
 
     const nextPay = updates.payId === 'PTO' ? 'PTO' : 'REG';
+    const nextJobId = updates.jobId || entry.jobId;
+    const nextCcId = normalizeCustomCostCode(nextJobId, updates.costCodeId);
+    let nextWcId = updates.workClassId || '';
+
     if (nextPay !== 'PTO') {
       const check = validateHierarchy({
-        jobId: updates.jobId,
-        workClassId: updates.workClassId,
-        costCodeId: updates.costCodeId
+        jobId: nextJobId,
+        workClassId: nextWcId,
+        costCodeId: nextCcId
       });
       if (!check.ok) return { ok: false, error: check.errors[0] };
-      if (!check.job.is_prevailing_wage) updates.workClassId = '';
+      if (!check.job.is_prevailing_wage) nextWcId = '';
+    } else {
+      nextWcId = '';
     }
 
     Object.assign(entry, {
@@ -1226,9 +1321,9 @@
       endTime: updates.endTime || entry.endTime,
       unpaidBreakMin: nextPay === 'PTO' ? 0 : Math.max(0, Number(updates.unpaidBreakMin) || 0),
       payId: nextPay,
-      jobId: updates.jobId || entry.jobId,
-      workClassId: updates.workClassId || '',
-      costCodeId: updates.costCodeId || '',
+      jobId: nextJobId,
+      workClassId: nextWcId,
+      costCodeId: nextPay === 'PTO' ? '' : (nextCcId || ''),
       notes: updates.notes != null ? String(updates.notes).trim() : entry.notes,
       version: (Number(entry.version) || 1) + 1,
       syncStatus: isAppOnline() ? 'synced' : 'pending'
@@ -1315,6 +1410,9 @@
   async function addDailyLog({ date, jobId, authorId, author, weather, crewCount, concreteYards, notes }) {
     const cleanNotes = String(notes || '').trim();
     if (!cleanNotes) return null;
+    if (!jobId || jobId === NOT_LISTED_JOB_ID || (isCustomEntryId(jobId) && !getCustomEntryText(jobId))) {
+      return null;
+    }
     const log = {
       id: makeId('DL'),
       date: date || formatIsoDateLocal(new Date()),
@@ -1330,7 +1428,8 @@
     tkState.dailyLogs.unshift(log);
     sortDailyLogsInPlace();
     queueOutboxOp({ type: 'UPSERT_DAILY_LOG', log: { ...log } });
-    recordAudit(log.id, 'DAILY_LOG', `Daily field log (${log.concreteYards} CY)`);
+    const jobName = findJob(log.jobId)?.name || log.jobId;
+    recordAudit(log.id, 'DAILY_LOG', `Daily field log on ${jobName} (${log.concreteYards} CY)`);
     await persistLocal();
     emitChange();
     flushOutbox();
@@ -1350,8 +1449,8 @@
     }
 
     const nextJobId = updates.jobId || log.jobId;
-    if (!nextJobId) {
-      return { ok: false, error: 'Select a valid job.' };
+    if (!nextJobId || nextJobId === NOT_LISTED_JOB_ID || (isCustomEntryId(nextJobId) && !getCustomEntryText(nextJobId))) {
+      return { ok: false, error: 'Select or enter a valid job name.' };
     }
 
     log.date = updates.date || log.date;
@@ -1363,7 +1462,6 @@
 
     sortDailyLogsInPlace();
 
-    // Compact any earlier queued upsert for this log so only the latest snapshot syncs
     tkState.outbox = tkState.outbox.filter(
       (o) => !(o.type === 'UPSERT_DAILY_LOG' && o.log?.id === log.id)
     );
@@ -1391,7 +1489,6 @@
 
     tkState.dailyLogs.splice(idx, 1);
 
-    // Strip any unsynced upserts for this log and queue idempotent delete
     tkState.outbox = tkState.outbox.filter(
       (o) => !(o.type === 'UPSERT_DAILY_LOG' && o.log?.id === logId)
     );
@@ -1461,7 +1558,7 @@
 
   async function toggleJobPrevailingWage(jobId) {
     const job = findJob(jobId);
-    if (!job) return false;
+    if (!job || job.isCustom) return false;
     job.is_prevailing_wage = !job.is_prevailing_wage;
     getJobs(true).forEach((j) => {
       if (j.id === jobId) j.is_prevailing_wage = job.is_prevailing_wage;
@@ -1476,7 +1573,7 @@
 
   async function saveJobWorkClassOverrides(jobId, listOrNull) {
     const job = findJob(jobId);
-    if (!job) return false;
+    if (!job || job.isCustom) return false;
     const clean = Array.isArray(listOrNull) ? listOrNull.map((w) => ({ id: w.id, code: w.code, name: w.name })) : null;
     job.work_class_overrides = clean;
     getJobs(true).forEach((j) => {
@@ -1493,7 +1590,7 @@
     const clean = { id: wc.id || makeId('WC'), code: wc.code.trim(), name: wc.name.trim() };
     if (scopeJobId && scopeJobId !== 'STANDARD') {
       const job = findJob(scopeJobId);
-      if (!job) return false;
+      if (!job || job.isCustom) return false;
       const list = Array.isArray(job.work_class_overrides)
         ? job.work_class_overrides.map((w) => ({ ...w }))
         : tkState.workClassifications.map((w) => ({ ...w }));
@@ -1550,6 +1647,10 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  function cleanSageCell(str) {
+    return String(str || '').replace(/,/g, ';').replace(/\r?\n/g, ' ').trim();
+  }
+
   function exportSageTimeTxt(weekOffset = 0) {
     const { bounds, entries } = computeWeeklyHoursSummary(weekOffset);
     const lines = entries.map((te) => {
@@ -1560,10 +1661,14 @@
       const hrs = calcEntryHours(te);
       const [y, m, d] = String(te.date || '').split('-');
       const sageDate = (m && d && y) ? `${m}/${d}/${y}` : te.date;
-      const sageEmp = emp?.sage_emp_id || te.employeeId || '';
-      const sageJob = job?.sage_job_number || te.jobId || '';
-      const sageCc = cc?.sage_cost_code || (cc?.name ? cc.name.split(/\s+/)[0] : '');
-      const cleanNote = String(te.notes || '').replace(/,/g, ';').replace(/\r?\n/g, ' ');
+      const sageEmp = cleanSageCell(emp?.sage_emp_id || te.employeeId || '');
+      const sageJob = cleanSageCell(
+        job?.isCustom ? job.name : (job?.sage_job_number || te.jobId || '')
+      );
+      const sageCc = cleanSageCell(
+        cc?.isCustom ? cc.name : (cc?.sage_cost_code || (cc?.name ? cc.name.split(/\s+/)[0] : ''))
+      );
+      const cleanNote = cleanSageCell(te.notes || '');
       return [
         sageEmp,
         sageJob,
@@ -1574,7 +1679,7 @@
         hrs.toFixed(2),
         '',
         sageDate,
-        (job && job.is_prevailing_wage && wc) ? wc.code : '',
+        (job && job.is_prevailing_wage && wc) ? cleanSageCell(wc.code) : '',
         '',
         cleanNote
       ].join(',');
@@ -1679,6 +1784,11 @@
 
   window.ACTTimeEngine = {
     state: tkState,
+    NOT_LISTED_JOB_ID,
+    CUSTOM_ENTRY_PREFIX,
+    isCustomEntryId,
+    getCustomEntryText,
+    makeCustomEntryId,
     init,
     syncFromSupabase,
     flushOutbox,
@@ -1692,6 +1802,7 @@
     getEffectiveRole,
     getEmployees,
     getJobs,
+    getCustomJobsFromHistory,
     findJob,
     findEmployee,
     getActiveEmployee,
