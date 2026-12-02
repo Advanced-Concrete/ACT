@@ -2,7 +2,8 @@
 // ACT MASTER - TIMEKEEPING UI (timekeeping-ui.js)
 // Role-scoped Time Clock, Supervisor Crew + 80+ Roster Drawer, Kiosk Mode,
 // Weekly Timecards, Combined PTO Roster, Daily Field Log (Edit/Delete w/
-// 2-step Double Confirmation) & Admin Setup.
+// 2-step Double Confirmation), hardwired "Not Listed" manual Job & Cost Code
+// inputs, and Admin Setup.
 // - Hours-only (zero payroll, zero OT, zero wage rates / dollar amounts)
 // - Dark-first ACT styling (Outdoor Light Mode works automatically)
 // - Inline wireframe SVGs (100% offline, zero external icon/chart CDNs)
@@ -58,6 +59,27 @@
 
   function E() {
     return window.ACTTimeEngine;
+  }
+
+  function notListedId() {
+    return E()?.NOT_LISTED_JOB_ID || window.NOT_LISTED_JOB_ID || '__NOT_LISTED__';
+  }
+
+  function isCustomId(val) {
+    return Boolean(E()?.isCustomEntryId?.(val) || window.isCustomEntryId?.(val));
+  }
+
+  function customText(val) {
+    if (E()?.getCustomEntryText) return E().getCustomEntryText(val);
+    if (window.getCustomEntryText) return window.getCustomEntryText(val);
+    return '';
+  }
+
+  function makeCustomId(text) {
+    if (E()?.makeCustomEntryId) return E().makeCustomEntryId(text);
+    if (window.makeCustomEntryId) return window.makeCustomEntryId(text) || '';
+    const clean = String(text || '').trim();
+    return clean ? `CUSTOM::${clean}` : '';
   }
 
   function esc(str) {
@@ -118,6 +140,12 @@
     if (status === 'Approved') return 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40';
     if (status === 'Signed') return 'bg-sky-500/20 text-sky-300 border-sky-500/40';
     return 'bg-amber-500/20 text-amber-300 border-amber-500/40';
+  }
+
+  function getFilterJobPool() {
+    const standard = E().getJobs(true);
+    const custom = E().getCustomJobsFromHistory?.() || [];
+    return [...standard, ...custom];
   }
 
   // =========================================================================
@@ -473,17 +501,26 @@
   }
 
   // =========================================================================
-  // 3. SHARED HIERARCHY PICKER: JOB -> WORK CLASSIFICATION (IF PW) -> COST CODE
+  // 3. SHARED HIERARCHY PICKER: JOB (+ "NOT LISTED") -> WORK CLASS -> COST CODE
   // =========================================================================
   function renderHierarchyFields(prefix, selectedJobId = '', selectedWcId = '', selectedCcId = '') {
+    const nlId = notListedId();
     const jobs = E().getJobs(false);
-    const activeJobId = (selectedJobId && jobs.some((j) => j.id === selectedJobId))
-      ? selectedJobId
-      : (jobs[0]?.id || '');
-    const job = E().findJob(activeJobId);
+    const isNotListed = selectedJobId === nlId || isCustomId(selectedJobId);
+    const customJobVal = isCustomId(selectedJobId) ? customText(selectedJobId) : '';
+    const customCcVal = isCustomId(selectedCcId) ? customText(selectedCcId) : '';
+
+    const activeJobId = isNotListed
+      ? nlId
+      : (selectedJobId && jobs.some((j) => j.id === selectedJobId))
+        ? selectedJobId
+        : (jobs[0]?.id || nlId);
+
+    const effectiveNotListed = activeJobId === nlId;
+    const job = effectiveNotListed ? null : E().findJob(activeJobId);
     const isPW = Boolean(job && job.is_prevailing_wage);
     const wcList = isPW ? E().getWorkClassificationsForJob(activeJobId) : [];
-    const costCodes = E().getCostCodesForJob(activeJobId);
+    const costCodes = effectiveNotListed ? [] : E().getCostCodesForJob(activeJobId);
     const activeCcId = (selectedCcId && costCodes.some((c) => c.id === selectedCcId))
       ? selectedCcId
       : (costCodes[0]?.id || '');
@@ -494,16 +531,21 @@
         <div class="sm:col-span-2">
           <div class="flex items-center justify-between mb-1">
             <label for="${prefix}Job" class="text-[11px] font-bold text-slate-300">1. Job Name <span class="text-rose-400">*</span></label>
-            ${isPW
-              ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-500/20 text-amber-300 border border-amber-500/40">PREVAILING WAGE — Work Class Required</span>`
-              : `<span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-800 text-slate-400">Standard Job</span>`}
+            ${effectiveNotListed
+              ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-500/20 text-sky-300 border border-sky-500/40">Manual Entry</span>`
+              : isPW
+                ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-500/20 text-amber-300 border border-amber-500/40">PREVAILING WAGE — Work Class Required</span>`
+                : `<span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-800 text-slate-400">Standard Job</span>`}
           </div>
           <select id="${prefix}Job" data-tk-hier-job="${prefix}"
             class="w-full h-10 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white focus:outline-none focus:border-sky-500">
-            ${jobs.length
-              ? jobs.map((j) => `<option value="${esc(j.id)}" ${j.id === activeJobId ? 'selected' : ''}>${esc(j.sage_job_number ? `${j.sage_job_number} — ${j.name}` : j.name)}${j.is_prevailing_wage ? ' [PW]' : ''}</option>`).join('')
-              : `<option value="">No active jobs loaded</option>`}
+            ${jobs.map((j) => `<option value="${esc(j.id)}" ${!effectiveNotListed && j.id === activeJobId ? 'selected' : ''}>${esc(j.sage_job_number ? `${j.sage_job_number} — ${j.name}` : j.name)}${j.is_prevailing_wage ? ' [PW]' : ''}</option>`).join('')}
+            <option value="${esc(nlId)}" ${effectiveNotListed ? 'selected' : ''}>Not Listed</option>
           </select>
+          ${effectiveNotListed ? `
+            <input id="${prefix}CustomJob" type="text" placeholder="Enter Job Name..." value="${esc(customJobVal)}"
+              class="mt-2 w-full h-10 px-3 rounded-xl bg-slate-950 border border-sky-500/60 text-xs font-bold text-white focus:outline-none focus:border-sky-400" />
+          ` : ''}
         </div>
 
         <div class="${isPW ? '' : 'opacity-45'}">
@@ -523,27 +565,44 @@
         </div>
 
         <div>
-          <label for="${prefix}CostCode" class="block text-[11px] font-bold text-slate-300 mb-1">
-            3. Cost Code ${costCodes.length ? '<span class="text-rose-400">*</span>' : ''}
+          <label for="${effectiveNotListed ? `${prefix}CustomCc` : `${prefix}CostCode`}" class="block text-[11px] font-bold text-slate-300 mb-1">
+            3. Cost Code ${effectiveNotListed || costCodes.length ? '<span class="text-rose-400">*</span>' : ''}
           </label>
-          <select id="${prefix}CostCode"
-            class="w-full h-10 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white focus:outline-none focus:border-sky-500">
-            ${costCodes.length
-              ? costCodes.map((c) => `<option value="${esc(c.id)}" ${c.id === activeCcId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')
-              : `<option value="">No cost codes for job</option>`}
-          </select>
+          ${effectiveNotListed ? `
+            <input id="${prefix}CustomCc" type="text" placeholder="Enter Cost Code..." value="${esc(customCcVal)}"
+              class="w-full h-10 px-3 rounded-xl bg-slate-950 border border-sky-500/60 text-xs font-bold text-white focus:outline-none focus:border-sky-400" />
+          ` : `
+            <select id="${prefix}CostCode"
+              class="w-full h-10 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white focus:outline-none focus:border-sky-500">
+              ${costCodes.length
+                ? costCodes.map((c) => `<option value="${esc(c.id)}" ${c.id === activeCcId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')
+                : `<option value="">No cost codes for job</option>`}
+            </select>
+          `}
         </div>
       </div>
     `;
   }
 
   function readHierarchy(prefix) {
-    const jobId = document.getElementById(`${prefix}Job`)?.value || '';
+    const nlId = notListedId();
+    const jobVal = document.getElementById(`${prefix}Job`)?.value || '';
+
+    if (jobVal === nlId) {
+      const typedJob = (document.getElementById(`${prefix}CustomJob`)?.value || '').trim();
+      const typedCc = (document.getElementById(`${prefix}CustomCc`)?.value || '').trim();
+      return {
+        jobId: typedJob ? makeCustomId(typedJob) : nlId,
+        workClassId: '',
+        costCodeId: typedCc ? makeCustomId(typedCc) : ''
+      };
+    }
+
     const wcEl = document.getElementById(`${prefix}WorkClass`);
     const ccEl = document.getElementById(`${prefix}CostCode`);
-    const job = E().findJob(jobId);
+    const job = E().findJob(jobVal);
     return {
-      jobId,
+      jobId: jobVal,
       workClassId: (job && job.is_prevailing_wage && wcEl) ? wcEl.value : '',
       costCodeId: ccEl ? ccEl.value : ''
     };
@@ -558,6 +617,9 @@
     const tmp = document.createElement('div');
     tmp.innerHTML = renderHierarchyFields(prefix, sel.value).trim();
     group.replaceWith(tmp.firstElementChild);
+    if (sel.value === notListedId()) {
+      document.getElementById(`${prefix}CustomJob`)?.focus();
+    }
   }
 
   // =========================================================================
@@ -703,7 +765,7 @@
                 ${ac.onBreak ? (ac.currentBreakPaid ? 'On Paid Break' : 'On Unpaid Break') : 'Clocked In'}
               </span>
             </div>
-            <span class="text-xs font-bold text-slate-200">${esc(job ? job.name : ac.jobId)}</span>
+            <span class="text-xs font-bold text-slate-200">${esc(job ? job.name : ac.jobId)}${job?.isCustom ? ' <span class="text-sky-400">(Manual)</span>' : ''}</span>
           </div>
           <div class="flex flex-wrap items-end justify-between gap-2">
             <div id="tkLiveTimer" data-start-iso="${esc(ac.clockInIso)}" class="text-4xl font-extrabold tk-mono text-white">
@@ -905,6 +967,7 @@
     const r = roleInfo();
     const user = E().getActiveEmployee();
     const weekEntries = E().getEntriesForWeek(ui.weekOffset);
+    const filterJobs = getFilterJobPool();
 
     const filtered = weekEntries.filter((te) => {
       if (r.isCrew) return te.employeeId === user?.id;
@@ -967,7 +1030,7 @@
             </select>
             <select id="tkTcJob" class="h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white max-w-[200px]">
               <option value="ALL">All Jobs</option>
-              ${E().getJobs(true).map((j) => `<option value="${esc(j.id)}" ${ui.tcFilterJob === j.id ? 'selected' : ''}>${esc(j.name)}</option>`).join('')}
+              ${filterJobs.map((j) => `<option value="${esc(j.id)}" ${ui.tcFilterJob === j.id ? 'selected' : ''}>${esc(j.name)}${j.isCustom ? ' (Manual)' : ''}</option>`).join('')}
             </select>
             <select id="tkTcStatus" class="h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white">
               <option value="ALL">All Statuses</option>
@@ -1007,7 +1070,7 @@
                       <div class="col-span-5 text-slate-300 truncate pr-2">
                         ${te.payId === 'PTO'
                           ? `<span class="text-emerald-400 font-bold">PTO</span>`
-                          : `${esc(job ? job.name : te.jobId)}${job?.is_prevailing_wage ? ' <span class="text-amber-400 font-bold">[PW]</span>' : ''}`}
+                          : `${esc(job ? job.name : te.jobId)}${job?.isCustom ? ' <span class="text-sky-400 font-semibold">(Manual)</span>' : ''}${job?.is_prevailing_wage ? ' <span class="text-amber-400 font-bold">[PW]</span>' : ''}`}
                       </div>
                       <div class="col-span-3 flex items-center justify-end gap-1.5 font-mono font-extrabold text-white">
                         <span>${hrs.toFixed(2)}h</span>
@@ -1024,7 +1087,7 @@
                           ${te.payId !== 'PTO' ? `
                             <div class="col-span-2 sm:col-span-4">
                               <span class="text-slate-500 block">Job / Work Class / Cost Code</span>
-                              <span class="text-slate-200 font-semibold">${esc(job ? job.name : te.jobId)}${wc ? ` → <span class="text-amber-300">${esc(wc.code)}</span>` : ''}${cc ? ` → <span class="text-sky-300">${esc(cc.name)}</span>` : ''}</span>
+                              <span class="text-slate-200 font-semibold">${esc(job ? job.name : te.jobId)}${job?.isCustom ? ' (Manual)' : ''}${wc ? ` → <span class="text-amber-300">${esc(wc.code)}</span>` : ''}${cc ? ` → <span class="text-sky-300">${esc(cc.name)}</span>` : ''}</span>
                             </div>
                           ` : ''}
                           ${te.notes ? `<div class="col-span-2 sm:col-span-4"><span class="text-slate-500 block">Notes</span><span class="text-slate-300">${esc(te.notes)}</span></div>` : ''}
@@ -1116,6 +1179,7 @@
 
   /* ---------- TAB 5: DAILY FIELD LOG (WITH EDIT & DELETE) ---------- */
   function viewFieldLog() {
+    const filterJobs = getFilterJobPool();
     const logs = E().state.dailyLogs.filter((dl) =>
       ui.logJobFilter === 'ALL' || dl.jobId === ui.logJobFilter
     );
@@ -1124,7 +1188,7 @@
       <div class="rounded-2xl bg-slate-900 border border-slate-800 p-3 flex flex-wrap items-center justify-between gap-2">
         <select id="tkLogJobFilter" class="h-9 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white max-w-[240px]">
           <option value="ALL">All Jobs (${E().state.dailyLogs.length} logs)</option>
-          ${E().getJobs(true).map((j) => `<option value="${esc(j.id)}" ${ui.logJobFilter === j.id ? 'selected' : ''}>${esc(j.name)}</option>`).join('')}
+          ${filterJobs.map((j) => `<option value="${esc(j.id)}" ${ui.logJobFilter === j.id ? 'selected' : ''}>${esc(j.name)}${j.isCustom ? ' (Manual)' : ''}</option>`).join('')}
         </select>
         <button type="button" data-tk-act="open-add-log"
           class="h-9 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-extrabold">
@@ -1144,7 +1208,7 @@
                 <div class="p-4 space-y-2 text-xs">
                   <div class="flex items-start justify-between gap-2">
                     <div class="min-w-0">
-                      <div class="font-extrabold text-white truncate">${esc(job ? job.name : dl.jobId)}</div>
+                      <div class="font-extrabold text-white truncate">${esc(job ? job.name : dl.jobId)}${job?.isCustom ? ' <span class="text-sky-400 font-semibold">(Manual)</span>' : ''}</div>
                       <div class="flex flex-wrap items-center gap-2 text-[11px] text-sky-300 font-semibold mt-0.5">
                         <span class="font-mono text-slate-400">${esc(dl.date)}</span>
                         <span>• ${esc(dl.author)}</span>
@@ -1575,15 +1639,31 @@
   }
 
   function openDailyLogModal({ defaultJobId = '', authorObj = null, title = '', existingLog = null } = {}) {
+    const nlId = notListedId();
     const isEdit = Boolean(existingLog);
     const activeJobs = E().getJobs(false);
     const jobPool = [...activeJobs];
-    if (isEdit && existingLog.jobId && !jobPool.some((j) => j.id === existingLog.jobId)) {
+
+    const initialJobId = isEdit ? existingLog.jobId : (defaultJobId || jobPool[0]?.id || nlId);
+    const startsNotListed = initialJobId === nlId || isCustomId(initialJobId);
+    const initCustomJob = isCustomId(initialJobId) ? customText(initialJobId) : '';
+
+    if (isEdit && !startsNotListed && existingLog.jobId && !jobPool.some((j) => j.id === existingLog.jobId)) {
       const existingJob = E().findJob(existingLog.jobId);
       jobPool.unshift(existingJob || { id: existingLog.jobId, name: existingLog.jobId });
     }
 
-    const jobId = isEdit ? existingLog.jobId : (defaultJobId || jobPool[0]?.id || '');
+    // Extract any previously tagged [Cost Code: ...] prefix when editing a manual-job log
+    let initNotes = isEdit ? (existingLog.notes || '') : '';
+    let initCustomCc = '';
+    if (isEdit && startsNotListed) {
+      const ccMatch = initNotes.match(/^\[Cost Code:\s*([^\]]+)\]\s*/i);
+      if (ccMatch) {
+        initCustomCc = ccMatch[1].trim();
+        initNotes = initNotes.slice(ccMatch[0].length);
+      }
+    }
+
     const author = authorObj || E().getActiveEmployee();
     const today = new Date().toISOString().slice(0, 10);
     const defaultCrew = isEdit ? (existingLog.crewCount || 1) : Math.max(1, E().getSupervisorCrewIds(author?.id).length);
@@ -1595,7 +1675,8 @@
           <div class="sm:col-span-2">
             <label class="block text-[11px] font-bold text-slate-300 mb-1">Job</label>
             <select id="tkDlJob" class="w-full h-10 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white">
-              ${jobPool.map((j) => `<option value="${esc(j.id)}" ${j.id === jobId ? 'selected' : ''}>${esc(j.name)}${j.active === false ? ' (Inactive)' : ''}</option>`).join('')}
+              ${jobPool.map((j) => `<option value="${esc(j.id)}" ${!startsNotListed && j.id === initialJobId ? 'selected' : ''}>${esc(j.name)}${j.active === false ? ' (Inactive)' : ''}</option>`).join('')}
+              <option value="${esc(nlId)}" ${startsNotListed ? 'selected' : ''}>Not Listed</option>
             </select>
           </div>
           <div>
@@ -1604,6 +1685,20 @@
               class="w-full h-10 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white" />
           </div>
         </div>
+
+        <div id="tkDlCustomWrap" class="${startsNotListed ? '' : 'hidden'} grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <div>
+            <label class="block text-[11px] font-bold text-sky-300 mb-1">Manual Job Name <span class="text-rose-400">*</span></label>
+            <input id="tkDlCustomJob" type="text" placeholder="Enter Job Name..." value="${esc(initCustomJob)}"
+              class="w-full h-9 px-3 rounded-xl bg-slate-950 border border-sky-500/60 text-xs font-bold text-white focus:outline-none focus:border-sky-400" />
+          </div>
+          <div>
+            <label class="block text-[11px] font-bold text-sky-300 mb-1">Manual Cost Code</label>
+            <input id="tkDlCustomCc" type="text" placeholder="Enter Cost Code..." value="${esc(initCustomCc)}"
+              class="w-full h-9 px-3 rounded-xl bg-slate-950 border border-sky-500/60 text-xs font-bold text-white focus:outline-none focus:border-sky-400" />
+          </div>
+        </div>
+
         <div class="grid grid-cols-3 gap-2">
           <div>
             <label class="block text-[11px] font-bold text-slate-300 mb-1">Concrete (CY)</label>
@@ -1624,7 +1719,7 @@
         <div>
           <label class="block text-[11px] font-bold text-slate-300 mb-1">Field Notes <span class="text-rose-400">*</span></label>
           <textarea id="tkDlNotes" rows="3" placeholder="Pour progress, finish quality, inspections, delays..."
-            class="w-full rounded-xl bg-slate-950 border border-slate-700 p-2.5 text-white">${esc(isEdit ? (existingLog.notes || '') : '')}</textarea>
+            class="w-full rounded-xl bg-slate-950 border border-slate-700 p-2.5 text-white">${esc(initNotes)}</textarea>
         </div>
         ${isEdit ? `
           <div>
@@ -1643,10 +1738,29 @@
     });
 
     document.getElementById('tkDlCancel').onclick = closeModal;
+    document.getElementById('tkDlJob').onchange = (ev) => {
+      const showManual = ev.target.value === nlId;
+      document.getElementById('tkDlCustomWrap')?.classList.toggle('hidden', !showManual);
+      if (showManual) document.getElementById('tkDlCustomJob')?.focus();
+    };
+
     document.getElementById('tkDlSave').onclick = async () => {
-      const notes = document.getElementById('tkDlNotes').value.trim();
-      if (!notes) return toast('Enter field notes before saving.', true);
-      const nextJobId = document.getElementById('tkDlJob').value;
+      const rawNotes = document.getElementById('tkDlNotes').value.trim();
+      if (!rawNotes) return toast('Enter field notes before saving.', true);
+
+      let nextJobId = document.getElementById('tkDlJob').value;
+      let finalNotes = rawNotes;
+
+      if (nextJobId === nlId) {
+        const typedJob = (document.getElementById('tkDlCustomJob')?.value || '').trim();
+        const typedCc = (document.getElementById('tkDlCustomCc')?.value || '').trim();
+        if (!typedJob) return toast('Enter a Job Name for "Not Listed".', true);
+        nextJobId = makeCustomId(typedJob);
+        if (typedCc) {
+          finalNotes = `[Cost Code: ${typedCc}] ${rawNotes}`;
+        }
+      }
+
       const nextDate = document.getElementById('tkDlDate').value || today;
       const cy = Math.max(0, parseFloat(document.getElementById('tkDlYards').value) || 0);
       const crewCount = Math.max(1, parseInt(document.getElementById('tkDlCrew').value, 10) || 1);
@@ -1668,7 +1782,7 @@
           onConfirm: async () => {
             const res = await E().updateDailyLog(
               existingLog.id,
-              { date: nextDate, jobId: nextJobId, weather, crewCount, concreteYards: cy, notes },
+              { date: nextDate, jobId: nextJobId, weather, crewCount, concreteYards: cy, notes: finalNotes },
               reason
             );
             if (!res?.ok) return toast(res?.error || 'Could not update daily log.', true);
@@ -1687,7 +1801,7 @@
         weather,
         crewCount,
         concreteYards: cy,
-        notes
+        notes: finalNotes
       });
       closeModal();
       toast(`Daily log saved (${cy} CY).`, false);
@@ -1759,828 +1873,4 @@
           </div>
           <div>
             <label class="block text-[11px] font-bold text-slate-300 mb-1">Start Time</label>
-            <input id="tkMeStart" type="time" value="${esc(isEdit ? existing.startTime : '07:00')}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white" />
-          </div>
-          <div>
-            <label class="block text-[11px] font-bold text-slate-300 mb-1">End Time</label>
-            <input id="tkMeEnd" type="time" value="${esc(isEdit ? existing.endTime : '15:30')}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white" />
-          </div>
-        </div>
-
-        <div id="tkMeHierWrap" class="${curPay === 'PTO' ? 'hidden' : ''}">
-          ${renderHierarchyFields('tkMe', isEdit ? existing.jobId : '', isEdit ? existing.workClassId : '', isEdit ? existing.costCodeId : '')}
-        </div>
-
-        <div>
-          <label class="block text-[11px] font-bold text-slate-300 mb-1">Notes</label>
-          <input id="tkMeNotes" type="text" value="${esc(isEdit ? existing.notes : '')}" class="w-full h-9 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white" />
-        </div>
-
-        ${isEdit ? `
-          <div>
-            <label class="block text-[11px] font-bold text-amber-300 mb-1">Reason for Edit <span class="text-rose-400">*</span></label>
-            <input id="tkMeReason" type="text" placeholder="e.g., Adjusted clock-out time" class="w-full h-9 px-3 rounded-xl bg-slate-950 border border-amber-500/60 text-xs text-white" />
-          </div>
-        ` : ''}
-      `,
-      footerHtml: `
-        <button id="tkMeCancel" type="button" class="h-9 px-3.5 rounded-xl bg-slate-800 text-xs font-bold text-slate-300">Cancel</button>
-        <button id="tkMeSave" type="button" class="h-9 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold">${isEdit ? 'Save Changes' : 'Save Entry'}</button>
-      `
-    });
-
-    document.getElementById('tkMeCancel').onclick = closeModal;
-    document.getElementById('tkMePay').onchange = (e) => {
-      document.getElementById('tkMeHierWrap').classList.toggle('hidden', e.target.value === 'PTO');
-    };
-
-    document.getElementById('tkMeSave').onclick = async () => {
-      const payId = document.getElementById('tkMePay').value;
-      const hier = payId === 'PTO' ? { jobId: '', workClassId: '', costCodeId: '' } : readHierarchy('tkMe');
-      const payload = {
-        employeeId: document.getElementById('tkMeEmp').value,
-        payId,
-        date: document.getElementById('tkMeDate').value,
-        startTime: document.getElementById('tkMeStart').value,
-        endTime: document.getElementById('tkMeEnd').value,
-        unpaidBreakMin: parseInt(document.getElementById('tkMeBreak').value, 10) || 0,
-        jobId: hier.jobId,
-        workClassId: hier.workClassId,
-        costCodeId: hier.costCodeId,
-        notes: document.getElementById('tkMeNotes').value.trim()
-      };
-
-      if (isEdit) {
-        const reason = document.getElementById('tkMeReason').value.trim();
-        if (!reason) return toast('Enter an edit reason for the audit trail.', true);
-        const res = await E().updateTimeEntry(existing.id, payload, reason);
-        if (!res.ok) return toast(res.error, true);
-        closeModal();
-        toast('Timecard updated.', false);
-      } else {
-        const res = await E().addManualEntry(payload);
-        if (!res.ok) return toast(res.error, true);
-        closeModal();
-        toast('Time entry saved.', false);
-      }
-      renderBody();
-    };
-  }
-
-  function openPtoPolicyModal() {
-    const pol = E().state.rules.ptoPolicy;
-    openModal({
-      title: 'Company Standard PTO Formula',
-      bodyHtml: `
-        <p class="text-slate-400">Combined Sick &amp; Vacation PTO balance credited on hire date and annually on hire-date anniversary, plus ongoing accrual per worked hour.</p>
-        <div class="grid grid-cols-2 gap-2.5">
-          <div>
-            <label class="block text-[11px] font-bold text-slate-300 mb-1">Annual Grant (hrs)</label>
-            <input id="tkPpGrant" type="text" inputmode="decimal" value="${pol.annualGrantHours}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-bold" />
-          </div>
-          <div>
-            <label class="block text-[11px] font-bold text-slate-300 mb-1">Tier 1 Max Years</label>
-            <input id="tkPpYears" type="text" inputmode="numeric" value="${pol.tier1MaxYears}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-bold" />
-          </div>
-          <div>
-            <label class="block text-[11px] font-bold text-slate-300 mb-1">Tier 1 Rate (/hr worked)</label>
-            <input id="tkPpR1" type="text" inputmode="decimal" value="${pol.tier1Rate}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-bold" />
-          </div>
-          <div>
-            <label class="block text-[11px] font-bold text-slate-300 mb-1">Tier 2 Rate (/hr worked)</label>
-            <input id="tkPpR2" type="text" inputmode="decimal" value="${pol.tier2Rate}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-bold" />
-          </div>
-        </div>
-      `,
-      footerHtml: `
-        <button id="tkPpCancel" type="button" class="h-9 px-3.5 rounded-xl bg-slate-800 text-xs font-bold text-slate-300">Cancel</button>
-        <button id="tkPpSave" type="button" class="h-9 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold">Save Formula</button>
-      `
-    });
-    document.getElementById('tkPpCancel').onclick = closeModal;
-    document.getElementById('tkPpSave').onclick = async () => {
-      await E().saveTimeRules({
-        ptoPolicy: {
-          annualGrantHours: Math.max(0, parseFloat(document.getElementById('tkPpGrant').value) || 0),
-          tier1MaxYears: Math.max(1, parseInt(document.getElementById('tkPpYears').value, 10) || 5),
-          tier1Rate: Math.max(0, parseFloat(document.getElementById('tkPpR1').value) || 0),
-          tier2Rate: Math.max(0, parseFloat(document.getElementById('tkPpR2').value) || 0)
-        }
-      });
-      closeModal();
-      toast('Standard PTO formula updated.', false);
-      renderBody();
-    };
-  }
-
-  function openEmployeePtoModal(empId) {
-    const emp = E().findEmployee(empId);
-    if (!emp) return;
-    const info = E().calcEmployeePtoStatus(emp);
-    const pol = info.policy;
-
-    openModal({
-      title: `PTO Settings — ${emp.full_name}`,
-      bodyHtml: `
-        <div class="grid grid-cols-3 gap-2 p-3 rounded-xl bg-slate-950 border border-slate-800 text-center">
-          <div><div class="text-[10px] text-slate-500">Tenure</div><div class="font-bold text-white">${info.yearsOfService} yrs</div></div>
-          <div><div class="text-[10px] text-slate-500">Rate</div><div class="font-bold text-sky-400">${info.activeRate}/hr</div></div>
-          <div><div class="text-[10px] text-slate-500">Available</div><div class="font-bold text-emerald-400">${info.availableHours.toFixed(2)}h</div></div>
-        </div>
-        <div class="grid grid-cols-2 gap-2.5">
-          <div>
-            <label class="block text-[11px] font-bold text-slate-300 mb-1">Base PTO Balance (hrs)</label>
-            <input id="tkEpBal" type="text" inputmode="decimal" value="${info.baseBalance}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-bold" />
-          </div>
-          <div>
-            <label class="block text-[11px] font-bold text-slate-300 mb-1">Hire Date</label>
-            <input id="tkEpHire" type="date" value="${esc(emp.hire_date || '')}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white" />
-          </div>
-        </div>
-        <label class="flex items-center gap-2 p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 cursor-pointer">
-          <input id="tkEpCustom" type="checkbox" ${info.isCustom ? 'checked' : ''} class="w-4 h-4 accent-amber-500" />
-          <span class="font-bold text-amber-200">Custom PTO Formula for ${esc(emp.full_name)}</span>
-        </label>
-        <div id="tkEpCustomBox" class="${info.isCustom ? '' : 'hidden'} grid grid-cols-2 gap-2.5 p-3 rounded-xl bg-slate-950 border border-slate-800">
-          <div><label class="block text-[10px] text-slate-400 mb-1">Annual Grant (hrs)</label><input id="tkEpGrant" type="text" inputmode="decimal" value="${pol.annualGrantHours}" class="w-full h-8 px-2 rounded-lg bg-slate-900 border border-slate-700 text-white" /></div>
-          <div><label class="block text-[10px] text-slate-400 mb-1">Tier 1 Years</label><input id="tkEpYears" type="text" inputmode="numeric" value="${pol.tier1MaxYears}" class="w-full h-8 px-2 rounded-lg bg-slate-900 border border-slate-700 text-white" /></div>
-          <div><label class="block text-[10px] text-slate-400 mb-1">Tier 1 Rate</label><input id="tkEpR1" type="text" inputmode="decimal" value="${pol.tier1Rate}" class="w-full h-8 px-2 rounded-lg bg-slate-900 border border-slate-700 text-white" /></div>
-          <div><label class="block text-[10px] text-slate-400 mb-1">Tier 2 Rate</label><input id="tkEpR2" type="text" inputmode="decimal" value="${pol.tier2Rate}" class="w-full h-8 px-2 rounded-lg bg-slate-900 border border-slate-700 text-white" /></div>
-        </div>
-      `,
-      footerHtml: `
-        <button id="tkEpCancel" type="button" class="h-9 px-3.5 rounded-xl bg-slate-800 text-xs font-bold text-slate-300">Cancel</button>
-        <button id="tkEpSave" type="button" class="h-9 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold">Save PTO</button>
-      `
-    });
-    document.getElementById('tkEpCancel').onclick = closeModal;
-    document.getElementById('tkEpCustom').onchange = (e) => {
-      document.getElementById('tkEpCustomBox').classList.toggle('hidden', !e.target.checked);
-    };
-    document.getElementById('tkEpSave').onclick = async () => {
-      const isCust = document.getElementById('tkEpCustom').checked;
-      await E().saveEmployeePto(emp.id, {
-        ptoBal: parseFloat(document.getElementById('tkEpBal').value) || 0,
-        hireDate: document.getElementById('tkEpHire').value || null,
-        ptoOverride: isCust ? {
-          annualGrantHours: Math.max(0, parseFloat(document.getElementById('tkEpGrant').value) || 0),
-          tier1MaxYears: Math.max(1, parseInt(document.getElementById('tkEpYears').value, 10) || 5),
-          tier1Rate: Math.max(0, parseFloat(document.getElementById('tkEpR1').value) || 0),
-          tier2Rate: Math.max(0, parseFloat(document.getElementById('tkEpR2').value) || 0)
-        } : null
-      });
-      closeModal();
-      toast(`Updated PTO for ${emp.full_name}.`, false);
-      renderBody();
-    };
-  }
-
-  function openWorkClassModal(existing = null) {
-    const scope = ui.wcScopeJobId || 'STANDARD';
-    const isEdit = Boolean(existing);
-    openModal({
-      title: isEdit ? 'Edit Work Classification' : 'Add Work Classification',
-      bodyHtml: `
-        <div>
-          <label class="block text-[11px] font-bold text-slate-300 mb-1">Code</label>
-          <input id="tkWcCode" type="text" value="${esc(isEdit ? existing.code : '')}" placeholder="e.g., CONC-FIN" class="w-full h-9 px-3 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono font-bold" />
-        </div>
-        <div>
-          <label class="block text-[11px] font-bold text-slate-300 mb-1">Description</label>
-          <input id="tkWcName" type="text" value="${esc(isEdit ? existing.name : '')}" placeholder="e.g., Concrete Finisher" class="w-full h-9 px-3 rounded-xl bg-slate-950 border border-slate-700 text-white" />
-        </div>
-      `,
-      footerHtml: `
-        <button id="tkWcCancel" type="button" class="h-9 px-3.5 rounded-xl bg-slate-800 text-xs font-bold text-slate-300">Cancel</button>
-        <button id="tkWcSave" type="button" class="h-9 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold">${isEdit ? 'Save' : 'Add'}</button>
-      `
-    });
-    document.getElementById('tkWcCancel').onclick = closeModal;
-    document.getElementById('tkWcSave').onclick = async () => {
-      const code = document.getElementById('tkWcCode').value.trim();
-      const name = document.getElementById('tkWcName').value.trim();
-      if (!code || !name) return toast('Enter both Code and Description.', true);
-      await E().upsertWorkClassification({ id: existing?.id, code, name }, scope);
-      closeModal();
-      toast(`Saved classification ${code}.`, false);
-      renderBody();
-    };
-  }
-
-  // =========================================================================
-  // 6. SCOPED EVENT HANDLERS (STRICTLY INSIDE #viewTimekeeping)
-  // =========================================================================
-  function handleViewInput(e) {
-    const id = e.target?.id;
-    if (id === 'tkPtoSearch') {
-      ui.ptoSearch = e.target.value;
-      renderPtoListOnly();
-    } else if (id === 'tkSetupJobSearch') {
-      ui.setupJobSearch = e.target.value;
-      renderSetupJobsListOnly();
-    } else if (id === 'tkSetupEmpSearch') {
-      ui.setupEmpSearch = e.target.value;
-      renderSetupEmpsListOnly();
-    }
-  }
-
-  function handleViewChange(e) {
-    if (e.target?.getAttribute?.('data-tk-hier-job')) {
-      handleHierarchyChange(e);
-      return;
-    }
-    const id = e.target?.id;
-    if (id === 'tkTcEmp') { ui.tcFilterEmp = e.target.value; renderBody(); }
-    else if (id === 'tkTcJob') { ui.tcFilterJob = e.target.value; renderBody(); }
-    else if (id === 'tkTcStatus') { ui.tcFilterStatus = e.target.value; renderBody(); }
-    else if (id === 'tkLogJobFilter') { ui.logJobFilter = e.target.value; renderBody(); }
-    else if (id === 'tkWcScope') { ui.wcScopeJobId = e.target.value; renderBody(); }
-  }
-
-  async function handleViewClick(e) {
-    const tabBtn = e.target.closest('[data-tk-tab]');
-    if (tabBtn) {
-      ui.activeTab = tabBtn.getAttribute('data-tk-tab');
-      ui.clockMenuOpen = false;
-      ui.crewMenuOpen = false;
-      renderBody();
-      return;
-    }
-
-    const weekBtn = e.target.closest('[data-tk-week]');
-    if (weekBtn) {
-      const dir = weekBtn.getAttribute('data-tk-week');
-      if (dir === 'prev') ui.weekOffset -= 1;
-      else if (dir === 'next') ui.weekOffset += 1;
-      else ui.weekOffset = 0;
-      renderBody();
-      return;
-    }
-
-    const btn = e.target.closest('[data-tk-act]');
-    if (!btn) {
-      if (ui.clockMenuOpen || ui.crewMenuOpen) {
-        ui.clockMenuOpen = false;
-        ui.crewMenuOpen = false;
-        renderBody();
-      }
-      return;
-    }
-
-    const act = btn.getAttribute('data-tk-act');
-    const r = roleInfo();
-    const user = E().getActiveEmployee();
-
-    // Clock actions
-    if (act === 'toggle-clock-menu') { ui.clockMenuOpen = !ui.clockMenuOpen; renderBody(); return; }
-    if (act === 'cancel-clock-form') { ui.clockFormOpen = false; renderBody(); return; }
-    if (act === 'self-action') {
-      const mode = btn.getAttribute('data-mode');
-      ui.clockMenuOpen = false;
-      if (mode === 'clock_in') { ui.clockFormOpen = true; renderBody(); return; }
-      if (mode === 'clock_out') { renderBody(); openClockOutModal(user.id); return; }
-      if (mode === 'switch') {
-        renderBody();
-        openModal({
-          title: 'Switch Job / Cost Code',
-          bodyHtml: renderHierarchyFields('tkSw'),
-          footerHtml: `
-            <button id="tkSwCancel" type="button" class="h-9 px-3.5 rounded-xl bg-slate-800 text-xs font-bold text-slate-300">Cancel</button>
-            <button id="tkSwOk" type="button" class="h-9 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-extrabold">Switch Now</button>
-          `
-        });
-        document.getElementById('tkSwCancel').onclick = closeModal;
-        document.getElementById('tkSwOk').onclick = async () => {
-          const res = await E().switchJobCode(user.id, readHierarchy('tkSw'));
-          if (!res.ok) return toast(res.error, true);
-          closeModal();
-          toast('Switched job / cost code.', false);
-          renderBody();
-        };
-        return;
-      }
-      if (mode === 'start_break') {
-        renderBody();
-        openModal({
-          title: 'Start Break',
-          bodyHtml: `<p class="text-xs text-slate-300">Select unpaid meal break or paid rest break.</p>`,
-          footerHtml: `
-            <button id="tkBrkUnpaid" type="button" class="h-9 px-4 rounded-xl bg-amber-500 text-slate-950 text-xs font-extrabold">Unpaid Lunch</button>
-            <button id="tkBrkPaid" type="button" class="h-9 px-4 rounded-xl bg-sky-600 text-white text-xs font-extrabold">Paid Break</button>
-          `
-        });
-        document.getElementById('tkBrkUnpaid').onclick = async () => { await E().startBreak(user.id, false); closeModal(); toast('Unpaid lunch started.', false); renderBody(); };
-        document.getElementById('tkBrkPaid').onclick = async () => { await E().startBreak(user.id, true); closeModal(); toast('Paid break started.', false); renderBody(); };
-        return;
-      }
-      if (mode === 'end_break') {
-        const mins = await E().endBreak(user.id);
-        toast(`Break ended (${mins}m logged).`, false);
-        renderBody();
-        return;
-      }
-    }
-    if (act === 'confirm-clock-in') {
-      const res = await E().clockIn(user.id, readHierarchy('tkClock'));
-      if (!res.ok) return toast(res.error, true);
-      ui.clockFormOpen = false;
-      toast('Clocked in.', false);
-      renderBody();
-      return;
-    }
-
-    // Supervisor Crew actions
-    if (act === 'toggle-crew-menu') { ui.crewMenuOpen = !ui.crewMenuOpen; renderBody(); return; }
-    if (act === 'crew-pick-mode') { ui.crewMode = btn.getAttribute('data-mode'); ui.crewMenuOpen = false; ui.crewSelected = []; renderBody(); return; }
-    if (act === 'crew-cancel-mode') { ui.crewMode = null; ui.crewSelected = []; renderBody(); return; }
-    if (act === 'open-roster' && r.isLead) { openRosterDrawer(); return; }
-    if (act === 'crew-select-eligible') {
-      const myIds = E().getSupervisorCrewIds();
-      ui.crewSelected = E().getEmployees(true)
-        .filter((emp) => myIds.includes(emp.id) && isEmpEligible(emp.id, ui.crewMode))
-        .map((emp) => emp.id);
-      renderBody();
-      return;
-    }
-    if (act === 'crew-toggle-emp') {
-      const id = btn.getAttribute('data-emp-id');
-      if (!isEmpEligible(id, ui.crewMode)) return;
-      const idx = ui.crewSelected.indexOf(id);
-      if (idx === -1) ui.crewSelected.push(id);
-      else ui.crewSelected.splice(idx, 1);
-      renderBody();
-      return;
-    }
-    if (act === 'crew-execute') {
-      const mode = ui.crewMode;
-      const ids = ui.crewSelected.slice();
-      if (!mode || ids.length === 0) return;
-      let payload = null;
-      if (mode === 'clock_in' || mode === 'switch') {
-        payload = readHierarchy('tkCrew');
-        const chk = E().validateHierarchy(payload);
-        if (!chk.ok) return toast(chk.errors[0], true);
-      }
-      const names = ids.map((id) => E().findEmployee(id)?.full_name || id).join(', ');
-      const label = CREW_ACTIONS.find((a) => a.id === mode)?.label || mode;
-
-      confirmModal({
-        title: `Confirm ${label}`,
-        message: `Apply "${label}" to ${ids.length} crew member(s): ${names}?`,
-        confirmLabel: `Confirm ${label}`,
-        danger: mode === 'clock_out',
-        onConfirm: async () => {
-          if (mode === 'clock_in' || mode === 'switch') {
-            for (const eid of ids) {
-              if (mode === 'switch') await E().switchJobCode(eid, payload, 'Supervisor crew switch');
-              else await E().clockIn(eid, payload);
-            }
-            toast(`${label} applied to ${ids.length} crew member(s).`, false);
-          } else if (mode === 'clock_out') {
-            const supJobId = (r.isSup && E().state.activeClocks[user.id]) ? E().state.activeClocks[user.id].jobId : '';
-            const supIncluded = r.isSup && ids.includes(user.id);
-            for (const eid of ids) await E().clockOut(eid, { notes: 'Supervisor crew clock-out', signed: false });
-            toast(`Clocked out ${ids.length} crew member(s).`, false);
-            ui.crewMode = null;
-            ui.crewSelected = [];
-            renderBody();
-            if (supIncluded) {
-              openDailyLogModal({ defaultJobId: supJobId, authorObj: user, title: 'Supervisor Clock-Out Daily Log' });
-            }
-            return;
-          } else if (mode === 'start_break') {
-            for (const eid of ids) await E().startBreak(eid, false);
-            toast(`Started break for ${ids.length} crew member(s).`, false);
-          } else if (mode === 'end_break') {
-            for (const eid of ids) await E().endBreak(eid);
-            toast(`Ended break for ${ids.length} crew member(s).`, false);
-          }
-          ui.crewMode = null;
-          ui.crewSelected = [];
-          renderBody();
-        }
-      });
-      return;
-    }
-
-    // Timecards actions
-    if (act === 'open-manual-entry' && r.isLead) { openManualOrEditModal(null); return; }
-    if (act === 'toggle-tc-row') {
-      const id = btn.getAttribute('data-id');
-      ui.expandedTcId = ui.expandedTcId === id ? null : id;
-      renderBody();
-      return;
-    }
-    if (act === 'edit-tc' && r.isLead) {
-      const te = E().state.timeEntries.find((t) => t.id === btn.getAttribute('data-id'));
-      if (te) openManualOrEditModal(te);
-      return;
-    }
-    if (act === 'advance-tc') {
-      const id = btn.getAttribute('data-id');
-      const next = btn.getAttribute('data-next');
-      if (next === 'Signed' || (next === 'Approved' && r.isLead) || (next === 'Locked' && r.isAdmin)) {
-        await E().setEntryStatus(id, next);
-        toast(`Timecard marked ${next}.`, false);
-        renderBody();
-      }
-      return;
-    }
-    if (act === 'delete-tc' && r.isAdmin) {
-      const id = btn.getAttribute('data-id');
-      confirmModal({
-        title: 'Delete Timecard',
-        message: 'Permanently delete this time entry?',
-        confirmLabel: 'Delete',
-        danger: true,
-        onConfirm: async () => {
-          await E().deleteTimeEntry(id, 'Deleted by Admin');
-          toast('Time entry deleted.', true);
-          renderBody();
-        }
-      });
-      return;
-    }
-    if (act === 'bulk-approve' && r.isAdmin) {
-      const n = await E().bulkAdvanceStatus(ui.weekOffset, 'Signed', 'Approved');
-      toast(n ? `Approved ${n} signed timecard(s).` : 'No signed timecards waiting this week.', !n);
-      renderBody();
-      return;
-    }
-    if (act === 'bulk-lock' && r.isAdmin) {
-      confirmModal({
-        title: 'Lock Week',
-        message: 'Lock all Approved timecards in this week? Locked entries cannot be edited.',
-        confirmLabel: 'Lock Week',
-        danger: true,
-        onConfirm: async () => {
-          const n = await E().bulkAdvanceStatus(ui.weekOffset, 'Approved', 'Locked');
-          toast(n ? `Locked ${n} timecard(s).` : 'No approved timecards waiting this week.', !n);
-          renderBody();
-        }
-      });
-      return;
-    }
-
-    // PTO & Field Log modals (including Edit & Double-Confirmed Delete)
-    if (act === 'open-pto-policy' && r.isAdmin) { openPtoPolicyModal(); return; }
-    if (act === 'open-emp-pto' && r.isAdmin) { openEmployeePtoModal(btn.getAttribute('data-id')); return; }
-    if (act === 'open-add-log' && r.isLead) { openDailyLogModal(); return; }
-    if (act === 'edit-log') {
-      const log = E().state.dailyLogs.find((dl) => dl.id === btn.getAttribute('data-id'));
-      if (!log) return;
-      if (!E().canEditDailyLog(log)) {
-        toast('You do not have permission to edit this daily log.', true);
-        return;
-      }
-      openDailyLogModal({ existingLog: log });
-      return;
-    }
-    if (act === 'delete-log') {
-      promptDeleteDailyLog(btn.getAttribute('data-id'));
-      return;
-    }
-
-    // Kiosk actions
-    if (act === 'toggle-kiosk-photo' && r.isAdmin) {
-      await E().saveTimeRules({ kioskRequirePhoto: !E().state.rules.kioskRequirePhoto });
-      renderBody();
-      return;
-    }
-    if (act === 'lock-kiosk' && r.isLead) {
-      confirmModal({
-        title: 'Lock Into Kiosk Mode',
-        message: 'Hides app navigation and locks this screen to Kiosk Mode until an Admin enters their 4-digit PIN.',
-        confirmLabel: 'Lock Kiosk',
-        onConfirm: async () => {
-          ui.kioskEmpId = null;
-          ui.kioskPin = '';
-          await E().setKioskLocked(true);
-          positionView();
-          toast('Kiosk Mode locked.', false);
-          renderBody();
-        }
-      });
-      return;
-    }
-    if (act === 'open-kiosk-exit') {
-      openModal({
-        title: 'Admin PIN Required',
-        bodyHtml: `
-          <p class="text-xs text-slate-400">Enter an Administrator 4-digit PIN to exit Kiosk Mode.</p>
-          <input id="tkExitPin" type="password" inputmode="numeric" maxlength="4" placeholder="••••"
-            class="w-full h-11 rounded-xl bg-slate-950 border border-slate-700 text-center text-lg font-mono font-extrabold tracking-[0.5em] text-amber-300" />
-        `,
-        footerHtml: `
-          <button id="tkExitCancel" type="button" class="h-9 px-3.5 rounded-xl bg-slate-800 text-xs font-bold text-slate-300">Cancel</button>
-          <button id="tkExitOk" type="button" class="h-9 px-4 rounded-xl bg-sky-600 text-white text-xs font-extrabold">Unlock</button>
-        `
-      });
-      document.getElementById('tkExitCancel').onclick = closeModal;
-      document.getElementById('tkExitOk').onclick = async () => {
-        const pin = (document.getElementById('tkExitPin')?.value || '').trim();
-        const admins = E().getEmployees(true).filter((emp) => E().getEmployeeRole(emp) === 'admin');
-        const ok = admins.length
-          ? admins.some((a) => String(a.pin || '1234') === pin)
-          : pin === '1234';
-        if (!ok) return toast('Invalid Admin PIN.', true);
-        await E().setKioskLocked(false);
-        ui.kioskEmpId = null;
-        ui.kioskPin = '';
-        positionView();
-        closeModal();
-        toast('Kiosk Mode unlocked.', false);
-        renderBody();
-      };
-      return;
-    }
-    if (act === 'kiosk-key') {
-      const k = btn.getAttribute('data-key');
-      if (k === 'Clear') ui.kioskPin = '';
-      else if (k === 'Go') {
-        const match = E().getEmployees(true).find((emp) => String(emp.pin || '1234') === ui.kioskPin);
-        if (!match) {
-          toast('Invalid PIN.', true);
-          ui.kioskPin = '';
-        } else {
-          ui.kioskEmpId = match.id;
-          ui.kioskPin = '';
-        }
-      } else if (ui.kioskPin.length < 4) {
-        ui.kioskPin += k;
-      }
-      renderBody();
-      return;
-    }
-    if (act === 'kiosk-logout') { ui.kioskEmpId = null; ui.kioskPin = ''; renderBody(); return; }
-    if (act === 'kiosk-clock-in') {
-      const res = await E().clockIn(ui.kioskEmpId, readHierarchy('tkKiosk'));
-      if (!res.ok) return toast(res.error, true);
-      toast('Kiosk clock-in recorded.', false);
-      ui.kioskEmpId = null;
-      renderBody();
-      return;
-    }
-    if (act === 'kiosk-clock-out') {
-      const kEmp = E().findEmployee(ui.kioskEmpId);
-      const kJobId = E().state.activeClocks[ui.kioskEmpId]?.jobId || '';
-      await E().clockOut(ui.kioskEmpId, {
-        notes: E().state.rules.kioskRequirePhoto ? 'Kiosk clock-out (Photo Verified)' : 'Kiosk clock-out',
-        signed: true
-      });
-      toast('Kiosk clock-out saved.', false);
-      ui.kioskEmpId = null;
-      renderBody();
-      if (kEmp && E().getEmployeeRole(kEmp) === 'supervisor') {
-        openDailyLogModal({ defaultJobId: kJobId, authorObj: kEmp, title: `${kEmp.full_name} — Daily Field Log` });
-      }
-      return;
-    }
-
-    // Admin Setup & Exports
-    if (act === 'toggle-rule-injury' && r.isAdmin) {
-      await E().saveTimeRules({ requireInjurySignOff: !E().state.rules.requireInjurySignOff });
-      renderBody();
-      return;
-    }
-    if (act === 'toggle-rule-kiosk-photo' && r.isAdmin) {
-      await E().saveTimeRules({ kioskRequirePhoto: !E().state.rules.kioskRequirePhoto });
-      renderBody();
-      return;
-    }
-    if (act === 'toggle-job-pw' && r.isAdmin) {
-      const on = await E().toggleJobPrevailingWage(btn.getAttribute('data-id'));
-      toast(`Prevailing Wage ${on ? 'ON (Work Class required)' : 'OFF'}`, false);
-      renderBody();
-      return;
-    }
-    if (act === 'toggle-self-clock' && r.isAdmin) {
-      const on = await E().toggleEmployeeSelfClock(btn.getAttribute('data-id'));
-      toast(`Self-Clock ${on ? 'ENABLED' : 'DISABLED'}`, false);
-      renderSetupEmpsListOnly();
-      return;
-    }
-    if (act === 'customize-job-wc' && r.isAdmin) {
-      const jobId = btn.getAttribute('data-id');
-      await E().saveJobWorkClassOverrides(jobId, E().state.workClassifications.map((w) => ({ ...w })));
-      toast('Job-specific classifications created.', false);
-      renderBody();
-      return;
-    }
-    if (act === 'reset-job-wc' && r.isAdmin) {
-      await E().saveJobWorkClassOverrides(btn.getAttribute('data-id'), null);
-      toast('Reverted to Company Standard classifications.', false);
-      renderBody();
-      return;
-    }
-    if (act === 'open-add-wc' && r.isAdmin) { openWorkClassModal(null); return; }
-    if (act === 'edit-wc' && r.isAdmin) {
-      const scope = ui.wcScopeJobId || 'STANDARD';
-      const list = scope === 'STANDARD' ? E().state.workClassifications : E().getWorkClassificationsForJob(scope);
-      const hit = list.find((w) => w.id === btn.getAttribute('data-id'));
-      if (hit) openWorkClassModal(hit);
-      return;
-    }
-    if (act === 'delete-wc' && r.isAdmin) {
-      await E().deleteWorkClassification(btn.getAttribute('data-id'), ui.wcScopeJobId || 'STANDARD');
-      toast('Classification removed.', false);
-      renderBody();
-      return;
-    }
-    if (act === 'export-sage-txt' && r.isAdmin) {
-      const n = E().exportSageTimeTxt(ui.weekOffset);
-      toast(`Exported ${n} line(s) to Sage 300 .TXT`, false);
-      return;
-    }
-    if (act === 'export-hours-csv' && r.isAdmin) {
-      const n = E().exportWeeklyHoursCsv(ui.weekOffset);
-      toast(`Exported ${n} employee row(s) to .CSV`, false);
-      return;
-    }
-    if (act === 'export-pw-csv' && r.isAdmin) {
-      const n = E().exportCertifiedPwCsv(ui.weekOffset);
-      toast(`Exported ${n} prevailing wage line(s) to .CSV`, false);
-      return;
-    }
-    if (act === 'sync-now') {
-      await E().flushOutbox({ silent: false });
-      await E().syncFromSupabase({ includeAll: true });
-      toast('Timekeeping synced.', false);
-      renderBody();
-    }
-  }
-
-  // =========================================================================
-  // 7. ACT NAVIGATION, ROLE MENU VISIBILITY & KIOSK BACK GUARD
-  // =========================================================================
-  function unhideTimecardsMenuForAllRoles() {
-    const tcBtn = document.getElementById('menuFeatTimecards');
-    if (tcBtn) tcBtn.classList.remove('hidden');
-  }
-
-  function openTimekeepingView() {
-    window.ACTBlueprints?.close?.();
-    window.ACTCalendar?.close?.();
-    window.ACTDocuments?.close?.();
-    window.ACTCalc?.close?.();
-
-    [
-      'viewCrew',
-      'viewAdmin',
-      'viewPmPortal',
-      'roleWorkspaceQuickBar',
-      'fieldFormsWorkspace',
-      'otherModulePlaceholderCard'
-    ].forEach((id) => document.getElementById(id)?.classList.add('hidden'));
-
-    const otherView = document.getElementById('viewOtherModule');
-    if (otherView) otherView.classList.remove('hidden');
-
-    const view = ensureShellDom();
-    positionView();
-    view.classList.remove('hidden');
-    ui.isOpen = true;
-
-    const titleEl = document.getElementById('topBarPageTitle');
-    if (titleEl) titleEl.textContent = 'Time Cards';
-
-    if (typeof closeSideMenu === 'function') closeSideMenu();
-
-    E()?.init?.().then(() => {
-      if (E().state.kioskLocked) ui.activeTab = 'kiosk';
-      renderBody();
-    });
-    renderBody();
-  }
-
-  function closeTimekeepingView() {
-    if (E()?.state?.kioskLocked) return;
-    ui.isOpen = false;
-    ui.clockMenuOpen = false;
-    ui.crewMenuOpen = false;
-    closeModal();
-    closeRosterDrawer();
-    document.getElementById('viewTimekeeping')?.classList.add('hidden');
-  }
-
-  function startLiveTimer() {
-    if (ui.timerHandle) return;
-    ui.timerHandle = setInterval(() => {
-      if (!ui.isOpen) return;
-      const el = document.getElementById('tkLiveTimer');
-      if (el && el.dataset.startIso) {
-        el.textContent = fmtDur(Date.now() - new Date(el.dataset.startIso).getTime());
-      }
-    }, 1000);
-  }
-
-  function installHooks() {
-    const prevSelect = window.selectMenuFeature;
-    window.selectMenuFeature = function (featureKey) {
-      if (E()?.state?.kioskLocked && featureKey !== 'timecards') {
-        openTimekeepingView();
-        return;
-      }
-      if (featureKey === 'timecards') {
-        openTimekeepingView();
-        return;
-      }
-      closeTimekeepingView();
-      if (typeof prevSelect === 'function') return prevSelect.apply(this, arguments);
-    };
-
-    const prevAdmin = window.openAdminPage;
-    if (typeof prevAdmin === 'function') {
-      window.openAdminPage = function () {
-        if (E()?.state?.kioskLocked) { openTimekeepingView(); return; }
-        closeTimekeepingView();
-        return prevAdmin.apply(this, arguments);
-      };
-    }
-
-    const prevCard = window.openMyPersonalCardView;
-    if (typeof prevCard === 'function') {
-      window.openMyPersonalCardView = function () {
-        if (E()?.state?.kioskLocked) { openTimekeepingView(); return; }
-        closeTimekeepingView();
-        return prevCard.apply(this, arguments);
-      };
-    }
-
-    const prevLogout = window.logoutUser;
-    if (typeof prevLogout === 'function') {
-      window.logoutUser = function () {
-        if (E()?.state?.kioskLocked) {
-          toast('Unlock Kiosk Mode with an Admin PIN first.', true);
-          return;
-        }
-        closeTimekeepingView();
-        return prevLogout.apply(this, arguments);
-      };
-    }
-
-    const prevRefreshRole = window.refreshRoleUiVisibility;
-    if (typeof prevRefreshRole === 'function') {
-      window.refreshRoleUiVisibility = function () {
-        const res = prevRefreshRole.apply(this, arguments);
-        unhideTimecardsMenuForAllRoles();
-        return res;
-      };
-    }
-
-    const prevTopBar = window.updateTopBarIndicators;
-    if (typeof prevTopBar === 'function') {
-      window.updateTopBarIndicators = function () {
-        const res = prevTopBar.apply(this, arguments);
-        unhideTimecardsMenuForAllRoles();
-        return res;
-      };
-    }
-
-    document.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Escape') {
-        if (!document.getElementById('tkModalBackdrop')?.classList.contains('hidden')) {
-          closeModal();
-        } else if (ui.rosterOpen) {
-          closeRosterDrawer();
-        }
-      }
-    });
-
-    // Prevent Android Back from escaping locked Kiosk Mode
-    window.addEventListener('popstate', (ev) => {
-      if (E()?.state?.kioskLocked) {
-        ev.stopImmediatePropagation();
-        try { window.history.pushState({ actKioskLock: true }, ''); } catch {}
-        openTimekeepingView();
-      }
-    }, true);
-  }
-
-  window.ACTTimekeeping = {
-    open: openTimekeepingView,
-    close: closeTimekeepingView,
-    refresh: renderBody
-  };
-
-  function boot() {
-    installHooks();
-    unhideTimecardsMenuForAllRoles();
-    startLiveTimer();
-    if (E()) {
-      E().subscribe(() => {
-        if (ui.isOpen) {
-          const activeId = document.activeElement?.id || '';
-          const typingInSearch = ['tkPtoSearch', 'tkSetupJobSearch', 'tkSetupEmpSearch', 'tkRosterSearch'].includes(activeId);
-          if (!typingInSearch) renderBody();
-        }
-      });
-    }
-  }
-
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', boot);
-  } else {
-    boot();
-  }
-})();
+            <input id="tkMeStart" type="time" value="${esc(isEdit ? existing.startTime : '07:00')}" class="w-full h-9 px-2.5 rounded
