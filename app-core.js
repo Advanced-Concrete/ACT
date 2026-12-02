@@ -9,6 +9,28 @@
       window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
     }
 
+    // Hardwired "Not Listed" manual Job & Cost Code helpers (shared across modules)
+    window.NOT_LISTED_JOB_ID = '__NOT_LISTED__';
+    window.CUSTOM_ENTRY_PREFIX = 'CUSTOM::';
+    window.isCustomEntryId = function isCustomEntryId(val) {
+      return typeof val === 'string' && val.startsWith('CUSTOM::');
+    };
+    window.getCustomEntryText = function getCustomEntryText(val) {
+      return window.isCustomEntryId(val) ? val.slice(8).trim() : '';
+    };
+    window.makeCustomEntryId = function makeCustomEntryId(text) {
+      const clean = String(text || '').trim();
+      return clean ? `CUSTOM::${clean}` : null;
+    };
+
+    function escCoreHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
     // Automatically attach x-fieldops-code to every Supabase client created by any module
     if (window.supabase && typeof window.supabase.createClient === 'function' && !window.supabase._wrappedWithShopCode) {
       const _origCreateClient = window.supabase.createClient.bind(window.supabase);
@@ -421,6 +443,7 @@
     let stagedReceiptsList = [];
     let lastProcessedMedia = null;
     let toastTimer = null;
+    const modalNotListedItems = new Set();
 
     function openDatabase() {
       return new Promise((resolve, reject) => {
@@ -717,7 +740,6 @@
       let upserted = 0;
 
       if (type === 'jobs') {
-        // Enforce Admin-only restriction check
         if (currentRole !== 'admin') {
           showSimpleToast('Access Denied: Only Admins can import or create jobs.', true);
           return;
@@ -826,7 +848,6 @@
           ${crewOptions}
         `;
       } else {
-        // Fallback Admin profile shown ONLY when the Supabase/cached roster is unavailable
         sel.innerHTML = `
           <option value="" disabled selected>-- Roster Unavailable --</option>
           <option value="ADMIN">Administrator (Offline Fallback)</option>
@@ -1438,8 +1459,19 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
     async function submitCrewReceipt() {
       if (!stagedReceiptsList.length) return;
-      const jobId = document.getElementById('crewJobSelect').value || null;
-      const costCodeId = document.getElementById('crewCostCodeSelect').value || null;
+      const jobSelectVal = document.getElementById('crewJobSelect')?.value || '';
+      let jobId = null;
+      let costCodeId = null;
+
+      if (jobSelectVal === window.NOT_LISTED_JOB_ID) {
+        const customJob = (document.getElementById('crewCustomJobInput')?.value || '').trim();
+        const customCc = (document.getElementById('crewCustomCostCodeInput')?.value || '').trim();
+        jobId = window.makeCustomEntryId(customJob);
+        costCodeId = window.makeCustomEntryId(customCc);
+      } else {
+        jobId = jobSelectVal || null;
+        costCodeId = document.getElementById('crewCostCodeSelect')?.value || null;
+      }
 
       for (let i = 0; i < stagedReceiptsList.length; i++) {
         const r = stagedReceiptsList[i];
@@ -1479,6 +1511,10 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       if (grid) grid.classList.remove('hidden');
       const cont = document.getElementById('crewStagedReceiptsContainer');
       if (cont) cont.innerHTML = '';
+      const customJobInp = document.getElementById('crewCustomJobInput');
+      if (customJobInp) customJobInp.value = '';
+      const customCcInp = document.getElementById('crewCustomCostCodeInput');
+      if (customCcInp) customCcInp.value = '';
       const btn = document.getElementById('submitReceiptBtn');
       if (btn) {
         btn.disabled = true;
@@ -1521,8 +1557,8 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const hasAmount = item.amount !== null && item.amount !== undefined;
       const hasDate = Boolean(item.post_date || item.ocr_post_date);
       const hasCard = Boolean(item.last_four || item.ocr_last_four);
-      const hasJob = Boolean(item.job_id);
-      const hasCostCode = Boolean(item.cost_code_id);
+      const hasJob = Boolean(item.job_id && (!window.isCustomEntryId(item.job_id) || window.getCustomEntryText(item.job_id)));
+      const hasCostCode = Boolean(item.cost_code_id && (!window.isCustomEntryId(item.cost_code_id) || window.getCustomEntryText(item.cost_code_id)));
       return hasImage && hasVendor && hasAmount && hasDate && hasCard && hasJob && hasCostCode;
     }
 
@@ -1871,18 +1907,24 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const card = displayLast4 ? state.cards.find(c => c.last_four === displayLast4) : null;
       const emp = card ? state.employees.find(e => e.id === card.assigned_employee_id) : null;
 
-      const currentAssignedJob = item.job_id ? findJobAnywhere(item.job_id) : null;
+      const isCustomJob = window.isCustomEntryId(item.job_id);
+      const isNotListed = isCustomJob || modalNotListedItems.has(item.id);
+      const customJobText = isCustomJob ? window.getCustomEntryText(item.job_id) : '';
+      const customCcText = window.isCustomEntryId(item.cost_code_id) ? window.getCustomEntryText(item.cost_code_id) : '';
+
+      const currentAssignedJob = (!isCustomJob && item.job_id) ? findJobAnywhere(item.job_id) : null;
       const modalJobsPool = [...state.jobs];
       if (currentAssignedJob && !modalJobsPool.some(j => j.id === currentAssignedJob.id)) {
         modalJobsPool.unshift(currentAssignedJob);
       }
       const jobOptions = `<option value="">-- Select Job Name (Required) --</option>` +
-        modalJobsPool.map(j => `<option value="${j.id}" ${item.job_id === j.id ? 'selected' : ''}>${j.name}${j.active === false ? ' (Inactive)' : ''}</option>`).join('');
+        modalJobsPool.map(j => `<option value="${j.id}" ${!isNotListed && item.job_id === j.id ? 'selected' : ''}>${escCoreHtml(j.name)}${j.active === false ? ' (Inactive)' : ''}</option>`).join('') +
+        `<option value="${window.NOT_LISTED_JOB_ID}" ${isNotListed ? 'selected' : ''}>Not Listed</option>`;
 
-      const jobCostCodes = getCostCodesForJob(item.job_id);
-      const ccOptions = item.job_id
+      const jobCostCodes = (!isNotListed && item.job_id) ? getCostCodesForJob(item.job_id) : [];
+      const ccOptions = (!isNotListed && item.job_id)
         ? (`<option value="">-- Select Cost Code (${jobCostCodes.length} for this Job) --</option>` +
-           jobCostCodes.map(c => `<option value="${c.id}" ${item.cost_code_id === c.id ? 'selected' : ''}>${c.name}</option>`).join(''))
+           jobCostCodes.map(c => `<option value="${c.id}" ${item.cost_code_id === c.id ? 'selected' : ''}>${escCoreHtml(c.name)}</option>`).join(''))
         : `<option value="">-- Select a Job Name First --</option>`;
 
       const openStatements = state.statementLines.filter(s => s.id !== item.id && !s.receipt_image);
@@ -1891,7 +1933,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           const sCard = s.last_four ? state.cards.find(c => c.last_four === s.last_four) : null;
           const sEmp = sCard ? state.employees.find(e => e.id === sCard.assigned_employee_id) : null;
           const amtStr = s.amount !== null ? `$${Number(s.amount).toFixed(2)}` : 'No Amt';
-          return `<option value="${s.id}">${s.post_date || 'No Date'} • ${s.vendor || 'Unknown'} • ${amtStr} (•••• ${s.last_four || '----'}${sEmp ? ' ' + sEmp.full_name : ''})</option>`;
+          return `<option value="${s.id}">${s.post_date || 'No Date'} • ${escCoreHtml(s.vendor || 'Unknown')} • ${amtStr} (•••• ${s.last_four || '----'}${sEmp ? ' ' + escCoreHtml(sEmp.full_name) : ''})</option>`;
         }).join('');
 
       const isComplete = isItemFullyReconciled(item);
@@ -1922,8 +1964,8 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             : `<div class="p-6 bg-slate-950 border border-slate-800 rounded-xl text-center text-slate-500">No receipt image attached to this statement transaction yet.</div>`
           }
 
-          <div class="p-2.5 rounded-xl ${isComplete ? 'bg-emerald-950/60 border border-emerald-500/40 text-emerald-200' : 'bg-amber-950/60 border border-amber-500/40 text-amber-200'} text-xs flex items-center justify-between">
-            <span class="font-bold">${isComplete ? '✓ Fully Reconciled & Coded' : '⚠ Incomplete — Requires All 4 Fields + Job Name & Cost Code'}</span>
+          <div id="modalReconcileBanner_${item.id}" class="p-2.5 rounded-xl ${isComplete ? 'bg-emerald-950/60 border border-emerald-500/40 text-emerald-200' : 'bg-amber-950/60 border border-amber-500/40 text-amber-200'} text-xs flex items-center justify-between">
+            <span id="modalReconcileText_${item.id}" class="font-bold">${isComplete ? '✓ Fully Reconciled & Coded' : '⚠ Incomplete — Requires All 4 Fields + Job Name & Cost Code'}</span>
             <span class="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-black/30">${item.reconciled_with_statement ? 'Linked to Statement' : 'Unlinked'}</span>
           </div>
 
@@ -1931,7 +1973,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             <div class="grid grid-cols-2 gap-2.5">
               <div>
                 <label class="text-slate-400 block mb-1">Vendor</label>
-                <input type="text" value="${displayVendor || ''}" placeholder="Enter Vendor" onchange="updateItemField('${item.id}', 'vendor', this.value)" class="w-full bg-slate-900 border ${displayVendor ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-bold" />
+                <input type="text" value="${escCoreHtml(displayVendor || '')}" placeholder="Enter Vendor" onchange="updateItemField('${item.id}', 'vendor', this.value)" class="w-full bg-slate-900 border ${displayVendor ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-bold" />
               </div>
               <div>
                 <label class="text-slate-400 block mb-1">Total ($)</label>
@@ -1942,23 +1984,34 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
                 <input type="date" value="${displayDate || ''}" onchange="updateItemField('${item.id}', 'post_date', this.value)" class="w-full bg-slate-900 border ${displayDate ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono" />
               </div>
               <div>
-                <label class="text-slate-400 block mb-1">Card Last 4 ${emp ? `(${emp.full_name})` : ''}</label>
+                <label class="text-slate-400 block mb-1">Card Last 4 ${emp ? `(${escCoreHtml(emp.full_name)})` : ''}</label>
                 <input type="text" maxlength="4" value="${displayLast4 || ''}" placeholder="1234" onchange="updateItemField('${item.id}', 'last_four', this.value)" class="w-full bg-slate-900 border ${displayLast4 ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold" />
               </div>
             </div>
 
-            <div class="grid grid-cols-2 gap-2.5 pt-2 border-t border-slate-800/80">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-800/80">
               <div>
                 <label class="text-slate-300 font-semibold block mb-1">Job Name <span class="text-red-400">*</span></label>
-                <select onchange="updateItemCoding('${item.id}', 'job_id', this.value)" class="w-full bg-slate-900 border ${item.job_id ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2 py-2 text-xs">
+                <select onchange="updateItemCoding('${item.id}', 'job_id', this.value)" class="w-full bg-slate-900 border ${item.job_id || isNotListed ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2 py-2 text-xs">
                   ${jobOptions}
                 </select>
+                ${isNotListed ? `
+                  <input type="text" id="modalCustomJobInput_${item.id}" value="${escCoreHtml(customJobText)}" placeholder="Enter Job Name..."
+                    onchange="updateModalCustomCoding('${item.id}', 'job_id', this)"
+                    class="mt-1.5 w-full bg-slate-900 border ${customJobText ? 'border-emerald-500/60 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-2 text-xs font-semibold focus:outline-none focus:border-emerald-400" />
+                ` : ''}
               </div>
               <div>
                 <label class="text-slate-300 font-semibold block mb-1">Cost Code <span class="text-red-400">*</span></label>
-                <select onchange="updateItemCoding('${item.id}', 'cost_code_id', this.value)" class="w-full bg-slate-900 border ${item.cost_code_id ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2 py-2 text-xs">
-                  ${ccOptions}
-                </select>
+                ${isNotListed ? `
+                  <input type="text" id="modalCustomCcInput_${item.id}" value="${escCoreHtml(customCcText)}" placeholder="Enter Cost Code..."
+                    onchange="updateModalCustomCoding('${item.id}', 'cost_code_id', this)"
+                    class="w-full bg-slate-900 border ${customCcText ? 'border-emerald-500/60 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-2 text-xs font-semibold focus:outline-none focus:border-emerald-400" />
+                ` : `
+                  <select onchange="updateItemCoding('${item.id}', 'cost_code_id', this.value)" class="w-full bg-slate-900 border ${item.cost_code_id ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2 py-2 text-xs">
+                    ${ccOptions}
+                  </select>
+                `}
               </div>
             </div>
           </div>
@@ -2043,6 +2096,18 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
     window.findJobAnywhere = function findJobAnywhere(jobIdOrName) {
       if (!jobIdOrName) return null;
+      if (window.isCustomEntryId(jobIdOrName)) {
+        const name = window.getCustomEntryText(jobIdOrName);
+        if (!name) return null;
+        return {
+          id: jobIdOrName,
+          name,
+          sage_job_number: null,
+          active: true,
+          isCustom: true,
+          is_prevailing_wage: false
+        };
+      }
       const targetStr = String(jobIdOrName).trim().toLowerCase();
       const pool = (Array.isArray(state.allJobs) && state.allJobs.length) ? state.allJobs : (state.jobs || []);
       return pool.find(j =>
@@ -2052,10 +2117,27 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       ) || null;
     };
 
+    window.findCostCodeAnywhere = function findCostCodeAnywhere(ccId) {
+      if (!ccId) return null;
+      if (window.isCustomEntryId(ccId)) {
+        const name = window.getCustomEntryText(ccId);
+        if (!name) return null;
+        return {
+          id: ccId,
+          name,
+          sage_cost_code: null,
+          isCustom: true
+        };
+      }
+      return (state.costCodes || []).find(c => c.id === ccId) || null;
+    };
+
     window.getCostCodesForJob = function getCostCodesForJob(jobIdOrName) {
-      if (!jobIdOrName || jobIdOrName === 'ALL') return [];
+      if (!jobIdOrName || jobIdOrName === 'ALL' || jobIdOrName === window.NOT_LISTED_JOB_ID || window.isCustomEntryId(jobIdOrName)) {
+        return [];
+      }
       const job = findJobAnywhere(jobIdOrName);
-      if (!job) return [];
+      if (!job || job.isCustom) return [];
       const jobIdLower = String(job.id || '').trim().toLowerCase();
       const sageJobLower = job.sage_job_number ? String(job.sage_job_number).trim().toLowerCase() : '';
 
@@ -2067,7 +2149,6 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         return false;
       });
 
-      // If no cost codes are in memory yet for this job and we are online, fetch them on-demand from Supabase
       if (matching.length === 0 && supabaseClient && isOnline && !job._fetchedCodesOnce) {
         job._fetchedCodesOnce = true;
         supabaseClient
@@ -2094,11 +2175,30 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     async function updateItemCoding(itemId, key, val) {
       const item = state.statementLines.find(x => x.id === itemId);
       if (!item) return;
+
+      if (key === 'job_id' && val === window.NOT_LISTED_JOB_ID) {
+        modalNotListedItems.add(itemId);
+        if (!window.isCustomEntryId(item.job_id)) {
+          item.job_id = null;
+          item.cost_code_id = null;
+        }
+        refreshItemStatus(item);
+        await saveState();
+        renderAll();
+        viewReceiptModal(itemId);
+        document.getElementById(`modalCustomJobInput_${itemId}`)?.focus();
+        return;
+      }
+
+      if (key === 'job_id') {
+        modalNotListedItems.delete(itemId);
+      }
+
       item[key] = val || null;
 
       if (key === 'job_id') {
         const validCodes = getCostCodesForJob(item.job_id);
-        if (item.cost_code_id && !validCodes.some(c => c.id === item.cost_code_id)) {
+        if (item.cost_code_id && (window.isCustomEntryId(item.cost_code_id) || !validCodes.some(c => c.id === item.cost_code_id))) {
           const prevCc = state.costCodes.find(c => c.id === item.cost_code_id);
           const sameCodeInNewJob = prevCc && prevCc.sage_cost_code
             ? validCodes.find(c => c.sage_cost_code === prevCc.sage_cost_code)
@@ -2111,6 +2211,34 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       await saveState();
       renderAll();
       viewReceiptModal(itemId);
+    }
+
+    async function updateModalCustomCoding(itemId, key, inputEl) {
+      const item = state.statementLines.find(x => x.id === itemId);
+      if (!item) return;
+      modalNotListedItems.add(itemId);
+      const clean = String(inputEl?.value || '').trim();
+      item[key] = window.makeCustomEntryId(clean);
+
+      if (inputEl) {
+        inputEl.className = `${key === 'job_id' ? 'mt-1.5 ' : ''}w-full bg-slate-900 border ${clean ? 'border-emerald-500/60 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-2 text-xs font-semibold focus:outline-none focus:border-emerald-400`;
+      }
+
+      refreshItemStatus(item);
+      const isComplete = isItemFullyReconciled(item);
+      const banner = document.getElementById(`modalReconcileBanner_${item.id}`);
+      const bannerText = document.getElementById(`modalReconcileText_${item.id}`);
+      if (banner) {
+        banner.className = `p-2.5 rounded-xl ${isComplete ? 'bg-emerald-950/60 border border-emerald-500/40 text-emerald-200' : 'bg-amber-950/60 border border-amber-500/40 text-amber-200'} text-xs flex items-center justify-between`;
+      }
+      if (bannerText) {
+        bannerText.textContent = isComplete
+          ? '✓ Fully Reconciled & Coded'
+          : '⚠ Incomplete — Requires All 4 Fields + Job Name & Cost Code';
+      }
+
+      await saveState();
+      renderAll();
     }
 
     async function manuallyLinkReceiptToStatement(sourceId) {
@@ -2242,6 +2370,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     }
 
     function closeModal() {
+      modalNotListedItems.clear();
       document.getElementById('appModal').classList.add('hidden');
     }
 
@@ -2269,11 +2398,11 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             <div class="grid grid-cols-3 gap-2">
               <div class="col-span-2">
                 <label class="block text-xs font-bold text-slate-300 mb-1">Employee Full Name</label>
-                <input type="text" id="editEmpName_${emp.id}" value="${emp.full_name}" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-semibold" />
+                <input type="text" id="editEmpName_${emp.id}" value="${escCoreHtml(emp.full_name)}" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-semibold" />
               </div>
               <div>
                 <label class="block text-xs font-bold text-slate-300 mb-1">Sage Emp ID</label>
-                <input type="text" id="editEmpSageId_${emp.id}" value="${emp.sage_emp_id || ''}" placeholder="Optional" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-indigo-300 font-mono" />
+                <input type="text" id="editEmpSageId_${emp.id}" value="${escCoreHtml(emp.sage_emp_id || '')}" placeholder="Optional" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-indigo-300 font-mono" />
               </div>
             </div>
             <div class="grid grid-cols-2 gap-3">
@@ -2294,7 +2423,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
           <div class="pt-3 border-t border-slate-800 space-y-2">
             <div id="empDeleteConfirm_${emp.id}" class="hidden p-3 rounded-xl bg-red-950 border border-red-500 space-y-2">
-              <p class="text-xs font-bold text-red-200">Permanently delete ${emp.full_name}? (Tip: Use "Set Inactive" above if you want to keep their history.)</p>
+              <p class="text-xs font-bold text-red-200">Permanently delete ${escCoreHtml(emp.full_name)}? (Tip: Use "Set Inactive" above if you want to keep their history.)</p>
               <div class="flex gap-2">
                 <button onclick="deleteEmployeeCard('${emp.id}')" class="flex-1 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white font-bold text-xs">Confirm Permanent Delete</button>
                 <button onclick="document.getElementById('empDeleteConfirm_${emp.id}').classList.add('hidden')" class="flex-1 py-2 rounded-lg bg-slate-800 text-slate-300 font-bold text-xs">Cancel</button>
@@ -2432,7 +2561,6 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     };
 
     window.toggleJobActiveStatus = async function toggleJobActiveStatus(jobId) {
-      // Restrict job activation/deactivation to Admins only
       if (currentRole !== 'admin') {
         showSimpleToast('Access Denied: Only Admins can modify jobs.', true);
         return;
@@ -2495,7 +2623,6 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     }
 
     async function addJobName() {
-      // Restrict job creation exclusively to Admins
       if (currentRole !== 'admin') {
         showSimpleToast('Access Denied: Only Administrators can create jobs.', true);
         return;
@@ -2916,11 +3043,49 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
     let adminSelectedCostCodeJobId = '';
 
+    function ensureCrewCustomJobInputs() {
+      const crewJobEl = document.getElementById('crewJobSelect');
+      if (crewJobEl && !document.getElementById('crewCustomJobWrap')) {
+        const jobWrap = document.createElement('div');
+        jobWrap.id = 'crewCustomJobWrap';
+        jobWrap.className = 'hidden mt-2';
+        jobWrap.innerHTML = `
+          <input type="text" id="crewCustomJobInput" placeholder="Enter Job Name..."
+            class="w-full bg-slate-950 border border-emerald-500/60 rounded-xl px-3 py-2.5 text-xs text-white font-semibold focus:outline-none focus:border-emerald-400" />
+        `;
+        crewJobEl.insertAdjacentElement('afterend', jobWrap);
+      }
+
+      const crewCcEl = document.getElementById('crewCostCodeSelect');
+      if (crewCcEl && !document.getElementById('crewCustomCcWrap')) {
+        const ccWrap = document.createElement('div');
+        ccWrap.id = 'crewCustomCcWrap';
+        ccWrap.className = 'hidden';
+        ccWrap.innerHTML = `
+          <input type="text" id="crewCustomCostCodeInput" placeholder="Enter Cost Code..."
+            class="w-full bg-slate-950 border border-emerald-500/60 rounded-xl px-3 py-2.5 text-xs text-white font-semibold focus:outline-none focus:border-emerald-400" />
+        `;
+        crewCcEl.insertAdjacentElement('afterend', ccWrap);
+      }
+    }
+
     function updateCrewCostCodeDropdown() {
+      ensureCrewCustomJobInputs();
       const crewJobEl = document.getElementById('crewJobSelect');
       const crewCcEl = document.getElementById('crewCostCodeSelect');
+      const customJobWrap = document.getElementById('crewCustomJobWrap');
+      const customCcWrap = document.getElementById('crewCustomCcWrap');
       if (!crewCcEl) return;
+
       const selectedJobId = crewJobEl ? crewJobEl.value : '';
+      const isNotListed = selectedJobId === window.NOT_LISTED_JOB_ID;
+
+      if (customJobWrap) customJobWrap.classList.toggle('hidden', !isNotListed);
+      if (customCcWrap) customCcWrap.classList.toggle('hidden', !isNotListed);
+      crewCcEl.classList.toggle('hidden', isNotListed);
+
+      if (isNotListed) return;
+
       const prevCcId = crewCcEl.value;
 
       if (!selectedJobId) {
@@ -2931,7 +3096,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const jobCodes = getCostCodesForJob(selectedJobId);
       crewCcEl.innerHTML = jobCodes.length
         ? `<option value="">-- Select Cost Code (${jobCodes.length} available) --</option>` +
-          jobCodes.map(c => `<option value="${c.id}" ${c.id === prevCcId ? 'selected' : ''}>${c.name}</option>`).join('')
+          jobCodes.map(c => `<option value="${c.id}" ${c.id === prevCcId ? 'selected' : ''}>${escCoreHtml(c.name)}</option>`).join('')
         : `<option value="">-- No Cost Codes Found for This Job --</option>`;
     }
 
@@ -2943,7 +3108,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         const jobCodes = getCostCodesForJob(e.target.value);
         ccSel.innerHTML = jobCodes.length
           ? `<option value="">-- Cost Code (${jobCodes.length}) --</option>` +
-            jobCodes.map(c => `<option value="${c.name.replace(/"/g, '&quot;')}">${c.name}</option>`).join('')
+            jobCodes.map(c => `<option value="${c.name.replace(/"/g, '&quot;')}">${escCoreHtml(c.name)}</option>`).join('')
           : `<option value="">-- No Cost Codes for Job --</option>`;
       }
     });
@@ -2958,16 +3123,23 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const myMissing = card ? state.statementLines.filter(s => !s.receipt_image && s.last_four === card.last_four) : [];
       document.getElementById('crewMissingAlert').classList.toggle('hidden', myMissing.length === 0);
       document.getElementById('crewMissingText').innerHTML = myMissing.map(m =>
-        `<div>${m.vendor || 'Unknown'} — <strong>$${Number(m.amount || 0).toFixed(2)}</strong> (${m.post_date || 'No Date'})</div>`
+        `<div>${escCoreHtml(m.vendor || 'Unknown')} — <strong>$${Number(m.amount || 0).toFixed(2)}</strong> (${m.post_date || 'No Date'})</div>`
       ).join('');
 
       const crewJobEl = document.getElementById('crewJobSelect');
       const prevCrewJobId = crewJobEl ? crewJobEl.value : '';
       if (crewJobEl) {
-        crewJobEl.innerHTML = state.jobs.length
-          ? `<option value="">-- Select Job Name --</option>` + state.jobs.map(j => `<option value="${j.id}" ${j.id === prevCrewJobId ? 'selected' : ''}>${j.name}</option>`).join('')
-          : `<option value="">-- Add or Import Sage Jobs in Admin View --</option>`;
-        crewJobEl.onchange = () => updateCrewCostCodeDropdown();
+        const jobOpts = state.jobs.map(j => `<option value="${j.id}" ${j.id === prevCrewJobId ? 'selected' : ''}>${escCoreHtml(j.name)}</option>`).join('');
+        crewJobEl.innerHTML =
+          `<option value="">-- Select Job Name --</option>` +
+          jobOpts +
+          `<option value="${window.NOT_LISTED_JOB_ID}" ${prevCrewJobId === window.NOT_LISTED_JOB_ID ? 'selected' : ''}>Not Listed</option>`;
+        crewJobEl.onchange = () => {
+          updateCrewCostCodeDropdown();
+          if (crewJobEl.value === window.NOT_LISTED_JOB_ID) {
+            document.getElementById('crewCustomJobInput')?.focus();
+          }
+        };
       }
       updateCrewCostCodeDropdown();
 
@@ -2978,13 +3150,13 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         const d = s.ocr_post_date || s.post_date;
         const c4 = s.ocr_last_four || s.last_four;
         const job = findJobAnywhere(s.job_id);
-        const cc = state.costCodes.find(c => c.id === s.cost_code_id);
+        const cc = findCostCodeAnywhere(s.cost_code_id);
         return `
           <div onclick="viewReceiptModal('${s.id}')" class="cursor-pointer p-2.5 rounded-xl bg-slate-900 border ${s.status === 'matched' ? 'border-emerald-500/40' : 'border-amber-500/40'} flex items-center justify-between gap-2 text-xs hover:bg-slate-800">
             <div class="flex items-center gap-2.5 truncate">
               <img src="${s.receipt_image}" class="w-10 h-10 rounded-lg object-cover border border-slate-700 shrink-0" />
               <div class="space-y-0.5 truncate">
-                <div>${v ? `<span class="font-bold text-white">${v}</span>` : redFieldBadge('Vendor')}</div>
+                <div>${v ? `<span class="font-bold text-white">${escCoreHtml(v)}</span>` : redFieldBadge('Vendor')}</div>
                 <div class="text-[11px] text-slate-400 flex flex-wrap gap-1 items-center">
                   ${d ? `<span>${d}</span>` : redFieldBadge('Date')}
                   ${c4 ? `<span>• •••• ${c4}</span>` : redFieldBadge('Card #')}
@@ -3032,7 +3204,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         const card = displayLast4 ? state.cards.find(c => c.last_four === displayLast4) : null;
         const emp = card ? state.employees.find(e => e.id === card.assigned_employee_id) : null;
         const job = findJobAnywhere(line.job_id);
-        const cc = state.costCodes.find(c => c.id === line.cost_code_id);
+        const cc = findCostCodeAnywhere(line.cost_code_id);
 
         return `
           <div onclick="viewReceiptModal('${line.id}')" class="cursor-pointer p-3 rounded-xl ${line.status === 'missing' ? 'bg-red-950/40 border border-red-500/40 hover:bg-red-950/60' : 'bg-emerald-950/30 border border-emerald-500/30 hover:bg-emerald-950/50'} flex flex-wrap justify-between items-center gap-2 text-xs transition">
@@ -3043,13 +3215,13 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
               }
               <div class="space-y-1 min-w-0">
                 <div class="flex flex-wrap items-center gap-1.5">
-                  ${displayVendor ? `<span class="font-bold text-white">${displayVendor}</span>` : redFieldBadge('Vendor')}
-                  ${displayLast4 ? `<span class="text-slate-300">(•••• ${displayLast4}${emp ? ' — ' + emp.full_name : ''})</span>` : redFieldBadge('Card Last 4')}
+                  ${displayVendor ? `<span class="font-bold text-white">${escCoreHtml(displayVendor)}</span>` : redFieldBadge('Vendor')}
+                  ${displayLast4 ? `<span class="text-slate-300">(•••• ${displayLast4}${emp ? ' — ' + escCoreHtml(emp.full_name) : ''})</span>` : redFieldBadge('Card Last 4')}
                 </div>
                 <div class="text-[11px] text-slate-400 flex flex-wrap items-center gap-1.5">
                   ${displayDate ? `<span>${displayDate}</span>` : redFieldBadge('Date')}
-                  ${job ? `<span class="text-emerald-300 font-semibold">• ${job.name}</span>` : redFieldBadge('Job Name')}
-                  ${cc ? `<span class="text-indigo-300 font-semibold">• ${cc.name}</span>` : redFieldBadge('Cost Code')}
+                  ${job ? `<span class="text-emerald-300 font-semibold">• ${escCoreHtml(job.name)}${job.isCustom ? ' (Manual)' : ''}</span>` : redFieldBadge('Job Name')}
+                  ${cc ? `<span class="text-indigo-300 font-semibold">• ${escCoreHtml(cc.name)}</span>` : redFieldBadge('Cost Code')}
                 </div>
               </div>
             </div>
@@ -3077,7 +3249,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         const isActive = e.active !== false;
         return `<tr class="border-b border-slate-800 ${isActive ? '' : 'opacity-60 bg-slate-900/50'}">
           <td class="py-2.5 px-2">
-            <div class="font-semibold text-white">${e.full_name} ${e.sage_emp_id ? `<span class="text-[10px] font-mono text-indigo-300">(#${e.sage_emp_id})</span>` : ''}</div>
+            <div class="font-semibold text-white">${escCoreHtml(e.full_name)} ${e.sage_emp_id ? `<span class="text-[10px] font-mono text-indigo-300">(#${escCoreHtml(e.sage_emp_id)})</span>` : ''}</div>
             <span class="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold ${isActive ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'}">${isActive ? 'Active' : 'Inactive'}</span>
           </td>
           <td class="py-2.5 px-1.5 font-mono font-bold text-emerald-300">•••• ${card ? card.last_four : '----'}</td>
@@ -3161,9 +3333,9 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         return `
           <div onclick="adminSelectedCostCodeJobId='${j.id}'; renderAdminView();" class="cursor-pointer flex justify-between items-center gap-2 bg-slate-900 hover:bg-slate-800/90 border ${adminSelectedCostCodeJobId === j.id ? 'border-emerald-500/50' : 'border-slate-800'} ${isActive ? '' : 'opacity-65'} px-3 py-2 rounded-xl text-xs transition">
             <div class="flex flex-wrap items-center gap-1.5 min-w-0">
-              <span class="text-white font-semibold truncate">${j.name}</span>
-              ${j.sage_job_number ? `<span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300">#${j.sage_job_number}</span>` : ''}
-              ${j.pm_name ? `<span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">PM: ${j.pm_name}</span>` : ''}
+              <span class="text-white font-semibold truncate">${escCoreHtml(j.name)}</span>
+              ${j.sage_job_number ? `<span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300">#${escCoreHtml(j.sage_job_number)}</span>` : ''}
+              ${j.pm_name ? `<span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">PM: ${escCoreHtml(j.pm_name)}</span>` : ''}
               <span class="px-1.5 py-0.5 rounded text-[10px] font-bold ${isActive ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'}">${isActive ? 'Active' : 'Inactive'}</span>
               ${isActive ? `<span class="text-[10px] font-mono text-slate-400">(${ccCount} codes)</span>` : ''}
             </div>
@@ -3179,7 +3351,6 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         `;
       }).join('') || `<p class="text-xs text-slate-500 py-3 text-center">No ${adminJobStatusFilter !== 'all' ? adminJobStatusFilter : ''} jobs match your search.</p>`;
 
-      // Hide job creation input form container entirely if user is not an Admin
       const createJobFormContainer = document.getElementById('adminCreateJobFormContainer');
       if (createJobFormContainer) {
         createJobFormContainer.style.display = (currentRole === 'admin') ? 'block' : 'none';
@@ -3194,7 +3365,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const adminFilteredCodes = adminSelectedCostCodeJobId ? getCostCodesForJob(adminSelectedCostCodeJobId) : [];
 
       const dropdownPool = [...state.jobs];
-      if (selectedJobObj && !dropdownPool.some(j => j.id === selectedJobObj.id)) {
+      if (selectedJobObj && !selectedJobObj.isCustom && !dropdownPool.some(j => j.id === selectedJobObj.id)) {
         dropdownPool.unshift(selectedJobObj);
       }
 
@@ -3202,7 +3373,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         ? `<div class="mb-2">
              <label class="block text-[10px] font-bold uppercase text-emerald-400 mb-1">Viewing Cost Codes For Job:</label>
              <select onchange="adminSelectedCostCodeJobId=this.value; renderAdminCostCodesListOnly();" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-2 text-xs text-white font-semibold">
-               ${dropdownPool.map(j => `<option value="${j.id}" ${j.id === adminSelectedCostCodeJobId ? 'selected' : ''}>${j.name}${j.active === false ? ' (Inactive)' : ''} (${getCostCodesForJob(j.id).length} codes)</option>`).join('')}
+               ${dropdownPool.map(j => `<option value="${j.id}" ${j.id === adminSelectedCostCodeJobId ? 'selected' : ''}>${escCoreHtml(j.name)}${j.active === false ? ' (Inactive)' : ''} (${getCostCodesForJob(j.id).length} codes)</option>`).join('')}
              </select>
            </div>`
         : '';
@@ -3210,11 +3381,11 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       ccListEl.innerHTML = jobFilterHeader + (adminFilteredCodes.map(c =>
         `<div class="flex justify-between items-center bg-slate-900 px-3 py-2 rounded-xl text-xs">
           <div>
-            <span class="text-white font-medium">${c.name}</span>
+            <span class="text-white font-medium">${escCoreHtml(c.name)}</span>
           </div>
           ${currentRole === 'admin' ? `<button onclick="removeCostCode('${c.id}')" class="text-red-400 font-bold px-2">✕</button>` : ''}
         </div>`
-      ).join('') || `<p class="text-xs text-slate-500 py-2">No cost codes linked to ${selectedJobObj ? selectedJobObj.name : 'this job'}.</p>`);
+      ).join('') || `<p class="text-xs text-slate-500 py-2">No cost codes linked to ${selectedJobObj ? escCoreHtml(selectedJobObj.name) : 'this job'}.</p>`);
     }
 
     function exportReconciledCsv() {
@@ -3241,7 +3412,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         const card = displayLast4 ? state.cards.find(c => c.last_four === displayLast4) : null;
         const emp = card ? state.employees.find(e => e.id === card.assigned_employee_id) : null;
         const job = findJobAnywhere(l.job_id);
-        const cc = state.costCodes.find(c => c.id === l.cost_code_id);
+        const cc = findCostCodeAnywhere(l.cost_code_id);
 
         const sageJobNum = job ? (job.sage_job_number || (job.name.match(/^([0-9]{2,4}[\-][0-9A-Za-z]+)/)?.[1] || '')) : '';
         const sageCcNum = cc ? (cc.sage_cost_code || (cc.name.match(/^([0-9A-Za-z.\-]+)/)?.[1] || '')) : '';
