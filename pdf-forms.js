@@ -39,6 +39,33 @@ const draftState = {
   isRestoring: false
 };
 
+function getPdfNotListedJobId() {
+  return (typeof window !== 'undefined' && window.NOT_LISTED_JOB_ID) || '__NOT_LISTED__';
+}
+
+function getFillerJobFieldValue(fieldId) {
+  const sel = document.getElementById(`fill_${fieldId}`);
+  if (!sel) return '';
+  if (sel.value === getPdfNotListedJobId()) {
+    const customInp = document.getElementById(`fill_custom_${fieldId}`);
+    return customInp ? customInp.value.trim() : '';
+  }
+  return sel.value.trim();
+}
+
+function handleFillerJobSelectChange(fieldId, shouldFocus = true) {
+  const sel = document.getElementById(`fill_${fieldId}`);
+  const wrap = document.getElementById(`fill_custom_wrap_${fieldId}`);
+  const inp = document.getElementById(`fill_custom_${fieldId}`);
+  if (!sel || !wrap) return;
+
+  const isNotListed = sel.value === getPdfNotListedJobId();
+  wrap.classList.toggle('hidden', !isNotListed);
+  if (isNotListed && shouldFocus && inp) {
+    inp.focus();
+  }
+}
+
 function selectMenuFeature(featureKey) {
   if (currentRole !== 'admin' && currentRole !== 'pm' && currentRole !== 'supervisor' && featureKey !== 'receipts' && featureKey !== 'forms') {
     closeSideMenu();
@@ -322,12 +349,15 @@ function getDraftControlKey(el, idx) {
 function captureDraftControls(container) {
   const controls = getDraftTrackableControls(container);
   const values = {};
+  const nlId = getPdfNotListedJobId();
   let filledCount = 0;
   let totalCount = 0;
 
   controls.forEach((el, idx) => {
     const key = getDraftControlKey(el, idx);
     const type = String(el.type || '').toLowerCase();
+    const isHiddenCustomJob = Boolean(el.id && el.id.startsWith('fill_custom_') && el.closest('.hidden'));
+
     if (type === 'checkbox' || type === 'radio') {
       values[key] = { kind: 'checked', checked: Boolean(el.checked) };
       totalCount += 1;
@@ -335,7 +365,9 @@ function captureDraftControls(container) {
     } else {
       const val = String(el.value ?? '');
       values[key] = { kind: 'value', value: val };
-      if (type !== 'hidden') {
+      if (type !== 'hidden' && !isHiddenCustomJob) {
+        // When "Not Listed" is chosen, count the manual Job Name input instead of the select placeholder
+        if (val === nlId && el.tagName === 'SELECT') return;
         totalCount += 1;
         if (val.trim() !== '') filledCount += 1;
       }
@@ -364,8 +396,13 @@ function extractDraftJobName(container, template) {
       (f) => f.type === 'job' || /\b(job\s*name|project\s*name|job\s*#?)\b/i.test(f.label || '')
     );
     if (jobField) {
-      const el = document.getElementById(`fill_${jobField.id}`);
-      if (el && String(el.value || '').trim()) return String(el.value).trim();
+      if (jobField.type === 'job') {
+        const val = getFillerJobFieldValue(jobField.id);
+        if (val) return val;
+      } else {
+        const el = document.getElementById(`fill_${jobField.id}`);
+        if (el && String(el.value || '').trim()) return String(el.value).trim();
+      }
     }
   }
   return '';
@@ -434,6 +471,10 @@ function restoreDraftIntoFiller(draft) {
         el.checked = Boolean(entry.checked);
       } else if (entry.kind === 'value') {
         el.value = entry.value ?? '';
+      }
+
+      if (el.tagName === 'SELECT' && el.id && el.id.startsWith('fill_')) {
+        handleFillerJobSelectChange(el.id.slice(5), false);
       }
       el.dispatchEvent(new Event('input', { bubbles: true }));
     });
@@ -886,8 +927,8 @@ function renderAvailableFormsList() {
     return `
       <div class="p-3 rounded-xl bg-slate-900 border border-slate-700 flex items-center justify-between gap-2">
         <div class="min-w-0">
-          <div class="text-xs font-bold text-white truncate">${t.title}</div>
-          <div class="text-[11px] text-slate-400">${fieldCount} input field(s) ${t.default_email ? `• Sends to ${t.default_email}` : ''}</div>
+          <div class="text-xs font-bold text-white truncate">${escapeFormHtml(t.title)}</div>
+          <div class="text-[11px] text-slate-400">${fieldCount} input field(s) ${t.default_email ? `• Sends to ${escapeFormHtml(t.default_email)}` : ''}</div>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
           <button onclick="openFormFiller('${t.id}')" class="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow">
@@ -911,8 +952,8 @@ function renderAvailableFormsList() {
     return `
       <div class="p-3 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-between gap-2 text-xs">
         <div class="min-w-0">
-          <div class="font-bold text-white truncate">${s.template_title || 'Completed Form'}</div>
-          <div class="text-[11px] text-slate-400 truncate">${s.submitted_by || 'Crew'} • ${dateStr} ${s.job_name ? `• ${s.job_name}` : ''}</div>
+          <div class="font-bold text-white truncate">${escapeFormHtml(s.template_title || 'Completed Form')}</div>
+          <div class="text-[11px] text-slate-400 truncate">${escapeFormHtml(s.submitted_by || 'Crew')} • ${dateStr} ${s.job_name ? `• ${escapeFormHtml(s.job_name)}` : ''}</div>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
           ${s.filled_pdf_url ? `<a href="${s.filled_pdf_url}" target="_blank" rel="noopener" class="px-2.5 py-1.5 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-bold text-[11px]">View PDF</a>` : ''}
@@ -937,7 +978,7 @@ function promptDeleteFormItem(mode, id) {
   document.getElementById('modalBody').innerHTML = `
     <div class="space-y-4">
       <div class="p-3.5 rounded-xl bg-red-950/80 border border-red-500/60 text-red-100 space-y-1.5">
-        <p class="text-xs font-bold">Are you sure you want to permanently delete "${label}"?</p>
+        <p class="text-xs font-bold">Are you sure you want to permanently delete "${escapeFormHtml(label)}"?</p>
         <p class="text-[11px] text-red-200/90">
           ${isTemplate
             ? 'This will remove the mapped PDF template and delete its file from Supabase cloud storage.'
@@ -1653,9 +1694,12 @@ function openFormFiller(templateId) {
   const emp = state.employees.find(e => e.id === activeCrewEmployeeId);
   const currentEmpName = emp ? emp.full_name : (currentRole === 'admin' ? 'Administrator' : '');
   const todayIso = new Date().toISOString().slice(0, 10);
+  const nlId = getPdfNotListedJobId();
 
-  const jobOptions = `<option value="">-- Select Job --</option>` +
-    state.jobs.map(j => `<option value="${j.name}">${j.name}</option>`).join('');
+  const jobOptions =
+    `<option value="">-- Select Job --</option>` +
+    state.jobs.map(j => `<option value="${escapeFormHtml(j.name)}">${escapeFormHtml(j.name)}</option>`).join('') +
+    `<option value="${escapeFormHtml(nlId)}">Not Listed</option>`;
 
   const container = document.getElementById('fillerDynamicInputs');
   container.innerHTML = (tpl.fields || []).map(f => {
@@ -1663,45 +1707,49 @@ function openFormFiller(templateId) {
     if (f.type === 'date') {
       return `
         <div>
-          <label class="block text-xs font-bold text-slate-300 mb-1">${f.label} ${reqBadge}</label>
+          <label class="block text-xs font-bold text-slate-300 mb-1">${escapeFormHtml(f.label)} ${reqBadge}</label>
           <input type="date" id="fill_${f.id}" value="${todayIso}" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white" />
         </div>`;
     }
     if (f.type === 'employee') {
       return `
         <div>
-          <label class="block text-xs font-bold text-slate-300 mb-1">${f.label} ${reqBadge}</label>
-          <input type="text" id="fill_${f.id}" value="${currentEmpName}" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-semibold" />
+          <label class="block text-xs font-bold text-slate-300 mb-1">${escapeFormHtml(f.label)} ${reqBadge}</label>
+          <input type="text" id="fill_${f.id}" value="${escapeFormHtml(currentEmpName)}" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-semibold" />
         </div>`;
     }
     if (f.type === 'job') {
       return `
         <div>
-          <label class="block text-xs font-bold text-slate-300 mb-1">${f.label} ${reqBadge}</label>
-          <select id="fill_${f.id}" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white">
+          <label class="block text-xs font-bold text-slate-300 mb-1">${escapeFormHtml(f.label)} ${reqBadge}</label>
+          <select id="fill_${f.id}" onchange="handleFillerJobSelectChange('${f.id}')" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white">
             ${jobOptions}
           </select>
+          <div id="fill_custom_wrap_${f.id}" class="hidden mt-2">
+            <input type="text" id="fill_custom_${f.id}" placeholder="Enter Job Name..."
+              class="w-full bg-slate-900 border border-emerald-500/60 rounded-xl px-3 py-2.5 text-xs text-white font-semibold focus:outline-none focus:border-emerald-400" />
+          </div>
         </div>`;
     }
     if (f.type === 'checkbox') {
       return `
         <label class="flex items-center justify-between p-3 rounded-xl bg-slate-900 border border-slate-700 cursor-pointer">
-          <span class="text-xs font-bold text-white">${f.label}</span>
+          <span class="text-xs font-bold text-white">${escapeFormHtml(f.label)}</span>
           <input type="checkbox" id="fill_${f.id}" class="w-5 h-5 accent-emerald-500 rounded" />
         </label>`;
     }
     if (f.type === 'textarea') {
       return `
         <div>
-          <label class="block text-xs font-bold text-slate-300 mb-1">${f.label} ${reqBadge}</label>
-          <textarea id="fill_${f.id}" rows="5" placeholder="Enter ${f.label}..." class="w-full bg-slate-900 border border-slate-700 rounded-xl p-3 text-xs text-white leading-relaxed"></textarea>
+          <label class="block text-xs font-bold text-slate-300 mb-1">${escapeFormHtml(f.label)} ${reqBadge}</label>
+          <textarea id="fill_${f.id}" rows="5" placeholder="Enter ${escapeFormHtml(f.label)}..." class="w-full bg-slate-900 border border-slate-700 rounded-xl p-3 text-xs text-white leading-relaxed"></textarea>
         </div>`;
     }
     if (f.type === 'signature') {
       return `
         <div class="space-y-1.5">
           <div class="flex items-center justify-between">
-            <label class="text-xs font-bold text-emerald-300">${f.label} (Sign in box below) ${reqBadge}</label>
+            <label class="text-xs font-bold text-emerald-300">${escapeFormHtml(f.label)} (Sign in box below) ${reqBadge}</label>
             <button type="button" onclick="clearSignaturePad('${f.id}')" class="text-[11px] text-slate-400 hover:text-white underline">Clear Signature</button>
           </div>
           <div class="bg-white rounded-xl overflow-hidden border-2 border-slate-600">
@@ -1711,8 +1759,8 @@ function openFormFiller(templateId) {
     }
     return `
       <div>
-        <label class="block text-xs font-bold text-slate-300 mb-1">${f.label} ${reqBadge}</label>
-        <input type="text" id="fill_${f.id}" placeholder="Enter ${f.label}" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white" />
+        <label class="block text-xs font-bold text-slate-300 mb-1">${escapeFormHtml(f.label)} ${reqBadge}</label>
+        <input type="text" id="fill_${f.id}" placeholder="Enter ${escapeFormHtml(f.label)}" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white" />
       </div>`;
   }).join('');
 
@@ -1838,6 +1886,13 @@ async function generateAndSendFilledPdf(mode) {
     } else if (f.type === 'checkbox') {
       const el = document.getElementById(`fill_${f.id}`);
       answers[f.label] = el && el.checked ? 'Yes' : 'No';
+    } else if (f.type === 'job') {
+      const val = getFillerJobFieldValue(f.id);
+      if (f.required && !val) {
+        return showSimpleToast(`Required Field: ${f.label}`, true);
+      }
+      answers[f.label] = val;
+      if (val) detectedJobName = val;
     } else {
       const el = document.getElementById(`fill_${f.id}`);
       const val = el ? el.value.trim() : '';
@@ -1845,7 +1900,6 @@ async function generateAndSendFilledPdf(mode) {
         return showSimpleToast(`Required Field: ${f.label}`, true);
       }
       answers[f.label] = val;
-      if (f.type === 'job' && val) detectedJobName = val;
     }
   }
 
@@ -1913,8 +1967,10 @@ async function generateAndSendFilledPdf(mode) {
           });
         }
       } else {
-        const el = document.getElementById(`fill_${f.id}`);
-        const textVal = sanitizeForPdfWinAnsi(el ? el.value.trim() : '').replace(/\n+/g, ' ');
+        const rawVal = f.type === 'job'
+          ? getFillerJobFieldValue(f.id)
+          : (document.getElementById(`fill_${f.id}`)?.value.trim() || '');
+        const textVal = sanitizeForPdfWinAnsi(rawVal).replace(/\n+/g, ' ');
         if (textVal) {
           const rightPad = pdfX < width * 0.7 ? 42 : 18;
           const maxW = Math.max(40, width - pdfX - rightPad);
@@ -1981,23 +2037,23 @@ async function generateAndSendFilledPdf(mode) {
     } else if (actEmailWebhookUrl && isOnline) {
       const pdfBase64 = uint8ToBase64(pdfBytes);
       const summaryRows = Object.entries(answers)
-        .map(([k, v]) => `<tr><td style="padding:4px 8px;border:1px solid #cbd5e1;font-weight:bold;">${k}</td><td style="padding:4px 8px;border:1px solid #cbd5e1;">${v}</td></tr>`)
+        .map(([k, v]) => `<tr><td style="padding:4px 8px;border:1px solid #cbd5e1;font-weight:bold;">${escapeFormHtml(k)}</td><td style="padding:4px 8px;border:1px solid #cbd5e1;">${escapeFormHtml(v)}</td></tr>`)
         .join('');
 
       const emailSubject = `${activeFillerTemplate.title}${detectedJobName ? ' — ' + detectedJobName : ''} (${submitterName})`;
       const htmlBody = `
         <div style="font-family:Arial,sans-serif;font-size:13px;color:#0f172a;">
-          <h3 style="margin:0 0 8px 0;color:#059669;">ACT Completed Field Form: ${activeFillerTemplate.title}</h3>
+          <h3 style="margin:0 0 8px 0;color:#059669;">ACT Completed Field Form: ${escapeFormHtml(activeFillerTemplate.title)}</h3>
           <p style="margin:0 0 12px 0;">
-            <strong>Submitted By:</strong> ${submitterName}<br>
-            ${detectedJobName ? `<strong>Job:</strong> ${detectedJobName}<br>` : ''}
+            <strong>Submitted By:</strong> ${escapeFormHtml(submitterName)}<br>
+            ${detectedJobName ? `<strong>Job:</strong> ${escapeFormHtml(detectedJobName)}<br>` : ''}
             <strong>Date:</strong> ${new Date().toLocaleString()}<br>
             ${publicPdfUrl ? `<strong>Cloud PDF Link:</strong> <a href="${publicPdfUrl}">View / Download PDF</a>` : ''}
           </p>
           <table style="border-collapse:collapse;width:100%;max-width:540px;font-size:12px;">
             ${summaryRows}
           </table>
-          <p style="margin-top:12px;font-size:11px;color:#64748b;">The signed PDF copy (${safeFileName}) is attached to this email.</p>
+          <p style="margin-top:12px;font-size:11px;color:#64748b;">The signed PDF copy (${escapeFormHtml(safeFileName)}) is attached to this email.</p>
         </div>
       `;
 
