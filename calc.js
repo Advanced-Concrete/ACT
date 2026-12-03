@@ -6,14 +6,14 @@
 // - Right-triangle / Square-Up / Grade Slope (Pitch, Rise, Run, Diag)
 // - Circle / Pier (Circ), Commercial Stairs (Stair), O.C. Spacing, +5% / +10%
 // - Paired ft / in inputs on Concrete tab (10-key friendly, zero decimal conversion)
-// - Responsive split-screen landscape keypad + configurable material weight (4,300 lb/CY default)
+// - Responsive split-screen landscape keypad + configurable material weight (3,200 lb/CY Base Rock default)
 // =========================================================================
 (function initACTCalc() {
   'use strict';
 
   const STORAGE_KEY = 'act_calc_state_v1';
   const MAX_TAPE = 50;
-  const DEFAULT_WEIGHT_LBS_PER_CY = 4300;
+  const DEFAULT_WEIGHT_LBS_PER_CY = 3200;
   const IN_PER_FT = 12;
   const IN_PER_YD = 36;
   const IN_PER_M = 39.37007874015748;
@@ -25,8 +25,8 @@
   const CUIN_PER_CUM = IN_PER_M * IN_PER_M * IN_PER_M;
 
   const WEIGHT_PRESETS = [
-    { label: 'Concrete (Std)', lbs: 4300 },
-    { label: 'Normal Conc', lbs: 4050 },
+    { label: 'Base Rock', lbs: 3200 },
+    { label: 'Concrete', lbs: 4300 },
     { label: 'Asphalt', lbs: 3900 },
     { label: 'Gravel / Rock', lbs: 2800 },
     { label: 'Sand', lbs: 2700 },
@@ -41,6 +41,11 @@
     '#7': 2.044,
     '#8': 2.670
   };
+
+  function getWeightMaterialLabel(lbs = cState.weightLbsPerCy) {
+    const match = WEIGHT_PRESETS.find((p) => p.lbs === Number(lbs));
+    return match ? match.label : 'Custom';
+  }
 
   function loadSaved() {
     try {
@@ -61,13 +66,20 @@
           memory: cState.memory,
           fracDenom: cState.fracDenom,
           ocInches: cState.ocInches,
-          weightLbsPerCy: cState.weightLbsPerCy
+          weightLbsPerCy: cState.weightLbsPerCy,
+          weightMigratedToBaseRock: true
         })
       );
     } catch {}
   }
 
   const saved = loadSaved();
+  const initialWeightLbs =
+    !saved.weightMigratedToBaseRock && (!saved.weightLbsPerCy || Number(saved.weightLbsPerCy) === 4300)
+      ? DEFAULT_WEIGHT_LBS_PER_CY
+      : Number(saved.weightLbsPerCy) > 0
+      ? Number(saved.weightLbsPerCy)
+      : DEFAULT_WEIGHT_LBS_PER_CY;
 
   function blankEntry() {
     return {
@@ -94,8 +106,7 @@
     convMode: false,
     fracDenom: [8, 16, 32, 64].includes(saved.fracDenom) ? saved.fracDenom : 16,
     ocInches: Number(saved.ocInches) > 0 ? Number(saved.ocInches) : 16,
-    weightLbsPerCy:
-      Number(saved.weightLbsPerCy) > 0 ? Number(saved.weightLbsPerCy) : DEFAULT_WEIGHT_LBS_PER_CY,
+    weightLbsPerCy: initialWeightLbs,
 
     // Current display value: { value (canonical in / in² / in³ / scalar), dim (0..3), unitHint }
     current: { value: 0, dim: 0, unitHint: 'scalar' },
@@ -136,6 +147,10 @@
 
     otherObserver: null
   };
+
+  if (!saved.weightMigratedToBaseRock) {
+    persistState();
+  }
 
   // =========================================================================
   // 1. HELPERS & FORMATTING
@@ -845,10 +860,11 @@
       } else {
         const cy = q.value / CUIN_PER_CUYD;
         const lbsPerCy = cState.weightLbsPerCy;
+        const matLabel = getWeightMaterialLabel(lbsPerCy);
         const tons = (cy * lbsPerCy) / 2000;
-        cState.exprLine = `${fmtFixed(cy, 2)} CU YD @ ${fmtNum(lbsPerCy, 0)} lb/CY =`;
+        cState.exprLine = `${fmtFixed(cy, 2)} CY • ${matLabel} (${fmtNum(lbsPerCy, 0)} lb/CY) =`;
         cState.current = { value: tons, dim: 0, unitHint: 'tons' };
-        pushTape(`Weight of ${fmtFixed(cy, 2)} CY (${fmtNum(lbsPerCy, 0)} lb/CY)`, cState.current);
+        pushTape(`${matLabel}: ${fmtFixed(cy, 2)} CY (${fmtNum(lbsPerCy, 0)} lb/CY)`, cState.current);
       }
       cState.isNewEntry = false;
       renderCalcBody();
@@ -1347,7 +1363,7 @@
       <div class="space-y-2">
         <div class="flex items-center justify-between">
           <label for="actCalcSetWeight" class="font-bold text-slate-200">Material Weight (lbs / CY)</label>
-          <span class="text-[10px] font-mono text-emerald-400">Default: 4,300</span>
+          <span class="text-[10px] font-mono text-emerald-400">Default: 3,200 (Base Rock)</span>
         </div>
         <input id="actCalcSetWeight" type="text" inputmode="decimal" value="${esc(curWt)}"
           class="w-full h-10 px-3 rounded-lg bg-slate-950 border border-slate-700 text-sm font-mono font-extrabold text-white focus:outline-none focus:border-sky-500" />
@@ -1455,7 +1471,7 @@
       persistState();
       renderSettingsModalBody();
       renderCalcBody();
-      toast('Calculator defaults restored (4,300 lb/CY)', false);
+      toast('Calculator defaults restored (Base Rock — 3,200 lb/CY)', false);
     };
 
     document.getElementById('actCalcSetSaveBtn').onclick = () => {
@@ -1473,7 +1489,8 @@
       persistState();
       document.getElementById('actCalcSettingsModal')?.classList.add('hidden');
       renderCalcBody();
-      toast(`Material weight set to ${fmtNum(cState.weightLbsPerCy, 0)} lb/CY`, false);
+      const matLabel = getWeightMaterialLabel(cState.weightLbsPerCy);
+      toast(`Material weight: ${matLabel} (${fmtNum(cState.weightLbsPerCy, 0)} lb/CY)`, false);
     };
   }
 
@@ -1656,6 +1673,7 @@
 
     const pourCount = cState.pourTally.length;
     const tapeCount = cState.tape.length;
+    const matLabel = getWeightMaterialLabel(cState.weightLbsPerCy);
 
     const tabBtn = (key, label) => {
       const on = cState.activeTab === key;
@@ -1676,7 +1694,7 @@
           ${tabBtn('concrete', `Concrete${pourCount ? ` (${pourCount})` : ''}`)}
           ${tabBtn('tape', `Tape${tapeCount ? ` (${tapeCount})` : ''}`)}
         </div>
-        <button id="actCalcSettingsBtn" type="button" title="Calculator Settings (${fmtNum(cState.weightLbsPerCy, 0)} lb/CY)"
+        <button id="actCalcSettingsBtn" type="button" title="Calculator Settings (${esc(matLabel)} — ${fmtNum(cState.weightLbsPerCy, 0)} lb/CY)"
           class="w-9 h-9 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-sm font-bold flex items-center justify-center shrink-0 transition">
           ⚙
         </button>
@@ -1858,17 +1876,18 @@
     const areaSqFt = L * W * qty;
     const netCy = (areaSqFt * Tft) / 27;
     const tons = (netCy * cState.weightLbsPerCy) / 2000;
+    const matLabel = getWeightMaterialLabel(cState.weightLbsPerCy);
 
     const out = document.getElementById('ccSlabResults');
     if (out) {
       out.innerHTML = `
         <div>
-          <div class="text-[10px] font-bold uppercase text-emerald-400">Concrete Volume</div>
+          <div class="text-[10px] font-bold uppercase text-emerald-400">Volume</div>
           <div class="text-2xl font-extrabold text-white font-mono">${fmtFixed(netCy, 2)} <span class="text-sm text-emerald-400">CY</span></div>
         </div>
         <div class="flex items-center justify-between text-[11px] text-slate-400 pt-1.5 border-t border-slate-800">
           <span>Area: <strong class="text-slate-200">${fmtNum(areaSqFt, 1)} SF</strong></span>
-          <span>Wt (@ ${fmtNum(cState.weightLbsPerCy, 0)}): <strong class="text-slate-200">${fmtFixed(tons, 1)} T</strong></span>
+          <span>${esc(matLabel)} (${fmtNum(cState.weightLbsPerCy, 0)}): <strong class="text-slate-200">${fmtFixed(tons, 1)} T</strong></span>
         </div>
       `;
     }
@@ -1890,17 +1909,18 @@
     const perPierCy = (Math.PI * radFt * radFt * depthFt) / 27;
     const netCy = perPierCy * qty;
     const tons = (netCy * cState.weightLbsPerCy) / 2000;
+    const matLabel = getWeightMaterialLabel(cState.weightLbsPerCy);
 
     const out = document.getElementById('ccPierResults');
     if (out) {
       out.innerHTML = `
         <div>
-          <div class="text-[10px] font-bold uppercase text-emerald-400">Concrete Volume</div>
+          <div class="text-[10px] font-bold uppercase text-emerald-400">Volume</div>
           <div class="text-2xl font-extrabold text-white font-mono">${fmtFixed(netCy, 2)} <span class="text-sm text-emerald-400">CY</span></div>
         </div>
         <div class="flex items-center justify-between text-[11px] text-slate-400 pt-1.5 border-t border-slate-800">
           <span>Each Pier: <strong class="text-slate-200">${fmtFixed(perPierCy, 3)} CY</strong></span>
-          <span>Wt (@ ${fmtNum(cState.weightLbsPerCy, 0)}): <strong class="text-slate-200">${fmtFixed(tons, 1)} T</strong></span>
+          <span>${esc(matLabel)} (${fmtNum(cState.weightLbsPerCy, 0)}): <strong class="text-slate-200">${fmtFixed(tons, 1)} T</strong></span>
         </div>
       `;
     }
