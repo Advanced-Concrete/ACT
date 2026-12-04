@@ -1,9 +1,9 @@
 // =========================================================================
 // ACT MASTER - TIMEKEEPING ENGINE (timekeeping-engine.js)
 // Hours-only field timekeeping, Prevailing Wage classification enforcement,
-// tiered anniversary PTO tracking, Daily Field Logs (CRUD + audit),
-// hardwired "Not Listed" manual Job & Cost Code support,
-// offline IndexedDB outbox & Supabase Realtime.
+// tiered anniversary PTO tracking, Daily Field Logs (CRUD + permanent
+// Supabase Storage photo attachments + audit), hardwired "Not Listed"
+// manual Job & Cost Code support, offline IndexedDB outbox & Realtime.
 // - Zero payroll math, zero OT tiers, zero wage rates / dollar figures
 // - Exact punch-to-punch / minute-accurate hours with manual breaks only
 // - Reads live employees, jobs & job-scoped cost codes from ACT `state`
@@ -15,6 +15,7 @@
   const IDB_VERSION = 1;
   const LS_CACHE_KEY = 'act_timekeeping_cache_v1';
   const RULES_SETTINGS_ID = 'timekeeping_rules';
+  const DAILY_LOG_PHOTO_BUCKET = 'daily-log-photos';
 
   const NOT_LISTED_JOB_ID = window.NOT_LISTED_JOB_ID || '__NOT_LISTED__';
   const CUSTOM_ENTRY_PREFIX = window.CUSTOM_ENTRY_PREFIX || 'CUSTOM::';
@@ -216,6 +217,135 @@
 
   function makeId(prefix) {
     return `${prefix}-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+  }
+
+  // =========================================================================
+  // 1B. DAILY LOG PHOTO COMPRESSION & SUPABASE STORAGE HELPERS
+  // =========================================================================
+  function normalizeDailyLogPhotos(photos) {
+    if (!Array.isArray(photos)) return [];
+    return photos
+      .filter((p) => p && typeof p.url === 'string' && p.url.trim())
+      .map((p) => ({
+        id: p.id || makeId('PH'),
+        url: p.url.trim(),
+        storagePath: p.storagePath || p.storage_path || '',
+        caption: String(p.caption || '').trim(),
+        takenAt: p.takenAt || p.taken_at || new Date().toISOString()
+      }));
+  }
+
+  function dataUrlToBlob(dataUrl) {
+    const parts = String(dataUrl || '').split(',');
+    if (parts.length < 2) return null;
+    const mimeMatch = parts[0].match(/:(.*?);/);
+    const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+    const bstr = atob(parts[1]);
+    let n = bstr.length;
+    const u8 = new Uint8Array(n);
+    while (n--) {
+      u8[n] = bstr.charCodeAt(n);
+    }
+    return new Blob([u8], { type: mime });
+  }
+
+  async function compressPhotoFile(file, maxDim = 1600, quality = 0.8) {
+    if (!file) return null;
+    let workingBlob = file;
+    const lowerName = String(file.name || '').toLowerCase();
+
+    if ((lowerName.endsWith('.heic') || lowerName.endsWith('.heif')) && window.heic2any) {
+      try {
+        const converted = await window.heic2any({ blob: file, toType: 'image/jpeg', quality: 0.88 });
+        workingBlob = Array.isArray(converted) ? converted[0] : converted;
+      } catch (e) {
+        console.warn('[Timekeeping] HEIC conversion fallback:', e);
+      }
+    }
+
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = (ev) => {
+        const raw = ev.target.result;
+        const img = new Image();
+        img.onload = () => {
+          let w = img.naturalWidth || img.width || 1200;
+          let h = img.naturalHeight || img.height || 1200;
+          if (w > maxDim || h > maxDim) {
+            if (w >= h) {
+              h = Math.round((h * maxDim) / w);
+              w = maxDim;
+            } else {
+              w = Math.round((w * maxDim) / h);
+              h = maxDim;
+            }
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0, w, h);
+          resolve(canvas.toDataURL('image/jpeg', quality));
+        };
+        img.onerror = () => resolve(raw);
+        img.src = raw;
+      };
+      reader.onerror = () => reject(new Error('Could not read image file.'));
+      reader.readAsDataURL(workingBlob);
+    });
+
+    return {
+      id: makeId('PH'),
+      url: dataUrl,
+      storagePath: '',
+      caption: '',
+      takenAt: new Date().toISOString()
+    };
+  }
+
+  async function uploadDailyLogPhotosToStorage(sb, log) {
+    const photos = normalizeDailyLogPhotos(log.photos);
+    if (photos.length === 0) return [];
+
+    const uploaded = [];
+    for (const ph of photos) {
+      if (ph.url.startsWith('data:image/')) {
+        const blob = dataUrlToBlob(ph.url);
+        if (!blob) continue;
+        const safeLogId = String(log.id || 'log').replace(/[^a-zA-Z0-9_-]/g, '');
+        const safePhId = String(ph.id || makeId('PH')).replace(/[^a-zA-Z0-9_-]/g, '');
+        const storagePath = `logs/${safeLogId}/${safePhId}.jpg`;
+
+        const { error } = await sb.storage
+          .from(DAILY_LOG_PHOTO_BUCKET)
+          .upload(storagePath, blob, {
+            contentType: 'image/jpeg',
+            cacheControl: '31536000',
+            upsert: true
+          });
+
+        if (error) throw error;
+
+        const { data: pub } = sb.storage
+          .from(DAILY_LOG_PHOTO_BUCKET)
+          .getPublicUrl(storagePath);
+
+        if (!pub?.publicUrl) {
+          throw new Error('Could not resolve uploaded photo URL.');
+        }
+
+        uploaded.push({
+          id: ph.id,
+          url: pub.publicUrl,
+          storagePath,
+          caption: ph.caption || '',
+          takenAt: ph.takenAt || new Date().toISOString()
+        });
+      } else {
+        uploaded.push(ph);
+      }
+    }
+    return uploaded;
   }
 
   // =========================================================================
@@ -859,6 +989,13 @@
           } else if (op.type === 'DELETE_TIME_ENTRY') {
             ({ error: err } = await sb.from('time_entries').delete().eq('id', op.entryId));
           } else if (op.type === 'UPSERT_DAILY_LOG') {
+            const uploadedPhotos = await uploadDailyLogPhotosToStorage(sb, op.log);
+            op.log.photos = uploadedPhotos;
+
+            // Update local cache with permanent Storage URLs so base64 blobs are freed from IndexedDB
+            const localLog = tkState.dailyLogs.find((dl) => dl.id === op.log.id);
+            if (localLog) localLog.photos = uploadedPhotos;
+
             ({ error: err } = await sb.from('daily_logs').upsert({
               id: op.log.id,
               log_date: op.log.date,
@@ -868,10 +1005,26 @@
               weather: op.log.weather || '',
               crew_count: Number(op.log.crewCount) || 1,
               concrete_yards: Number(op.log.concreteYards) || 0,
-              notes: op.log.notes || ''
+              notes: op.log.notes || '',
+              photos: uploadedPhotos
             }, { onConflict: 'id' }));
           } else if (op.type === 'DELETE_DAILY_LOG') {
             ({ error: err } = await sb.from('daily_logs').delete().eq('id', op.logId));
+            if (!err && Array.isArray(op.storagePaths) && op.storagePaths.length > 0) {
+              try {
+                await sb.storage.from(DAILY_LOG_PHOTO_BUCKET).remove(op.storagePaths);
+              } catch (stErr) {
+                console.warn('[Timekeeping] Storage photo cleanup skipped:', stErr?.message || stErr);
+              }
+            }
+          } else if (op.type === 'DELETE_LOG_PHOTOS') {
+            if (Array.isArray(op.storagePaths) && op.storagePaths.length > 0) {
+              try {
+                await sb.storage.from(DAILY_LOG_PHOTO_BUCKET).remove(op.storagePaths);
+              } catch (stErr) {
+                console.warn('[Timekeeping] Removed photo cleanup skipped:', stErr?.message || stErr);
+              }
+            }
           } else if (op.type === 'UPSERT_SUPERVISOR_CREW') {
             ({ error: err } = await sb.from('supervisor_crews').upsert({
               supervisor_id: op.supervisorId,
@@ -1019,6 +1172,7 @@
               crewCount: Number(r.crew_count) || 1,
               concreteYards: Number(r.concrete_yards) || 0,
               notes: r.notes || '',
+              photos: normalizeDailyLogPhotos(r.photos),
               createdAt: r.created_at || ''
             });
           });
@@ -1407,9 +1561,10 @@
     flushOutbox();
   }
 
-  async function addDailyLog({ date, jobId, authorId, author, weather, crewCount, concreteYards, notes }) {
+  async function addDailyLog({ date, jobId, authorId, author, weather, crewCount, concreteYards, notes, photos = [] }) {
     const cleanNotes = String(notes || '').trim();
-    if (!cleanNotes) return null;
+    const cleanPhotos = normalizeDailyLogPhotos(photos);
+    if (!cleanNotes && cleanPhotos.length === 0) return null;
     if (!jobId || jobId === NOT_LISTED_JOB_ID || (isCustomEntryId(jobId) && !getCustomEntryText(jobId))) {
       return null;
     }
@@ -1423,13 +1578,15 @@
       crewCount: Math.max(1, Number(crewCount) || 1),
       concreteYards: Math.max(0, Number(concreteYards) || 0),
       notes: cleanNotes,
+      photos: cleanPhotos,
       createdAt: new Date().toISOString()
     };
     tkState.dailyLogs.unshift(log);
     sortDailyLogsInPlace();
-    queueOutboxOp({ type: 'UPSERT_DAILY_LOG', log: { ...log } });
+    queueOutboxOp({ type: 'UPSERT_DAILY_LOG', log: { ...log, photos: [...cleanPhotos] } });
     const jobName = findJob(log.jobId)?.name || log.jobId;
-    recordAudit(log.id, 'DAILY_LOG', `Daily field log on ${jobName} (${log.concreteYards} CY)`);
+    const photoSuffix = cleanPhotos.length > 0 ? `, ${cleanPhotos.length} photo${cleanPhotos.length === 1 ? '' : 's'}` : '';
+    recordAudit(log.id, 'DAILY_LOG', `Daily field log on ${jobName} (${log.concreteYards} CY${photoSuffix})`);
     await persistLocal();
     emitChange();
     flushOutbox();
@@ -1444,8 +1601,9 @@
     }
 
     const nextNotes = updates.notes != null ? String(updates.notes).trim() : log.notes;
-    if (!nextNotes) {
-      return { ok: false, error: 'Field notes cannot be empty.' };
+    const nextPhotos = updates.photos != null ? normalizeDailyLogPhotos(updates.photos) : normalizeDailyLogPhotos(log.photos);
+    if (!nextNotes && nextPhotos.length === 0) {
+      return { ok: false, error: 'Enter field notes or attach at least one photo.' };
     }
 
     const nextJobId = updates.jobId || log.jobId;
@@ -1453,23 +1611,34 @@
       return { ok: false, error: 'Select or enter a valid job name.' };
     }
 
+    // Track any previously uploaded photos removed during this edit so Storage stays tidy
+    const prevPhotos = normalizeDailyLogPhotos(log.photos);
+    const nextIds = new Set(nextPhotos.map((p) => p.id));
+    const removedStoragePaths = prevPhotos
+      .filter((p) => p.storagePath && !nextIds.has(p.id))
+      .map((p) => p.storagePath);
+
     log.date = updates.date || log.date;
     log.jobId = nextJobId;
     log.weather = updates.weather != null ? String(updates.weather).trim() : log.weather;
     log.crewCount = Math.max(1, Number(updates.crewCount ?? log.crewCount) || 1);
     log.concreteYards = Math.max(0, Number(updates.concreteYards ?? log.concreteYards) || 0);
     log.notes = nextNotes;
+    log.photos = nextPhotos;
 
     sortDailyLogsInPlace();
 
     tkState.outbox = tkState.outbox.filter(
       (o) => !(o.type === 'UPSERT_DAILY_LOG' && o.log?.id === log.id)
     );
-    queueOutboxOp({ type: 'UPSERT_DAILY_LOG', log: { ...log } });
+    queueOutboxOp({ type: 'UPSERT_DAILY_LOG', log: { ...log, photos: [...nextPhotos] } });
+    if (removedStoragePaths.length > 0) {
+      queueOutboxOp({ type: 'DELETE_LOG_PHOTOS', storagePaths: removedStoragePaths });
+    }
     recordAudit(
       log.id,
       'EDIT_DAILY_LOG',
-      `Edited daily log (${log.date}, ${log.concreteYards} CY)${reason ? `: ${reason}` : ''}`
+      `Edited daily log (${log.date}, ${log.concreteYards} CY, ${nextPhotos.length} photo${nextPhotos.length === 1 ? '' : 's'})${reason ? `: ${reason}` : ''}`
     );
 
     await persistLocal();
@@ -1487,12 +1656,16 @@
       return { ok: false, error: 'You do not have permission to delete this daily log.' };
     }
 
+    const storagePaths = normalizeDailyLogPhotos(target.photos)
+      .map((p) => p.storagePath)
+      .filter(Boolean);
+
     tkState.dailyLogs.splice(idx, 1);
 
     tkState.outbox = tkState.outbox.filter(
       (o) => !(o.type === 'UPSERT_DAILY_LOG' && o.log?.id === logId)
     );
-    queueOutboxOp({ type: 'DELETE_DAILY_LOG', logId });
+    queueOutboxOp({ type: 'DELETE_DAILY_LOG', logId, storagePaths });
     recordAudit(
       logId,
       'DELETE_DAILY_LOG',
@@ -1751,7 +1924,10 @@
       if (cached.activeClocks && typeof cached.activeClocks === 'object') tkState.activeClocks = cached.activeClocks;
       if (Array.isArray(cached.timeEntries)) tkState.timeEntries = cached.timeEntries;
       if (Array.isArray(cached.dailyLogs)) {
-        tkState.dailyLogs = cached.dailyLogs;
+        tkState.dailyLogs = cached.dailyLogs.map((dl) => ({
+          ...dl,
+          photos: normalizeDailyLogPhotos(dl.photos)
+        }));
         sortDailyLogsInPlace();
       }
       if (cached.supervisorCrews && typeof cached.supervisorCrews === 'object') tkState.supervisorCrews = cached.supervisorCrews;
@@ -1789,6 +1965,8 @@
     isCustomEntryId,
     getCustomEntryText,
     makeCustomEntryId,
+    compressPhotoFile,
+    normalizeDailyLogPhotos,
     init,
     syncFromSupabase,
     flushOutbox,
