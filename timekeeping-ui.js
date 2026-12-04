@@ -1,10 +1,12 @@
 // =========================================================================
 // ACT MASTER - TIMEKEEPING UI (timekeeping-ui.js)
-// Role-scoped Time Clock (live-only for self-clock), Supervisor Crew
-// (live + backdated "Clock In At", "Clock Out At", "Switch At") + 80+ Roster
-// Drawer, Kiosk Mode, Weekly Timecards, Combined PTO Roster, Daily Field Log
-// (Camera/Gallery Photos + Edit/Delete w/ 2-step Double Confirmation),
-// hardwired "Not Listed" manual Job & Cost Code inputs, & Admin Setup.
+// Role-scoped Time Clock (live-only + required verification photos on Clock In
+// & End Break for self-clock Crew), Supervisor Crew (live + backdated "Clock In
+// At", "Clock Out At", "Switch At", "Start Break At", "End Break At") + 80+
+// Roster Drawer, Kiosk Mode, Weekly Timecards (w/ Admin Verification Photo
+// review), Combined PTO Roster, Daily Field Log (Camera/Gallery Photos +
+// Edit/Delete w/ 2-step Double Confirmation), hardwired "Not Listed" manual
+// Job & Cost Code inputs, & Admin Setup.
 // - Hours-only (zero payroll, zero OT, zero wage rates / dollar amounts)
 // - Dark-first ACT styling (Outdoor Light Mode works automatically)
 // - Inline wireframe SVGs (100% offline, zero external icon/chart CDNs)
@@ -30,7 +32,9 @@
     { id: 'switch', label: 'Switch Job / Code' },
     { id: 'switch_at', label: 'Switch Job / Code At...', isAt: true },
     { id: 'start_break', label: 'Start Break' },
-    { id: 'end_break', label: 'End Break' }
+    { id: 'start_break_at', label: 'Start Break At...', isAt: true },
+    { id: 'end_break', label: 'End Break' },
+    { id: 'end_break_at', label: 'End Break At...', isAt: true }
   ];
 
   const ui = {
@@ -71,7 +75,8 @@
 
     otherObserver: null,
     timerHandle: null,
-    doubleConfirmTimer: null
+    doubleConfirmTimer: null,
+    punchCameraStream: null
   };
 
   function E() {
@@ -152,6 +157,15 @@
     window.open(url, '_blank', 'noopener,noreferrer');
   }
 
+  function stopPunchCameraStream() {
+    if (ui.punchCameraStream) {
+      try {
+        ui.punchCameraStream.getTracks().forEach((t) => t.stop());
+      } catch {}
+      ui.punchCameraStream = null;
+    }
+  }
+
   function roleInfo() {
     const role = E()?.getEffectiveRole?.() || 'crew';
     const isAdmin = role === 'admin';
@@ -171,7 +185,13 @@
   }
 
   function isAtMode(mode) {
-    return mode === 'clock_in_at' || mode === 'clock_out_at' || mode === 'switch_at';
+    return (
+      mode === 'clock_in_at' ||
+      mode === 'clock_out_at' ||
+      mode === 'switch_at' ||
+      mode === 'start_break_at' ||
+      mode === 'end_break_at'
+    );
   }
 
   function isEmpEligible(empId, mode) {
@@ -180,8 +200,8 @@
     if (mode === 'clock_in' || mode === 'clock_in_at') return !ac;
     if (mode === 'clock_out' || mode === 'clock_out_at') return Boolean(ac);
     if (mode === 'switch' || mode === 'switch_at') return Boolean(ac && !ac.onBreak);
-    if (mode === 'start_break') return Boolean(ac && !ac.onBreak);
-    if (mode === 'end_break') return Boolean(ac && ac.onBreak);
+    if (mode === 'start_break' || mode === 'start_break_at') return Boolean(ac && !ac.onBreak);
+    if (mode === 'end_break' || mode === 'end_break_at') return Boolean(ac && ac.onBreak);
     return false;
   }
 
@@ -359,10 +379,11 @@
   }
 
   // =========================================================================
-  // 2. MODAL, DOUBLE CONFIRMATION, PHOTO PICKER & ROSTER DRAWER HELPERS
+  // 2. MODAL, DOUBLE CONFIRMATION, LIVE PUNCH CAMERA & PHOTO PICKER HELPERS
   // =========================================================================
   function openModal({ title, bodyHtml, footerHtml = '', borderCls = 'border border-slate-700' }) {
     ensureShellDom();
+    stopPunchCameraStream();
     const card = document.getElementById('tkModalCard');
     if (card) {
       card.className = `w-full max-w-lg rounded-t-3xl sm:rounded-2xl bg-slate-900 ${borderCls} shadow-2xl overflow-hidden text-slate-100 max-h-[90dvh] flex flex-col`;
@@ -374,6 +395,7 @@
   }
 
   function closeModal() {
+    stopPunchCameraStream();
     if (ui.doubleConfirmTimer) {
       clearTimeout(ui.doubleConfirmTimer);
       ui.doubleConfirmTimer = null;
@@ -475,6 +497,176 @@
     };
 
     renderStep(1);
+  }
+
+  // Live Front-Camera Punch Verification Modal (Self-Clock Crew & Kiosk)
+  function openPunchPhotoModal({
+    title = 'Photo Verification Required',
+    subtitle = 'Take a live photo to complete your punch.',
+    confirmLabel = 'Confirm Punch',
+    kind = 'clock_in',
+    onCaptured
+  }) {
+    let capturedPhoto = null;
+    let usingLiveStream = false;
+
+    openModal({
+      title,
+      bodyHtml: `
+        <p class="text-xs text-slate-300">${esc(subtitle)}</p>
+
+        <div class="relative w-full aspect-[4/3] rounded-2xl overflow-hidden bg-black border border-slate-700 flex items-center justify-center">
+          <video id="tkPunchVideo" autoplay playsinline muted class="w-full h-full object-cover scale-x-[-1] hidden"></video>
+          <img id="tkPunchImg" alt="Verification preview" class="w-full h-full object-cover hidden" />
+          <div id="tkPunchCamStatus" class="p-4 text-center space-y-2.5">
+            <div class="text-xs font-bold text-slate-300">Starting camera...</div>
+          </div>
+        </div>
+
+        <input id="tkPunchNativeInput" type="file" accept="image/*" capture="user" class="hidden" />
+        <div id="tkPunchFallbackBar" class="hidden text-center">
+          <button id="tkPunchNativeBtn" type="button"
+            class="h-10 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-extrabold inline-flex items-center gap-2">
+            <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z"/>
+              <path stroke-linecap="round" stroke-linejoin="round" d="M15 13a3 3 0 11-6 0 3 3 0 016 0z"/>
+            </svg>
+            <span>Open Device Camera</span>
+          </button>
+        </div>
+      `,
+      footerHtml: `
+        <button id="tkPunchCancel" type="button" class="h-10 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-300">Cancel</button>
+        <button id="tkPunchRetake" type="button" class="hidden h-10 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-bold text-white">Retake</button>
+        <button id="tkPunchSnap" type="button" disabled class="h-10 px-5 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-45 text-white text-xs font-extrabold">Take Photo</button>
+        <button id="tkPunchSubmit" type="button" class="hidden h-10 px-5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold">${esc(confirmLabel)}</button>
+      `
+    });
+
+    const videoEl = document.getElementById('tkPunchVideo');
+    const imgEl = document.getElementById('tkPunchImg');
+    const statusEl = document.getElementById('tkPunchCamStatus');
+    const fallbackBar = document.getElementById('tkPunchFallbackBar');
+    const nativeInput = document.getElementById('tkPunchNativeInput');
+    const nativeBtn = document.getElementById('tkPunchNativeBtn');
+    const cancelBtn = document.getElementById('tkPunchCancel');
+    const retakeBtn = document.getElementById('tkPunchRetake');
+    const snapBtn = document.getElementById('tkPunchSnap');
+    const submitBtn = document.getElementById('tkPunchSubmit');
+
+    const showCapturedState = (photoObj) => {
+      capturedPhoto = photoObj;
+      stopPunchCameraStream();
+      videoEl.classList.add('hidden');
+      statusEl.classList.add('hidden');
+      fallbackBar.classList.add('hidden');
+      imgEl.src = photoObj.url;
+      imgEl.classList.remove('hidden');
+      snapBtn.classList.add('hidden');
+      retakeBtn.classList.remove('hidden');
+      submitBtn.classList.remove('hidden');
+    };
+
+    const showFallbackState = (reasonText) => {
+      usingLiveStream = false;
+      stopPunchCameraStream();
+      videoEl.classList.add('hidden');
+      imgEl.classList.add('hidden');
+      statusEl.innerHTML = `<div class="text-xs font-semibold text-slate-300">${esc(reasonText)}</div>`;
+      statusEl.classList.remove('hidden');
+      fallbackBar.classList.remove('hidden');
+      snapBtn.classList.add('hidden');
+      retakeBtn.classList.add('hidden');
+      submitBtn.classList.add('hidden');
+    };
+
+    const startLiveCamera = async () => {
+      capturedPhoto = null;
+      imgEl.classList.add('hidden');
+      fallbackBar.classList.add('hidden');
+      retakeBtn.classList.add('hidden');
+      submitBtn.classList.add('hidden');
+      snapBtn.classList.remove('hidden');
+      snapBtn.disabled = true;
+      statusEl.innerHTML = `<div class="text-xs font-bold text-slate-300 animate-pulse">Starting front camera...</div>`;
+      statusEl.classList.remove('hidden');
+
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+        showFallbackState('Tap below to take your verification photo using the device camera.');
+        return;
+      }
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'user', width: { ideal: 960 }, height: { ideal: 720 } },
+          audio: false
+        });
+        if (document.getElementById('tkModalBackdrop')?.classList.contains('hidden')) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        ui.punchCameraStream = stream;
+        usingLiveStream = true;
+        videoEl.srcObject = stream;
+        await videoEl.play();
+        statusEl.classList.add('hidden');
+        videoEl.classList.remove('hidden');
+        snapBtn.disabled = false;
+      } catch {
+        showFallbackState('Camera preview unavailable. Tap below to take a live photo.');
+      }
+    };
+
+    cancelBtn.onclick = closeModal;
+
+    snapBtn.onclick = async () => {
+      if (!usingLiveStream || !videoEl.videoWidth) return;
+      const maxDim = 960;
+      let w = videoEl.videoWidth;
+      let h = videoEl.videoHeight;
+      if (w > maxDim || h > maxDim) {
+        if (w >= h) { h = Math.round((h * maxDim) / w); w = maxDim; }
+        else { w = Math.round((w * maxDim) / h); h = maxDim; }
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(videoEl, 0, 0, w, h);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
+      const photoObj = await E().compressPunchPhoto(dataUrl, kind);
+      if (photoObj) showCapturedState(photoObj);
+    };
+
+    if (nativeBtn && nativeInput) {
+      nativeBtn.onclick = () => nativeInput.click();
+      nativeInput.onchange = async (e) => {
+        const file = e.target.files?.[0];
+        e.target.value = '';
+        if (!file) return;
+        try {
+          const photoObj = await E().compressPunchPhoto(file, kind);
+          if (photoObj) showCapturedState(photoObj);
+        } catch (err) {
+          toast(`Could not read photo: ${err.message}`, true);
+        }
+      };
+    }
+
+    retakeBtn.onclick = () => {
+      if (usingLiveStream) startLiveCamera();
+      else nativeInput?.click();
+    };
+
+    submitBtn.onclick = async () => {
+      if (!capturedPhoto) return toast('Take a verification photo first.', true);
+      const chosen = { ...capturedPhoto };
+      submitBtn.disabled = true;
+      closeModal();
+      await onCaptured(chosen);
+    };
+
+    startLiveCamera();
   }
 
   // Reusable Daily Log Photo Picker (Native Camera + Device Gallery)
@@ -915,6 +1107,7 @@
     const user = E().getActiveEmployee();
     const r = roleInfo();
     const canSelf = E().canSelfClock(user);
+    const needsPhoto = Boolean(E().requiresSelfClockPhoto?.());
     const ac = user ? E().state.activeClocks[user.id] : null;
     const weekEntries = E().getEntriesForWeek(0).filter((te) => te.employeeId === user?.id);
     const weekHrs = weekEntries.reduce((s, t) => s + E().calcEntryHours(t), 0) + (ac ? E().getActiveClockHours(ac) : 0);
@@ -983,10 +1176,11 @@
             <button type="button" data-tk-act="cancel-clock-form" class="text-xs font-bold text-slate-400 hover:text-white">Cancel</button>
           </div>
           ${renderHierarchyFields('tkClock')}
-          <div class="flex justify-end">
+          <div class="flex items-center justify-between gap-2">
+            ${needsPhoto ? `<span class="text-[11px] font-semibold text-sky-300">Live photo required on clock-in</span>` : `<span></span>`}
             <button type="button" data-tk-act="confirm-clock-in"
               class="h-10 px-5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold shadow">
-              Confirm Clock In
+              ${needsPhoto ? 'Take Photo & Clock In' : 'Confirm Clock In'}
             </button>
           </div>
         </div>
@@ -1071,6 +1265,14 @@
     const atTime = ui.crewAtTime || getLocalTimeStr();
     const dh = ui.crewDraftHier || {};
 
+    const atHeadingMap = {
+      clock_in_at: 'Backdated Clock-In Time',
+      clock_out_at: 'Backdated Clock-Out Time',
+      switch_at: 'Backdated Job / Cost Code Switch Time',
+      start_break_at: 'Backdated Break Start Time',
+      end_break_at: 'Backdated Break End Time'
+    };
+
     return `
       <div class="rounded-2xl bg-slate-900 border border-slate-800 p-3 flex flex-wrap items-center justify-between gap-2.5">
         <div class="flex flex-wrap items-center gap-2">
@@ -1081,7 +1283,7 @@
               <span class="text-[10px] opacity-80">▾</span>
             </button>
             ${ui.crewMenuOpen ? `
-              <div class="absolute left-0 mt-1.5 w-60 rounded-xl bg-slate-900 border border-slate-700 shadow-2xl py-1.5 z-30">
+              <div class="absolute left-0 mt-1.5 w-60 max-h-[65dvh] overflow-y-auto custom-scroll rounded-xl bg-slate-900 border border-slate-700 shadow-2xl py-1.5 z-30">
                 ${CREW_ACTIONS.map((a) => {
                   const cnt = crewEmps.filter((emp) => isEmpEligible(emp.id, a.id)).length;
                   return `
@@ -1127,7 +1329,7 @@
         <div class="rounded-2xl bg-slate-900 border border-amber-500/50 p-3.5 space-y-2.5">
           <div class="flex items-center justify-between gap-2">
             <span class="text-xs font-extrabold text-amber-300">
-              ${mode === 'clock_in_at' ? 'Backdated Clock-In Time' : mode === 'clock_out_at' ? 'Backdated Clock-Out Time' : 'Backdated Job / Cost Code Switch Time'}
+              ${esc(atHeadingMap[mode] || 'Backdated Punch Time')}
             </span>
             <span class="text-[10px] font-semibold text-slate-400">Supervisor Override</span>
           </div>
@@ -1163,6 +1365,9 @@
             const selected = eligible && ui.crewSelected.includes(emp.id);
             const dotCls = !ac ? 'bg-slate-600' : ac.onBreak ? 'bg-amber-400' : 'bg-emerald-400';
             const inLabel = ac?.clockInIso ? formatDisplay12h(getLocalTimeStr(new Date(ac.clockInIso))) : '';
+            const brkLabel = (ac?.onBreak && ac?.currentBreakStart)
+              ? formatDisplay12h(getLocalTimeStr(new Date(ac.currentBreakStart)))
+              : '';
             return `
               <div ${eligible ? `data-tk-act="crew-toggle-emp" data-emp-id="${esc(emp.id)}"` : ''}
                 class="flex items-center justify-between gap-2.5 px-3.5 py-3 rounded-xl border select-none transition ${
@@ -1178,7 +1383,7 @@
                   <span class="w-2 h-2 rounded-full shrink-0 ${dotCls}"></span>
                   <div class="min-w-0">
                     <div class="text-xs font-bold text-white truncate">${esc(emp.full_name)}</div>
-                    ${inLabel ? `<div class="text-[10px] font-mono text-slate-400">In ${esc(inLabel)}${ac.onBreak ? ' • Break' : ''}</div>` : ''}
+                    ${inLabel ? `<div class="text-[10px] font-mono text-slate-400 truncate">In ${esc(inLabel)}${ac.onBreak ? ` • <span class="text-amber-300">Brk ${esc(brkLabel || 'On')}</span>` : ''}</div>` : ''}
                   </div>
                 </div>
                 <input type="checkbox" ${selected ? 'checked' : ''} ${eligible ? '' : 'disabled'}
@@ -1191,7 +1396,7 @@
     `;
   }
 
-  /* ---------- TAB 3: WEEKLY TIMECARDS (HOURS ONLY — CREW READ/SIGN ONLY) ---------- */
+  /* ---------- TAB 3: WEEKLY TIMECARDS (ADMIN PHOTO REVIEW + CREW READ/SIGN) ---------- */
   function viewTimecards() {
     const r = roleInfo();
     const user = E().getActiveEmployee();
@@ -1291,6 +1496,7 @@
                 const cc = E().findCostCode(te.costCodeId);
                 const hrs = E().calcEntryHours(te);
                 const open = ui.expandedTcId === te.id;
+                const punchPhotos = E().normalizePunchPhotos ? E().normalizePunchPhotos(te.punchPhotos) : [];
 
                 return `
                   <div class="${open ? 'bg-slate-800/35' : ''}">
@@ -1303,6 +1509,7 @@
                           : `${esc(job ? job.name : te.jobId)}${job?.isCustom ? ' <span class="text-emerald-400 text-[10px] font-bold">(Manual)</span>' : ''}${job?.is_prevailing_wage ? ' <span class="text-amber-400 font-bold">[PW]</span>' : ''}`}
                       </div>
                       <div class="col-span-3 flex items-center justify-end gap-1.5 font-mono font-extrabold text-white">
+                        ${r.isAdmin && punchPhotos.length > 0 ? `<span title="${punchPhotos.length} verification photo(s)" class="w-2 h-2 rounded-full bg-sky-400 shrink-0"></span>` : ''}
                         <span>${hrs.toFixed(2)}h</span>
                         <span class="text-slate-500 text-[10px]">${open ? '▲' : '▼'}</span>
                       </div>
@@ -1321,6 +1528,27 @@
                             </div>
                           ` : ''}
                           ${te.notes ? `<div class="col-span-2 sm:col-span-4"><span class="text-slate-500 block">Notes</span><span class="text-slate-300">${esc(te.notes)}</span></div>` : ''}
+                          ${r.isAdmin && punchPhotos.length > 0 ? `
+                            <div class="col-span-2 sm:col-span-4 space-y-1.5 pt-1">
+                              <span class="text-slate-500 block">Verification Photos (${punchPhotos.length})</span>
+                              <div class="flex items-center gap-2 overflow-x-auto pb-1">
+                                ${punchPhotos.map((ph, idx) => {
+                                  const kindLabel = ph.kind === 'end_break' ? 'End Break' : 'Clock In';
+                                  const stampStr = ph.takenAt ? formatDisplay12h(getLocalTimeStr(new Date(ph.takenAt))) : '';
+                                  return `
+                                    <button type="button" data-tk-act="view-tc-photo" data-tc-id="${esc(te.id)}" data-photo-idx="${idx}"
+                                      class="relative w-24 rounded-xl overflow-hidden bg-slate-950 border border-slate-700 hover:border-sky-400 shrink-0 text-left transition">
+                                      <img src="${esc(ph.url)}" alt="${esc(kindLabel)} photo" loading="lazy" class="w-full h-20 object-cover" />
+                                      <div class="px-1.5 py-1 bg-slate-900 border-t border-slate-800">
+                                        <div class="text-[10px] font-bold text-white leading-tight">${esc(kindLabel)}</div>
+                                        ${stampStr ? `<div class="text-[9px] font-mono text-slate-400 leading-tight">${esc(stampStr)}</div>` : ''}
+                                      </div>
+                                      ${ph.url.startsWith('data:') ? `<span class="absolute top-1 left-1 px-1 py-0.5 rounded bg-amber-500/90 text-[8px] font-extrabold text-slate-950">Queued</span>` : ''}
+                                    </button>`;
+                                }).join('')}
+                              </div>
+                            </div>
+                          ` : ''}
                         </div>
                         <div class="flex flex-wrap items-center gap-1.5 pt-1">
                           ${r.isLead && te.status !== 'Locked' ? `<button type="button" data-tk-act="edit-tc" data-id="${esc(te.id)}" class="h-8 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white font-bold">Edit</button>` : ''}
@@ -1566,7 +1794,7 @@
         </div>
         ${photoReq ? `
           <div class="p-2.5 rounded-xl bg-sky-500/15 border border-sky-500/30 text-[11px] font-semibold text-sky-200">
-            Photo verification enabled for kiosk punches.
+            Live photo verification enabled for kiosk clock-ins.
           </div>
         ` : ''}
         ${ac ? `
@@ -1581,7 +1809,7 @@
           ${renderHierarchyFields('tkKiosk', '', emp.default_work_class_id || '')}
           <button type="button" data-tk-act="kiosk-clock-in"
             class="w-full h-11 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-extrabold">
-            Confirm Kiosk Clock In
+            ${photoReq ? 'Take Photo & Clock In' : 'Confirm Kiosk Clock In'}
           </button>
         `}
       </div>
@@ -1685,7 +1913,7 @@
       <div class="rounded-2xl bg-slate-900 border border-slate-800 p-4 space-y-3">
         <div>
           <h3 class="text-sm font-extrabold text-white">Crew Self-Clock Privileges</h3>
-          <p class="text-[11px] text-slate-400">Admins, PMs, and Supervisors can always self-clock. Enable below for specific crew members who clock themselves in (live punch only; no backdating or edits).</p>
+          <p class="text-[11px] text-slate-400">Admins, PMs, and Supervisors can always self-clock. Enable below for specific crew members (live punches with required Clock-In &amp; End-Break verification photos; no backdating or edits).</p>
         </div>
         <input id="tkSetupEmpSearch" type="search" value="${esc(ui.setupEmpSearch)}" placeholder="Search crew members..."
           class="w-full h-9 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white focus:outline-none focus:border-sky-500" />
@@ -2416,7 +2644,7 @@
     const r = roleInfo();
     const user = E().getActiveEmployee();
 
-    // Clock actions (Live-only for self-clock)
+    // Clock actions (Live-only + required live verification photos for self-clock Crew)
     if (act === 'toggle-clock-menu') { ui.clockMenuOpen = !ui.clockMenuOpen; renderBody(); return; }
     if (act === 'cancel-clock-form') { ui.clockFormOpen = false; renderBody(); return; }
     if (act === 'self-action') {
@@ -2426,17 +2654,38 @@
       if (mode === 'clock_out') { renderBody(); openClockOutModal(user.id); return; }
       if (mode === 'switch') {
         renderBody();
+        const needsPhoto = Boolean(E().requiresSelfClockPhoto?.());
         openModal({
           title: 'Switch Job / Cost Code',
           bodyHtml: renderHierarchyFields('tkSw'),
           footerHtml: `
             <button id="tkSwCancel" type="button" class="h-9 px-3.5 rounded-xl bg-slate-800 text-xs font-bold text-slate-300">Cancel</button>
-            <button id="tkSwOk" type="button" class="h-9 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-extrabold">Switch Now</button>
+            <button id="tkSwOk" type="button" class="h-9 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-extrabold">${needsPhoto ? 'Take Photo & Switch' : 'Switch Now'}</button>
           `
         });
         document.getElementById('tkSwCancel').onclick = closeModal;
         document.getElementById('tkSwOk').onclick = async () => {
-          const res = await E().switchJobCode(user.id, readHierarchy('tkSw'));
+          const payload = readHierarchy('tkSw');
+          const chk = E().validateHierarchy(payload);
+          if (!chk.ok) return toast(chk.errors[0], true);
+
+          if (needsPhoto) {
+            openPunchPhotoModal({
+              title: 'Job Switch — Photo Verification',
+              subtitle: 'Take a live photo to clock into the new job.',
+              confirmLabel: 'Confirm Switch',
+              kind: 'clock_in',
+              onCaptured: async (punchPhoto) => {
+                const res = await E().switchJobCode(user.id, { ...payload, punchPhoto });
+                if (!res.ok) return toast(res.error, true);
+                toast('Switched job / cost code.', false);
+                renderBody();
+              }
+            });
+            return;
+          }
+
+          const res = await E().switchJobCode(user.id, payload);
           if (!res.ok) return toast(res.error, true);
           closeModal();
           toast('Switched job / cost code.', false);
@@ -2459,14 +2708,52 @@
         return;
       }
       if (mode === 'end_break') {
+        renderBody();
+        if (E().requiresSelfClockPhoto?.()) {
+          openPunchPhotoModal({
+            title: 'End Break — Photo Verification',
+            subtitle: 'Take a live photo to verify returning from your break.',
+            confirmLabel: 'Confirm End Break',
+            kind: 'end_break',
+            onCaptured: async (punchPhoto) => {
+              const mins = await E().endBreak(user.id, { punchPhoto });
+              if (mins === null || mins === false) return;
+              toast(`Break ended (${mins}m logged).`, false);
+              renderBody();
+            }
+          });
+          return;
+        }
         const mins = await E().endBreak(user.id);
+        if (mins === null || mins === false) return;
         toast(`Break ended (${mins}m logged).`, false);
         renderBody();
         return;
       }
     }
     if (act === 'confirm-clock-in') {
-      const res = await E().clockIn(user.id, readHierarchy('tkClock'));
+      const payload = readHierarchy('tkClock');
+      const chk = E().validateHierarchy(payload);
+      if (!chk.ok) return toast(chk.errors[0], true);
+
+      if (E().requiresSelfClockPhoto?.()) {
+        openPunchPhotoModal({
+          title: 'Clock In — Photo Verification',
+          subtitle: 'Take a live photo to complete your clock-in.',
+          confirmLabel: 'Confirm Clock In',
+          kind: 'clock_in',
+          onCaptured: async (punchPhoto) => {
+            const res = await E().clockIn(user.id, { ...payload, punchPhoto });
+            if (!res.ok) return toast(res.error, true);
+            ui.clockFormOpen = false;
+            toast('Clocked in.', false);
+            renderBody();
+          }
+        });
+        return;
+      }
+
+      const res = await E().clockIn(user.id, payload);
       if (!res.ok) return toast(res.error, true);
       ui.clockFormOpen = false;
       toast('Clocked in.', false);
@@ -2598,12 +2885,18 @@
               openDailyLogModal({ defaultJobId: supJobId, authorObj: user, title: 'Supervisor Clock-Out Daily Log' });
             }
             return;
-          } else if (mode === 'start_break') {
-            for (const eid of ids) await E().startBreak(eid, false);
-            toast(`Started break for ${ids.length} crew member(s).`, false);
-          } else if (mode === 'end_break') {
-            for (const eid of ids) await E().endBreak(eid);
-            toast(`Ended break for ${ids.length} crew member(s).`, false);
+          } else if (mode === 'start_break' || mode === 'start_break_at') {
+            for (const eid of ids) {
+              const ok = await E().startBreak(eid, false, { atIso });
+              if (!ok) return;
+            }
+            toast(`Started break for ${ids.length} crew member(s)${stampClause}.`, false);
+          } else if (mode === 'end_break' || mode === 'end_break_at') {
+            for (const eid of ids) {
+              const mins = await E().endBreak(eid, { atIso });
+              if (mins === null || mins === false) return;
+            }
+            toast(`Ended break for ${ids.length} crew member(s)${stampClause}.`, false);
           }
           ui.crewMode = null;
           ui.crewSelected = [];
@@ -2614,12 +2907,20 @@
       return;
     }
 
-    // Timecards actions
+    // Timecards actions (including Admin verification photo review)
     if (act === 'open-manual-entry' && r.isLead) { openManualOrEditModal(null); return; }
     if (act === 'toggle-tc-row') {
       const id = btn.getAttribute('data-id');
       ui.expandedTcId = ui.expandedTcId === id ? null : id;
       renderBody();
+      return;
+    }
+    if (act === 'view-tc-photo' && r.isAdmin) {
+      const tcId = btn.getAttribute('data-tc-id');
+      const idx = parseInt(btn.getAttribute('data-photo-idx'), 10);
+      const te = E().state.timeEntries.find((t) => t.id === tcId);
+      const photos = te && E().normalizePunchPhotos ? E().normalizePunchPhotos(te.punchPhotos) : [];
+      if (photos[idx]?.url) openPhotoFullScreen(photos[idx].url);
       return;
     }
     if (act === 'edit-tc' && r.isLead) {
@@ -2641,7 +2942,7 @@
       const id = btn.getAttribute('data-id');
       confirmModal({
         title: 'Delete Timecard',
-        message: 'Permanently delete this time entry?',
+        message: 'Permanently delete this time entry and any attached verification photos?',
         confirmLabel: 'Delete',
         danger: true,
         onConfirm: async () => {
@@ -2773,7 +3074,29 @@
     }
     if (act === 'kiosk-logout') { ui.kioskEmpId = null; ui.kioskPin = ''; renderBody(); return; }
     if (act === 'kiosk-clock-in') {
-      const res = await E().clockIn(ui.kioskEmpId, readHierarchy('tkKiosk'));
+      const kioskEmpId = ui.kioskEmpId;
+      const payload = readHierarchy('tkKiosk');
+      const chk = E().validateHierarchy(payload);
+      if (!chk.ok) return toast(chk.errors[0], true);
+
+      if (E().state.rules.kioskRequirePhoto) {
+        openPunchPhotoModal({
+          title: 'Kiosk Clock-In Photo',
+          subtitle: 'Look at the camera and take a photo to clock in.',
+          confirmLabel: 'Confirm Clock In',
+          kind: 'clock_in',
+          onCaptured: async (punchPhoto) => {
+            const res = await E().clockIn(kioskEmpId, { ...payload, punchPhoto });
+            if (!res.ok) return toast(res.error, true);
+            toast('Kiosk clock-in recorded.', false);
+            ui.kioskEmpId = null;
+            renderBody();
+          }
+        });
+        return;
+      }
+
+      const res = await E().clockIn(kioskEmpId, payload);
       if (!res.ok) return toast(res.error, true);
       toast('Kiosk clock-in recorded.', false);
       ui.kioskEmpId = null;
@@ -3003,6 +3326,12 @@
         } else if (ui.rosterOpen) {
           closeRosterDrawer();
         }
+      }
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        stopPunchCameraStream();
       }
     });
 
