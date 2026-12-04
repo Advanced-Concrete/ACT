@@ -1,9 +1,10 @@
 // =========================================================================
 // ACT MASTER - TIMEKEEPING UI (timekeeping-ui.js)
-// Role-scoped Time Clock, Supervisor Crew + 80+ Roster Drawer, Kiosk Mode,
-// Weekly Timecards, Combined PTO Roster, Daily Field Log (Edit/Delete w/
-// 2-step Double Confirmation), hardwired "Not Listed" manual Job & Cost Code
-// inputs, & Admin Setup.
+// Role-scoped Time Clock (live-only for self-clock), Supervisor Crew
+// (live + backdated "Clock In At", "Clock Out At", "Switch At") + 80+ Roster
+// Drawer, Kiosk Mode, Weekly Timecards, Combined PTO Roster, Daily Field Log
+// (Camera/Gallery Photos + Edit/Delete w/ 2-step Double Confirmation),
+// hardwired "Not Listed" manual Job & Cost Code inputs, & Admin Setup.
 // - Hours-only (zero payroll, zero OT, zero wage rates / dollar amounts)
 // - Dark-first ACT styling (Outdoor Light Mode works automatically)
 // - Inline wireframe SVGs (100% offline, zero external icon/chart CDNs)
@@ -11,10 +12,23 @@
 (function initACTTimekeepingUI() {
   'use strict';
 
-  const CREW_ACTIONS = [
+  // Personal Time Clock: strictly LIVE actions only (no backdating for self-clock crew)
+  const SELF_ACTIONS = [
     { id: 'clock_in', label: 'Clock In' },
     { id: 'clock_out', label: 'Clock Out' },
     { id: 'switch', label: 'Switch Job / Code' },
+    { id: 'start_break', label: 'Start Break' },
+    { id: 'end_break', label: 'End Break' }
+  ];
+
+  // Supervisor / PM / Admin Crew Actions: live + after-the-fact ("At...") punches
+  const CREW_ACTIONS = [
+    { id: 'clock_in', label: 'Clock In' },
+    { id: 'clock_in_at', label: 'Clock In At...', isAt: true },
+    { id: 'clock_out', label: 'Clock Out' },
+    { id: 'clock_out_at', label: 'Clock Out At...', isAt: true },
+    { id: 'switch', label: 'Switch Job / Code' },
+    { id: 'switch_at', label: 'Switch Job / Code At...', isAt: true },
     { id: 'start_break', label: 'Start Break' },
     { id: 'end_break', label: 'End Break' }
   ];
@@ -30,6 +44,9 @@
     crewMenuOpen: false,
     crewMode: null,
     crewSelected: [],
+    crewAtDate: '',
+    crewAtTime: '',
+    crewDraftHier: null,
 
     // Roster drawer
     rosterOpen: false,
@@ -97,12 +114,42 @@
     }
   }
 
+  function pad2(n) {
+    return String(n).padStart(2, '0');
+  }
+
+  function getLocalDateStr(d = new Date()) {
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  }
+
+  function getLocalTimeStr(d = new Date()) {
+    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+
+  function formatDisplay12h(hhmm) {
+    if (!hhmm || !String(hhmm).includes(':')) return hhmm || '';
+    const [hRaw, mRaw] = String(hhmm).split(':').map(Number);
+    if (!Number.isFinite(hRaw) || !Number.isFinite(mRaw)) return hhmm;
+    const ampm = hRaw >= 12 ? 'PM' : 'AM';
+    const h12 = hRaw % 12 || 12;
+    return `${h12}:${pad2(mRaw)} ${ampm}`;
+  }
+
   function fmtDur(ms) {
     const sec = Math.max(0, Math.floor(ms / 1000));
     const h = Math.floor(sec / 3600);
     const m = Math.floor((sec % 3600) / 60);
     const s = sec % 60;
-    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    return `${pad2(h)}:${pad2(m)}:${pad2(s)}`;
+  }
+
+  function openPhotoFullScreen(url) {
+    if (!url) return;
+    if (typeof window.openFullscreenZoom === 'function') {
+      window.openFullscreenZoom(url);
+      return;
+    }
+    window.open(url, '_blank', 'noopener,noreferrer');
   }
 
   function roleInfo() {
@@ -123,12 +170,16 @@
     return ['clock', 'timecards'];
   }
 
+  function isAtMode(mode) {
+    return mode === 'clock_in_at' || mode === 'clock_out_at' || mode === 'switch_at';
+  }
+
   function isEmpEligible(empId, mode) {
     if (!mode) return false;
     const ac = E().state.activeClocks[empId];
-    if (mode === 'clock_in') return !ac;
-    if (mode === 'clock_out') return Boolean(ac);
-    if (mode === 'switch') return Boolean(ac && !ac.onBreak);
+    if (mode === 'clock_in' || mode === 'clock_in_at') return !ac;
+    if (mode === 'clock_out' || mode === 'clock_out_at') return Boolean(ac);
+    if (mode === 'switch' || mode === 'switch_at') return Boolean(ac && !ac.onBreak);
     if (mode === 'start_break') return Boolean(ac && !ac.onBreak);
     if (mode === 'end_break') return Boolean(ac && ac.onBreak);
     return false;
@@ -308,7 +359,7 @@
   }
 
   // =========================================================================
-  // 2. MODAL, DOUBLE CONFIRMATION & ROSTER DRAWER HELPERS
+  // 2. MODAL, DOUBLE CONFIRMATION, PHOTO PICKER & ROSTER DRAWER HELPERS
   // =========================================================================
   function openModal({ title, bodyHtml, footerHtml = '', borderCls = 'border border-slate-700' }) {
     ensureShellDom();
@@ -424,6 +475,147 @@
     };
 
     renderStep(1);
+  }
+
+  // Reusable Daily Log Photo Picker (Native Camera + Device Gallery)
+  function buildDailyLogPhotoSectionHtml(prefix) {
+    return `
+      <div class="rounded-xl bg-slate-950/80 border border-slate-800 p-3 space-y-2.5">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-[11px] font-bold text-slate-300">Jobsite Photos <span class="text-slate-500 font-normal">(Optional)</span></span>
+          <span id="${prefix}PhotoCount" class="text-[10px] font-mono text-slate-400">0 attached</span>
+        </div>
+
+        <input id="${prefix}CamInput" type="file" accept="image/*" capture="environment" class="hidden" />
+        <input id="${prefix}GalInput" type="file" accept="image/*,.heic,.heif" multiple class="hidden" />
+
+        <div class="grid grid-cols-2 gap-2">
+          <button id="${prefix}CamBtn" type="button"
+            class="h-9 px-3 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 text-xs font-bold flex items-center justify-center gap-1.5 transition">
+            <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z"/>
+              <path stroke-linecap="round" stroke-linejoin="round" d="M15 13a3 3 0 11-6 0 3 3 0 016 0z"/>
+            </svg>
+            <span>Take Photo</span>
+          </button>
+          <button id="${prefix}GalBtn" type="button"
+            class="h-9 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold flex items-center justify-center gap-1.5 transition">
+            <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z"/>
+            </svg>
+            <span>Upload Photos</span>
+          </button>
+        </div>
+
+        <div id="${prefix}PhotoBusy" class="hidden text-[11px] font-semibold text-sky-300 animate-pulse">
+          Optimizing photo(s) for upload...
+        </div>
+        <div id="${prefix}PhotoGrid" class="hidden grid grid-cols-3 sm:grid-cols-4 gap-2 pt-1"></div>
+      </div>
+    `;
+  }
+
+  function wireDailyLogPhotoPicker(prefix, initialPhotos = []) {
+    const photos = E().normalizeDailyLogPhotos ? E().normalizeDailyLogPhotos(initialPhotos) : [];
+    let busyCount = 0;
+
+    const camInput = document.getElementById(`${prefix}CamInput`);
+    const galInput = document.getElementById(`${prefix}GalInput`);
+    const camBtn = document.getElementById(`${prefix}CamBtn`);
+    const galBtn = document.getElementById(`${prefix}GalBtn`);
+    const busyEl = document.getElementById(`${prefix}PhotoBusy`);
+    const gridEl = document.getElementById(`${prefix}PhotoGrid`);
+    const countEl = document.getElementById(`${prefix}PhotoCount`);
+
+    const renderGrid = () => {
+      if (countEl) {
+        countEl.textContent = `${photos.length} attached`;
+      }
+      if (!gridEl) return;
+      if (photos.length === 0) {
+        gridEl.classList.add('hidden');
+        gridEl.innerHTML = '';
+        return;
+      }
+      gridEl.classList.remove('hidden');
+      gridEl.innerHTML = photos.map((ph, idx) => `
+        <div class="relative group aspect-square rounded-xl overflow-hidden bg-slate-900 border border-slate-700">
+          <img src="${esc(ph.url)}" alt="Jobsite photo ${idx + 1}" data-tk-preview-idx="${idx}"
+            class="w-full h-full object-cover cursor-pointer" />
+          ${ph.url.startsWith('data:') ? `<span class="absolute bottom-1 left-1 px-1.5 py-0.5 rounded bg-sky-600/90 text-[9px] font-bold text-white pointer-events-none">New</span>` : ''}
+          <button type="button" data-tk-rm-photo="${esc(ph.id)}" aria-label="Remove photo"
+            class="absolute top-1 right-1 w-6 h-6 rounded-full bg-slate-950/85 hover:bg-rose-600 text-white border border-slate-600 text-xs font-extrabold flex items-center justify-center shadow">
+            &times;
+          </button>
+        </div>
+      `).join('');
+    };
+
+    const handleFiles = async (fileList) => {
+      const files = Array.from(fileList || []).filter((f) =>
+        f && (f.type.startsWith('image/') || /\.(jpe?g|png|webp|heic|heif)$/i.test(f.name || ''))
+      );
+      if (files.length === 0) return;
+
+      busyCount += 1;
+      busyEl?.classList.remove('hidden');
+      try {
+        for (const file of files) {
+          const compressed = await E().compressPhotoFile(file);
+          if (compressed) photos.push(compressed);
+        }
+      } catch (err) {
+        toast(`Could not process photo: ${err.message}`, true);
+      } finally {
+        busyCount = Math.max(0, busyCount - 1);
+        if (busyCount === 0) busyEl?.classList.add('hidden');
+        renderGrid();
+      }
+    };
+
+    if (camBtn && camInput) {
+      camBtn.onclick = () => camInput.click();
+      camInput.onchange = async (e) => {
+        const picked = e.target.files;
+        await handleFiles(picked);
+        e.target.value = '';
+      };
+    }
+
+    if (galBtn && galInput) {
+      galBtn.onclick = () => galInput.click();
+      galInput.onchange = async (e) => {
+        const picked = e.target.files;
+        await handleFiles(picked);
+        e.target.value = '';
+      };
+    }
+
+    if (gridEl) {
+      gridEl.onclick = (e) => {
+        const rmBtn = e.target.closest('[data-tk-rm-photo]');
+        if (rmBtn) {
+          const phId = rmBtn.getAttribute('data-tk-rm-photo');
+          const idx = photos.findIndex((p) => p.id === phId);
+          if (idx >= 0) {
+            photos.splice(idx, 1);
+            renderGrid();
+          }
+          return;
+        }
+        const img = e.target.closest('[data-tk-preview-idx]');
+        if (img) {
+          const idx = parseInt(img.getAttribute('data-tk-preview-idx'), 10);
+          if (photos[idx]?.url) openPhotoFullScreen(photos[idx].url);
+        }
+      };
+    }
+
+    renderGrid();
+    return {
+      getPhotos: () => photos.map((p) => ({ ...p })),
+      isBusy: () => busyCount > 0
+    };
   }
 
   function openRosterDrawer() {
@@ -597,6 +789,16 @@
     };
   }
 
+  function captureCrewFormDrafts() {
+    if (document.getElementById('tkCrewJob')) {
+      ui.crewDraftHier = readHierarchy('tkCrew');
+    }
+    const dEl = document.getElementById('tkCrewAtDate');
+    const tEl = document.getElementById('tkCrewAtTime');
+    if (dEl && dEl.value) ui.crewAtDate = dEl.value;
+    if (tEl && tEl.value) ui.crewAtTime = tEl.value;
+  }
+
   function handleHierarchyChange(e) {
     const sel = e.target;
     const prefix = sel?.getAttribute?.('data-tk-hier-job');
@@ -607,6 +809,9 @@
     const tmp = document.createElement('div');
     tmp.innerHTML = renderHierarchyFields(prefix, nextVal).trim();
     group.replaceWith(tmp.firstElementChild);
+    if (prefix === 'tkCrew') {
+      ui.crewDraftHier = readHierarchy('tkCrew');
+    }
     if (nextVal === notListedId()) {
       document.getElementById(`${prefix}CustomJob`)?.focus();
     }
@@ -705,7 +910,7 @@
     }
   }
 
-  /* ---------- TAB 1: CLOCK / MY HOURS & PTO ---------- */
+  /* ---------- TAB 1: CLOCK / MY HOURS & PTO (LIVE-ONLY FOR SELF-CLOCK) ---------- */
   function viewClock() {
     const user = E().getActiveEmployee();
     const r = roleInfo();
@@ -724,7 +929,7 @@
         </button>
         ${ui.clockMenuOpen ? `
           <div class="absolute left-0 mt-1.5 w-52 rounded-xl bg-slate-900 border border-slate-700 shadow-2xl py-1.5 z-30">
-            ${CREW_ACTIONS.map((a) => {
+            ${SELF_ACTIONS.map((a) => {
               const ok = isEmpEligible(user.id, a.id);
               return `
                 <button type="button" data-tk-act="self-action" data-mode="${a.id}" ${ok ? '' : 'disabled'}
@@ -850,7 +1055,7 @@
     `;
   }
 
-  /* ---------- TAB 2: SUPERVISOR CREW ---------- */
+  /* ---------- TAB 2: SUPERVISOR CREW (LIVE + BACKDATED "AT..." ACTIONS) ---------- */
   function viewCrew() {
     const allActive = E().getEmployees(true);
     const myCrewIds = E().getSupervisorCrewIds();
@@ -859,7 +1064,12 @@
     const actionObj = CREW_ACTIONS.find((a) => a.id === mode);
     const eligibleIds = mode ? crewEmps.filter((emp) => isEmpEligible(emp.id, mode)).map((emp) => emp.id) : [];
     ui.crewSelected = ui.crewSelected.filter((id) => eligibleIds.includes(id));
-    const needsHier = mode === 'clock_in' || mode === 'switch';
+    const needsHier = mode === 'clock_in' || mode === 'clock_in_at' || mode === 'switch' || mode === 'switch_at';
+    const needsAtTime = isAtMode(mode);
+    const todayIso = getLocalDateStr();
+    const atDate = ui.crewAtDate || todayIso;
+    const atTime = ui.crewAtTime || getLocalTimeStr();
+    const dh = ui.crewDraftHier || {};
 
     return `
       <div class="rounded-2xl bg-slate-900 border border-slate-800 p-3 flex flex-wrap items-center justify-between gap-2.5">
@@ -871,13 +1081,15 @@
               <span class="text-[10px] opacity-80">▾</span>
             </button>
             ${ui.crewMenuOpen ? `
-              <div class="absolute left-0 mt-1.5 w-56 rounded-xl bg-slate-900 border border-slate-700 shadow-2xl py-1.5 z-30">
+              <div class="absolute left-0 mt-1.5 w-60 rounded-xl bg-slate-900 border border-slate-700 shadow-2xl py-1.5 z-30">
                 ${CREW_ACTIONS.map((a) => {
                   const cnt = crewEmps.filter((emp) => isEmpEligible(emp.id, a.id)).length;
                   return `
                     <button type="button" data-tk-act="crew-pick-mode" data-mode="${a.id}" ${cnt === 0 ? 'disabled' : ''}
                       class="w-full px-3.5 py-2.5 text-left text-xs font-bold flex items-center justify-between ${
-                        cnt > 0 ? 'text-white hover:bg-slate-800' : 'text-slate-600 cursor-not-allowed'
+                        cnt > 0
+                          ? (a.isAt ? 'text-amber-300 hover:bg-slate-800' : 'text-white hover:bg-slate-800')
+                          : 'text-slate-600 cursor-not-allowed'
                       }">
                       <span>${a.label}</span>
                       <span class="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] font-mono text-slate-300">${cnt}</span>
@@ -903,15 +1115,38 @@
               class="h-9 px-4 rounded-xl text-xs font-extrabold transition ${
                 ui.crewSelected.length === 0
                   ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
-                  : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                  : (needsAtTime ? 'bg-amber-500 hover:bg-amber-400 text-slate-950' : 'bg-emerald-600 hover:bg-emerald-500 text-white')
               }">
-              Confirm ${actionObj.label} (${ui.crewSelected.length})
+              Confirm ${actionObj.label.replace(/\.\.\.$/, '')} (${ui.crewSelected.length})
             </button>
           </div>
         ` : ''}
       </div>
 
-      ${needsHier ? `<div class="rounded-2xl bg-slate-900 border border-slate-800 p-4">${renderHierarchyFields('tkCrew')}</div>` : ''}
+      ${needsAtTime ? `
+        <div class="rounded-2xl bg-slate-900 border border-amber-500/50 p-3.5 space-y-2.5">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs font-extrabold text-amber-300">
+              ${mode === 'clock_in_at' ? 'Backdated Clock-In Time' : mode === 'clock_out_at' ? 'Backdated Clock-Out Time' : 'Backdated Job / Cost Code Switch Time'}
+            </span>
+            <span class="text-[10px] font-semibold text-slate-400">Supervisor Override</span>
+          </div>
+          <div class="grid grid-cols-2 gap-2.5">
+            <div>
+              <label for="tkCrewAtDate" class="block text-[11px] font-bold text-slate-300 mb-1">Date</label>
+              <input id="tkCrewAtDate" type="date" max="${esc(todayIso)}" value="${esc(atDate)}"
+                class="w-full h-10 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white focus:outline-none focus:border-amber-400" />
+            </div>
+            <div>
+              <label for="tkCrewAtTime" class="block text-[11px] font-bold text-slate-300 mb-1">Exact Time</label>
+              <input id="tkCrewAtTime" type="time" value="${esc(atTime)}"
+                class="w-full h-10 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white focus:outline-none focus:border-amber-400" />
+            </div>
+          </div>
+        </div>
+      ` : ''}
+
+      ${needsHier ? `<div class="rounded-2xl bg-slate-900 border border-slate-800 p-4">${renderHierarchyFields('tkCrew', dh.jobId || '', dh.workClassId || '', dh.costCodeId || '')}</div>` : ''}
 
       ${crewEmps.length === 0 ? `
         <div class="rounded-2xl bg-slate-900 border border-dashed border-slate-700 p-6 text-center space-y-2.5">
@@ -927,6 +1162,7 @@
             const eligible = isEmpEligible(emp.id, mode);
             const selected = eligible && ui.crewSelected.includes(emp.id);
             const dotCls = !ac ? 'bg-slate-600' : ac.onBreak ? 'bg-amber-400' : 'bg-emerald-400';
+            const inLabel = ac?.clockInIso ? formatDisplay12h(getLocalTimeStr(new Date(ac.clockInIso))) : '';
             return `
               <div ${eligible ? `data-tk-act="crew-toggle-emp" data-emp-id="${esc(emp.id)}"` : ''}
                 class="flex items-center justify-between gap-2.5 px-3.5 py-3 rounded-xl border select-none transition ${
@@ -940,7 +1176,10 @@
                 }">
                 <div class="flex items-center gap-2 min-w-0">
                   <span class="w-2 h-2 rounded-full shrink-0 ${dotCls}"></span>
-                  <span class="text-xs font-bold text-white truncate">${esc(emp.full_name)}</span>
+                  <div class="min-w-0">
+                    <div class="text-xs font-bold text-white truncate">${esc(emp.full_name)}</div>
+                    ${inLabel ? `<div class="text-[10px] font-mono text-slate-400">In ${esc(inLabel)}${ac.onBreak ? ' • Break' : ''}</div>` : ''}
+                  </div>
                 </div>
                 <input type="checkbox" ${selected ? 'checked' : ''} ${eligible ? '' : 'disabled'}
                   class="w-4 h-4 accent-sky-500 pointer-events-none shrink-0" />
@@ -952,7 +1191,7 @@
     `;
   }
 
-  /* ---------- TAB 3: WEEKLY TIMECARDS (HOURS ONLY) ---------- */
+  /* ---------- TAB 3: WEEKLY TIMECARDS (HOURS ONLY — CREW READ/SIGN ONLY) ---------- */
   function viewTimecards() {
     const r = roleInfo();
     const user = E().getActiveEmployee();
@@ -1168,7 +1407,7 @@
         }).join('');
   }
 
-  /* ---------- TAB 5: DAILY FIELD LOG (WITH EDIT & DELETE) ---------- */
+  /* ---------- TAB 5: DAILY FIELD LOG (WITH PHOTOS, EDIT & DELETE) ---------- */
   function viewFieldLog() {
     const customJobs = E().getCustomJobsFromHistory ? E().getCustomJobsFromHistory() : [];
     const filterJobs = [...E().getJobs(true), ...customJobs];
@@ -1195,9 +1434,10 @@
               const job = E().findJob(dl.jobId);
               const canEdit = E().canEditDailyLog?.(dl) ?? roleInfo().isLead;
               const canDel = E().canDeleteDailyLog?.(dl) ?? roleInfo().isLead;
+              const photos = E().normalizeDailyLogPhotos ? E().normalizeDailyLogPhotos(dl.photos) : [];
 
               return `
-                <div class="p-4 space-y-2 text-xs">
+                <div class="p-4 space-y-2.5 text-xs">
                   <div class="flex items-start justify-between gap-2">
                     <div class="min-w-0">
                       <div class="font-extrabold text-white truncate">${esc(job ? job.name : dl.jobId)}${job?.isCustom ? ' <span class="text-emerald-400 text-[10px]">(Manual)</span>' : ''}</div>
@@ -1207,6 +1447,7 @@
                         ${dl.weather ? `<span>• ${esc(dl.weather)}</span>` : ''}
                         <span>• Crew: ${dl.crewCount}</span>
                         <span class="px-2 py-0.5 rounded-full bg-slate-800 text-emerald-300 font-mono font-bold">Concrete: ${(Number(dl.concreteYards) || 0).toFixed(1)} CY</span>
+                        ${photos.length > 0 ? `<span class="px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30 font-mono font-bold">${photos.length} Photo${photos.length === 1 ? '' : 's'}</span>` : ''}
                       </div>
                     </div>
                     ${(canEdit || canDel) ? `
@@ -1226,7 +1467,18 @@
                       </div>
                     ` : ''}
                   </div>
-                  <p class="text-slate-300 leading-relaxed whitespace-pre-line">${esc(dl.notes)}</p>
+                  ${dl.notes ? `<p class="text-slate-300 leading-relaxed whitespace-pre-line">${esc(dl.notes)}</p>` : ''}
+                  ${photos.length > 0 ? `
+                    <div class="flex items-center gap-2 overflow-x-auto pb-1">
+                      ${photos.map((ph, idx) => `
+                        <button type="button" data-tk-act="view-log-photo" data-log-id="${esc(dl.id)}" data-photo-idx="${idx}"
+                          class="relative w-20 h-20 rounded-xl overflow-hidden bg-slate-950 border border-slate-700 hover:border-sky-400 shrink-0 transition">
+                          <img src="${esc(ph.url)}" alt="Daily log photo ${idx + 1}" loading="lazy" class="w-full h-full object-cover" />
+                          ${ph.url.startsWith('data:') ? `<span class="absolute bottom-1 left-1 px-1 py-0.5 rounded bg-amber-500/90 text-[8px] font-extrabold text-slate-950">Queued</span>` : ''}
+                        </button>
+                      `).join('')}
+                    </div>
+                  ` : ''}
                 </div>`;
             }).join('')}
       </div>
@@ -1433,7 +1685,7 @@
       <div class="rounded-2xl bg-slate-900 border border-slate-800 p-4 space-y-3">
         <div>
           <h3 class="text-sm font-extrabold text-white">Crew Self-Clock Privileges</h3>
-          <p class="text-[11px] text-slate-400">Admins, PMs, and Supervisors can always self-clock. Enable below for specific crew members who clock themselves in.</p>
+          <p class="text-[11px] text-slate-400">Admins, PMs, and Supervisors can always self-clock. Enable below for specific crew members who clock themselves in (live punch only; no backdating or edits).</p>
         </div>
         <input id="tkSetupEmpSearch" type="search" value="${esc(ui.setupEmpSearch)}" placeholder="Search crew members..."
           class="w-full h-9 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white focus:outline-none focus:border-sky-500" />
@@ -1542,6 +1794,7 @@
               <label class="block text-[11px] font-bold text-slate-300 mb-1">Daily Field Notes <span class="text-rose-400">*</span></label>
               <textarea id="tkCoDlNotes" rows="2" placeholder="Pour progress, prep, inspections, delays..." class="w-full rounded-xl bg-slate-950 border border-slate-700 p-2.5 text-white"></textarea>
             </div>
+            ${buildDailyLogPhotoSectionHtml('tkCo')}
           </div>
         ` : `
           <div>
@@ -1566,6 +1819,8 @@
         </button>
       `
     });
+
+    const coPhotoPicker = isSup ? wireDailyLogPhotoPicker('tkCo', []) : null;
 
     document.getElementById('tkCoCancel').onclick = closeModal;
     document.querySelectorAll('input[name="tkInj"]').forEach((rad) => {
@@ -1604,9 +1859,15 @@
       const inj = document.querySelector('input[name="tkInj"]:checked')?.value === 'yes';
       let notes = document.getElementById('tkCoNotes')?.value.trim() || '';
       if (isSup) {
+        if (coPhotoPicker?.isBusy()) {
+          return toast('Wait for photos to finish processing...', true);
+        }
         const dlNotes = document.getElementById('tkCoDlNotes')?.value.trim() || '';
+        const dlPhotos = coPhotoPicker ? coPhotoPicker.getPhotos() : [];
         const cy = Math.max(0, parseFloat(document.getElementById('tkCoYards')?.value) || 0);
-        if (!dlNotes) return toast('Enter your Daily Field Log notes before clocking out.', true);
+        if (!dlNotes && dlPhotos.length === 0) {
+          return toast('Enter your Daily Field Log notes or attach a photo before clocking out.', true);
+        }
         await E().addDailyLog({
           jobId: activeJobId,
           authorId: emp.id,
@@ -1614,9 +1875,10 @@
           weather: document.getElementById('tkCoWeather')?.value.trim() || '',
           crewCount: parseInt(document.getElementById('tkCoCrew')?.value, 10) || 1,
           concreteYards: cy,
-          notes: dlNotes
+          notes: dlNotes,
+          photos: dlPhotos
         });
-        notes = `Daily Log (${cy} CY): ${dlNotes}`;
+        notes = `Daily Log (${cy} CY${dlPhotos.length ? `, ${dlPhotos.length} photo${dlPhotos.length === 1 ? '' : 's'}` : ''})${dlNotes ? `: ${dlNotes}` : ''}`;
       }
       await E().clockOut(empId, {
         injuryReported: inj,
@@ -1645,7 +1907,7 @@
     }
 
     const author = authorObj || E().getActiveEmployee();
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getLocalDateStr();
     const defaultCrew = isEdit ? (existingLog.crewCount || 1) : Math.max(1, E().getSupervisorCrewIds(author?.id).length);
 
     openModal({
@@ -1696,15 +1958,19 @@
               class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-white" />
           </div>
         </div>
+
         <div>
-          <label class="block text-[11px] font-bold text-slate-300 mb-1">Field Notes <span class="text-rose-400">*</span></label>
+          <label class="block text-[11px] font-bold text-slate-300 mb-1">Field Notes</label>
           <textarea id="tkDlNotes" rows="3" placeholder="Pour progress, finish quality, inspections, delays..."
             class="w-full rounded-xl bg-slate-950 border border-slate-700 p-2.5 text-white">${esc(isEdit ? (existingLog.notes || '') : '')}</textarea>
         </div>
+
+        ${buildDailyLogPhotoSectionHtml('tkDl')}
+
         ${isEdit ? `
           <div>
             <label class="block text-[11px] font-bold text-amber-300 mb-1">Reason for Edit (Optional)</label>
-            <input id="tkDlReason" type="text" placeholder="e.g., Corrected final concrete yardage"
+            <input id="tkDlReason" type="text" placeholder="e.g., Added pre-pour photos / corrected yardage"
               class="w-full h-9 px-3 rounded-xl bg-slate-950 border border-amber-500/50 text-xs text-white" />
           </div>
         ` : ''}
@@ -1717,6 +1983,8 @@
       `
     });
 
+    const dlPhotoPicker = wireDailyLogPhotoPicker('tkDl', isEdit ? (existingLog.photos || []) : []);
+
     const dlJobSel = document.getElementById('tkDlJob');
     dlJobSel.onchange = () => {
       const showCustom = dlJobSel.value === nlId;
@@ -1726,8 +1994,14 @@
 
     document.getElementById('tkDlCancel').onclick = closeModal;
     document.getElementById('tkDlSave').onclick = async () => {
+      if (dlPhotoPicker.isBusy()) {
+        return toast('Wait for photos to finish processing...', true);
+      }
+      const nextPhotos = dlPhotoPicker.getPhotos();
       let notes = document.getElementById('tkDlNotes').value.trim();
-      if (!notes) return toast('Enter field notes before saving.', true);
+      if (!notes && nextPhotos.length === 0) {
+        return toast('Enter field notes or attach at least one photo.', true);
+      }
 
       let nextJobId = dlJobSel.value;
       if (nextJobId === nlId) {
@@ -1736,7 +2010,7 @@
         if (!customJob) return toast('Enter a Job Name for "Not Listed".', true);
         nextJobId = makeCustomId(customJob);
         if (customCc && !notes.toLowerCase().includes(customCc.toLowerCase())) {
-          notes = `[Cost Code: ${customCc}] ${notes}`;
+          notes = `[Cost Code: ${customCc}] ${notes}`.trim();
         }
       }
 
@@ -1748,12 +2022,13 @@
       if (isEdit) {
         const reason = document.getElementById('tkDlReason')?.value.trim() || '';
         const jobObj = E().findJob(nextJobId);
+        const photoSummary = `${nextPhotos.length} photo${nextPhotos.length === 1 ? '' : 's'}`;
         doubleConfirmModal({
           step1Title: 'Edit Daily Field Log?',
           step2Title: 'Confirm Daily Log Changes',
           entityLabel: 'Daily Field Log',
           itemSummary: `${jobObj ? jobObj.name : nextJobId} — ${nextDate}`,
-          itemDetail: `Crew: ${crewCount} • Concrete: ${cy.toFixed(1)} CY${weather ? ` • ${weather}` : ''}`,
+          itemDetail: `Crew: ${crewCount} • Concrete: ${cy.toFixed(1)} CY • ${photoSummary}${weather ? ` • ${weather}` : ''}`,
           step1Message: `You are about to update this daily field report originally logged by <strong>${esc(existingLog.author || 'Supervisor')}</strong>.`,
           step2Message: `<strong>Final confirmation:</strong> Overwrite the existing daily field log and sync these edits across all devices?`,
           finalLabel: 'Yes, Save Changes',
@@ -1761,7 +2036,7 @@
           onConfirm: async () => {
             const res = await E().updateDailyLog(
               existingLog.id,
-              { date: nextDate, jobId: nextJobId, weather, crewCount, concreteYards: cy, notes },
+              { date: nextDate, jobId: nextJobId, weather, crewCount, concreteYards: cy, notes, photos: nextPhotos },
               reason
             );
             if (!res?.ok) return toast(res?.error || 'Could not update daily log.', true);
@@ -1780,10 +2055,12 @@
         weather,
         crewCount,
         concreteYards: cy,
-        notes
+        notes,
+        photos: nextPhotos
       });
       closeModal();
-      toast(`Daily log saved (${cy} CY).`, false);
+      const phSuffix = nextPhotos.length > 0 ? `, ${nextPhotos.length} photo${nextPhotos.length === 1 ? '' : 's'}` : '';
+      toast(`Daily log saved (${cy} CY${phSuffix}).`, false);
       renderBody();
     };
   }
@@ -1797,15 +2074,19 @@
     }
     const job = E().findJob(log.jobId);
     const jobName = job ? job.name : log.jobId;
+    const photoCount = (E().normalizeDailyLogPhotos ? E().normalizeDailyLogPhotos(log.photos) : []).length;
     const previewNotes = (log.notes || '').length > 90 ? `${log.notes.slice(0, 90)}…` : (log.notes || '');
+    const detailParts = [];
+    if (photoCount > 0) detailParts.push(`${photoCount} attached photo${photoCount === 1 ? '' : 's'} will also be removed`);
+    if (previewNotes) detailParts.push(previewNotes);
 
     doubleConfirmModal({
       step1Title: 'Delete Daily Field Log?',
       step2Title: 'Final Confirmation',
       entityLabel: 'Daily Field Log',
       itemSummary: `${jobName} — ${log.date} (${log.author || 'Supervisor'})`,
-      itemDetail: previewNotes,
-      step1Message: 'You are about to <strong>permanently delete</strong> this daily field report from the job log and cloud history.',
+      itemDetail: detailParts.join(' • '),
+      step1Message: 'You are about to <strong>permanently delete</strong> this daily field report and any attached photos from cloud storage.',
       step2Message: `<strong>Confirm permanent deletion:</strong> Delete this daily log for <strong>${esc(jobName)}</strong> on <strong>${esc(log.date)}</strong>? This cannot be undone.`,
       finalLabel: 'Yes, Delete Permanently',
       danger: true,
@@ -1819,10 +2100,11 @@
   }
 
   function openManualOrEditModal(existing = null) {
+    if (!roleInfo().isLead) return;
     const isEdit = Boolean(existing);
     const emps = E().getEmployees(true);
     const empId = isEdit ? existing.employeeId : (E().getActiveEmployee()?.id || emps[0]?.id || '');
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getLocalDateStr();
     const curPay = isEdit ? (existing.payId === 'PTO' ? 'PTO' : 'REG') : 'REG';
 
     openModal({
@@ -2074,6 +2356,12 @@
     } else if (id === 'tkSetupEmpSearch') {
       ui.setupEmpSearch = e.target.value;
       renderSetupEmpsListOnly();
+    } else if (id === 'tkCrewAtDate') {
+      ui.crewAtDate = e.target.value;
+    } else if (id === 'tkCrewAtTime') {
+      ui.crewAtTime = e.target.value;
+    } else if (id === 'tkCrewCustomJob' || id === 'tkCrewCustomCostCode') {
+      captureCrewFormDrafts();
     }
   }
 
@@ -2088,6 +2376,9 @@
     else if (id === 'tkTcStatus') { ui.tcFilterStatus = e.target.value; renderBody(); }
     else if (id === 'tkLogJobFilter') { ui.logJobFilter = e.target.value; renderBody(); }
     else if (id === 'tkWcScope') { ui.wcScopeJobId = e.target.value; renderBody(); }
+    else if (id === 'tkCrewAtDate') { ui.crewAtDate = e.target.value; }
+    else if (id === 'tkCrewAtTime') { ui.crewAtTime = e.target.value; }
+    else if (id === 'tkCrewWorkClass' || id === 'tkCrewCostCode') { captureCrewFormDrafts(); }
   }
 
   async function handleViewClick(e) {
@@ -2113,6 +2404,7 @@
     const btn = e.target.closest('[data-tk-act]');
     if (!btn) {
       if (ui.clockMenuOpen || ui.crewMenuOpen) {
+        if (ui.activeTab === 'crew') captureCrewFormDrafts();
         ui.clockMenuOpen = false;
         ui.crewMenuOpen = false;
         renderBody();
@@ -2124,7 +2416,7 @@
     const r = roleInfo();
     const user = E().getActiveEmployee();
 
-    // Clock actions
+    // Clock actions (Live-only for self-clock)
     if (act === 'toggle-clock-menu') { ui.clockMenuOpen = !ui.clockMenuOpen; renderBody(); return; }
     if (act === 'cancel-clock-form') { ui.clockFormOpen = false; renderBody(); return; }
     if (act === 'self-action') {
@@ -2182,12 +2474,37 @@
       return;
     }
 
-    // Supervisor Crew actions
-    if (act === 'toggle-crew-menu') { ui.crewMenuOpen = !ui.crewMenuOpen; renderBody(); return; }
-    if (act === 'crew-pick-mode') { ui.crewMode = btn.getAttribute('data-mode'); ui.crewMenuOpen = false; ui.crewSelected = []; renderBody(); return; }
-    if (act === 'crew-cancel-mode') { ui.crewMode = null; ui.crewSelected = []; renderBody(); return; }
+    // Supervisor Crew actions (strictly restricted to Supervisors/PM/Admin)
+    if (act === 'toggle-crew-menu' && r.isLead) {
+      captureCrewFormDrafts();
+      ui.crewMenuOpen = !ui.crewMenuOpen;
+      renderBody();
+      return;
+    }
+    if (act === 'crew-pick-mode' && r.isLead) {
+      const nextMode = btn.getAttribute('data-mode');
+      ui.crewMode = nextMode;
+      ui.crewMenuOpen = false;
+      ui.crewSelected = [];
+      ui.crewDraftHier = null;
+      if (isAtMode(nextMode)) {
+        const now = new Date();
+        ui.crewAtDate = getLocalDateStr(now);
+        ui.crewAtTime = getLocalTimeStr(now);
+      }
+      renderBody();
+      return;
+    }
+    if (act === 'crew-cancel-mode' && r.isLead) {
+      ui.crewMode = null;
+      ui.crewSelected = [];
+      ui.crewDraftHier = null;
+      renderBody();
+      return;
+    }
     if (act === 'open-roster' && r.isLead) { openRosterDrawer(); return; }
-    if (act === 'crew-select-eligible') {
+    if (act === 'crew-select-eligible' && r.isLead) {
+      captureCrewFormDrafts();
       const myIds = E().getSupervisorCrewIds();
       ui.crewSelected = E().getEmployees(true)
         .filter((emp) => myIds.includes(emp.id) && isEmpEligible(emp.id, ui.crewMode))
@@ -2195,7 +2512,8 @@
       renderBody();
       return;
     }
-    if (act === 'crew-toggle-emp') {
+    if (act === 'crew-toggle-emp' && r.isLead) {
+      captureCrewFormDrafts();
       const id = btn.getAttribute('data-emp-id');
       if (!isEmpEligible(id, ui.crewMode)) return;
       const idx = ui.crewSelected.indexOf(id);
@@ -2204,38 +2522,77 @@
       renderBody();
       return;
     }
-    if (act === 'crew-execute') {
+    if (act === 'crew-execute' && r.isLead) {
+      captureCrewFormDrafts();
       const mode = ui.crewMode;
       const ids = ui.crewSelected.slice();
       if (!mode || ids.length === 0) return;
+
+      const isAt = isAtMode(mode);
+      let atIso = null;
+      let atDisplay = '';
+      if (isAt) {
+        if (!ui.crewAtDate || !ui.crewAtTime) {
+          return toast('Select both a Date and Time first.', true);
+        }
+        const parsedAt = new Date(`${ui.crewAtDate}T${ui.crewAtTime}:00`);
+        if (Number.isNaN(parsedAt.getTime())) {
+          return toast('Enter a valid Date and Time.', true);
+        }
+        atIso = parsedAt.toISOString();
+        const tsCheck = E().validateCrewActionTimestamp(ids, mode, atIso);
+        if (!tsCheck.ok) return toast(tsCheck.error, true);
+        atDisplay = `${ui.crewAtDate} at ${formatDisplay12h(ui.crewAtTime)}`;
+      }
+
+      const needsHier = mode === 'clock_in' || mode === 'clock_in_at' || mode === 'switch' || mode === 'switch_at';
       let payload = null;
-      if (mode === 'clock_in' || mode === 'switch') {
+      if (needsHier) {
         payload = readHierarchy('tkCrew');
         const chk = E().validateHierarchy(payload);
         if (!chk.ok) return toast(chk.errors[0], true);
       }
+
       const names = ids.map((id) => E().findEmployee(id)?.full_name || id).join(', ');
-      const label = CREW_ACTIONS.find((a) => a.id === mode)?.label || mode;
+      const baseLabel = (CREW_ACTIONS.find((a) => a.id === mode)?.label || mode).replace(/\.\.\.$/, '');
+      const stampClause = isAt ? ` (${atDisplay})` : '';
 
       confirmModal({
-        title: `Confirm ${label}`,
-        message: `Apply "${label}" to ${ids.length} crew member(s): ${names}?`,
-        confirmLabel: `Confirm ${label}`,
-        danger: mode === 'clock_out',
+        title: `Confirm ${baseLabel}`,
+        message: `Apply "${baseLabel}"${stampClause} to ${ids.length} crew member(s): ${names}?`,
+        confirmLabel: `Confirm ${baseLabel}`,
+        danger: mode === 'clock_out' || mode === 'clock_out_at',
         onConfirm: async () => {
-          if (mode === 'clock_in' || mode === 'switch') {
+          if (mode === 'clock_in' || mode === 'clock_in_at' || mode === 'switch' || mode === 'switch_at') {
+            const isSwitch = mode === 'switch' || mode === 'switch_at';
             for (const eid of ids) {
-              if (mode === 'switch') await E().switchJobCode(eid, payload, 'Supervisor crew switch');
-              else await E().clockIn(eid, payload);
+              if (isSwitch) {
+                const res = await E().switchJobCode(
+                  eid,
+                  { ...payload, atIso },
+                  isAt ? `Supervisor crew switch (${atDisplay})` : 'Supervisor crew switch'
+                );
+                if (!res?.ok) { toast(res?.error || 'Switch failed.', true); return; }
+              } else {
+                const res = await E().clockIn(eid, { ...payload, atIso });
+                if (!res?.ok) { toast(res?.error || 'Clock in failed.', true); return; }
+              }
             }
-            toast(`${label} applied to ${ids.length} crew member(s).`, false);
-          } else if (mode === 'clock_out') {
+            toast(`${baseLabel}${stampClause} applied to ${ids.length} crew member(s).`, false);
+          } else if (mode === 'clock_out' || mode === 'clock_out_at') {
             const supJobId = (r.isSup && E().state.activeClocks[user.id]) ? E().state.activeClocks[user.id].jobId : '';
             const supIncluded = r.isSup && ids.includes(user.id);
-            for (const eid of ids) await E().clockOut(eid, { notes: 'Supervisor crew clock-out', signed: false });
-            toast(`Clocked out ${ids.length} crew member(s).`, false);
+            for (const eid of ids) {
+              await E().clockOut(eid, {
+                notes: isAt ? `Supervisor crew clock-out (${atDisplay})` : 'Supervisor crew clock-out',
+                signed: false,
+                atIso
+              });
+            }
+            toast(`Clocked out ${ids.length} crew member(s)${stampClause}.`, false);
             ui.crewMode = null;
             ui.crewSelected = [];
+            ui.crewDraftHier = null;
             renderBody();
             if (supIncluded) {
               openDailyLogModal({ defaultJobId: supJobId, authorObj: user, title: 'Supervisor Clock-Out Daily Log' });
@@ -2250,6 +2607,7 @@
           }
           ui.crewMode = null;
           ui.crewSelected = [];
+          ui.crewDraftHier = null;
           renderBody();
         }
       });
@@ -2315,10 +2673,18 @@
       return;
     }
 
-    // PTO & Field Log modals (including Edit & Double-Confirmed Delete)
+    // PTO & Field Log actions (Photos, Edit & Double-Confirmed Delete)
     if (act === 'open-pto-policy' && r.isAdmin) { openPtoPolicyModal(); return; }
     if (act === 'open-emp-pto' && r.isAdmin) { openEmployeePtoModal(btn.getAttribute('data-id')); return; }
     if (act === 'open-add-log' && r.isLead) { openDailyLogModal(); return; }
+    if (act === 'view-log-photo') {
+      const logId = btn.getAttribute('data-log-id');
+      const idx = parseInt(btn.getAttribute('data-photo-idx'), 10);
+      const log = E().state.dailyLogs.find((dl) => dl.id === logId);
+      const photos = log && E().normalizeDailyLogPhotos ? E().normalizeDailyLogPhotos(log.photos) : [];
+      if (photos[idx]?.url) openPhotoFullScreen(photos[idx].url);
+      return;
+    }
     if (act === 'edit-log') {
       const log = E().state.dailyLogs.find((dl) => dl.id === btn.getAttribute('data-id'));
       if (!log) return;
@@ -2664,11 +3030,13 @@
       E().subscribe(() => {
         if (ui.isOpen) {
           const activeId = document.activeElement?.id || '';
-          const typingInSearch = [
+          const typingInInput = [
             'tkPtoSearch',
             'tkSetupJobSearch',
             'tkSetupEmpSearch',
             'tkRosterSearch',
+            'tkCrewAtDate',
+            'tkCrewAtTime',
             'tkClockCustomJob',
             'tkClockCustomCostCode',
             'tkCrewCustomJob',
@@ -2676,7 +3044,7 @@
             'tkKioskCustomJob',
             'tkKioskCustomCostCode'
           ].includes(activeId);
-          if (!typingInSearch) renderBody();
+          if (!typingInInput) renderBody();
         }
       });
     }
