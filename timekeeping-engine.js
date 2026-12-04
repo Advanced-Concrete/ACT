@@ -2,10 +2,10 @@
 // ACT MASTER - TIMEKEEPING ENGINE (timekeeping-engine.js)
 // Hours-only field timekeeping, Prevailing Wage classification enforcement,
 // tiered anniversary PTO tracking, Daily Field Logs (CRUD + permanent
-// Supabase Storage photo attachments + audit), hardwired "Not Listed"
-// manual Job & Cost Code support, Supervisor backdated crew punches
-// ("Clock In At", "Clock Out At", "Switch At"), offline IndexedDB outbox
-// & Supabase Realtime.
+// Supabase Storage photo attachments + audit), Punch Verification Photos
+// (required for self-clock Crew on Clock In & End Break + Kiosk Clock In),
+// hardwired "Not Listed" manual Job & Cost Code support, Supervisor
+// backdated crew punches, offline IndexedDB outbox & Supabase Realtime.
 // - Zero payroll math, zero OT tiers, zero wage rates / dollar figures
 // - Exact punch-to-punch / minute-accurate hours with manual breaks only
 // - Crew members (even with self-clock) can NEVER backdate or edit timecards
@@ -18,6 +18,7 @@
   const LS_CACHE_KEY = 'act_timekeeping_cache_v1';
   const RULES_SETTINGS_ID = 'timekeeping_rules';
   const DAILY_LOG_PHOTO_BUCKET = 'daily-log-photos';
+  const PUNCH_PHOTO_BUCKET = 'time-punch-photos';
 
   const NOT_LISTED_JOB_ID = window.NOT_LISTED_JOB_ID || '__NOT_LISTED__';
   const CUSTOM_ENTRY_PREFIX = window.CUSTOM_ENTRY_PREFIX || 'CUSTOM::';
@@ -81,6 +82,11 @@
   function canManageCrewTime() {
     const role = getEffectiveRole();
     return role === 'admin' || role === 'pm' || role === 'supervisor';
+  }
+
+  // Crew members using self-clock must capture verification photos on Clock In & End Break
+  function requiresSelfClockPhoto() {
+    return getEffectiveRole() === 'crew';
   }
 
   function getEmployees(activeOnly = false) {
@@ -228,7 +234,7 @@
   }
 
   // =========================================================================
-  // 1B. DAILY LOG PHOTO COMPRESSION & SUPABASE STORAGE HELPERS
+  // 1B. PHOTO COMPRESSION & SUPABASE STORAGE HELPERS (DAILY LOGS + PUNCHES)
   // =========================================================================
   function normalizeDailyLogPhotos(photos) {
     if (!Array.isArray(photos)) return [];
@@ -239,6 +245,19 @@
         url: p.url.trim(),
         storagePath: p.storagePath || p.storage_path || '',
         caption: String(p.caption || '').trim(),
+        takenAt: p.takenAt || p.taken_at || new Date().toISOString()
+      }));
+  }
+
+  function normalizePunchPhotos(photos) {
+    if (!Array.isArray(photos)) return [];
+    return photos
+      .filter((p) => p && typeof p.url === 'string' && p.url.trim())
+      .map((p) => ({
+        id: p.id || makeId('PP'),
+        kind: p.kind === 'end_break' ? 'end_break' : 'clock_in',
+        url: p.url.trim(),
+        storagePath: p.storagePath || p.storage_path || '',
         takenAt: p.takenAt || p.taken_at || new Date().toISOString()
       }));
   }
@@ -311,6 +330,29 @@
     };
   }
 
+  async function compressPunchPhoto(fileOrDataUrl, kind = 'clock_in', maxDim = 960, quality = 0.76) {
+    if (!fileOrDataUrl) return null;
+    const cleanKind = kind === 'end_break' ? 'end_break' : 'clock_in';
+    if (typeof fileOrDataUrl === 'string' && fileOrDataUrl.startsWith('data:image/')) {
+      return {
+        id: makeId('PP'),
+        kind: cleanKind,
+        url: fileOrDataUrl,
+        storagePath: '',
+        takenAt: new Date().toISOString()
+      };
+    }
+    const base = await compressPhotoFile(fileOrDataUrl, maxDim, quality);
+    if (!base) return null;
+    return {
+      id: makeId('PP'),
+      kind: cleanKind,
+      url: base.url,
+      storagePath: '',
+      takenAt: new Date().toISOString()
+    };
+  }
+
   async function uploadDailyLogPhotosToStorage(sb, log) {
     const photos = normalizeDailyLogPhotos(log.photos);
     if (photos.length === 0) return [];
@@ -354,6 +396,72 @@
       }
     }
     return uploaded;
+  }
+
+  async function uploadPunchPhotosToStorage(sb, entryId, rawPhotos) {
+    const photos = normalizePunchPhotos(rawPhotos);
+    if (photos.length === 0) return [];
+
+    const uploaded = [];
+    for (const ph of photos) {
+      if (ph.url.startsWith('data:image/')) {
+        const blob = dataUrlToBlob(ph.url);
+        if (!blob) continue;
+        const safeEntryId = String(entryId || 'punch').replace(/[^a-zA-Z0-9_-]/g, '');
+        const safePhId = String(ph.id || makeId('PP')).replace(/[^a-zA-Z0-9_-]/g, '');
+        const storagePath = `punches/${safeEntryId}/${safePhId}.jpg`;
+
+        const { error } = await sb.storage
+          .from(PUNCH_PHOTO_BUCKET)
+          .upload(storagePath, blob, {
+            contentType: 'image/jpeg',
+            cacheControl: '31536000',
+            upsert: true
+          });
+
+        if (error) throw error;
+
+        const { data: pub } = sb.storage
+          .from(PUNCH_PHOTO_BUCKET)
+          .getPublicUrl(storagePath);
+
+        if (!pub?.publicUrl) {
+          throw new Error('Could not resolve uploaded punch photo URL.');
+        }
+
+        uploaded.push({
+          id: ph.id,
+          kind: ph.kind,
+          url: pub.publicUrl,
+          storagePath,
+          takenAt: ph.takenAt || new Date().toISOString()
+        });
+      } else {
+        uploaded.push(ph);
+      }
+    }
+    return uploaded;
+  }
+
+  function syncUploadedPunchPhotosIntoLocalState(entryId, empId, uploadedPhotos) {
+    const byId = new Map(uploadedPhotos.map((p) => [p.id, p]));
+    const replaceInList = (list) =>
+      normalizePunchPhotos(list).map((p) => (byId.has(p.id) ? byId.get(p.id) : p));
+
+    if (empId && tkState.activeClocks[empId] && tkState.activeClocks[empId].entryId === entryId) {
+      tkState.activeClocks[empId].punchPhotos = replaceInList(tkState.activeClocks[empId].punchPhotos);
+    }
+    const localTe = tkState.timeEntries.find((t) => t.id === entryId);
+    if (localTe) {
+      localTe.punchPhotos = replaceInList(localTe.punchPhotos);
+    }
+    tkState.outbox.forEach((op) => {
+      if (op.type === 'UPSERT_ACTIVE_CLOCK' && op.clock?.entryId === entryId) {
+        op.clock.punchPhotos = replaceInList(op.clock.punchPhotos);
+      } else if (op.type === 'UPSERT_TIME_ENTRY' && op.entry?.id === entryId) {
+        op.entry.punchPhotos = replaceInList(op.entry.punchPhotos);
+      }
+    });
   }
 
   // =========================================================================
@@ -957,6 +1065,7 @@
       injury_notes: te.injuryNotes || '',
       gps_in: te.gpsIn || null,
       notes: te.notes || '',
+      punch_photos: normalizePunchPhotos(te.punchPhotos),
       version: Number(te.version) || 1,
       idempotency_key: te.idempotencyKey || te.id,
       updated_at: new Date().toISOString()
@@ -982,6 +1091,7 @@
       injuryNotes: r.injury_notes || '',
       gpsIn: r.gps_in || null,
       notes: r.notes || '',
+      punchPhotos: normalizePunchPhotos(r.punch_photos),
       version: Number(r.version) || 1,
       idempotencyKey: r.idempotency_key || r.id,
       syncStatus: 'synced'
@@ -1001,6 +1111,7 @@
       current_break_start: ac.currentBreakStart || null,
       current_break_paid: Boolean(ac.currentBreakPaid),
       gps_in: ac.gpsIn || null,
+      punch_photos: normalizePunchPhotos(ac.punchPhotos),
       updated_at: new Date().toISOString()
     };
   }
@@ -1017,7 +1128,8 @@
       onBreak: Boolean(r.on_break),
       currentBreakStart: r.current_break_start || null,
       currentBreakPaid: Boolean(r.current_break_paid),
-      gpsIn: r.gps_in || null
+      gpsIn: r.gps_in || null,
+      punchPhotos: normalizePunchPhotos(r.punch_photos)
     };
   }
 
@@ -1036,10 +1148,26 @@
         try {
           let err = null;
           if (op.type === 'UPSERT_ACTIVE_CLOCK') {
+            const uploadedPunchPhotos = await uploadPunchPhotosToStorage(
+              sb,
+              op.clock.entryId || op.clock.employeeId,
+              op.clock.punchPhotos
+            );
+            op.clock.punchPhotos = uploadedPunchPhotos;
+            syncUploadedPunchPhotosIntoLocalState(op.clock.entryId, op.clock.employeeId, uploadedPunchPhotos);
+
             ({ error: err } = await sb.from('active_clocks').upsert(toDbActiveClock(op.clock), { onConflict: 'employee_id' }));
           } else if (op.type === 'DELETE_ACTIVE_CLOCK') {
             ({ error: err } = await sb.from('active_clocks').delete().eq('employee_id', op.employeeId));
           } else if (op.type === 'UPSERT_TIME_ENTRY') {
+            const uploadedPunchPhotos = await uploadPunchPhotosToStorage(
+              sb,
+              op.entry.id,
+              op.entry.punchPhotos
+            );
+            op.entry.punchPhotos = uploadedPunchPhotos;
+            syncUploadedPunchPhotosIntoLocalState(op.entry.id, op.entry.employeeId, uploadedPunchPhotos);
+
             ({ error: err } = await sb.from('time_entries').upsert(toDbTimeEntry(op.entry), { onConflict: 'id' }));
             if (!err) {
               const local = tkState.timeEntries.find((t) => t.id === op.entry.id);
@@ -1047,6 +1175,13 @@
             }
           } else if (op.type === 'DELETE_TIME_ENTRY') {
             ({ error: err } = await sb.from('time_entries').delete().eq('id', op.entryId));
+            if (!err && Array.isArray(op.storagePaths) && op.storagePaths.length > 0) {
+              try {
+                await sb.storage.from(PUNCH_PHOTO_BUCKET).remove(op.storagePaths);
+              } catch (stErr) {
+                console.warn('[Timekeeping] Punch photo cleanup skipped:', stErr?.message || stErr);
+              }
+            }
           } else if (op.type === 'UPSERT_DAILY_LOG') {
             const uploadedPhotos = await uploadDailyLogPhotosToStorage(sb, op.log);
             op.log.photos = uploadedPhotos;
@@ -1319,7 +1454,7 @@
     });
   }
 
-  async function clockIn(empId, { jobId, workClassId = '', costCodeId = '', atIso = null }) {
+  async function clockIn(empId, { jobId, workClassId = '', costCodeId = '', atIso = null, punchPhoto = null }) {
     let punchDate = new Date();
     const isBackdated = Boolean(atIso);
 
@@ -1329,12 +1464,20 @@
       punchDate = tsCheck.date;
     }
 
+    if (requiresSelfClockPhoto() && !punchPhoto) {
+      return { ok: false, error: 'A verification photo is required to clock in.' };
+    }
+
     const normCc = normalizeCustomCostCode(jobId, costCodeId);
     const check = validateHierarchy({ jobId, workClassId, costCodeId: normCc });
     if (!check.ok) {
       return { ok: false, error: check.errors[0] };
     }
     const gps = isBackdated ? null : await captureGpsNonBlocking();
+    const punchPhotos = punchPhoto
+      ? normalizePunchPhotos([{ ...punchPhoto, kind: 'clock_in' }])
+      : [];
+
     const clockObj = {
       employeeId: empId,
       entryId: makeId('TE'),
@@ -1346,14 +1489,15 @@
       onBreak: false,
       currentBreakStart: null,
       currentBreakPaid: false,
-      gpsIn: gps
+      gpsIn: gps,
+      punchPhotos
     };
     tkState.activeClocks[empId] = clockObj;
-    queueOutboxOp({ type: 'UPSERT_ACTIVE_CLOCK', clock: clockObj });
+    queueOutboxOp({ type: 'UPSERT_ACTIVE_CLOCK', clock: { ...clockObj, punchPhotos: [...punchPhotos] } });
     recordAudit(
       empId,
       isBackdated ? 'CLOCK_IN_AT' : 'CLOCK_IN',
-      `Clocked in on ${check.job.name}${isBackdated ? ` (set to ${formatStampShort(punchDate)})` : ''}`
+      `Clocked in on ${check.job.name}${isBackdated ? ` (set to ${formatStampShort(punchDate)})` : ''}${punchPhotos.length ? ' (Photo Verified)' : ''}`
     );
     await persistLocal();
     emitChange();
@@ -1367,16 +1511,25 @@
     ac.onBreak = true;
     ac.currentBreakStart = new Date().toISOString();
     ac.currentBreakPaid = Boolean(paid);
-    queueOutboxOp({ type: 'UPSERT_ACTIVE_CLOCK', clock: { ...ac } });
+    queueOutboxOp({
+      type: 'UPSERT_ACTIVE_CLOCK',
+      clock: { ...ac, punchPhotos: normalizePunchPhotos(ac.punchPhotos) }
+    });
     await persistLocal();
     emitChange();
     flushOutbox();
     return true;
   }
 
-  async function endBreak(empId) {
+  async function endBreak(empId, { punchPhoto = null } = {}) {
     const ac = tkState.activeClocks[empId];
-    if (!ac || !ac.onBreak) return 0;
+    if (!ac || !ac.onBreak) return null;
+
+    if (requiresSelfClockPhoto() && !punchPhoto) {
+      notify('A verification photo is required to end your break.', true);
+      return null;
+    }
+
     const mins = Math.max(1, Math.round((Date.now() - new Date(ac.currentBreakStart).getTime()) / 60000));
     ac.breaks = Array.isArray(ac.breaks) ? ac.breaks : [];
     ac.breaks.push({
@@ -1388,7 +1541,21 @@
     ac.onBreak = false;
     ac.currentBreakStart = null;
     ac.currentBreakPaid = false;
-    queueOutboxOp({ type: 'UPSERT_ACTIVE_CLOCK', clock: { ...ac } });
+
+    const existingPhotos = normalizePunchPhotos(ac.punchPhotos);
+    if (punchPhoto) {
+      const normalizedNew = normalizePunchPhotos([{ ...punchPhoto, kind: 'end_break' }]);
+      existingPhotos.push(...normalizedNew);
+    }
+    ac.punchPhotos = existingPhotos;
+
+    queueOutboxOp({
+      type: 'UPSERT_ACTIVE_CLOCK',
+      clock: { ...ac, punchPhotos: [...existingPhotos] }
+    });
+    if (punchPhoto) {
+      recordAudit(empId, 'END_BREAK', `Ended break (${mins}m, Photo Verified)`);
+    }
     await persistLocal();
     emitChange();
     flushOutbox();
@@ -1440,6 +1607,7 @@
     const endTime = `${pad2(endD.getHours())}:${pad2(endD.getMinutes())}`;
     const unpaidBreakMin = closedBreaks.filter((b) => !b.paid).reduce((s, b) => s + (Number(b.minutes) || 0), 0);
     const paidBreakMin = closedBreaks.filter((b) => b.paid).reduce((s, b) => s + (Number(b.minutes) || 0), 0);
+    const punchPhotos = normalizePunchPhotos(ac.punchPhotos);
 
     const entry = {
       id: ac.entryId || makeId('TE'),
@@ -1459,6 +1627,7 @@
       injuryNotes: injuryNotes || '',
       gpsIn: ac.gpsIn || null,
       notes: notes || (injuryReported ? `INJURY REPORTED: ${injuryNotes}` : ''),
+      punchPhotos,
       version: 1,
       idempotencyKey: makeId('IDEM'),
       syncStatus: isAppOnline() ? 'synced' : 'pending'
@@ -1467,7 +1636,7 @@
     tkState.timeEntries.unshift(entry);
     delete tkState.activeClocks[empId];
 
-    queueOutboxOp({ type: 'UPSERT_TIME_ENTRY', entry });
+    queueOutboxOp({ type: 'UPSERT_TIME_ENTRY', entry: { ...entry, punchPhotos: [...punchPhotos] } });
     queueOutboxOp({ type: 'DELETE_ACTIVE_CLOCK', employeeId: empId });
     recordAudit(
       entry.id,
@@ -1485,6 +1654,10 @@
     if (atIso) {
       const tsCheck = validateCrewActionTimestamp([empId], 'switch_at', atIso);
       if (!tsCheck.ok) return { ok: false, error: tsCheck.error };
+    }
+
+    if (requiresSelfClockPhoto() && !payload?.punchPhoto) {
+      return { ok: false, error: 'A verification photo is required to clock into the new job.' };
     }
 
     const normPayload = {
@@ -1540,6 +1713,7 @@
       injuryNotes: '',
       gpsIn: null,
       notes: (data.notes || '').trim(),
+      punchPhotos: [],
       version: 1,
       idempotencyKey: makeId('IDEM'),
       syncStatus: isAppOnline() ? 'synced' : 'pending'
@@ -1598,7 +1772,10 @@
     tkState.outbox = tkState.outbox.filter(
       (o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === entry.id)
     );
-    queueOutboxOp({ type: 'UPSERT_TIME_ENTRY', entry: { ...entry } });
+    queueOutboxOp({
+      type: 'UPSERT_TIME_ENTRY',
+      entry: { ...entry, punchPhotos: normalizePunchPhotos(entry.punchPhotos) }
+    });
     recordAudit(entry.id, 'EDIT', `Edited timecard: ${reason || 'Adjusted hours'}`);
     await persistLocal();
     emitChange();
@@ -1615,7 +1792,10 @@
     tkState.outbox = tkState.outbox.filter(
       (o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === entry.id)
     );
-    queueOutboxOp({ type: 'UPSERT_TIME_ENTRY', entry: { ...entry } });
+    queueOutboxOp({
+      type: 'UPSERT_TIME_ENTRY',
+      entry: { ...entry, punchPhotos: normalizePunchPhotos(entry.punchPhotos) }
+    });
     recordAudit(entry.id, nextStatus.toUpperCase(), `Timecard marked ${nextStatus}`);
     await persistLocal();
     emitChange();
@@ -1633,7 +1813,10 @@
       tkState.outbox = tkState.outbox.filter(
         (o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === te.id)
       );
-      queueOutboxOp({ type: 'UPSERT_TIME_ENTRY', entry: { ...te } });
+      queueOutboxOp({
+        type: 'UPSERT_TIME_ENTRY',
+        entry: { ...te, punchPhotos: normalizePunchPhotos(te.punchPhotos) }
+      });
     });
     recordAudit('BULK', toStatus.toUpperCase(), `Bulk moved ${targets.length} entries to ${toStatus}`);
     await persistLocal();
@@ -1646,12 +1829,18 @@
     if (getEffectiveRole() !== 'admin') return false;
     const idx = tkState.timeEntries.findIndex((t) => t.id === entryId);
     if (idx === -1) return false;
-    if (tkState.timeEntries[idx].status === 'Locked') return false;
+    const target = tkState.timeEntries[idx];
+    if (target.status === 'Locked') return false;
+
+    const storagePaths = normalizePunchPhotos(target.punchPhotos)
+      .map((p) => p.storagePath)
+      .filter(Boolean);
+
     tkState.timeEntries.splice(idx, 1);
     tkState.outbox = tkState.outbox.filter(
       (o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === entryId)
     );
-    queueOutboxOp({ type: 'DELETE_TIME_ENTRY', entryId });
+    queueOutboxOp({ type: 'DELETE_TIME_ENTRY', entryId, storagePaths });
     recordAudit(entryId, 'DELETE', reason || 'Deleted time entry');
     await persistLocal();
     emitChange();
@@ -2034,8 +2223,19 @@
       if (Array.isArray(cached.workClassifications) && cached.workClassifications.length) {
         tkState.workClassifications = cached.workClassifications;
       }
-      if (cached.activeClocks && typeof cached.activeClocks === 'object') tkState.activeClocks = cached.activeClocks;
-      if (Array.isArray(cached.timeEntries)) tkState.timeEntries = cached.timeEntries;
+      if (cached.activeClocks && typeof cached.activeClocks === 'object') {
+        const cleanClocks = {};
+        Object.entries(cached.activeClocks).forEach(([k, v]) => {
+          if (v) cleanClocks[k] = { ...v, punchPhotos: normalizePunchPhotos(v.punchPhotos) };
+        });
+        tkState.activeClocks = cleanClocks;
+      }
+      if (Array.isArray(cached.timeEntries)) {
+        tkState.timeEntries = cached.timeEntries.map((te) => ({
+          ...te,
+          punchPhotos: normalizePunchPhotos(te.punchPhotos)
+        }));
+      }
       if (Array.isArray(cached.dailyLogs)) {
         tkState.dailyLogs = cached.dailyLogs.map((dl) => ({
           ...dl,
@@ -2079,7 +2279,9 @@
     getCustomEntryText,
     makeCustomEntryId,
     compressPhotoFile,
+    compressPunchPhoto,
     normalizeDailyLogPhotos,
+    normalizePunchPhotos,
     init,
     syncFromSupabase,
     flushOutbox,
@@ -2092,6 +2294,7 @@
     isOnline: isAppOnline,
     getEffectiveRole,
     canManageCrewTime,
+    requiresSelfClockPhoto,
     getEmployees,
     getJobs,
     getCustomJobsFromHistory,
