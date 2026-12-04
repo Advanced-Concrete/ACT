@@ -1,12 +1,12 @@
 // =========================================================================
 // ACT MASTER - TIMEKEEPING ENGINE (timekeeping-engine.js)
 // Hours-only field timekeeping, Prevailing Wage classification enforcement,
-// tiered anniversary PTO tracking, Daily Field Logs (CRUD + permanent
-// Supabase Storage photo attachments + audit), Punch Verification Photos
-// (required for self-clock Crew on Clock In & End Break + Kiosk Clock In),
-// hardwired "Not Listed" manual Job & Cost Code support, Supervisor
-// backdated crew punches ("Clock In At", "Clock Out At", "Switch At",
-// "Start Break At", "End Break At"), offline IndexedDB outbox & Realtime.
+// tiered anniversary PTO tracking, Multi-Day PTO & PTO Requests (8h/day
+// total default net of regular time, strict 40h/wk combined cap), Daily Field
+// Logs (CRUD + permanent Supabase Storage photos + audit), Punch Verification
+// Photos (Clock In & End Break for self-clock Crew + Kiosk), hardwired "Not
+// Listed" manual Job & Cost Code support, Supervisor backdated crew punches,
+// offline IndexedDB outbox & Supabase Realtime.
 // - Zero payroll math, zero OT tiers, zero wage rates / dollar figures
 // - Exact punch-to-punch / minute-accurate hours with manual breaks only
 // - Crew members (even with self-clock) can NEVER backdate or edit timecards
@@ -20,6 +20,8 @@
   const RULES_SETTINGS_ID = 'timekeeping_rules';
   const DAILY_LOG_PHOTO_BUCKET = 'daily-log-photos';
   const PUNCH_PHOTO_BUCKET = 'time-punch-photos';
+  const PTO_DAILY_TARGET_HOURS = 8;
+  const PTO_WEEKLY_COMBINED_CAP = 40;
 
   const NOT_LISTED_JOB_ID = window.NOT_LISTED_JOB_ID || '__NOT_LISTED__';
   const CUSTOM_ENTRY_PREFIX = window.CUSTOM_ENTRY_PREFIX || 'CUSTOM::';
@@ -592,6 +594,12 @@
     });
   }
 
+  function sortTimeEntriesInPlace() {
+    tkState.timeEntries.sort((a, b) =>
+      `${b.date}T${b.startTime}`.localeCompare(`${a.date}T${a.startTime}`)
+    );
+  }
+
   function recordAudit(entity, action, summary) {
     const actor = getActiveEmployee()?.full_name || 'System';
     const row = {
@@ -617,6 +625,14 @@
 
   function formatIsoDateLocal(d) {
     return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  }
+
+  function parseIsoDateLocal(isoDateStr) {
+    const parts = String(isoDateStr || '').split('-').map(Number);
+    if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return null;
+    const d = new Date(parts[0], parts[1] - 1, parts[2]);
+    if (Number.isNaN(d.getTime())) return null;
+    return d;
   }
 
   function formatStampShort(d) {
@@ -749,10 +765,19 @@
     };
   }
 
+  function getWeekBoundsForDate(isoDateStr) {
+    const d = parseIsoDateLocal(isoDateStr) || new Date();
+    return getWeekBounds(0, d);
+  }
+
   function parseTimeToMinutes(hhmm) {
     if (!hhmm || !String(hhmm).includes(':')) return 0;
     const [h, m] = String(hhmm).split(':').map(Number);
     return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
+  }
+
+  function isPtoPayId(payId) {
+    return payId === 'PTO' || payId === 'VAC' || payId === 'SICK';
   }
 
   // Exact punch-to-punch / minute-accurate hours (manual breaks only, zero rounding)
@@ -762,13 +787,23 @@
     const end = parseTimeToMinutes(entry.endTime);
     const rawMin = end >= start ? end - start : (1440 - start) + end;
 
-    if (entry.payId === 'PTO' || entry.payId === 'VAC' || entry.payId === 'SICK') {
+    if (isPtoPayId(entry.payId)) {
       return Math.max(0, +(rawMin / 60).toFixed(2));
     }
 
     const unpaidBreak = Math.max(0, Number(entry.unpaidBreakMin) || 0);
     const netMin = Math.max(0, rawMin - unpaidBreak);
     return +(netMin / 60).toFixed(2);
+  }
+
+  function hoursToPtoWindow(hours) {
+    const clampedMin = Math.min(24 * 60 - 1, Math.max(1, Math.round((Number(hours) || 0) * 60)));
+    const startMin = clampedMin <= 16 * 60 ? 8 * 60 : 0; // 08:00 start whenever it fits in same day
+    const endMin = startMin + clampedMin;
+    return {
+      startTime: `${pad2(Math.floor(startMin / 60))}:${pad2(startMin % 60)}`,
+      endTime: `${pad2(Math.floor(endMin / 60))}:${pad2(endMin % 60)}`
+    };
   }
 
   function getActiveClockHours(ac) {
@@ -788,6 +823,12 @@
   function getEntriesForWeek(weekOffset = 0) {
     const { startDate, endDate } = getWeekBounds(weekOffset);
     return tkState.timeEntries.filter((te) => te.date >= startDate && te.date <= endDate);
+  }
+
+  function getPendingPtoRequests() {
+    return tkState.timeEntries
+      .filter((te) => te.status === 'Requested' && isPtoPayId(te.payId))
+      .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
   }
 
   // =========================================================================
@@ -867,7 +908,7 @@
   }
 
   // =========================================================================
-  // 6. COMBINED PTO ENGINE (ANNIVERSARY GRANT + TIERED ACCRUAL)
+  // 6. COMBINED PTO ENGINE (ANNIVERSARY GRANT, TIERED ACCRUAL & 8h/40h CAP)
   // =========================================================================
   function getEmployeePtoPolicy(emp) {
     const std = (tkState.rules && tkState.rules.ptoPolicy) ? tkState.rules.ptoPolicy : DEFAULT_RULES.ptoPolicy;
@@ -891,6 +932,174 @@
     let next = new Date(today.getFullYear(), m - 1, d);
     if (next <= today) next = new Date(today.getFullYear() + 1, m - 1, d);
     return formatIsoDateLocal(next);
+  }
+
+  function getEmployeeDayHours(empId, isoDateStr, excludeEntryId = null) {
+    let regHours = 0;
+    let ptoHours = 0;
+
+    tkState.timeEntries.forEach((te) => {
+      if (te.employeeId !== empId || te.date !== isoDateStr) return;
+      if (excludeEntryId && te.id === excludeEntryId) return;
+      const hrs = calcEntryHours(te);
+      if (isPtoPayId(te.payId)) ptoHours += hrs;
+      else regHours += hrs;
+    });
+
+    const ac = tkState.activeClocks[empId];
+    if (ac && ac.clockInIso && formatIsoDateLocal(new Date(ac.clockInIso)) === isoDateStr) {
+      regHours += getActiveClockHours(ac);
+    }
+
+    regHours = +regHours.toFixed(2);
+    ptoHours = +ptoHours.toFixed(2);
+    const totalHours = +(regHours + ptoHours).toFixed(2);
+    const defaultPtoHours = Math.max(0, +(PTO_DAILY_TARGET_HOURS - totalHours).toFixed(2));
+
+    return { regHours, ptoHours, totalHours, defaultPtoHours };
+  }
+
+  function getEmployeeWeekHours(empId, isoDateStr, excludeEntryId = null) {
+    const bounds = getWeekBoundsForDate(isoDateStr);
+    let regHours = 0;
+    let ptoHours = 0;
+
+    tkState.timeEntries.forEach((te) => {
+      if (te.employeeId !== empId) return;
+      if (excludeEntryId && te.id === excludeEntryId) return;
+      if (te.date < bounds.startDate || te.date > bounds.endDate) return;
+      const hrs = calcEntryHours(te);
+      if (isPtoPayId(te.payId)) ptoHours += hrs;
+      else regHours += hrs;
+    });
+
+    const ac = tkState.activeClocks[empId];
+    if (ac && ac.clockInIso) {
+      const acDate = formatIsoDateLocal(new Date(ac.clockInIso));
+      if (acDate >= bounds.startDate && acDate <= bounds.endDate) {
+        regHours += getActiveClockHours(ac);
+      }
+    }
+
+    regHours = +regHours.toFixed(2);
+    ptoHours = +ptoHours.toFixed(2);
+    const combinedHours = +(regHours + ptoHours).toFixed(2);
+    const remainingPtoRoom = Math.max(0, +(PTO_WEEKLY_COMBINED_CAP - combinedHours).toFixed(2));
+
+    return {
+      bounds,
+      regHours,
+      ptoHours,
+      combinedHours,
+      remainingPtoRoom,
+      weeklyCap: PTO_WEEKLY_COMBINED_CAP
+    };
+  }
+
+  function planPtoEntries({
+    employeeId,
+    startDate,
+    endDate = '',
+    multiDay = false,
+    skipWeekends = true,
+    customSingleDayHours = null,
+    excludeEntryId = null
+  }) {
+    if (!employeeId) return { ok: false, error: 'Select an employee.', days: [] };
+    const startD = parseIsoDateLocal(startDate);
+    if (!startD) return { ok: false, error: 'Select a valid start date.', days: [] };
+
+    const endD = multiDay ? (parseIsoDateLocal(endDate || startDate) || startD) : startD;
+    if (endD < startD) {
+      return { ok: false, error: 'End date must be on or after the start date.', days: [] };
+    }
+
+    const totalCalDays = Math.round((endD.getTime() - startD.getTime()) / (24 * 3600 * 1000)) + 1;
+    if (totalCalDays > 31) {
+      return { ok: false, error: 'Multi-day PTO range cannot exceed 31 days at once.', days: [] };
+    }
+
+    const dates = [];
+    for (let i = 0; i < totalCalDays; i++) {
+      const cur = new Date(startD.getFullYear(), startD.getMonth(), startD.getDate() + i);
+      const dow = cur.getDay();
+      if (multiDay && skipWeekends && (dow === 0 || dow === 6)) continue;
+      dates.push(formatIsoDateLocal(cur));
+    }
+
+    if (dates.length === 0) {
+      return {
+        ok: false,
+        error: 'No workdays fall in that date range (uncheck "Skip Sat / Sun" to include weekends).',
+        days: []
+      };
+    }
+
+    const weekBatchAdded = new Map();
+    const weekBaseCache = new Map();
+    const days = [];
+    let totalPlannedHours = 0;
+    let totalTrimmedByCap = 0;
+
+    for (const dateStr of dates) {
+      const dayInfo = getEmployeeDayHours(employeeId, dateStr, excludeEntryId);
+      const bounds = getWeekBoundsForDate(dateStr);
+      const wkKey = bounds.startDate;
+      if (!weekBaseCache.has(wkKey)) {
+        weekBaseCache.set(wkKey, getEmployeeWeekHours(employeeId, dateStr, excludeEntryId));
+      }
+      const wkBase = weekBaseCache.get(wkKey);
+      const addedSoFar = weekBatchAdded.get(wkKey) || 0;
+      const weekCombinedBefore = +(wkBase.combinedHours + addedSoFar).toFixed(2);
+      const weekRemaining = Math.max(0, +(PTO_WEEKLY_COMBINED_CAP - weekCombinedBefore).toFixed(2));
+
+      const defaultHours = dayInfo.defaultPtoHours;
+      let desiredHours = defaultHours;
+      if (!multiDay && customSingleDayHours !== null && customSingleDayHours !== '' && Number.isFinite(Number(customSingleDayHours))) {
+        desiredHours = Math.max(0, +Number(customSingleDayHours).toFixed(2));
+      }
+
+      const plannedHours = +Math.min(desiredHours, weekRemaining).toFixed(2);
+      const trimmed = Math.max(0, +(desiredHours - plannedHours).toFixed(2));
+      const cappedByWeek = trimmed > 0.001;
+
+      weekBatchAdded.set(wkKey, +(addedSoFar + plannedHours).toFixed(2));
+      totalPlannedHours = +(totalPlannedHours + plannedHours).toFixed(2);
+      totalTrimmedByCap = +(totalTrimmedByCap + trimmed).toFixed(2);
+
+      days.push({
+        date: dateStr,
+        weekStart: wkKey,
+        weekLabel: bounds.label,
+        existingReg: dayInfo.regHours,
+        existingPto: dayInfo.ptoHours,
+        existingDayTotal: dayInfo.totalHours,
+        defaultHours,
+        desiredHours,
+        plannedHours,
+        cappedByWeek,
+        trimmedHours: trimmed,
+        weekCombinedBefore,
+        weekCombinedAfter: +(weekCombinedBefore + plannedHours).toFixed(2),
+        weekRemainingBefore: weekRemaining
+      });
+    }
+
+    const emp = findEmployee(employeeId);
+    const ptoStatus = calcEmployeePtoStatus(emp);
+
+    return {
+      ok: true,
+      employeeId,
+      multiDay: Boolean(multiDay),
+      days,
+      billableDayCount: days.filter((d) => d.plannedHours > 0).length,
+      totalPlannedHours,
+      totalTrimmedByCap,
+      anyCappedByWeek: totalTrimmedByCap > 0.001,
+      availablePto: ptoStatus.availableHours,
+      exceedsBalance: totalPlannedHours > ptoStatus.availableHours + 0.001
+    };
   }
 
   function calcEmployeePtoStatus(emp) {
@@ -921,7 +1130,7 @@
     tkState.timeEntries.forEach((te) => {
       if (te.employeeId !== emp.id) return;
       const hrs = calcEntryHours(te);
-      if (te.payId === 'PTO' || te.payId === 'VAC' || te.payId === 'SICK') {
+      if (isPtoPayId(te.payId)) {
         usedHours += hrs;
       } else {
         workedHours += hrs;
@@ -1036,7 +1245,7 @@
       if (status !== 'Approved' && status !== 'Locked' && status !== 'Live') bucket.unapprovedCount += 1;
       if (status === 'Live') bucket.isLive = true;
 
-      if (payId === 'PTO' || payId === 'VAC' || payId === 'SICK') {
+      if (isPtoPayId(payId)) {
         bucket.ptoHours = +(bucket.ptoHours + hrs).toFixed(2);
         bucket.totalHours = +(bucket.totalHours + hrs).toFixed(2);
         return;
@@ -1068,6 +1277,7 @@
     };
 
     entries.forEach((te) => {
+      if (te.status === 'Requested') return; // Pending PTO requests don't count in official summary until approved
       const hrs = calcEntryHours(te);
       addLine(te.employeeId, te.jobId, te.workClassId, te.costCodeId, te.payId, hrs, te.date, te.status, te.signedByEmp, te.id);
     });
@@ -1084,12 +1294,12 @@
       .filter((r) => r.entryCount > 0 || r.employee.active !== false)
       .sort((a, b) => (b.totalHours - a.totalHours) || String(a.employee.full_name).localeCompare(String(b.employee.full_name)));
 
-    return { bounds, rows, pwLines, entries };
+    return { bounds, rows, pwLines, entries: entries.filter((te) => te.status !== 'Requested') };
   }
 
   function getJobHoursSummary(jobId) {
     let totalHours = 0;
-    const jobEntries = tkState.timeEntries.filter((te) => te.jobId === jobId);
+    const jobEntries = tkState.timeEntries.filter((te) => te.jobId === jobId && te.status !== 'Requested');
     jobEntries.forEach((te) => { totalHours += calcEntryHours(te); });
     const liveClocks = Object.values(tkState.activeClocks).filter((ac) => ac.jobId === jobId);
     liveClocks.forEach((ac) => { totalHours += getActiveClockHours(ac); });
@@ -1402,9 +1612,8 @@
         tkState.timeEntries.forEach((localTe) => {
           if (pendingEntryIds.has(localTe.id)) merged.set(localTe.id, localTe);
         });
-        tkState.timeEntries = Array.from(merged.values()).sort((a, b) =>
-          `${b.date}T${b.startTime}`.localeCompare(`${a.date}T${a.startTime}`)
-        );
+        tkState.timeEntries = Array.from(merged.values());
+        sortTimeEntriesInPlace();
       }
 
       if (includeAll) {
@@ -1485,7 +1694,7 @@
   }
 
   // =========================================================================
-  // 9. PUNCHING, CREW ROSTER, TIMECARD, DAILY LOG & SETUP MUTATIONS
+  // 9. PUNCHING, CREW ROSTER, TIMECARD, PTO, DAILY LOG & SETUP MUTATIONS
   // =========================================================================
   function captureGpsNonBlocking() {
     return new Promise((resolve) => {
@@ -1728,6 +1937,7 @@
     };
 
     tkState.timeEntries.unshift(entry);
+    sortTimeEntriesInPlace();
     delete tkState.activeClocks[empId];
 
     queueOutboxOp({ type: 'UPSERT_TIME_ENTRY', entry: { ...entry, punchPhotos: [...punchPhotos] } });
@@ -1769,12 +1979,171 @@
     return clockIn(empId, normPayload);
   }
 
+  // Multi-day or single-day PTO creation & Employee PTO Requests (8h/day default, 40h/wk cap)
+  async function submitPtoBatch({
+    employeeId,
+    startDate,
+    endDate = '',
+    multiDay = false,
+    skipWeekends = true,
+    customSingleDayHours = null,
+    notes = '',
+    isRequest = false
+  }) {
+    const activeEmp = getActiveEmployee();
+    const targetEmpId = isRequest ? (activeEmp?.id || employeeId) : employeeId;
+
+    if (!isRequest && !canManageCrewTime()) {
+      return { ok: false, error: 'Only supervisors or admins can directly add PTO. Use Request PTO instead.' };
+    }
+    if (isRequest && !canManageCrewTime() && targetEmpId !== activeEmp?.id) {
+      return { ok: false, error: 'You can only submit PTO requests for yourself.' };
+    }
+
+    const plan = planPtoEntries({
+      employeeId: targetEmpId,
+      startDate,
+      endDate,
+      multiDay,
+      skipWeekends,
+      customSingleDayHours
+    });
+    if (!plan.ok) return plan;
+
+    const billableDays = plan.days.filter((d) => d.plannedHours > 0);
+    if (billableDays.length === 0) {
+      const hitWeekCap = plan.days.some((d) => d.weekRemainingBefore <= 0.001);
+      return {
+        ok: false,
+        error: hitWeekCap
+          ? 'Already at or above 40.00 combined hours for the selected week(s) — no PTO room remaining.'
+          : 'No PTO hours to add (selected day(s) already have 8.00+ hours recorded).'
+      };
+    }
+
+    const defaultJobId = getJobs(false)[0]?.id || 'PTO';
+    const cleanNote = String(notes || '').trim();
+    const createdEntries = [];
+
+    for (const d of billableDays) {
+      const win = hoursToPtoWindow(d.plannedHours);
+      const entry = {
+        id: makeId('TE'),
+        employeeId: targetEmpId,
+        date: d.date,
+        startTime: win.startTime,
+        endTime: win.endTime,
+        unpaidBreakMin: 0,
+        paidBreakMin: 0,
+        payId: 'PTO',
+        jobId: defaultJobId,
+        workClassId: '',
+        costCodeId: '',
+        status: isRequest ? 'Requested' : 'Draft',
+        signedByEmp: Boolean(isRequest),
+        injuryReported: false,
+        injuryNotes: '',
+        gpsIn: null,
+        notes: cleanNote || (isRequest ? 'PTO Request' : 'PTO'),
+        punchPhotos: [],
+        version: 1,
+        idempotencyKey: makeId('IDEM'),
+        syncStatus: isAppOnline() ? 'synced' : 'pending'
+      };
+      tkState.timeEntries.unshift(entry);
+      queueOutboxOp({ type: 'UPSERT_TIME_ENTRY', entry: { ...entry } });
+      createdEntries.push(entry);
+    }
+
+    sortTimeEntriesInPlace();
+    const empName = findEmployee(targetEmpId)?.full_name || targetEmpId;
+    const rangeLabel = billableDays.length === 1
+      ? billableDays[0].date
+      : `${billableDays[0].date} to ${billableDays[billableDays.length - 1].date} (${billableDays.length} days)`;
+
+    recordAudit(
+      createdEntries[0].id,
+      isRequest ? 'PTO_REQUEST' : 'PTO_ADD',
+      `${isRequest ? 'Requested' : 'Added'} ${plan.totalPlannedHours.toFixed(2)}h PTO for ${empName} (${rangeLabel})${plan.anyCappedByWeek ? ' [40h/wk capped]' : ''}`
+    );
+
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+
+    return {
+      ok: true,
+      entries: createdEntries,
+      totalHours: plan.totalPlannedHours,
+      cappedByWeek: plan.anyCappedByWeek
+    };
+  }
+
+  async function approvePtoRequest(entryId) {
+    if (!canManageCrewTime()) {
+      return { ok: false, error: 'Only supervisors or admins can approve PTO requests.' };
+    }
+    const entry = tkState.timeEntries.find((t) => t.id === entryId);
+    if (!entry || entry.status !== 'Requested') {
+      return { ok: false, error: 'Pending PTO request not found.' };
+    }
+
+    const hrs = calcEntryHours(entry);
+    const wk = getEmployeeWeekHours(entry.employeeId, entry.date, entry.id);
+    if (wk.combinedHours + hrs > PTO_WEEKLY_COMBINED_CAP + 0.001) {
+      return {
+        ok: false,
+        error: `Cannot approve: would exceed 40.00 combined hours for ${wk.bounds.label} (currently ${wk.combinedHours.toFixed(2)}h; max ${wk.remainingPtoRoom.toFixed(2)}h PTO allowed). Edit hours first.`
+      };
+    }
+
+    entry.status = 'Approved';
+    entry.version = (Number(entry.version) || 1) + 1;
+    tkState.outbox = tkState.outbox.filter(
+      (o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === entry.id)
+    );
+    queueOutboxOp({ type: 'UPSERT_TIME_ENTRY', entry: { ...entry } });
+    recordAudit(entry.id, 'APPROVE_PTO', `Approved ${hrs.toFixed(2)}h PTO request (${entry.date})`);
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return { ok: true, entry };
+  }
+
+  async function declinePtoRequest(entryId, reason = '') {
+    if (!canManageCrewTime()) {
+      return { ok: false, error: 'Only supervisors or admins can decline PTO requests.' };
+    }
+    const idx = tkState.timeEntries.findIndex((t) => t.id === entryId);
+    if (idx === -1) return { ok: false, error: 'PTO request not found.' };
+    const target = tkState.timeEntries[idx];
+    if (target.status !== 'Requested' || !isPtoPayId(target.payId)) {
+      return { ok: false, error: 'Only pending PTO requests can be declined.' };
+    }
+
+    tkState.timeEntries.splice(idx, 1);
+    tkState.outbox = tkState.outbox.filter(
+      (o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === entryId)
+    );
+    queueOutboxOp({ type: 'DELETE_TIME_ENTRY', entryId, storagePaths: [] });
+    recordAudit(
+      entryId,
+      'DECLINE_PTO',
+      `Declined PTO request (${target.date})${reason ? `: ${reason}` : ''}`
+    );
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return { ok: true };
+  }
+
   async function addManualEntry(data) {
     if (!canManageCrewTime()) {
       return { ok: false, error: 'Only supervisors or admins can add manual time entries.' };
     }
 
     const payId = data.payId === 'PTO' ? 'PTO' : 'REG';
+    const workDate = data.date || formatIsoDateLocal(new Date());
     let jobId = data.jobId || '';
     let workClassId = data.workClassId || '';
     let costCodeId = normalizeCustomCostCode(jobId, data.costCodeId || '');
@@ -1783,18 +2152,36 @@
       const check = validateHierarchy({ jobId, workClassId, costCodeId });
       if (!check.ok) return { ok: false, error: check.errors[0] };
       if (!check.job.is_prevailing_wage) workClassId = '';
-    } else if (!jobId) {
-      jobId = getJobs(false)[0]?.id || 'PTO';
-      workClassId = '';
-      costCodeId = '';
+    } else {
+      if (!jobId) {
+        jobId = getJobs(false)[0]?.id || 'PTO';
+        workClassId = '';
+        costCodeId = '';
+      }
+      const reqHrs = calcEntryHours({
+        startTime: data.startTime || '08:00',
+        endTime: data.endTime || '16:00',
+        payId: 'PTO',
+        unpaidBreakMin: 0
+      });
+      const wk = getEmployeeWeekHours(data.employeeId, workDate);
+      if (reqHrs <= 0) {
+        return { ok: false, error: 'PTO hours must be greater than 0.' };
+      }
+      if (wk.combinedHours + reqHrs > PTO_WEEKLY_COMBINED_CAP + 0.001) {
+        return {
+          ok: false,
+          error: `PTO is capped at 40.00 combined hours/week (${wk.combinedHours.toFixed(2)}h already logged; max ${wk.remainingPtoRoom.toFixed(2)}h PTO remaining).`
+        };
+      }
     }
 
     const entry = {
       id: makeId('TE'),
       employeeId: data.employeeId,
-      date: data.date || formatIsoDateLocal(new Date()),
-      startTime: data.startTime || '07:00',
-      endTime: data.endTime || '15:30',
+      date: workDate,
+      startTime: data.startTime || (payId === 'PTO' ? '08:00' : '07:00'),
+      endTime: data.endTime || (payId === 'PTO' ? '16:00' : '15:30'),
       unpaidBreakMin: payId === 'PTO' ? 0 : Math.max(0, Number(data.unpaidBreakMin) || 0),
       paidBreakMin: 0,
       payId,
@@ -1814,6 +2201,7 @@
     };
 
     tkState.timeEntries.unshift(entry);
+    sortTimeEntriesInPlace();
     queueOutboxOp({ type: 'UPSERT_TIME_ENTRY', entry });
     recordAudit(entry.id, 'CREATE', `Added manual ${payId} entry (${calcEntryHours(entry).toFixed(2)}h)`);
     await persistLocal();
@@ -1831,10 +2219,14 @@
     if (!entry) return { ok: false, error: 'Time entry not found.' };
     if (entry.status === 'Locked') return { ok: false, error: 'Locked entries cannot be edited.' };
 
+    const nextEmpId = updates.employeeId || entry.employeeId;
+    const nextDate = updates.date || entry.date;
     const nextPay = updates.payId === 'PTO' ? 'PTO' : 'REG';
     const nextJobId = updates.jobId || entry.jobId;
     const nextCcId = normalizeCustomCostCode(nextJobId, updates.costCodeId);
     let nextWcId = updates.workClassId || '';
+    let nextStart = updates.startTime || entry.startTime;
+    let nextEnd = updates.endTime || entry.endTime;
 
     if (nextPay !== 'PTO') {
       const check = validateHierarchy({
@@ -1846,13 +2238,28 @@
       if (!check.job.is_prevailing_wage) nextWcId = '';
     } else {
       nextWcId = '';
+      if (updates.ptoHours !== undefined && updates.ptoHours !== null && updates.ptoHours !== '') {
+        const hrsNum = Math.max(0, +Number(updates.ptoHours).toFixed(2));
+        if (hrsNum <= 0) return { ok: false, error: 'PTO hours must be greater than 0.' };
+        const win = hoursToPtoWindow(hrsNum);
+        nextStart = win.startTime;
+        nextEnd = win.endTime;
+      }
+      const nextHrs = calcEntryHours({ startTime: nextStart, endTime: nextEnd, payId: 'PTO', unpaidBreakMin: 0 });
+      const wk = getEmployeeWeekHours(nextEmpId, nextDate, entry.id);
+      if (wk.combinedHours + nextHrs > PTO_WEEKLY_COMBINED_CAP + 0.001) {
+        return {
+          ok: false,
+          error: `PTO is capped at 40.00 combined hours/week (${wk.combinedHours.toFixed(2)}h already logged; max ${wk.remainingPtoRoom.toFixed(2)}h PTO allowed).`
+        };
+      }
     }
 
     Object.assign(entry, {
-      employeeId: updates.employeeId || entry.employeeId,
-      date: updates.date || entry.date,
-      startTime: updates.startTime || entry.startTime,
-      endTime: updates.endTime || entry.endTime,
+      employeeId: nextEmpId,
+      date: nextDate,
+      startTime: nextStart,
+      endTime: nextEnd,
       unpaidBreakMin: nextPay === 'PTO' ? 0 : Math.max(0, Number(updates.unpaidBreakMin) || 0),
       payId: nextPay,
       jobId: nextJobId,
@@ -1863,6 +2270,7 @@
       syncStatus: isAppOnline() ? 'synced' : 'pending'
     });
 
+    sortTimeEntriesInPlace();
     tkState.outbox = tkState.outbox.filter(
       (o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === entry.id)
     );
@@ -1880,6 +2288,14 @@
   async function setEntryStatus(entryId, nextStatus) {
     const entry = tkState.timeEntries.find((t) => t.id === entryId);
     if (!entry) return false;
+    if (entry.status === 'Requested' && nextStatus === 'Approved') {
+      const res = await approvePtoRequest(entryId);
+      if (!res.ok) {
+        notify(res.error, true);
+        return false;
+      }
+      return true;
+    }
     entry.status = nextStatus;
     if (nextStatus === 'Signed') entry.signedByEmp = true;
     entry.version = (Number(entry.version) || 1) + 1;
@@ -2369,6 +2785,8 @@
     state: tkState,
     NOT_LISTED_JOB_ID,
     CUSTOM_ENTRY_PREFIX,
+    PTO_DAILY_TARGET_HOURS,
+    PTO_WEEKLY_COMBINED_CAP,
     isCustomEntryId,
     getCustomEntryText,
     makeCustomEntryId,
@@ -2402,11 +2820,17 @@
     getCostCodesForJob,
     findCostCode,
 
-    // Math & Validation
+    // Math, PTO Planning & Validation
     getWeekBounds,
+    getWeekBoundsForDate,
     getEntriesForWeek,
+    getPendingPtoRequests,
     calcEntryHours,
+    hoursToPtoWindow,
     getActiveClockHours,
+    getEmployeeDayHours,
+    getEmployeeWeekHours,
+    planPtoEntries,
     getWorkClassificationsForJob,
     findWorkClass,
     validateHierarchy,
@@ -2422,6 +2846,9 @@
     startBreak,
     endBreak,
     switchJobCode,
+    submitPtoBatch,
+    approvePtoRequest,
+    declinePtoRequest,
     addManualEntry,
     updateTimeEntry,
     setEntryStatus,
