@@ -510,6 +510,8 @@
     let lastProcessedMedia = null;
     let toastTimer = null;
     const modalNotListedItems = new Set();
+    let pendingSingleLineSaveTimer = null;
+    let pendingSingleLineItem = null;
 
     function openDatabase() {
       return new Promise((resolve, reject) => {
@@ -608,6 +610,72 @@
       try {
         await supabaseClient.from(table).delete().eq('id', id);
       } catch (e) {}
+    }
+
+    function mapStatementLineForSupabase(s) {
+      return {
+        id: s.id,
+        post_date: s.post_date || null,
+        card_id: s.card_id || null,
+        last_four: s.last_four || null,
+        vendor: s.vendor || null,
+        amount: s.amount !== undefined ? s.amount : null,
+        ocr_vendor: s.ocr_vendor || null,
+        ocr_amount: s.ocr_amount !== undefined ? s.ocr_amount : null,
+        ocr_post_date: s.ocr_post_date || null,
+        ocr_last_four: s.ocr_last_four || null,
+        is_statement_row: Boolean(s.is_statement_row),
+        reconciled_with_statement: Boolean(s.reconciled_with_statement),
+        status: s.status || 'missing',
+        job_id: s.job_id || null,
+        cost_code_id: s.cost_code_id || null,
+        receipt_image: s.receipt_image || null
+      };
+    }
+
+    // Fast single-row background persistence so receipt edits never block the UI
+    async function saveSingleStatementLine(item) {
+      if (!item) return;
+      try {
+        const db = await openDatabase();
+        db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
+      } catch (e) {}
+
+      if (!supabaseClient || !isOnline) return;
+
+      try {
+        if (item.receipt_image && /^data:image\/(jpeg|jpg|png|webp);base64,/i.test(item.receipt_image)) {
+          item.receipt_image = await ensureReceiptUploadedToStorage(item.id, item.receipt_image);
+        }
+        await supabaseClient
+          .from('statement_lines')
+          .upsert(mapStatementLineForSupabase(item));
+      } catch (err) {
+        console.warn('Single receipt sync warning:', err);
+      }
+    }
+
+    function scheduleSingleLineSave(item, immediate = false) {
+      if (pendingSingleLineSaveTimer) {
+        clearTimeout(pendingSingleLineSaveTimer);
+        pendingSingleLineSaveTimer = null;
+      }
+      pendingSingleLineItem = item;
+      if (immediate) {
+        const toSave = pendingSingleLineItem;
+        pendingSingleLineItem = null;
+        saveSingleStatementLine(toSave);
+      } else {
+        pendingSingleLineSaveTimer = setTimeout(() => {
+          pendingSingleLineSaveTimer = null;
+          const toSave = pendingSingleLineItem;
+          pendingSingleLineItem = null;
+          if (toSave) {
+            renderAll();
+            saveSingleStatementLine(toSave);
+          }
+        }, 350);
+      }
     }
 
     async function loadStateFromDB() {
@@ -762,24 +830,7 @@
           ) : Promise.resolve(),
 
           state.statementLines.length ? supabaseClient.from('statement_lines').upsert(
-            state.statementLines.map(s => ({
-              id: s.id,
-              post_date: s.post_date || null,
-              card_id: s.card_id || null,
-              last_four: s.last_four || null,
-              vendor: s.vendor || null,
-              amount: s.amount !== undefined ? s.amount : null,
-              ocr_vendor: s.ocr_vendor || null,
-              ocr_amount: s.ocr_amount !== undefined ? s.ocr_amount : null,
-              ocr_post_date: s.ocr_post_date || null,
-              ocr_last_four: s.ocr_last_four || null,
-              is_statement_row: Boolean(s.is_statement_row),
-              reconciled_with_statement: Boolean(s.reconciled_with_statement),
-              status: s.status || 'missing',
-              job_id: s.job_id || null,
-              cost_code_id: s.cost_code_id || null,
-              receipt_image: s.receipt_image || null
-            }))
+            state.statementLines.map(mapStatementLineForSupabase)
           ) : Promise.resolve()
         ]);
       } catch (err) {
@@ -1683,6 +1734,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         costCodeId = document.getElementById('crewCostCodeSelect')?.value || null;
       }
 
+      const createdOrUpdated = [];
       for (let i = 0; i < stagedReceiptsList.length; i++) {
         const r = stagedReceiptsList[i];
         const matchedCard = r.last_four ? state.cards.find(c => c.last_four === r.last_four) : null;
@@ -1702,14 +1754,22 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         if (!isOnline) {
           state.offlineQueue.unshift(payload);
         } else {
-          integrateUploadedReceipt(payload);
+          const item = integrateUploadedReceipt(payload);
+          if (item) createdOrUpdated.push(item);
         }
       }
 
-      await saveState();
       resetCrewFormInputs();
       renderAll();
       showSimpleToast(isOnline ? 'Upload Complete' : 'Upload Queued Offline', !isOnline);
+
+      if (!isOnline) {
+        saveState();
+      } else {
+        for (const item of createdOrUpdated) {
+          await saveSingleStatementLine(item);
+        }
+      }
     }
 
     function resetCrewFormInputs() {
@@ -1761,7 +1821,8 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       return -40;
     }
 
-    function isItemFullyReconciled(item) {
+    // True once all 7 receipt fields are present (sufficient for green status for Crew/Supervisors/PMs)
+    function hasAllReceiptInfo(item) {
       const hasImage = Boolean(item.receipt_image);
       const hasVendor = Boolean(item.vendor || item.ocr_vendor);
       const hasAmount = item.amount !== null && item.amount !== undefined;
@@ -1770,6 +1831,46 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const hasJob = Boolean(item.job_id && (!window.isCustomEntryId(item.job_id) || window.getCustomEntryText(item.job_id)));
       const hasCostCode = Boolean(item.cost_code_id && (!window.isCustomEntryId(item.cost_code_id) || window.getCustomEntryText(item.cost_code_id)));
       return hasImage && hasVendor && hasAmount && hasDate && hasCard && hasJob && hasCostCode;
+    }
+
+    // True only when 100% of receipt info AND bank statement link are in place (Admin green status)
+    function isItemFullyReconciled(item) {
+      return hasAllReceiptInfo(item) && Boolean(item.reconciled_with_statement);
+    }
+
+    // Visual stage per role:
+    // - Admin: 'matched' (Green = all 7 fields + linked), 'unlinked_ready' (Yellow = all 7 fields, awaiting statement), 'missing' (Red)
+    // - Crew/Supervisor/PM: 'matched' (Green = all 7 fields), 'missing' (Red/incomplete)
+    function getReceiptVisualStage(item, forAdmin = (currentRole === 'admin')) {
+      const allInfo = hasAllReceiptInfo(item);
+      if (forAdmin) {
+        if (allInfo && item.reconciled_with_statement) return 'matched';
+        if (allInfo && !item.reconciled_with_statement) return 'unlinked_ready';
+        return 'missing';
+      }
+      return allInfo ? 'matched' : 'missing';
+    }
+
+    function getReceiptBannerConfig(item) {
+      const stage = getReceiptVisualStage(item, currentRole === 'admin');
+      if (stage === 'matched') {
+        return {
+          bannerClass: 'p-2.5 rounded-xl bg-emerald-950/60 border border-emerald-500/40 text-emerald-200 text-xs flex items-center justify-between',
+          text: currentRole === 'admin'
+            ? '✓ Fully Reconciled & Linked to Statement'
+            : '✓ Complete — All Receipt Information Entered'
+        };
+      }
+      if (stage === 'unlinked_ready') {
+        return {
+          bannerClass: 'p-2.5 rounded-xl bg-amber-950/60 border border-amber-500/50 text-amber-200 text-xs flex items-center justify-between',
+          text: '⏳ All Info Complete — Awaiting Statement Link'
+        };
+      }
+      return {
+        bannerClass: 'p-2.5 rounded-xl bg-red-950/60 border border-red-500/40 text-red-200 text-xs flex items-center justify-between',
+        text: '⚠ Incomplete — Requires All 4 Fields + Job Name & Cost Code'
+      };
     }
 
     function refreshItemStatus(item) {
@@ -1825,6 +1926,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         match.ocr_last_four = payload.last_four;
         match.reconciled_with_statement = true;
         refreshItemStatus(match);
+        return match;
       } else {
         const newItem = {
           id: payload.id || ('stmt-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6)),
@@ -1845,6 +1947,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         };
         refreshItemStatus(newItem);
         state.statementLines.unshift(newItem);
+        return newItem;
       }
     }
 
@@ -2032,15 +2135,16 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         item.ocr_last_four = null;
         item.reconciled_with_statement = false;
         item.status = 'missing';
+        saveSingleStatementLine(item);
       } else {
         state.statementLines = state.statementLines.filter(x => x.id !== itemId);
-        await deleteSupabaseRecord('statement_lines', itemId);
+        deleteSupabaseRecord('statement_lines', itemId);
       }
 
       const card = ocr.last_four ? state.cards.find(c => c.last_four === ocr.last_four) : null;
       const newId = 'rcpt-single-' + Date.now();
 
-      integrateUploadedReceipt({
+      const updatedItem = integrateUploadedReceipt({
         id: newId,
         post_date: ocr.post_date,
         card_id: card ? card.id : null,
@@ -2052,10 +2156,10 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         receipt_image: media.displayDataUrl
       });
 
-      await saveState();
       renderAll();
       closeModal();
       showSimpleToast(media.recovered ? 'Recovered HEIC & Rescanned (4 Hydrogen)!' : 'Blind OCR Rescan Complete (4 Hydrogen)', false);
+      if (updatedItem) saveSingleStatementLine(updatedItem);
     }
 
     async function splitExistingReceiptModal(itemId) {
@@ -2087,14 +2191,16 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         item.ocr_last_four = null;
         item.reconciled_with_statement = false;
         item.status = 'missing';
+        saveSingleStatementLine(item);
       } else {
         state.statementLines = state.statementLines.filter(x => x.id !== itemId);
-        await deleteSupabaseRecord('statement_lines', itemId);
+        deleteSupabaseRecord('statement_lines', itemId);
       }
 
+      const touched = [];
       splitResults.forEach((part, idx) => {
         const card = part.ocr.last_four ? state.cards.find(c => c.last_four === part.ocr.last_four) : null;
-        integrateUploadedReceipt({
+        const created = integrateUploadedReceipt({
           id: `split-${Date.now()}-${idx}`,
           post_date: part.ocr.post_date,
           card_id: card ? card.id : null,
@@ -2105,12 +2211,15 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           cost_code_id: item.cost_code_id,
           receipt_image: part.displayDataUrl
         });
+        if (created) touched.push(created);
       });
 
-      await saveState();
       closeModal();
       renderAll();
       showSimpleToast(splitResults.length > 1 ? `Split into ${splitResults.length} Receipts` : 'Rescanned Receipt', false);
+      for (const rec of touched) {
+        saveSingleStatementLine(rec);
+      }
     }
 
     // ADMIN ROSTER, BATCH IMPORTERS & RECEIPT VIEWER
@@ -2164,7 +2273,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           return `<option value="${s.id}">${s.post_date || 'No Date'} • ${escCoreHtml(s.vendor || 'Unknown')} • ${amtStr} (•••• ${s.last_four || '----'}${sEmp ? ' ' + escCoreHtml(sEmp.full_name) : ''})</option>`;
         }).join('');
 
-      const isComplete = isItemFullyReconciled(item);
+      const bannerCfg = getReceiptBannerConfig(item);
 
       document.getElementById('modalTitle').textContent = 'Receipt, Coding & Statement Assignment';
       document.getElementById('modalBody').innerHTML = `
@@ -2192,9 +2301,9 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             : `<div class="p-6 bg-slate-950 border border-slate-800 rounded-xl text-center text-slate-500">No receipt image attached to this statement transaction yet.</div>`
           }
 
-          <div id="modalReconcileBanner_${item.id}" class="p-2.5 rounded-xl ${isComplete ? 'bg-emerald-950/60 border border-emerald-500/40 text-emerald-200' : 'bg-amber-950/60 border border-amber-500/40 text-amber-200'} text-xs flex items-center justify-between">
-            <span id="modalReconcileText_${item.id}" class="font-bold">${isComplete ? '✓ Fully Reconciled & Coded' : '⚠ Incomplete — Requires All 4 Fields + Job Name & Cost Code'}</span>
-            <span class="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-black/30">${item.reconciled_with_statement ? 'Linked to Statement' : 'Unlinked'}</span>
+          <div id="modalReconcileBanner_${item.id}" class="${bannerCfg.bannerClass}">
+            <span id="modalReconcileText_${item.id}" class="font-bold">${bannerCfg.text}</span>
+            ${currentRole === 'admin' ? `<span class="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-black/30 shrink-0">${item.reconciled_with_statement ? 'Linked to Statement' : 'Unlinked'}</span>` : ''}
           </div>
 
           <div class="bg-slate-950 rounded-xl p-3 border border-slate-800 space-y-2.5 text-xs">
@@ -2225,7 +2334,8 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
                 </select>
                 ${isNotListed ? `
                   <input type="text" id="modalCustomJobInput_${item.id}" value="${escCoreHtml(customJobText)}" placeholder="Enter Job Name..."
-                    onchange="updateModalCustomCoding('${item.id}', 'job_id', this)"
+                    oninput="updateModalCustomCoding('${item.id}', 'job_id', this, false)"
+                    onchange="updateModalCustomCoding('${item.id}', 'job_id', this, true)"
                     class="mt-1.5 w-full bg-slate-900 border ${customJobText ? 'border-emerald-500/60 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-2 text-xs font-semibold focus:outline-none focus:border-emerald-400" />
                 ` : ''}
               </div>
@@ -2233,7 +2343,8 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
                 <label class="text-slate-300 font-semibold block mb-1">Cost Code <span class="text-red-400">*</span></label>
                 ${isNotListed ? `
                   <input type="text" id="modalCustomCcInput_${item.id}" value="${escCoreHtml(customCcText)}" placeholder="Enter Cost Code..."
-                    onchange="updateModalCustomCoding('${item.id}', 'cost_code_id', this)"
+                    oninput="updateModalCustomCoding('${item.id}', 'cost_code_id', this, false)"
+                    onchange="updateModalCustomCoding('${item.id}', 'cost_code_id', this, true)"
                     class="w-full bg-slate-900 border ${customCcText ? 'border-emerald-500/60 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-2 text-xs font-semibold focus:outline-none focus:border-emerald-400" />
                 ` : `
                   <select onchange="updateItemCoding('${item.id}', 'cost_code_id', this.value)" class="w-full bg-slate-900 border ${item.cost_code_id ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2 py-2 text-xs">
@@ -2244,7 +2355,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             </div>
           </div>
 
-          ${item.receipt_image ? `
+          ${item.receipt_image && currentRole === 'admin' ? `
             <div class="bg-slate-950 rounded-xl p-3 border border-slate-800 space-y-2 text-xs">
               <div class="flex items-center justify-between">
                 <label class="font-bold text-indigo-300">Manual Statement Line Assignment (Backup / Override)</label>
@@ -2289,7 +2400,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       document.getElementById('appModal').classList.remove('hidden');
     }
 
-    async function updateItemField(itemId, fieldKey, rawValue) {
+    function updateItemField(itemId, fieldKey, rawValue) {
       const item = state.statementLines.find(x => x.id === itemId);
       if (!item) return;
       const val = String(rawValue || '').trim();
@@ -2317,9 +2428,9 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       }
 
       refreshItemStatus(item);
-      await saveState();
-      renderAll();
       viewReceiptModal(itemId);
+      renderAll();
+      scheduleSingleLineSave(item, true);
     }
 
     window.findJobAnywhere = function findJobAnywhere(jobIdOrName) {
@@ -2400,7 +2511,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       return matching;
     };
 
-    async function updateItemCoding(itemId, key, val) {
+    function updateItemCoding(itemId, key, val) {
       const item = state.statementLines.find(x => x.id === itemId);
       if (!item) return;
 
@@ -2411,10 +2522,11 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           item.cost_code_id = null;
         }
         refreshItemStatus(item);
-        await saveState();
-        renderAll();
+        // Instant UI redraw first (0ms), then sync this single row in background
         viewReceiptModal(itemId);
         document.getElementById(`modalCustomJobInput_${itemId}`)?.focus();
+        renderAll();
+        scheduleSingleLineSave(item, true);
         return;
       }
 
@@ -2436,12 +2548,12 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       }
 
       refreshItemStatus(item);
-      await saveState();
-      renderAll();
       viewReceiptModal(itemId);
+      renderAll();
+      scheduleSingleLineSave(item, true);
     }
 
-    async function updateModalCustomCoding(itemId, key, inputEl) {
+    function updateModalCustomCoding(itemId, key, inputEl, isCommit = true) {
       const item = state.statementLines.find(x => x.id === itemId);
       if (!item) return;
       modalNotListedItems.add(itemId);
@@ -2453,20 +2565,18 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       }
 
       refreshItemStatus(item);
-      const isComplete = isItemFullyReconciled(item);
+      const bannerCfg = getReceiptBannerConfig(item);
       const banner = document.getElementById(`modalReconcileBanner_${item.id}`);
       const bannerText = document.getElementById(`modalReconcileText_${item.id}`);
-      if (banner) {
-        banner.className = `p-2.5 rounded-xl ${isComplete ? 'bg-emerald-950/60 border border-emerald-500/40 text-emerald-200' : 'bg-amber-950/60 border border-amber-500/40 text-amber-200'} text-xs flex items-center justify-between`;
-      }
-      if (bannerText) {
-        bannerText.textContent = isComplete
-          ? '✓ Fully Reconciled & Coded'
-          : '⚠ Incomplete — Requires All 4 Fields + Job Name & Cost Code';
-      }
+      if (banner) banner.className = bannerCfg.bannerClass;
+      if (bannerText) bannerText.textContent = bannerCfg.text;
 
-      await saveState();
-      renderAll();
+      if (isCommit) {
+        renderAll();
+        scheduleSingleLineSave(item, true);
+      } else {
+        scheduleSingleLineSave(item, false);
+      }
     }
 
     async function manuallyLinkReceiptToStatement(sourceId) {
@@ -2498,15 +2608,16 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         sourceItem.ocr_last_four = null;
         sourceItem.reconciled_with_statement = false;
         refreshItemStatus(sourceItem);
+        saveSingleStatementLine(sourceItem);
       } else {
         state.statementLines = state.statementLines.filter(x => x.id !== sourceId);
-        await deleteSupabaseRecord('statement_lines', sourceId);
+        deleteSupabaseRecord('statement_lines', sourceId);
       }
 
-      await saveState();
       renderAll();
       viewReceiptModal(targetStmt.id);
       showSimpleToast('Receipt Linked to Statement Line', false);
+      saveSingleStatementLine(targetStmt);
     }
 
     async function unlinkReceiptFromStatement(itemId) {
@@ -2544,10 +2655,11 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       refreshItemStatus(item);
 
       state.statementLines.unshift(detachedReceipt);
-      await saveState();
       renderAll();
       viewReceiptModal(detachedId);
       showSimpleToast('Receipt Unlinked from Statement', true);
+      saveSingleStatementLine(item);
+      saveSingleStatementLine(detachedReceipt);
     }
 
     function promptDeleteConfirmation(itemId, mode) {
@@ -2581,23 +2693,41 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           item.ocr_last_four = null;
           item.reconciled_with_statement = false;
           refreshItemStatus(item);
+          saveSingleStatementLine(item);
         } else {
           state.statementLines = state.statementLines.filter(x => x.id !== itemId);
-          await deleteSupabaseRecord('statement_lines', itemId);
+          deleteSupabaseRecord('statement_lines', itemId);
+          try {
+            const db = await openDatabase();
+            db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
+          } catch (e) {}
         }
         showSimpleToast('Receipt Photo Deleted', true);
       } else {
         state.statementLines = state.statementLines.filter(x => x.id !== itemId);
-        await deleteSupabaseRecord('statement_lines', itemId);
+        deleteSupabaseRecord('statement_lines', itemId);
+        try {
+          const db = await openDatabase();
+          db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
+        } catch (e) {}
         showSimpleToast('Record Deleted', true);
       }
 
-      await saveState();
       closeModal();
       renderAll();
     }
 
     function closeModal() {
+      if (pendingSingleLineSaveTimer) {
+        clearTimeout(pendingSingleLineSaveTimer);
+        pendingSingleLineSaveTimer = null;
+      }
+      if (pendingSingleLineItem) {
+        const toSave = pendingSingleLineItem;
+        pendingSingleLineItem = null;
+        renderAll();
+        saveSingleStatementLine(toSave);
+      }
       modalNotListedItems.clear();
       document.getElementById('appModal').classList.add('hidden');
     }
@@ -3393,12 +3523,28 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         const c4 = s.ocr_last_four || s.last_four;
         const job = findJobAnywhere(s.job_id);
         const cc = findCostCodeAnywhere(s.cost_code_id);
+        const stage = getReceiptVisualStage(s, currentRole === 'admin');
+
+        const cardStyle = stage === 'matched'
+          ? 'bg-emerald-950/30 border-emerald-500/40 hover:bg-emerald-950/50'
+          : stage === 'unlinked_ready'
+            ? 'bg-amber-950/35 border-amber-500/50 hover:bg-amber-950/55'
+            : 'bg-red-950/30 border-red-500/40 hover:bg-red-950/50';
+        const amtStyle = stage === 'matched'
+          ? 'text-emerald-400'
+          : stage === 'unlinked_ready'
+            ? 'text-amber-300'
+            : 'text-red-400';
+
         return `
-          <div onclick="viewReceiptModal('${s.id}')" class="cursor-pointer p-2.5 rounded-xl bg-slate-900 border ${s.status === 'matched' ? 'border-emerald-500/40' : 'border-amber-500/40'} flex items-center justify-between gap-2 text-xs hover:bg-slate-800">
+          <div onclick="viewReceiptModal('${s.id}')" class="cursor-pointer p-2.5 rounded-xl border ${cardStyle} flex items-center justify-between gap-2 text-xs transition">
             <div class="flex items-center gap-2.5 truncate">
               <img src="${s.receipt_image}" class="w-10 h-10 rounded-lg object-cover border border-slate-700 shrink-0" />
               <div class="space-y-0.5 truncate">
-                <div>${v ? `<span class="font-bold text-white">${escCoreHtml(v)}</span>` : redFieldBadge('Vendor')}</div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  ${v ? `<span class="font-bold text-white">${escCoreHtml(v)}</span>` : redFieldBadge('Vendor')}
+                  ${stage === 'unlinked_ready' ? `<span class="inline-block px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold text-[10px]">Awaiting Statement</span>` : ''}
+                </div>
                 <div class="text-[11px] text-slate-400 flex flex-wrap gap-1 items-center">
                   ${d ? `<span>${d}</span>` : redFieldBadge('Date')}
                   ${c4 ? `<span>• •••• ${c4}</span>` : redFieldBadge('Card #')}
@@ -3408,7 +3554,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
               </div>
             </div>
             <div class="flex items-center gap-2 shrink-0">
-              ${a !== null && a !== undefined ? `<span class="font-mono font-bold text-emerald-400">$${Number(a).toFixed(2)}</span>` : redFieldBadge('Total $')}
+              ${a !== null && a !== undefined ? `<span class="font-mono font-bold ${amtStyle}">$${Number(a).toFixed(2)}</span>` : redFieldBadge('Total $')}
               <span class="px-2 py-1 rounded bg-slate-800 text-slate-300 text-[11px] font-semibold">Inspect</span>
             </div>
           </div>
@@ -3447,9 +3593,21 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         const emp = card ? state.employees.find(e => e.id === card.assigned_employee_id) : null;
         const job = findJobAnywhere(line.job_id);
         const cc = findCostCodeAnywhere(line.cost_code_id);
+        const stage = getReceiptVisualStage(line, true);
+
+        const rowStyle = stage === 'matched'
+          ? 'bg-emerald-950/30 border border-emerald-500/30 hover:bg-emerald-950/50'
+          : stage === 'unlinked_ready'
+            ? 'bg-amber-950/40 border border-amber-500/50 hover:bg-amber-950/60'
+            : 'bg-red-950/40 border border-red-500/40 hover:bg-red-950/60';
+        const amtStyle = stage === 'matched'
+          ? 'text-emerald-400'
+          : stage === 'unlinked_ready'
+            ? 'text-amber-300'
+            : 'text-red-400';
 
         return `
-          <div onclick="viewReceiptModal('${line.id}')" class="cursor-pointer p-3 rounded-xl ${line.status === 'missing' ? 'bg-red-950/40 border border-red-500/40 hover:bg-red-950/60' : 'bg-emerald-950/30 border border-emerald-500/30 hover:bg-emerald-950/50'} flex flex-wrap justify-between items-center gap-2 text-xs transition">
+          <div onclick="viewReceiptModal('${line.id}')" class="cursor-pointer p-3 rounded-xl ${rowStyle} flex flex-wrap justify-between items-center gap-2 text-xs transition">
             <div class="flex items-center gap-3 min-w-0">
               ${line.receipt_image
                 ? `<img src="${line.receipt_image}" class="w-11 h-11 rounded-lg object-cover border border-slate-700 shrink-0" />`
@@ -3459,6 +3617,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
                 <div class="flex flex-wrap items-center gap-1.5">
                   ${displayVendor ? `<span class="font-bold text-white">${escCoreHtml(displayVendor)}</span>` : redFieldBadge('Vendor')}
                   ${displayLast4 ? `<span class="text-slate-300">(•••• ${displayLast4}${emp ? ' — ' + escCoreHtml(emp.full_name) : ''})</span>` : redFieldBadge('Card Last 4')}
+                  ${stage === 'unlinked_ready' ? `<span class="inline-block px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold text-[10px]">Awaiting Statement Link</span>` : ''}
                 </div>
                 <div class="text-[11px] text-slate-400 flex flex-wrap items-center gap-1.5">
                   ${displayDate ? `<span>${displayDate}</span>` : redFieldBadge('Date')}
@@ -3469,7 +3628,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             </div>
             <div class="flex items-center gap-2.5 shrink-0">
               ${displayAmount !== null && displayAmount !== undefined
-                ? `<span class="font-mono font-bold text-sm ${line.status === 'missing' ? 'text-red-400' : 'text-emerald-400'}">$${Number(displayAmount).toFixed(2)}</span>`
+                ? `<span class="font-mono font-bold text-sm ${amtStyle}">$${Number(displayAmount).toFixed(2)}</span>`
                 : redFieldBadge('Total $')
               }
               <button onclick="event.stopPropagation(); viewReceiptModal('${line.id}')" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs border border-slate-700">
@@ -3660,6 +3819,13 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         const sageCcNum = cc ? (cc.sage_cost_code || (cc.name.match(/^([0-9A-Za-z.\-]+)/)?.[1] || '')) : '';
         const imgUrl = (l.receipt_image && l.receipt_image.startsWith('http')) ? l.receipt_image : (l.receipt_image ? 'LOCAL_BASE64_IMAGE' : '');
 
+        const adminStage = getReceiptVisualStage(l, true);
+        const exportStatus = adminStage === 'matched'
+          ? 'COMPLETE'
+          : adminStage === 'unlinked_ready'
+            ? 'AWAITING_STATEMENT'
+            : 'INCOMPLETE';
+
         return [
           displayDate || 'MISSING',
           displayLast4 || 'MISSING',
@@ -3667,7 +3833,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           `"${emp ? emp.full_name : ''}"`,
           `"${(displayVendor || 'MISSING').replace(/"/g, '""')}"`,
           displayAmount !== null && displayAmount !== undefined ? Number(displayAmount).toFixed(2) : 'MISSING',
-          l.status === 'matched' ? 'COMPLETE' : 'INCOMPLETE',
+          exportStatus,
           `"${sageJobNum}"`,
           `"${job ? job.name.replace(/"/g, '""') : 'MISSING'}"`,
           `"${sageCcNum}"`,
