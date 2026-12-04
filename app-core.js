@@ -514,7 +514,11 @@
     }
 
     async function ensureReceiptUploadedToStorage(itemId, imageStr) {
-      if (!supabaseClient || !isOnline || !imageStr || !imageStr.startsWith('data:image/')) {
+      if (!supabaseClient || !isOnline || !imageStr) {
+        return imageStr;
+      }
+      // Strictly upload verified browser-safe raster data URLs (never raw HEIC)
+      if (!/^data:image\/(jpeg|jpg|png|webp);base64,/i.test(imageStr)) {
         return imageStr;
       }
       try {
@@ -642,7 +646,7 @@
 
       try {
         for (const line of state.statementLines) {
-          if (line.receipt_image && line.receipt_image.startsWith('data:image/')) {
+          if (line.receipt_image && /^data:image\/(jpeg|jpg|png|webp);base64,/i.test(line.receipt_image)) {
             line.receipt_image = await ensureReceiptUploadedToStorage(line.id, line.receipt_image);
           }
         }
@@ -1011,7 +1015,7 @@
       renderAdminView();
     }
 
-    // IMAGE PROCESSING & FAST SINGLE-PASS MULTI-RECEIPT SPLIT + BLIND OCR
+    // IMAGE PROCESSING, MULTI-TIER HEIC DECODER & SINGLE-PASS MULTI-RECEIPT SPLIT + BLIND OCR
     function scaleCanvasMax(sourceEl, maxDim) {
       let w = sourceEl.width || sourceEl.naturalWidth || 1000;
       let h = sourceEl.height || sourceEl.naturalHeight || 1000;
@@ -1049,10 +1053,95 @@
       return c;
     }
 
+    async function inspectImageMagicBytes(blob) {
+      try {
+        const buf = await blob.slice(0, 16).arrayBuffer();
+        const b = new Uint8Array(buf);
+        if (b.length >= 3 && b[0] === 0xFF && b[1] === 0xD8 && b[2] === 0xFF) return 'jpeg';
+        if (b.length >= 4 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47) return 'png';
+        if (b.length >= 4 && b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46) return 'pdf';
+        if (b.length >= 12) {
+          const riff = String.fromCharCode(b[0], b[1], b[2], b[3]);
+          const webp = String.fromCharCode(b[8], b[9], b[10], b[11]);
+          if (riff === 'RIFF' && webp === 'WEBP') return 'webp';
+          const box = String.fromCharCode(b[4], b[5], b[6], b[7]);
+          const brand = String.fromCharCode(b[8], b[9], b[10], b[11]).toLowerCase();
+          if (
+            box === 'ftyp' &&
+            ['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'msf1'].includes(brand)
+          ) {
+            return 'heic';
+          }
+        }
+      } catch (e) {}
+      return 'unknown';
+    }
+
+    function decodeBlobToCanvas(blob, maxDim = 2400) {
+      return new Promise((resolve, reject) => {
+        const objUrl = URL.createObjectURL(blob);
+        const img = new Image();
+        img.colorSpace = 'srgb';
+        img.onload = () => {
+          URL.revokeObjectURL(objUrl);
+          if (!img.naturalWidth || !img.naturalHeight) {
+            return reject(new Error('Image decoded with zero dimensions'));
+          }
+          try {
+            resolve(scaleCanvasMax(img, maxDim));
+          } catch (err) {
+            reject(err);
+          }
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(objUrl);
+          reject(new Error('Browser cannot natively decode this image'));
+        };
+        img.src = objUrl;
+      });
+    }
+
+    // Shared multi-tier iPhone HEIC -> JPEG converter (Native -> heic-to/libheif 1.23 -> heic2any)
+    window.actConvertHeicToJpegBlob = async function actConvertHeicToJpegBlob(file, quality = 0.90) {
+      // Tier 1: Native browser decode (instant hardware decode on Safari/iOS/macOS)
+      try {
+        const nativeCanvas = await decodeBlobToCanvas(file, 2400);
+        const nativeBlob = await new Promise(res => nativeCanvas.toBlob(res, 'image/jpeg', quality));
+        if (nativeBlob && nativeBlob.size > 0) return nativeBlob;
+      } catch (e) {}
+
+      // Tier 2: Modern heic-to (libheif 1.23+, handles iOS 17/18/26 HDR & Gain Map HEICs)
+      const heicToFn = typeof window.HeicTo === 'function'
+        ? window.HeicTo
+        : (window.HeicTo && typeof window.HeicTo.heicTo === 'function' ? window.HeicTo.heicTo : null);
+      if (heicToFn) {
+        try {
+          const out = await heicToFn({ blob: file, type: 'image/jpeg', quality });
+          if (out && out.size > 0) return out;
+        } catch (e) {
+          console.warn('[HEIC] HeicTo decode failed, trying fallback:', e);
+        }
+      }
+
+      // Tier 3: Legacy heic2any fallback
+      if (typeof window.heic2any === 'function') {
+        try {
+          const out = await window.heic2any({ blob: file, toType: 'image/jpeg', quality });
+          const first = Array.isArray(out) ? out[0] : out;
+          if (first && first.size > 0) return first;
+        } catch (e) {
+          console.warn('[HEIC] heic2any fallback failed:', e);
+        }
+      }
+
+      throw new Error('Could not convert iPhone HEIC image to JPEG.');
+    };
+
     async function processFileToDataUrl(file) {
       const lowerName = (file.name || '').toLowerCase();
+      const magic = await inspectImageMagicBytes(file);
 
-      if ((file.type === 'application/pdf' || lowerName.endsWith('.pdf')) && window.pdfjsLib) {
+      if ((file.type === 'application/pdf' || lowerName.endsWith('.pdf') || magic === 'pdf') && window.pdfjsLib) {
         try {
           const arrayBuffer = await file.arrayBuffer();
           const pdf = await window.pdfjsLib.getDocument({ data: arrayBuffer }).promise;
@@ -1063,44 +1152,67 @@
           canvas.height = viewport.height;
           await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
           return {
+            ok: true,
             sourceCanvas: canvas,
             displayDataUrl: scaleCanvasMax(canvas, 2200).toDataURL('image/jpeg', 0.88),
             ocrBase64: scaleCanvasMax(canvas, 1500).toDataURL('image/jpeg', 0.82).split(',')[1],
             mimeType: 'image/jpeg'
           };
-        } catch (e) {}
+        } catch (e) {
+          return { ok: false, error: `Could not render PDF "${file.name}": ${e.message}` };
+        }
       }
+
+      const looksHeicByMeta = lowerName.endsWith('.heic') || lowerName.endsWith('.heif') || /heic|heif/i.test(file.type || '');
+      const isHeic = magic === 'heic' || (magic === 'unknown' && looksHeicByMeta);
 
       let workingBlob = file;
-      if ((lowerName.endsWith('.heic') || lowerName.endsWith('.heif')) && window.heic2any) {
+      let triedHeicConvert = false;
+
+      if (isHeic) {
+        triedHeicConvert = true;
         try {
-          const converted = await window.heic2any({ blob: file, toType: 'image/jpeg', quality: 0.90 });
-          workingBlob = Array.isArray(converted) ? converted[0] : converted;
-        } catch (e) {}
+          workingBlob = await window.actConvertHeicToJpegBlob(file, 0.90);
+        } catch (heicErr) {
+          return {
+            ok: false,
+            error: `Could not convert HEIC photo "${file.name}". Refresh the page or retake as JPEG.`
+          };
+        }
       }
 
-      return new Promise(resolve => {
-        const reader = new FileReader();
-        reader.onload = e => {
-          const img = new Image();
-          img.colorSpace = 'srgb';
-          img.onload = () => {
-            const masterCanvas = scaleCanvasMax(img, 2400);
-            resolve({
-              sourceCanvas: masterCanvas,
-              displayDataUrl: masterCanvas.toDataURL('image/jpeg', 0.88),
-              ocrBase64: scaleCanvasMax(masterCanvas, 1500).toDataURL('image/jpeg', 0.82).split(',')[1],
-              mimeType: 'image/jpeg'
-            });
+      let masterCanvas = null;
+      try {
+        masterCanvas = await decodeBlobToCanvas(workingBlob, 2400);
+      } catch (firstErr) {
+        // Last-chance recovery if an iPhone HEIC had a disguised .jpg extension or unusual box header
+        if (!triedHeicConvert) {
+          try {
+            const converted = await window.actConvertHeicToJpegBlob(file, 0.90);
+            masterCanvas = await decodeBlobToCanvas(converted, 2400);
+          } catch (retryErr) {
+            return {
+              ok: false,
+              error: `Image "${file.name}" could not be decoded as a valid photo.`
+            };
+          }
+        } else {
+          return {
+            ok: false,
+            error: `Converted HEIC "${file.name}" could not be rendered.`
           };
-          img.onerror = () => {
-            const raw = e.target.result || '';
-            resolve({ sourceCanvas: null, displayDataUrl: raw, ocrBase64: raw.split(',')[1] || '', mimeType: 'image/jpeg' });
-          };
-          img.src = e.target.result;
-        };
-        reader.readAsDataURL(workingBlob);
-      });
+        }
+      }
+
+      const displayDataUrl = masterCanvas.toDataURL('image/jpeg', 0.88);
+      const ocrBase64 = scaleCanvasMax(masterCanvas, 1500).toDataURL('image/jpeg', 0.82).split(',')[1];
+      return {
+        ok: true,
+        sourceCanvas: masterCanvas,
+        displayDataUrl,
+        ocrBase64,
+        mimeType: 'image/jpeg'
+      };
     }
 
     function normalizeOcrDate(rawDate) {
@@ -1331,13 +1443,27 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       document.getElementById('captureButtonsGrid').classList.add('hidden');
       document.getElementById('crewInspectionBox').classList.remove('hidden');
 
+      const statusBadge = document.getElementById('ocrStatusBadge');
+      const container = document.getElementById('crewStagedReceiptsContainer');
       const submitBtn = document.getElementById('submitReceiptBtn');
       submitBtn.disabled = true;
-      submitBtn.textContent = 'Analyzing & Scanning Receipt(s)...';
+      submitBtn.textContent = 'Converting & Scanning Receipt(s)...';
+      if (statusBadge) {
+        statusBadge.textContent = 'Converting Photo to JPEG...';
+        statusBadge.className = 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-indigo-500/20 text-indigo-300 animate-pulse';
+      }
+      if (container) {
+        container.innerHTML = `<div class="p-6 text-center text-xs text-slate-400">Preparing image (converting HEIC if needed)...</div>`;
+      }
 
       const processed = await processFileToDataUrl(file);
-      lastProcessedMedia = { file, processed };
+      if (!processed || !processed.ok) {
+        resetCrewFormInputs();
+        showSimpleToast(processed?.error || 'Could not process receipt image.', true);
+        return;
+      }
 
+      lastProcessedMedia = { file, processed };
       await runOcrAndPopulateCrewStaged(file.name, processed);
     }
 
@@ -1673,6 +1799,46 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       state.statementLines.forEach(s => refreshItemStatus(s));
     }
 
+    async function loadExistingReceiptImageToMedia(imgSrc) {
+      try {
+        const media = await new Promise((resolve, reject) => {
+          const img = new Image();
+          img.crossOrigin = 'anonymous';
+          img.onload = () => {
+            const masterCanvas = scaleCanvasMax(img, 2400);
+            resolve({
+              ok: true,
+              sourceCanvas: masterCanvas,
+              displayDataUrl: imgSrc,
+              ocrBase64: scaleCanvasMax(masterCanvas, 1500).toDataURL('image/jpeg', 0.82).split(',')[1],
+              mimeType: 'image/jpeg'
+            });
+          };
+          img.onerror = () => reject(new Error('Image failed to load natively'));
+          img.src = imgSrc;
+        });
+        return media;
+      } catch (e) {
+        // Attempt live recovery if an older uploaded URL actually contains raw HEIC bytes
+        try {
+          const resp = await fetch(imgSrc);
+          const blob = await resp.blob();
+          const jpegBlob = await window.actConvertHeicToJpegBlob(blob, 0.90);
+          const masterCanvas = await decodeBlobToCanvas(jpegBlob, 2400);
+          return {
+            ok: true,
+            recovered: true,
+            sourceCanvas: masterCanvas,
+            displayDataUrl: masterCanvas.toDataURL('image/jpeg', 0.88),
+            ocrBase64: scaleCanvasMax(masterCanvas, 1500).toDataURL('image/jpeg', 0.82).split(',')[1],
+            mimeType: 'image/jpeg'
+          };
+        } catch (recErr) {
+          return { ok: false, error: 'Existing image could not be decoded. Please delete and re-upload it.' };
+        }
+      }
+    }
+
     async function rescanAndReconcileAllReceipts() {
       const itemsWithPhotos = state.statementLines.filter(s => Boolean(s.receipt_image));
       if (!itemsWithPhotos.length) {
@@ -1709,35 +1875,16 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         return false;
       });
 
-      const CONCURRENCY = 4;
+      const CONCURRENCY = 3;
       let completed = 0;
 
       for (let i = 0; i < savedPhotos.length; i += CONCURRENCY) {
         const chunk = savedPhotos.slice(i, i + CONCURRENCY);
-        prog.textContent = `Fast-scanning photos ${i + 1}–${Math.min(i + chunk.length, savedPhotos.length)} of ${savedPhotos.length} in parallel...`;
+        prog.textContent = `Scanning photos ${i + 1}–${Math.min(i + chunk.length, savedPhotos.length)} of ${savedPhotos.length}...`;
 
         const chunkResults = await Promise.all(chunk.map(async photo => {
-          const media = await new Promise(resolve => {
-            const img = new Image();
-            img.crossOrigin = 'anonymous';
-            img.onload = () => {
-              const masterCanvas = scaleCanvasMax(img, 2400);
-              resolve({
-                sourceCanvas: masterCanvas,
-                displayDataUrl: photo.receipt_image,
-                ocrBase64: scaleCanvasMax(masterCanvas, 1400).toDataURL('image/jpeg', 0.82).split(',')[1],
-                mimeType: 'image/jpeg'
-              });
-            };
-            img.onerror = () => resolve({
-              sourceCanvas: null,
-              displayDataUrl: photo.receipt_image,
-              ocrBase64: (photo.receipt_image || '').split(',')[1] || '',
-              mimeType: 'image/jpeg'
-            });
-            img.src = photo.receipt_image;
-          });
-
+          const media = await loadExistingReceiptImageToMedia(photo.receipt_image);
+          if (!media.ok) return { photo, splitResults: [] };
           const splitResults = await splitAndScanReceipts(media);
           return { photo, splitResults };
         }));
@@ -1777,7 +1924,14 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const savedJob = item.job_id;
       const savedCc = item.cost_code_id;
 
-      document.getElementById('modalBody').innerHTML = `<div class="p-6 text-center text-indigo-300 font-bold animate-pulse">Running Blind OCR on receipt photo and re-comparing against statement lines...</div>`;
+      document.getElementById('modalBody').innerHTML = `<div class="p-6 text-center text-indigo-300 font-bold animate-pulse">Decoding image, running Blind OCR & re-comparing against statement lines...</div>`;
+
+      const media = await loadExistingReceiptImageToMedia(savedImg);
+      if (!media.ok) {
+        closeModal();
+        showSimpleToast(media.error, true);
+        return;
+      }
 
       if (item.is_statement_row || item.reconciled_with_statement) {
         item.receipt_image = null;
@@ -1792,21 +1946,6 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         await deleteSupabaseRecord('statement_lines', itemId);
       }
 
-      const media = await new Promise(resolve => {
-        const img = new Image();
-        img.crossOrigin = 'anonymous';
-        img.onload = () => {
-          const masterCanvas = scaleCanvasMax(img, 2400);
-          resolve({
-            sourceCanvas: masterCanvas,
-            displayDataUrl: savedImg,
-            ocrBase64: scaleCanvasMax(masterCanvas, 1500).toDataURL('image/jpeg', 0.82).split(',')[1],
-            mimeType: 'image/jpeg'
-          });
-        };
-        img.src = savedImg;
-      });
-
       const ocr = await extractReceiptOcrStrict(media);
       const card = ocr.last_four ? state.cards.find(c => c.last_four === ocr.last_four) : null;
       const newId = 'rcpt-single-' + Date.now();
@@ -1820,13 +1959,13 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         amount: ocr.amount,
         job_id: savedJob,
         cost_code_id: savedCc,
-        receipt_image: savedImg
+        receipt_image: media.displayDataUrl
       });
 
       await saveState();
       renderAll();
       closeModal();
-      showSimpleToast('Blind OCR Rescan Complete', false);
+      showSimpleToast(media.recovered ? 'Recovered HEIC & Rescanned!' : 'Blind OCR Rescan Complete', false);
     }
 
     async function splitExistingReceiptModal(itemId) {
@@ -1836,53 +1975,47 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const modalBody = document.getElementById('modalBody');
       modalBody.innerHTML = `<div class="p-6 text-center text-indigo-300 font-bold animate-pulse">Detecting multiple receipts, cropping into separate images, and scanning each individually...</div>`;
 
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.onload = async () => {
-        const masterCanvas = scaleCanvasMax(img, 2400);
-        const processed = {
-          sourceCanvas: masterCanvas,
-          displayDataUrl: masterCanvas.toDataURL('image/jpeg', 0.88),
-          ocrBase64: scaleCanvasMax(masterCanvas, 1500).toDataURL('image/jpeg', 0.82).split(',')[1],
-          mimeType: 'image/jpeg'
-        };
-
-        const splitResults = await splitAndScanReceipts(processed);
-
-        if (item.is_statement_row || item.reconciled_with_statement) {
-          item.receipt_image = null;
-          item.ocr_vendor = null;
-          item.ocr_amount = null;
-          item.ocr_post_date = null;
-          item.ocr_last_four = null;
-          item.reconciled_with_statement = false;
-          item.status = 'missing';
-        } else {
-          state.statementLines = state.statementLines.filter(x => x.id !== itemId);
-          await deleteSupabaseRecord('statement_lines', itemId);
-        }
-
-        splitResults.forEach((part, idx) => {
-          const card = part.ocr.last_four ? state.cards.find(c => c.last_four === part.ocr.last_four) : null;
-          integrateUploadedReceipt({
-            id: `split-${Date.now()}-${idx}`,
-            post_date: part.ocr.post_date,
-            card_id: card ? card.id : null,
-            last_four: part.ocr.last_four,
-            vendor: part.ocr.vendor,
-            amount: part.ocr.amount,
-            job_id: item.job_id,
-            cost_code_id: item.cost_code_id,
-            receipt_image: part.displayDataUrl
-          });
-        });
-
-        await saveState();
+      const processed = await loadExistingReceiptImageToMedia(item.receipt_image);
+      if (!processed.ok) {
         closeModal();
-        renderAll();
-        showSimpleToast(splitResults.length > 1 ? `Split into ${splitResults.length} Receipts` : 'Rescanned Receipt', false);
-      };
-      img.src = item.receipt_image;
+        showSimpleToast(processed.error, true);
+        return;
+      }
+
+      const splitResults = await splitAndScanReceipts(processed);
+
+      if (item.is_statement_row || item.reconciled_with_statement) {
+        item.receipt_image = null;
+        item.ocr_vendor = null;
+        item.ocr_amount = null;
+        item.ocr_post_date = null;
+        item.ocr_last_four = null;
+        item.reconciled_with_statement = false;
+        item.status = 'missing';
+      } else {
+        state.statementLines = state.statementLines.filter(x => x.id !== itemId);
+        await deleteSupabaseRecord('statement_lines', itemId);
+      }
+
+      splitResults.forEach((part, idx) => {
+        const card = part.ocr.last_four ? state.cards.find(c => c.last_four === part.ocr.last_four) : null;
+        integrateUploadedReceipt({
+          id: `split-${Date.now()}-${idx}`,
+          post_date: part.ocr.post_date,
+          card_id: card ? card.id : null,
+          last_four: part.ocr.last_four,
+          vendor: part.ocr.vendor,
+          amount: part.ocr.amount,
+          job_id: item.job_id,
+          cost_code_id: item.cost_code_id,
+          receipt_image: part.displayDataUrl
+        });
+      });
+
+      await saveState();
+      closeModal();
+      renderAll();
+      showSimpleToast(splitResults.length > 1 ? `Split into ${splitResults.length} Receipts` : 'Rescanned Receipt', false);
     }
 
     // ADMIN ROSTER, BATCH IMPORTERS & RECEIPT VIEWER
@@ -2867,15 +3000,28 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
       const statusEl = document.getElementById('importBatchStatus');
       let filesProcessed = 0;
+      let filesFailed = 0;
       let totalReceiptsCreated = 0;
-      const CONCURRENCY = 4;
+      const CONCURRENCY = 3;
 
       for (let i = 0; i < files.length; i += CONCURRENCY) {
         const chunk = files.slice(i, i + CONCURRENCY);
-        statusEl.textContent = `Fast-scanning batch files ${i + 1}–${Math.min(i + chunk.length, files.length)} of ${files.length}...`;
+        statusEl.textContent = `Converting & scanning files ${i + 1}–${Math.min(i + chunk.length, files.length)} of ${files.length}...`;
 
-        const chunkData = await Promise.all(chunk.map(async file => {
+        // Decode HEIC/images sequentially per chunk to prevent mobile WASM out-of-memory crashes
+        const decodedChunk = [];
+        for (const file of chunk) {
           const processed = await processFileToDataUrl(file);
+          if (processed && processed.ok) {
+            decodedChunk.push({ file, processed });
+          } else {
+            filesFailed++;
+            console.warn('[Batch Import] Skipped unreadable file:', file.name, processed?.error);
+          }
+        }
+
+        // Run Gemini OCR in parallel on the successfully decoded JPEG canvases
+        const chunkData = await Promise.all(decodedChunk.map(async ({ file, processed }) => {
           const splitItems = await splitAndScanReceipts(processed);
           return { file, splitItems };
         }));
@@ -2901,9 +3047,10 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       }
 
       await saveState();
-      statusEl.textContent = `Completed: Scanned ${filesProcessed} file(s) into ${totalReceiptsCreated} receipt(s).`;
+      const failNote = filesFailed > 0 ? ` (${filesFailed} unreadable file(s) skipped)` : '';
+      statusEl.textContent = `Completed: Scanned ${filesProcessed} file(s) into ${totalReceiptsCreated} receipt(s).${failNote}`;
       openAdminPage('reconcile');
-      showSimpleToast(`Scanned ${totalReceiptsCreated} Receipt(s)`, false);
+      showSimpleToast(`Scanned ${totalReceiptsCreated} Receipt(s)${failNote}`, filesFailed > 0);
     }
 
     // UI RENDERERS & INDICATORS
