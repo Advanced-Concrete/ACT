@@ -3,10 +3,12 @@
 // Hours-only field timekeeping, Prevailing Wage classification enforcement,
 // tiered anniversary PTO tracking, Daily Field Logs (CRUD + permanent
 // Supabase Storage photo attachments + audit), hardwired "Not Listed"
-// manual Job & Cost Code support, offline IndexedDB outbox & Realtime.
+// manual Job & Cost Code support, Supervisor backdated crew punches
+// ("Clock In At", "Clock Out At", "Switch At"), offline IndexedDB outbox
+// & Supabase Realtime.
 // - Zero payroll math, zero OT tiers, zero wage rates / dollar figures
 // - Exact punch-to-punch / minute-accurate hours with manual breaks only
-// - Reads live employees, jobs & job-scoped cost codes from ACT `state`
+// - Crew members (even with self-clock) can NEVER backdate or edit timecards
 // =========================================================================
 (function initACTTimekeepingEngine() {
   'use strict';
@@ -73,6 +75,12 @@
       return String(getActiveUserEffectiveRole() || 'crew').toLowerCase();
     }
     return typeof currentRole !== 'undefined' ? String(currentRole || 'crew').toLowerCase() : 'crew';
+  }
+
+  // Strictly blocks Crew (even with self-clock) from backdating or editing timecards
+  function canManageCrewTime() {
+    const role = getEffectiveRole();
+    return role === 'admin' || role === 'pm' || role === 'supervisor';
   }
 
   function getEmployees(activeOnly = false) {
@@ -492,7 +500,7 @@
   }
 
   // =========================================================================
-  // 4. DATE, PAY WEEK & MINUTE-ACCURATE HOURS MATH
+  // 4. DATE, PAY WEEK, BACKDATE VALIDATION & MINUTE-ACCURATE HOURS MATH
   // =========================================================================
   function pad2(n) {
     return String(n).padStart(2, '0');
@@ -500,6 +508,57 @@
 
   function formatIsoDateLocal(d) {
     return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  }
+
+  function formatStampShort(d) {
+    return `${formatIsoDateLocal(d)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+
+  function parseAtIso(atIso) {
+    if (!atIso) return null;
+    const d = new Date(atIso);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+
+  function validateCrewActionTimestamp(empIds, mode, atIso) {
+    if (!canManageCrewTime()) {
+      return { ok: false, error: 'Only supervisors can set custom punch times.' };
+    }
+    const atD = parseAtIso(atIso);
+    if (!atD) {
+      return { ok: false, error: 'Enter a valid date and time.' };
+    }
+    if (atD.getTime() > Date.now() + 60000) {
+      return { ok: false, error: 'Selected time cannot be in the future.' };
+    }
+
+    if (mode === 'clock_out_at' || mode === 'switch_at') {
+      const ids = Array.isArray(empIds) ? empIds : [];
+      const atMin = Math.floor(atD.getTime() / 60000);
+      for (const eid of ids) {
+        const ac = tkState.activeClocks[eid];
+        if (!ac || !ac.clockInIso) continue;
+        const startD = new Date(ac.clockInIso);
+        const startMin = Math.floor(startD.getTime() / 60000);
+        const empName = findEmployee(eid)?.full_name || eid;
+        const diffMin = atMin - startMin;
+
+        if (diffMin < 1) {
+          return {
+            ok: false,
+            error: `Selected time must be after ${empName}'s clock-in (${formatStampShort(startD)}).`
+          };
+        }
+        if (diffMin >= 24 * 60) {
+          return {
+            ok: false,
+            error: `Selected time for ${empName} is 24+ hours after clock-in (${formatStampShort(startD)}). Pick the shift's actual date/time.`
+          };
+        }
+      }
+    }
+
+    return { ok: true, date: atD };
   }
 
   function getWeekBounds(offsetWeeks = 0, refDate = new Date()) {
@@ -992,7 +1051,6 @@
             const uploadedPhotos = await uploadDailyLogPhotosToStorage(sb, op.log);
             op.log.photos = uploadedPhotos;
 
-            // Update local cache with permanent Storage URLs so base64 blobs are freed from IndexedDB
             const localLog = tkState.dailyLogs.find((dl) => dl.id === op.log.id);
             if (localLog) localLog.photos = uploadedPhotos;
 
@@ -1261,20 +1319,29 @@
     });
   }
 
-  async function clockIn(empId, { jobId, workClassId = '', costCodeId = '' }) {
+  async function clockIn(empId, { jobId, workClassId = '', costCodeId = '', atIso = null }) {
+    let punchDate = new Date();
+    const isBackdated = Boolean(atIso);
+
+    if (isBackdated) {
+      const tsCheck = validateCrewActionTimestamp([empId], 'clock_in_at', atIso);
+      if (!tsCheck.ok) return { ok: false, error: tsCheck.error };
+      punchDate = tsCheck.date;
+    }
+
     const normCc = normalizeCustomCostCode(jobId, costCodeId);
     const check = validateHierarchy({ jobId, workClassId, costCodeId: normCc });
     if (!check.ok) {
       return { ok: false, error: check.errors[0] };
     }
-    const gps = await captureGpsNonBlocking();
+    const gps = isBackdated ? null : await captureGpsNonBlocking();
     const clockObj = {
       employeeId: empId,
       entryId: makeId('TE'),
       jobId,
       workClassId: check.job.is_prevailing_wage ? workClassId : '',
       costCodeId: normCc || '',
-      clockInIso: new Date().toISOString(),
+      clockInIso: punchDate.toISOString(),
       breaks: [],
       onBreak: false,
       currentBreakStart: null,
@@ -1283,7 +1350,11 @@
     };
     tkState.activeClocks[empId] = clockObj;
     queueOutboxOp({ type: 'UPSERT_ACTIVE_CLOCK', clock: clockObj });
-    recordAudit(empId, 'CLOCK_IN', `Clocked in on ${check.job.name}`);
+    recordAudit(
+      empId,
+      isBackdated ? 'CLOCK_IN_AT' : 'CLOCK_IN',
+      `Clocked in on ${check.job.name}${isBackdated ? ` (set to ${formatStampShort(punchDate)})` : ''}`
+    );
     await persistLocal();
     emitChange();
     flushOutbox();
@@ -1324,24 +1395,42 @@
     return mins;
   }
 
-  async function clockOut(empId, { injuryReported = false, injuryNotes = '', notes = '', signed = true } = {}) {
+  async function clockOut(empId, { injuryReported = false, injuryNotes = '', notes = '', signed = true, atIso = null } = {}) {
     const ac = tkState.activeClocks[empId];
     if (!ac) return null;
 
+    const isBackdated = Boolean(atIso);
+    let endD = new Date();
+    if (isBackdated) {
+      const tsCheck = validateCrewActionTimestamp([empId], 'clock_out_at', atIso);
+      if (!tsCheck.ok) {
+        notify(tsCheck.error, true);
+        return null;
+      }
+      endD = tsCheck.date;
+    }
+
+    const closedBreaks = (ac.breaks || []).filter((b) => {
+      if (!b.start) return true;
+      return new Date(b.start).getTime() < endD.getTime();
+    });
+
     if (ac.onBreak && ac.currentBreakStart) {
-      const mins = Math.max(1, Math.round((Date.now() - new Date(ac.currentBreakStart).getTime()) / 60000));
-      ac.breaks = Array.isArray(ac.breaks) ? ac.breaks : [];
-      ac.breaks.push({
-        start: ac.currentBreakStart,
-        end: new Date().toISOString(),
-        minutes: mins,
-        paid: Boolean(ac.currentBreakPaid)
-      });
+      const brkStartMs = new Date(ac.currentBreakStart).getTime();
+      if (endD.getTime() > brkStartMs) {
+        const mins = Math.max(1, Math.round((endD.getTime() - brkStartMs) / 60000));
+        closedBreaks.push({
+          start: ac.currentBreakStart,
+          end: endD.toISOString(),
+          minutes: mins,
+          paid: Boolean(ac.currentBreakPaid)
+        });
+      }
     }
 
     const startD = new Date(ac.clockInIso);
-    const endD = new Date();
-    if (formatIsoDateLocal(startD) === formatIsoDateLocal(endD) &&
+    if (!isBackdated &&
+        formatIsoDateLocal(startD) === formatIsoDateLocal(endD) &&
         startD.getHours() === endD.getHours() &&
         startD.getMinutes() === endD.getMinutes()) {
       endD.setMinutes(endD.getMinutes() + 1);
@@ -1349,8 +1438,8 @@
 
     const startTime = `${pad2(startD.getHours())}:${pad2(startD.getMinutes())}`;
     const endTime = `${pad2(endD.getHours())}:${pad2(endD.getMinutes())}`;
-    const unpaidBreakMin = (ac.breaks || []).filter((b) => !b.paid).reduce((s, b) => s + (Number(b.minutes) || 0), 0);
-    const paidBreakMin = (ac.breaks || []).filter((b) => b.paid).reduce((s, b) => s + (Number(b.minutes) || 0), 0);
+    const unpaidBreakMin = closedBreaks.filter((b) => !b.paid).reduce((s, b) => s + (Number(b.minutes) || 0), 0);
+    const paidBreakMin = closedBreaks.filter((b) => b.paid).reduce((s, b) => s + (Number(b.minutes) || 0), 0);
 
     const entry = {
       id: ac.entryId || makeId('TE'),
@@ -1380,7 +1469,11 @@
 
     queueOutboxOp({ type: 'UPSERT_TIME_ENTRY', entry });
     queueOutboxOp({ type: 'DELETE_ACTIVE_CLOCK', employeeId: empId });
-    recordAudit(entry.id, 'CLOCK_OUT', `Clocked out ${startTime}–${endTime}${injuryReported ? ' (INJURY FLAGGED)' : ''}`);
+    recordAudit(
+      entry.id,
+      isBackdated ? 'CLOCK_OUT_AT' : 'CLOCK_OUT',
+      `Clocked out ${startTime}–${endTime}${isBackdated ? ` (set to ${formatStampShort(endD)})` : ''}${injuryReported ? ' (INJURY FLAGGED)' : ''}`
+    );
     await persistLocal();
     emitChange();
     flushOutbox();
@@ -1388,17 +1481,32 @@
   }
 
   async function switchJobCode(empId, payload, note = 'Job / Cost Code switch') {
+    const atIso = payload?.atIso || null;
+    if (atIso) {
+      const tsCheck = validateCrewActionTimestamp([empId], 'switch_at', atIso);
+      if (!tsCheck.ok) return { ok: false, error: tsCheck.error };
+    }
+
     const normPayload = {
       ...payload,
+      atIso,
       costCodeId: normalizeCustomCostCode(payload.jobId, payload.costCodeId)
     };
     const check = validateHierarchy(normPayload);
     if (!check.ok) return { ok: false, error: check.errors[0] };
-    await clockOut(empId, { notes: note, signed: false });
+
+    const closed = await clockOut(empId, { notes: note, signed: false, atIso });
+    if (!closed) {
+      return { ok: false, error: 'Could not close current shift for switch.' };
+    }
     return clockIn(empId, normPayload);
   }
 
   async function addManualEntry(data) {
+    if (!canManageCrewTime()) {
+      return { ok: false, error: 'Only supervisors or admins can add manual time entries.' };
+    }
+
     const payId = data.payId === 'PTO' ? 'PTO' : 'REG';
     let jobId = data.jobId || '';
     let workClassId = data.workClassId || '';
@@ -1447,6 +1555,10 @@
   }
 
   async function updateTimeEntry(entryId, updates, reason) {
+    if (!canManageCrewTime()) {
+      return { ok: false, error: 'Only supervisors or admins can edit timecards.' };
+    }
+
     const entry = tkState.timeEntries.find((t) => t.id === entryId);
     if (!entry) return { ok: false, error: 'Time entry not found.' };
     if (entry.status === 'Locked') return { ok: false, error: 'Locked entries cannot be edited.' };
@@ -1512,6 +1624,7 @@
   }
 
   async function bulkAdvanceStatus(weekOffset, fromStatus, toStatus) {
+    if (!canManageCrewTime()) return 0;
     const targets = getEntriesForWeek(weekOffset).filter((te) => te.status === fromStatus);
     if (targets.length === 0) return 0;
     targets.forEach((te) => {
@@ -1530,6 +1643,7 @@
   }
 
   async function deleteTimeEntry(entryId, reason = '') {
+    if (getEffectiveRole() !== 'admin') return false;
     const idx = tkState.timeEntries.findIndex((t) => t.id === entryId);
     if (idx === -1) return false;
     if (tkState.timeEntries[idx].status === 'Locked') return false;
@@ -1611,7 +1725,6 @@
       return { ok: false, error: 'Select or enter a valid job name.' };
     }
 
-    // Track any previously uploaded photos removed during this edit so Storage stays tidy
     const prevPhotos = normalizeDailyLogPhotos(log.photos);
     const nextIds = new Set(nextPhotos.map((p) => p.id));
     const removedStoragePaths = prevPhotos
@@ -1978,6 +2091,7 @@
     // Bridges & RBAC
     isOnline: isAppOnline,
     getEffectiveRole,
+    canManageCrewTime,
     getEmployees,
     getJobs,
     getCustomJobsFromHistory,
@@ -1999,6 +2113,7 @@
     getWorkClassificationsForJob,
     findWorkClass,
     validateHierarchy,
+    validateCrewActionTimestamp,
     getEmployeePtoPolicy,
     calcEmployeePtoStatus,
     computeWeeklyHoursSummary,
