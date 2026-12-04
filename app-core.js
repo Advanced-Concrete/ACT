@@ -1843,12 +1843,12 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       return hasAllReceiptInfo(item) && Boolean(item.reconciled_with_statement);
     }
 
-    // Visual stage per role:
+    // Mutually exclusive visual stage per role:
     // - Admin:
     //   'matched'        (Green)  = all 7 fields + linked to statement
     //   'unlinked_ready' (Yellow) = all 7 fields filled out, awaiting statement link
     //   'linked_missing' (Blue)   = linked to statement line, still missing info
-    //   'missing'        (Red)    = unlinked missing info OR open statement line with no receipt photo
+    //   'missing'        (Red)    = neither a statement link nor all 7 info fields
     // - Crew/Supervisor/PM:
     //   'matched'        (Green)  = all 7 fields filled out
     //   'missing'        (Red)    = missing any required field
@@ -3596,7 +3596,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const matched = state.statementLines.filter(s => getReceiptVisualStage(s, true) === 'matched');
       const unlinkedReady = state.statementLines.filter(s => getReceiptVisualStage(s, true) === 'unlinked_ready');
       const linkedMissing = state.statementLines.filter(s => getReceiptVisualStage(s, true) === 'linked_missing');
-      const missing = state.statementLines.filter(s => s.status === 'missing');
+      const missing = state.statementLines.filter(s => getReceiptVisualStage(s, true) === 'missing');
       const activeEmpCount = state.employees.filter(e => e.active !== false).length;
 
       const setTxt = (id, val) => {
@@ -3617,12 +3617,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
       const filtered = state.statementLines.filter(s => {
         if (adminFilter === 'all') return true;
-        if (adminFilter === 'matched') return s.status === 'matched';
-        if (adminFilter === 'missing') return s.status === 'missing';
-        const stage = getReceiptVisualStage(s, true);
-        if (adminFilter === 'linked_missing') return stage === 'linked_missing';
-        if (adminFilter === 'unlinked_ready') return stage === 'unlinked_ready';
-        return true;
+        return getReceiptVisualStage(s, true) === adminFilter;
       });
 
       document.getElementById('reconcileFeedContainer').innerHTML = filtered.map(line => {
