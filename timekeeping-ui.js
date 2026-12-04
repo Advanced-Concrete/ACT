@@ -1,12 +1,13 @@
 // =========================================================================
 // ACT MASTER - TIMEKEEPING UI (timekeeping-ui.js)
 // Role-scoped Time Clock (live-only + required verification photos on Clock In
-// & End Break for self-clock Crew), Supervisor Crew (live + backdated "Clock In
-// At", "Clock Out At", "Switch At", "Start Break At", "End Break At") + 80+
-// Roster Drawer, Kiosk Mode, Weekly Timecards (w/ Admin Verification Photo
-// review), Combined PTO Roster, Daily Field Log (Camera/Gallery Photos +
-// Edit/Delete w/ 2-step Double Confirmation), hardwired "Not Listed" manual
-// Job & Cost Code inputs, & Admin Setup.
+// & End Break for self-clock Crew + Request PTO), Supervisor Crew (live +
+// backdated "Clock In At", "Clock Out At", "Switch At", "Start Break At",
+// "End Break At") + 80+ Roster Drawer, Kiosk Mode, Weekly Timecards (w/ Admin
+// Verification Photo review + Pending PTO Request approvals + Multi-Day PTO
+// 8h/day / 40h/wk cap planner), Combined PTO Roster, Daily Field Log (Camera/
+// Gallery Photos + Edit/Delete w/ 2-step Double Confirmation), hardwired
+// "Not Listed" manual Job & Cost Code inputs, & Admin Setup.
 // - Hours-only (zero payroll, zero OT, zero wage rates / dollar amounts)
 // - Dark-first ACT styling (Outdoor Light Mode works automatically)
 // - Inline wireframe SVGs (100% offline, zero external icon/chart CDNs)
@@ -131,6 +132,14 @@
     return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
   }
 
+  function formatWeekdayShort(isoDateStr) {
+    const parts = String(isoDateStr || '').split('-').map(Number);
+    if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return '';
+    const d = new Date(parts[0], parts[1] - 1, parts[2]);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleDateString('en-US', { weekday: 'short' });
+  }
+
   function formatDisplay12h(hhmm) {
     if (!hhmm || !String(hhmm).includes(':')) return hhmm || '';
     const [hRaw, mRaw] = String(hhmm).split(':').map(Number);
@@ -209,6 +218,7 @@
     if (status === 'Locked') return 'bg-slate-700 text-slate-200 border-slate-600';
     if (status === 'Approved') return 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40';
     if (status === 'Signed') return 'bg-sky-500/20 text-sky-300 border-sky-500/40';
+    if (status === 'Requested') return 'bg-violet-500/20 text-violet-300 border-violet-500/40';
     return 'bg-amber-500/20 text-amber-300 border-amber-500/40';
   }
 
@@ -810,6 +820,72 @@
     };
   }
 
+  // Reusable Multi-Day / Single-Day PTO Preview Card (8h/day default net of Reg, 40h/wk cap)
+  function renderPtoPlanSummaryHtml(plan) {
+    if (!plan || !plan.ok) {
+      return `<div class="p-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-xs font-semibold text-rose-200">${esc(plan?.error || 'Select valid PTO dates.')}</div>`;
+    }
+
+    const rowsHtml = plan.days.map((d) => {
+      const wd = formatWeekdayShort(d.date);
+      let detail = '';
+      if (d.existingDayTotal > 0) {
+        detail = `Already logged: ${d.existingDayTotal.toFixed(2)}h`;
+      } else {
+        detail = 'No hours logged';
+      }
+      if (d.cappedByWeek) {
+        detail += ` • Capped at 40h/wk`;
+      } else if (d.plannedHours <= 0 && d.existingDayTotal >= 8) {
+        detail += ` • 8h daily max met`;
+      }
+
+      const hrsCls = d.plannedHours > 0
+        ? (d.cappedByWeek ? 'text-amber-300' : 'text-emerald-400')
+        : 'text-slate-500';
+
+      return `
+        <div class="px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
+          <div class="min-w-0">
+            <span class="font-bold text-white">${esc(wd ? `${wd} ${d.date}` : d.date)}</span>
+            <span class="block text-[10px] ${d.cappedByWeek ? 'text-amber-300 font-semibold' : 'text-slate-400'}">${esc(detail)}</span>
+          </div>
+          <div class="text-right shrink-0">
+            <div class="font-mono font-extrabold ${hrsCls}">+${d.plannedHours.toFixed(2)}h PTO</div>
+            <div class="text-[9px] font-mono text-slate-500">Wk ${d.weekCombinedAfter.toFixed(2)}/40h</div>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    return `
+      <div class="rounded-xl bg-slate-950 border border-slate-800 overflow-hidden">
+        <div class="px-3 py-2 bg-slate-900/90 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <span class="font-extrabold text-white">
+            Total PTO: <span class="font-mono text-emerald-400">${plan.totalPlannedHours.toFixed(2)}h</span>
+            <span class="text-slate-400 font-normal">(${plan.billableDayCount} day${plan.billableDayCount === 1 ? '' : 's'})</span>
+          </span>
+          <span class="font-mono text-[10px] ${plan.exceedsBalance ? 'text-amber-300 font-bold' : 'text-slate-400'}">
+            Avail: ${plan.availablePto.toFixed(2)}h
+          </span>
+        </div>
+        <div class="divide-y divide-slate-800/80 max-h-44 overflow-y-auto custom-scroll">
+          ${rowsHtml}
+        </div>
+        ${plan.anyCappedByWeek ? `
+          <div class="px-3 py-2 bg-amber-500/15 border-t border-amber-500/30 text-[10px] font-semibold text-amber-200">
+            Trimmed ${plan.totalTrimmedByCap.toFixed(2)}h to stay within the 40.00h combined weekly limit (Regular + PTO).
+          </div>
+        ` : ''}
+        ${plan.exceedsBalance ? `
+          <div class="px-3 py-2 bg-rose-500/15 border-t border-rose-500/30 text-[10px] font-semibold text-rose-200">
+            Note: Planned PTO (${plan.totalPlannedHours.toFixed(2)}h) exceeds current available balance (${plan.availablePto.toFixed(2)}h).
+          </div>
+        ` : ''}
+      </div>
+    `;
+  }
+
   function openRosterDrawer() {
     ensureShellDom();
     ui.rosterOpen = true;
@@ -1027,11 +1103,12 @@
     if (!tabs.includes(ui.activeTab)) ui.activeTab = tabs[0];
     const r = roleInfo();
     const pending = E().state.outbox.length;
+    const pendingReqs = r.isLead && E().getPendingPtoRequests ? E().getPendingPtoRequests().length : 0;
 
     const labels = {
       clock: r.isCrew ? 'My Hours' : 'Clock',
       crew: 'Crew',
-      timecards: r.isCrew ? 'My Cards' : 'Timecards',
+      timecards: r.isCrew ? 'My Cards' : `Timecards${pendingReqs ? ` (${pendingReqs})` : ''}`,
       pto: 'PTO',
       fieldlog: 'Field Log',
       kiosk: 'Kiosk',
@@ -1109,7 +1186,7 @@
     const canSelf = E().canSelfClock(user);
     const needsPhoto = Boolean(E().requiresSelfClockPhoto?.());
     const ac = user ? E().state.activeClocks[user.id] : null;
-    const weekEntries = E().getEntriesForWeek(0).filter((te) => te.employeeId === user?.id);
+    const weekEntries = E().getEntriesForWeek(0).filter((te) => te.employeeId === user?.id && te.status !== 'Requested');
     const weekHrs = weekEntries.reduce((s, t) => s + E().calcEntryHours(t), 0) + (ac ? E().getActiveClockHours(ac) : 0);
     const pto = E().calcEmployeePtoStatus(user);
 
@@ -1243,6 +1320,12 @@
                 <span class="text-slate-300 font-semibold">${esc(pto.nextAnniversary)}</span>
               </div>
             ` : ''}
+          </div>
+          <div class="pt-2 border-t border-slate-800">
+            <button type="button" data-tk-act="open-pto-request"
+              class="w-full h-10 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 text-xs font-extrabold transition">
+              + Request PTO
+            </button>
           </div>
         </div>
       </div>
@@ -1396,13 +1479,14 @@
     `;
   }
 
-  /* ---------- TAB 3: WEEKLY TIMECARDS (ADMIN PHOTO REVIEW + CREW READ/SIGN) ---------- */
+  /* ---------- TAB 3: WEEKLY TIMECARDS (PENDING PTO REQUESTS + ADMIN PHOTO REVIEW) ---------- */
   function viewTimecards() {
     const r = roleInfo();
     const user = E().getActiveEmployee();
     const weekEntries = E().getEntriesForWeek(ui.weekOffset);
     const customJobs = E().getCustomJobsFromHistory ? E().getCustomJobsFromHistory() : [];
     const filterJobs = [...E().getJobs(true), ...customJobs];
+    const pendingRequests = r.isLead && E().getPendingPtoRequests ? E().getPendingPtoRequests() : [];
 
     const filtered = weekEntries.filter((te) => {
       if (r.isCrew) return te.employeeId === user?.id;
@@ -1416,6 +1500,7 @@
     let ptoSum = 0;
     let pwSum = 0;
     filtered.forEach((te) => {
+      if (te.status === 'Requested') return;
       const h = E().calcEntryHours(te);
       if (te.payId === 'PTO') {
         ptoSum += h;
@@ -1426,16 +1511,70 @@
     });
     const totalHrs = workedSum + ptoSum;
 
-    const exportBtns = r.isAdmin ? `
-      <div class="flex flex-wrap items-center gap-1.5">
-        <button type="button" data-tk-act="export-sage-txt" class="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-extrabold">Sage .TXT</button>
-        <button type="button" data-tk-act="export-hours-csv" class="h-8 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] font-bold">Hours .CSV</button>
-        <button type="button" data-tk-act="export-pw-csv" class="h-8 px-3 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[11px] font-bold">PW .CSV</button>
+    const weekBarRight = r.isAdmin
+      ? `
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button type="button" data-tk-act="export-sage-txt" class="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-extrabold">Sage .TXT</button>
+          <button type="button" data-tk-act="export-hours-csv" class="h-8 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] font-bold">Hours .CSV</button>
+          <button type="button" data-tk-act="export-pw-csv" class="h-8 px-3 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[11px] font-bold">PW .CSV</button>
+        </div>
+      `
+      : r.isCrew
+        ? `<button type="button" data-tk-act="open-pto-request" class="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-extrabold">+ Request PTO</button>`
+        : '';
+
+    const pendingReqCard = pendingRequests.length > 0 ? `
+      <div class="rounded-2xl bg-slate-900 border border-violet-500/50 overflow-hidden">
+        <div class="px-4 py-2.5 bg-violet-500/15 border-b border-violet-500/30 flex items-center justify-between gap-2">
+          <span class="text-xs font-extrabold text-violet-200">Pending PTO Requests (${pendingRequests.length})</span>
+          <span class="text-[10px] font-semibold text-slate-400">40h/wk combined cap enforced</span>
+        </div>
+        <div class="divide-y divide-slate-800">
+          ${pendingRequests.map((req) => {
+            const emp = E().findEmployee(req.employeeId);
+            const hrs = E().calcEntryHours(req);
+            const wk = E().getEmployeeWeekHours(req.employeeId, req.date, req.id);
+            const projectedWk = +(wk.combinedHours + hrs).toFixed(2);
+            const overCap = projectedWk > 40.001;
+            const wd = formatWeekdayShort(req.date);
+            return `
+              <div class="px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div class="min-w-0">
+                  <div class="font-bold text-white flex flex-wrap items-center gap-1.5">
+                    <span>${esc(emp ? emp.full_name : req.employeeId)}</span>
+                    <span class="text-slate-500">•</span>
+                    <span class="font-mono text-violet-300">${esc(wd ? `${wd} ${req.date}` : req.date)}</span>
+                    <span class="font-mono font-extrabold text-emerald-400">${hrs.toFixed(2)}h</span>
+                  </div>
+                  <div class="text-[11px] ${overCap ? 'text-rose-300 font-semibold' : 'text-slate-400'} mt-0.5">
+                    Week Total w/ Request: ${projectedWk.toFixed(2)}/40h${req.notes ? ` • ${esc(req.notes)}` : ''}
+                  </div>
+                </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <button type="button" data-tk-act="approve-pto" data-id="${esc(req.id)}"
+                    class="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-extrabold">
+                    Approve
+                  </button>
+                  <button type="button" data-tk-act="edit-tc" data-id="${esc(req.id)}"
+                    class="h-8 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 text-[11px] font-bold">
+                    Edit
+                  </button>
+                  <button type="button" data-tk-act="decline-pto" data-id="${esc(req.id)}"
+                    class="h-8 px-2.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-300 text-[11px] font-bold">
+                    Decline
+                  </button>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
       </div>
     ` : '';
 
     return `
-      ${renderWeekBar(exportBtns)}
+      ${renderWeekBar(weekBarRight)}
+
+      ${pendingReqCard}
 
       <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
         <div class="rounded-2xl bg-slate-900 border border-slate-800 p-3">
@@ -1469,7 +1608,7 @@
             </select>
             <select id="tkTcStatus" class="h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white">
               <option value="ALL">All Statuses</option>
-              ${['Draft', 'Signed', 'Approved', 'Locked'].map((st) => `<option value="${st}" ${ui.tcFilterStatus === st ? 'selected' : ''}>${st}</option>`).join('')}
+              ${['Requested', 'Draft', 'Signed', 'Approved', 'Locked'].map((st) => `<option value="${st}" ${ui.tcFilterStatus === st ? 'selected' : ''}>${st}</option>`).join('')}
             </select>
           </div>
           <div class="flex flex-wrap items-center gap-1.5">
@@ -1505,7 +1644,7 @@
                       <div class="col-span-4 font-bold text-white truncate pr-2">${esc(emp ? emp.full_name : te.employeeId)}</div>
                       <div class="col-span-5 text-slate-300 truncate pr-2">
                         ${te.payId === 'PTO'
-                          ? `<span class="text-emerald-400 font-bold">PTO</span>`
+                          ? `<span class="text-emerald-400 font-bold">PTO</span>${te.status === 'Requested' ? ' <span class="text-violet-300 text-[10px] font-bold">(Requested)</span>' : ''}`
                           : `${esc(job ? job.name : te.jobId)}${job?.isCustom ? ' <span class="text-emerald-400 text-[10px] font-bold">(Manual)</span>' : ''}${job?.is_prevailing_wage ? ' <span class="text-amber-400 font-bold">[PW]</span>' : ''}`}
                       </div>
                       <div class="col-span-3 flex items-center justify-end gap-1.5 font-mono font-extrabold text-white">
@@ -1518,7 +1657,7 @@
                       <div class="px-4 pb-3.5 pt-2 border-t border-slate-800 space-y-2.5 text-xs">
                         <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
                           <div><span class="text-slate-500 block">Date</span><strong class="text-slate-200">${esc(te.date)}</strong></div>
-                          <div><span class="text-slate-500 block">Shift</span><strong class="text-slate-200 font-mono">${esc(te.startTime)}–${esc(te.endTime)} (${te.unpaidBreakMin || 0}m brk)</strong></div>
+                          <div><span class="text-slate-500 block">${te.payId === 'PTO' ? 'PTO Hours' : 'Shift'}</span><strong class="text-slate-200 font-mono">${te.payId === 'PTO' ? `${hrs.toFixed(2)}h` : `${esc(te.startTime)}–${esc(te.endTime)} (${te.unpaidBreakMin || 0}m brk)`}</strong></div>
                           <div><span class="text-slate-500 block">Type</span><strong class="text-slate-200">${esc(te.payId)}</strong></div>
                           <div><span class="text-slate-500 block">Status</span><span class="inline-block px-2 py-0.5 rounded-full text-[10px] font-bold border ${statusBadgeCls(te.status)}">${esc(te.status)}</span></div>
                           ${te.payId !== 'PTO' ? `
@@ -1551,11 +1690,15 @@
                           ` : ''}
                         </div>
                         <div class="flex flex-wrap items-center gap-1.5 pt-1">
+                          ${r.isLead && te.status === 'Requested' ? `
+                            <button type="button" data-tk-act="approve-pto" data-id="${esc(te.id)}" class="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold">Approve PTO</button>
+                            <button type="button" data-tk-act="decline-pto" data-id="${esc(te.id)}" class="h-8 px-3 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-300 font-bold">Decline</button>
+                          ` : ''}
                           ${r.isLead && te.status !== 'Locked' ? `<button type="button" data-tk-act="edit-tc" data-id="${esc(te.id)}" class="h-8 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white font-bold">Edit</button>` : ''}
                           ${te.status === 'Draft' ? `<button type="button" data-tk-act="advance-tc" data-id="${esc(te.id)}" data-next="Signed" class="h-8 px-3 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-sky-300 font-bold">Sign</button>` : ''}
                           ${r.isLead && te.status === 'Signed' ? `<button type="button" data-tk-act="advance-tc" data-id="${esc(te.id)}" data-next="Approved" class="h-8 px-3 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 font-bold">Approve</button>` : ''}
                           ${r.isAdmin && te.status === 'Approved' ? `<button type="button" data-tk-act="advance-tc" data-id="${esc(te.id)}" data-next="Locked" class="h-8 px-3 rounded-lg bg-slate-700 hover:bg-slate-600 text-white font-bold">Lock</button>` : ''}
-                          ${r.isAdmin && te.status !== 'Locked' ? `<button type="button" data-tk-act="delete-tc" data-id="${esc(te.id)}" class="h-8 px-3 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-300 font-bold ml-auto">Delete</button>` : ''}
+                          ${r.isAdmin && te.status !== 'Locked' && te.status !== 'Requested' ? `<button type="button" data-tk-act="delete-tc" data-id="${esc(te.id)}" class="h-8 px-3 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-300 font-bold ml-auto">Delete</button>` : ''}
                         </div>
                       </div>
                     ` : ''}
@@ -1564,7 +1707,7 @@
               }).join('')}
         </div>
         <div class="grid grid-cols-12 px-4 py-2.5 bg-slate-950/70 border-t border-slate-800 text-xs font-extrabold text-white">
-          <div class="col-span-9 text-right pr-2 text-slate-400">Week Total (${filtered.length} entries)</div>
+          <div class="col-span-9 text-right pr-2 text-slate-400">Week Total (${filtered.filter((t) => t.status !== 'Requested').length} confirmed)</div>
           <div class="col-span-3 text-right font-mono">${totalHrs.toFixed(2)}h</div>
         </div>
       </div>
@@ -1579,12 +1722,19 @@
         <div class="text-xs text-slate-300">
           Standard: <strong class="text-white">${pol.annualGrantHours}h</strong> hire/anniversary •
           <strong class="text-white">${pol.tier1Rate}/hr</strong> (&lt;${pol.tier1MaxYears} yrs) →
-          <strong class="text-white">${pol.tier2Rate}/hr</strong> (${pol.tier1MaxYears}+ yrs)
+          <strong class="text-white">${pol.tier2Rate}/hr</strong> (${pol.tier1MaxYears}+ yrs) •
+          <strong class="text-emerald-400">8h/day default, 40h/wk cap</strong>
         </div>
-        <button type="button" data-tk-act="open-pto-policy"
-          class="h-9 px-3.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-extrabold">
-          Standard PTO Formula
-        </button>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button type="button" data-tk-act="open-add-pto"
+            class="h-9 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold">
+            + Add PTO
+          </button>
+          <button type="button" data-tk-act="open-pto-policy"
+            class="h-9 px-3.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-extrabold">
+            Standard PTO Formula
+          </button>
+        </div>
       </div>
 
       <div class="rounded-2xl bg-slate-900 border border-slate-800 p-3">
@@ -1977,7 +2127,7 @@
   }
 
   // =========================================================================
-  // 5. FEATURE MODALS (CLOCK-OUT, DAILY LOG CREATE/EDIT/DELETE, MANUAL, PTO)
+  // 5. FEATURE MODALS (CLOCK-OUT, DAILY LOG, PTO REQUEST, MANUAL/EDIT, PTO)
   // =========================================================================
   function openClockOutModal(empId) {
     const emp = E().findEmployee(empId);
@@ -2327,13 +2477,165 @@
     });
   }
 
-  function openManualOrEditModal(existing = null) {
+  // Employee PTO Request Modal (available to all roles — single or multi-day, 8h/day default, 40h/wk cap)
+  function openPtoRequestModal() {
+    const emp = E().getActiveEmployee();
+    if (!emp) return;
+    const today = getLocalDateStr();
+    let multiDay = false;
+    let singleHoursTouched = false;
+
+    openModal({
+      title: `Request PTO — ${emp.full_name}`,
+      bodyHtml: `
+        <div class="space-y-1.5">
+          <label class="block text-[11px] font-bold text-slate-300">Is this a multiple-day PTO request?</label>
+          <div class="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-950 border border-slate-800">
+            <button id="tkPrSingleBtn" type="button" class="h-9 rounded-lg text-xs font-extrabold bg-emerald-600 text-white">Single Day</button>
+            <button id="tkPrMultiBtn" type="button" class="h-9 rounded-lg text-xs font-bold text-slate-300 hover:text-white">Multiple Days</button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2.5">
+          <div>
+            <label id="tkPrStartLbl" for="tkPrStart" class="block text-[11px] font-bold text-slate-300 mb-1">Date</label>
+            <input id="tkPrStart" type="date" value="${esc(today)}" class="w-full h-10 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white" />
+          </div>
+          <div id="tkPrSingleHrsWrap">
+            <label for="tkPrHrs" class="block text-[11px] font-bold text-slate-300 mb-1">PTO Hours (8h/day default)</label>
+            <input id="tkPrHrs" type="text" inputmode="decimal" value="8" class="w-full h-10 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono font-bold text-white" />
+          </div>
+          <div id="tkPrEndWrap" class="hidden">
+            <label for="tkPrEnd" class="block text-[11px] font-bold text-slate-300 mb-1">End Date</label>
+            <input id="tkPrEnd" type="date" value="${esc(today)}" class="w-full h-10 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white" />
+          </div>
+        </div>
+
+        <label id="tkPrSkipWkndWrap" class="hidden flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+          <input id="tkPrSkipWknd" type="checkbox" checked class="w-4 h-4 accent-emerald-500" />
+          <span>Skip Saturday &amp; Sunday</span>
+        </label>
+
+        <div id="tkPrPreview"></div>
+
+        <div>
+          <label for="tkPrNotes" class="block text-[11px] font-bold text-slate-300 mb-1">Notes (Optional)</label>
+          <input id="tkPrNotes" type="text" placeholder="e.g., Family trip, doctor appointment..." class="w-full h-9 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white" />
+        </div>
+      `,
+      footerHtml: `
+        <button id="tkPrCancel" type="button" class="h-9 px-3.5 rounded-xl bg-slate-800 text-xs font-bold text-slate-300">Cancel</button>
+        <button id="tkPrSave" type="button" class="h-9 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold">Submit PTO Request</button>
+      `
+    });
+
+    const singleBtn = document.getElementById('tkPrSingleBtn');
+    const multiBtn = document.getElementById('tkPrMultiBtn');
+    const startLbl = document.getElementById('tkPrStartLbl');
+    const startEl = document.getElementById('tkPrStart');
+    const endEl = document.getElementById('tkPrEnd');
+    const endWrap = document.getElementById('tkPrEndWrap');
+    const singleHrsWrap = document.getElementById('tkPrSingleHrsWrap');
+    const hrsEl = document.getElementById('tkPrHrs');
+    const skipWrap = document.getElementById('tkPrSkipWkndWrap');
+    const skipEl = document.getElementById('tkPrSkipWknd');
+    const previewEl = document.getElementById('tkPrPreview');
+
+    const refreshPreview = (resetDefaultHours = false) => {
+      if (resetDefaultHours) singleHoursTouched = false;
+      const startDate = startEl.value || today;
+      const endDate = multiDay ? (endEl.value || startDate) : startDate;
+
+      if (!multiDay && !singleHoursTouched) {
+        const basePlan = E().planPtoEntries({
+          employeeId: emp.id,
+          startDate,
+          multiDay: false
+        });
+        if (basePlan.ok && basePlan.days[0]) {
+          hrsEl.value = String(basePlan.days[0].plannedHours);
+        }
+      }
+
+      const customSingle = (!multiDay && singleHoursTouched) ? parseFloat(hrsEl.value) : null;
+      const plan = E().planPtoEntries({
+        employeeId: emp.id,
+        startDate,
+        endDate,
+        multiDay,
+        skipWeekends: Boolean(skipEl.checked),
+        customSingleDayHours: Number.isFinite(customSingle) ? customSingle : null
+      });
+      previewEl.innerHTML = renderPtoPlanSummaryHtml(plan);
+    };
+
+    const setMode = (isMulti) => {
+      multiDay = isMulti;
+      singleBtn.className = !isMulti
+        ? 'h-9 rounded-lg text-xs font-extrabold bg-emerald-600 text-white'
+        : 'h-9 rounded-lg text-xs font-bold text-slate-300 hover:text-white';
+      multiBtn.className = isMulti
+        ? 'h-9 rounded-lg text-xs font-extrabold bg-emerald-600 text-white'
+        : 'h-9 rounded-lg text-xs font-bold text-slate-300 hover:text-white';
+      startLbl.textContent = isMulti ? 'Start Date' : 'Date';
+      singleHrsWrap.classList.toggle('hidden', isMulti);
+      endWrap.classList.toggle('hidden', !isMulti);
+      skipWrap.classList.toggle('hidden', !isMulti);
+      if (isMulti && (!endEl.value || endEl.value < startEl.value)) {
+        endEl.value = startEl.value;
+      }
+      refreshPreview(true);
+    };
+
+    singleBtn.onclick = () => setMode(false);
+    multiBtn.onclick = () => setMode(true);
+    startEl.onchange = () => {
+      if (multiDay && endEl.value < startEl.value) endEl.value = startEl.value;
+      refreshPreview(true);
+    };
+    endEl.onchange = () => refreshPreview(false);
+    skipEl.onchange = () => refreshPreview(false);
+    hrsEl.oninput = () => {
+      singleHoursTouched = true;
+      refreshPreview(false);
+    };
+
+    document.getElementById('tkPrCancel').onclick = closeModal;
+    document.getElementById('tkPrSave').onclick = async () => {
+      const customSingle = (!multiDay && singleHoursTouched) ? parseFloat(hrsEl.value) : null;
+      const res = await E().submitPtoBatch({
+        employeeId: emp.id,
+        startDate: startEl.value || today,
+        endDate: multiDay ? (endEl.value || startEl.value || today) : (startEl.value || today),
+        multiDay,
+        skipWeekends: Boolean(skipEl.checked),
+        customSingleDayHours: Number.isFinite(customSingle) ? customSingle : null,
+        notes: document.getElementById('tkPrNotes').value.trim(),
+        isRequest: true
+      });
+      if (!res.ok) return toast(res.error, true);
+      closeModal();
+      toast(
+        `Submitted PTO request (${res.totalHours.toFixed(2)}h across ${res.entries.length} day${res.entries.length === 1 ? '' : 's'}).`,
+        false
+      );
+      renderBody();
+    };
+
+    refreshPreview(true);
+  }
+
+  function openManualOrEditModal(existing = null, defaultPayId = 'REG') {
     if (!roleInfo().isLead) return;
     const isEdit = Boolean(existing);
     const emps = E().getEmployees(true);
     const empId = isEdit ? existing.employeeId : (E().getActiveEmployee()?.id || emps[0]?.id || '');
     const today = getLocalDateStr();
-    const curPay = isEdit ? (existing.payId === 'PTO' ? 'PTO' : 'REG') : 'REG';
+    const curPay = isEdit ? (existing.payId === 'PTO' ? 'PTO' : 'REG') : (defaultPayId === 'PTO' ? 'PTO' : 'REG');
+    const existingPtoHrs = isEdit && curPay === 'PTO' ? E().calcEntryHours(existing) : 8;
+
+    let ptoMultiDay = false;
+    let ptoSingleTouched = isEdit && curPay === 'PTO';
 
     openModal({
       title: isEdit ? `Edit Timecard (${existing.date})` : 'Add Manual Time / PTO',
@@ -2352,26 +2654,70 @@
               <option value="PTO" ${curPay === 'PTO' ? 'selected' : ''}>PTO — Sick / Vacation</option>
             </select>
           </div>
-          <div>
-            <label class="block text-[11px] font-bold text-slate-300 mb-1">Date</label>
-            <input id="tkMeDate" type="date" value="${esc(isEdit ? existing.date : today)}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white" />
+        </div>
+
+        <!-- REGULAR WORKED HOURS FIELDS -->
+        <div id="tkMeRegSection" class="${curPay === 'PTO' ? 'hidden' : ''} space-y-3">
+          <div class="grid grid-cols-2 gap-2.5">
+            <div>
+              <label class="block text-[11px] font-bold text-slate-300 mb-1">Date</label>
+              <input id="tkMeDate" type="date" value="${esc(isEdit ? existing.date : today)}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white" />
+            </div>
+            <div>
+              <label class="block text-[11px] font-bold text-slate-300 mb-1">Unpaid Break (min)</label>
+              <input id="tkMeBreak" type="text" inputmode="numeric" value="${esc(isEdit ? (existing.unpaidBreakMin || 0) : 30)}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white" />
+            </div>
+            <div>
+              <label class="block text-[11px] font-bold text-slate-300 mb-1">Start Time</label>
+              <input id="tkMeStart" type="time" value="${esc(isEdit ? existing.startTime : '07:00')}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white" />
+            </div>
+            <div>
+              <label class="block text-[11px] font-bold text-slate-300 mb-1">End Time</label>
+              <input id="tkMeEnd" type="time" value="${esc(isEdit ? existing.endTime : '15:30')}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white" />
+            </div>
           </div>
           <div>
-            <label class="block text-[11px] font-bold text-slate-300 mb-1">Unpaid Break (min)</label>
-            <input id="tkMeBreak" type="text" inputmode="numeric" value="${esc(isEdit ? (existing.unpaidBreakMin || 0) : 30)}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white" />
-          </div>
-          <div>
-            <label class="block text-[11px] font-bold text-slate-300 mb-1">Start Time</label>
-            <input id="tkMeStart" type="time" value="${esc(isEdit ? existing.startTime : '07:00')}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white" />
-          </div>
-          <div>
-            <label class="block text-[11px] font-bold text-slate-300 mb-1">End Time</label>
-            <input id="tkMeEnd" type="time" value="${esc(isEdit ? existing.endTime : '15:30')}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white" />
+            ${renderHierarchyFields('tkMe', isEdit ? existing.jobId : '', isEdit ? existing.workClassId : '', isEdit ? existing.costCodeId : '')}
           </div>
         </div>
 
-        <div id="tkMeHierWrap" class="${curPay === 'PTO' ? 'hidden' : ''}">
-          ${renderHierarchyFields('tkMe', isEdit ? existing.jobId : '', isEdit ? existing.workClassId : '', isEdit ? existing.costCodeId : '')}
+        <!-- PTO PLANNER FIELDS (SINGLE / MULTI-DAY + 8h/DAY DEFAULT + 40h/WK CAP) -->
+        <div id="tkMePtoSection" class="${curPay === 'PTO' ? '' : 'hidden'} space-y-3">
+          ${!isEdit ? `
+            <div class="space-y-1.5">
+              <label class="block text-[11px] font-bold text-slate-300">Is this a multiple-day PTO entry?</label>
+              <div class="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-950 border border-slate-800">
+                <button id="tkMePtoSingleBtn" type="button" class="h-8 rounded-lg text-xs font-extrabold bg-emerald-600 text-white">Single Day</button>
+                <button id="tkMePtoMultiBtn" type="button" class="h-8 rounded-lg text-xs font-bold text-slate-300 hover:text-white">Multiple Days</button>
+              </div>
+            </div>
+          ` : ''}
+
+          <div class="grid grid-cols-2 gap-2.5">
+            <div>
+              <label id="tkMePtoStartLbl" class="block text-[11px] font-bold text-slate-300 mb-1">Date</label>
+              <input id="tkMePtoStart" type="date" value="${esc(isEdit ? existing.date : today)}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white" />
+            </div>
+            <div id="tkMePtoHrsWrap">
+              <label class="block text-[11px] font-bold text-slate-300 mb-1">PTO Hours (8h/day default)</label>
+              <input id="tkMePtoHrs" type="text" inputmode="decimal" value="${esc(existingPtoHrs)}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono font-bold text-white" />
+            </div>
+            ${!isEdit ? `
+              <div id="tkMePtoEndWrap" class="hidden">
+                <label class="block text-[11px] font-bold text-slate-300 mb-1">End Date</label>
+                <input id="tkMePtoEnd" type="date" value="${esc(today)}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white" />
+              </div>
+            ` : ''}
+          </div>
+
+          ${!isEdit ? `
+            <label id="tkMePtoSkipWrap" class="hidden flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+              <input id="tkMePtoSkipWknd" type="checkbox" checked class="w-4 h-4 accent-emerald-500" />
+              <span>Skip Saturday &amp; Sunday</span>
+            </label>
+          ` : ''}
+
+          <div id="tkMePtoPreview"></div>
         </div>
 
         <div>
@@ -2382,7 +2728,7 @@
         ${isEdit ? `
           <div>
             <label class="block text-[11px] font-bold text-amber-300 mb-1">Reason for Edit <span class="text-rose-400">*</span></label>
-            <input id="tkMeReason" type="text" placeholder="e.g., Adjusted clock-out time" class="w-full h-9 px-3 rounded-xl bg-slate-950 border border-amber-500/60 text-xs text-white" />
+            <input id="tkMeReason" type="text" placeholder="e.g., Adjusted hours" class="w-full h-9 px-3 rounded-xl bg-slate-950 border border-amber-500/60 text-xs text-white" />
           </div>
         ` : ''}
       `,
@@ -2392,17 +2738,187 @@
       `
     });
 
-    document.getElementById('tkMeCancel').onclick = closeModal;
-    document.getElementById('tkMePay').onchange = (e) => {
-      document.getElementById('tkMeHierWrap').classList.toggle('hidden', e.target.value === 'PTO');
+    const empEl = document.getElementById('tkMeEmp');
+    const payEl = document.getElementById('tkMePay');
+    const regSec = document.getElementById('tkMeRegSection');
+    const ptoSec = document.getElementById('tkMePtoSection');
+    const ptoSingleBtn = document.getElementById('tkMePtoSingleBtn');
+    const ptoMultiBtn = document.getElementById('tkMePtoMultiBtn');
+    const ptoStartLbl = document.getElementById('tkMePtoStartLbl');
+    const ptoStartEl = document.getElementById('tkMePtoStart');
+    const ptoEndEl = document.getElementById('tkMePtoEnd');
+    const ptoEndWrap = document.getElementById('tkMePtoEndWrap');
+    const ptoHrsWrap = document.getElementById('tkMePtoHrsWrap');
+    const ptoHrsEl = document.getElementById('tkMePtoHrs');
+    const ptoSkipWrap = document.getElementById('tkMePtoSkipWrap');
+    const ptoSkipEl = document.getElementById('tkMePtoSkipWknd');
+    const ptoPreviewEl = document.getElementById('tkMePtoPreview');
+
+    const refreshPtoPreview = (resetDefaultHours = false) => {
+      if (payEl.value !== 'PTO') return;
+      if (resetDefaultHours) ptoSingleTouched = false;
+      const targetEmp = empEl.value;
+      const startDate = ptoStartEl.value || today;
+      const endDate = (!isEdit && ptoMultiDay && ptoEndEl) ? (ptoEndEl.value || startDate) : startDate;
+
+      if (!ptoMultiDay && !ptoSingleTouched) {
+        const basePlan = E().planPtoEntries({
+          employeeId: targetEmp,
+          startDate,
+          multiDay: false,
+          excludeEntryId: isEdit ? existing.id : null
+        });
+        if (basePlan.ok && basePlan.days[0]) {
+          ptoHrsEl.value = String(basePlan.days[0].plannedHours);
+        }
+      }
+
+      const customSingle = (!ptoMultiDay && ptoSingleTouched) ? parseFloat(ptoHrsEl.value) : null;
+      const plan = E().planPtoEntries({
+        employeeId: targetEmp,
+        startDate,
+        endDate,
+        multiDay: !isEdit && ptoMultiDay,
+        skipWeekends: ptoSkipEl ? Boolean(ptoSkipEl.checked) : true,
+        customSingleDayHours: Number.isFinite(customSingle) ? customSingle : null,
+        excludeEntryId: isEdit ? existing.id : null
+      });
+      ptoPreviewEl.innerHTML = renderPtoPlanSummaryHtml(plan);
     };
 
+    const setPtoMulti = (isMulti) => {
+      if (isEdit) return;
+      ptoMultiDay = isMulti;
+      if (ptoSingleBtn) {
+        ptoSingleBtn.className = !isMulti
+          ? 'h-8 rounded-lg text-xs font-extrabold bg-emerald-600 text-white'
+          : 'h-8 rounded-lg text-xs font-bold text-slate-300 hover:text-white';
+      }
+      if (ptoMultiBtn) {
+        ptoMultiBtn.className = isMulti
+          ? 'h-8 rounded-lg text-xs font-extrabold bg-emerald-600 text-white'
+          : 'h-8 rounded-lg text-xs font-bold text-slate-300 hover:text-white';
+      }
+      if (ptoStartLbl) ptoStartLbl.textContent = isMulti ? 'Start Date' : 'Date';
+      ptoHrsWrap?.classList.toggle('hidden', isMulti);
+      ptoEndWrap?.classList.toggle('hidden', !isMulti);
+      ptoSkipWrap?.classList.toggle('hidden', !isMulti);
+      if (isMulti && ptoEndEl && (!ptoEndEl.value || ptoEndEl.value < ptoStartEl.value)) {
+        ptoEndEl.value = ptoStartEl.value;
+      }
+      refreshPtoPreview(true);
+    };
+
+    if (ptoSingleBtn) ptoSingleBtn.onclick = () => setPtoMulti(false);
+    if (ptoMultiBtn) ptoMultiBtn.onclick = () => setPtoMulti(true);
+
+    empEl.onchange = () => refreshPtoPreview(true);
+    payEl.onchange = () => {
+      const isPto = payEl.value === 'PTO';
+      regSec.classList.toggle('hidden', isPto);
+      ptoSec.classList.toggle('hidden', !isPto);
+      if (isPto) {
+        if (!ptoStartEl.value) ptoStartEl.value = document.getElementById('tkMeDate')?.value || today;
+        refreshPtoPreview(!isEdit || existing.payId !== 'PTO');
+      }
+    };
+    ptoStartEl.onchange = () => {
+      if (ptoMultiDay && ptoEndEl && ptoEndEl.value < ptoStartEl.value) {
+        ptoEndEl.value = ptoStartEl.value;
+      }
+      refreshPtoPreview(true);
+    };
+    if (ptoEndEl) ptoEndEl.onchange = () => refreshPtoPreview(false);
+    if (ptoSkipEl) ptoSkipEl.onchange = () => refreshPtoPreview(false);
+    ptoHrsEl.oninput = () => {
+      ptoSingleTouched = true;
+      refreshPtoPreview(false);
+    };
+
+    document.getElementById('tkMeCancel').onclick = closeModal;
+
     document.getElementById('tkMeSave').onclick = async () => {
-      const payId = document.getElementById('tkMePay').value;
-      const hier = payId === 'PTO' ? { jobId: '', workClassId: '', costCodeId: '' } : readHierarchy('tkMe');
-      const payload = {
-        employeeId: document.getElementById('tkMeEmp').value,
-        payId,
+      const payId = payEl.value;
+      const notes = document.getElementById('tkMeNotes').value.trim();
+
+      if (isEdit) {
+        const reason = document.getElementById('tkMeReason').value.trim();
+        if (!reason) return toast('Enter an edit reason for the audit trail.', true);
+
+        if (payId === 'PTO') {
+          const hrsNum = parseFloat(ptoHrsEl.value);
+          if (!Number.isFinite(hrsNum) || hrsNum <= 0) {
+            return toast('Enter valid PTO hours greater than 0.', true);
+          }
+          const res = await E().updateTimeEntry(
+            existing.id,
+            {
+              employeeId: empEl.value,
+              payId: 'PTO',
+              date: ptoStartEl.value || existing.date,
+              ptoHours: hrsNum,
+              notes
+            },
+            reason
+          );
+          if (!res.ok) return toast(res.error, true);
+          closeModal();
+          toast('PTO entry updated.', false);
+          renderBody();
+          return;
+        }
+
+        const hier = readHierarchy('tkMe');
+        const res = await E().updateTimeEntry(
+          existing.id,
+          {
+            employeeId: empEl.value,
+            payId: 'REG',
+            date: document.getElementById('tkMeDate').value,
+            startTime: document.getElementById('tkMeStart').value,
+            endTime: document.getElementById('tkMeEnd').value,
+            unpaidBreakMin: parseInt(document.getElementById('tkMeBreak').value, 10) || 0,
+            jobId: hier.jobId,
+            workClassId: hier.workClassId,
+            costCodeId: hier.costCodeId,
+            notes
+          },
+          reason
+        );
+        if (!res.ok) return toast(res.error, true);
+        closeModal();
+        toast('Timecard updated.', false);
+        renderBody();
+        return;
+      }
+
+      // Creating a new entry
+      if (payId === 'PTO') {
+        const customSingle = (!ptoMultiDay && ptoSingleTouched) ? parseFloat(ptoHrsEl.value) : null;
+        const res = await E().submitPtoBatch({
+          employeeId: empEl.value,
+          startDate: ptoStartEl.value || today,
+          endDate: ptoMultiDay && ptoEndEl ? (ptoEndEl.value || ptoStartEl.value || today) : (ptoStartEl.value || today),
+          multiDay: ptoMultiDay,
+          skipWeekends: ptoSkipEl ? Boolean(ptoSkipEl.checked) : true,
+          customSingleDayHours: Number.isFinite(customSingle) ? customSingle : null,
+          notes,
+          isRequest: false
+        });
+        if (!res.ok) return toast(res.error, true);
+        closeModal();
+        toast(
+          `Saved ${res.totalHours.toFixed(2)}h PTO (${res.entries.length} day${res.entries.length === 1 ? '' : 's'})${res.cappedByWeek ? ' — capped at 40h/wk' : ''}.`,
+          false
+        );
+        renderBody();
+        return;
+      }
+
+      const hier = readHierarchy('tkMe');
+      const res = await E().addManualEntry({
+        employeeId: empEl.value,
+        payId: 'REG',
         date: document.getElementById('tkMeDate').value,
         startTime: document.getElementById('tkMeStart').value,
         endTime: document.getElementById('tkMeEnd').value,
@@ -2410,24 +2926,17 @@
         jobId: hier.jobId,
         workClassId: hier.workClassId,
         costCodeId: hier.costCodeId,
-        notes: document.getElementById('tkMeNotes').value.trim()
-      };
-
-      if (isEdit) {
-        const reason = document.getElementById('tkMeReason').value.trim();
-        if (!reason) return toast('Enter an edit reason for the audit trail.', true);
-        const res = await E().updateTimeEntry(existing.id, payload, reason);
-        if (!res.ok) return toast(res.error, true);
-        closeModal();
-        toast('Timecard updated.', false);
-      } else {
-        const res = await E().addManualEntry(payload);
-        if (!res.ok) return toast(res.error, true);
-        closeModal();
-        toast('Time entry saved.', false);
-      }
+        notes
+      });
+      if (!res.ok) return toast(res.error, true);
+      closeModal();
+      toast('Time entry saved.', false);
       renderBody();
     };
+
+    if (curPay === 'PTO') {
+      refreshPtoPreview(!isEdit);
+    }
   }
 
   function openPtoPolicyModal() {
@@ -2643,6 +3152,12 @@
     const act = btn.getAttribute('data-tk-act');
     const r = roleInfo();
     const user = E().getActiveEmployee();
+
+    // PTO Request (open to all roles)
+    if (act === 'open-pto-request') {
+      openPtoRequestModal();
+      return;
+    }
 
     // Clock actions (Live-only + required live verification photos for self-clock Crew)
     if (act === 'toggle-clock-menu') { ui.clockMenuOpen = !ui.clockMenuOpen; renderBody(); return; }
@@ -2907,8 +3422,32 @@
       return;
     }
 
-    // Timecards actions (including Admin verification photo review)
-    if (act === 'open-manual-entry' && r.isLead) { openManualOrEditModal(null); return; }
+    // Timecards & PTO Request approval actions
+    if (act === 'open-manual-entry' && r.isLead) { openManualOrEditModal(null, 'REG'); return; }
+    if (act === 'open-add-pto' && r.isLead) { openManualOrEditModal(null, 'PTO'); return; }
+    if (act === 'approve-pto' && r.isLead) {
+      const res = await E().approvePtoRequest(btn.getAttribute('data-id'));
+      if (!res?.ok) return toast(res?.error || 'Could not approve PTO request.', true);
+      toast('PTO request approved.', false);
+      renderBody();
+      return;
+    }
+    if (act === 'decline-pto' && r.isLead) {
+      const id = btn.getAttribute('data-id');
+      confirmModal({
+        title: 'Decline PTO Request',
+        message: 'Decline and remove this pending PTO request?',
+        confirmLabel: 'Decline Request',
+        danger: true,
+        onConfirm: async () => {
+          const res = await E().declinePtoRequest(id, 'Declined by supervisor');
+          if (!res?.ok) return toast(res?.error || 'Could not decline PTO request.', true);
+          toast('PTO request declined.', true);
+          renderBody();
+        }
+      });
+      return;
+    }
     if (act === 'toggle-tc-row') {
       const id = btn.getAttribute('data-id');
       ui.expandedTcId = ui.expandedTcId === id ? null : id;
@@ -2932,8 +3471,8 @@
       const id = btn.getAttribute('data-id');
       const next = btn.getAttribute('data-next');
       if (next === 'Signed' || (next === 'Approved' && r.isLead) || (next === 'Locked' && r.isAdmin)) {
-        await E().setEntryStatus(id, next);
-        toast(`Timecard marked ${next}.`, false);
+        const ok = await E().setEntryStatus(id, next);
+        if (ok) toast(`Timecard marked ${next}.`, false);
         renderBody();
       }
       return;
