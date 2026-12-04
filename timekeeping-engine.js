@@ -5,7 +5,8 @@
 // Supabase Storage photo attachments + audit), Punch Verification Photos
 // (required for self-clock Crew on Clock In & End Break + Kiosk Clock In),
 // hardwired "Not Listed" manual Job & Cost Code support, Supervisor
-// backdated crew punches, offline IndexedDB outbox & Supabase Realtime.
+// backdated crew punches ("Clock In At", "Clock Out At", "Switch At",
+// "Start Break At", "End Break At"), offline IndexedDB outbox & Realtime.
 // - Zero payroll math, zero OT tiers, zero wage rates / dollar figures
 // - Exact punch-to-punch / minute-accurate hours with manual breaks only
 // - Crew members (even with self-clock) can NEVER backdate or edit timecards
@@ -640,9 +641,10 @@
       return { ok: false, error: 'Selected time cannot be in the future.' };
     }
 
+    const ids = Array.isArray(empIds) ? empIds : [];
+    const atMin = Math.floor(atD.getTime() / 60000);
+
     if (mode === 'clock_out_at' || mode === 'switch_at') {
-      const ids = Array.isArray(empIds) ? empIds : [];
-      const atMin = Math.floor(atD.getTime() / 60000);
       for (const eid of ids) {
         const ac = tkState.activeClocks[eid];
         if (!ac || !ac.clockInIso) continue;
@@ -662,6 +664,64 @@
             ok: false,
             error: `Selected time for ${empName} is 24+ hours after clock-in (${formatStampShort(startD)}). Pick the shift's actual date/time.`
           };
+        }
+      }
+    } else if (mode === 'start_break_at') {
+      for (const eid of ids) {
+        const ac = tkState.activeClocks[eid];
+        if (!ac || !ac.clockInIso) continue;
+        const startD = new Date(ac.clockInIso);
+        const startMin = Math.floor(startD.getTime() / 60000);
+        const empName = findEmployee(eid)?.full_name || eid;
+        const diffMin = atMin - startMin;
+
+        if (diffMin < 0) {
+          return {
+            ok: false,
+            error: `Break start cannot be before ${empName}'s clock-in (${formatStampShort(startD)}).`
+          };
+        }
+        if (diffMin >= 24 * 60) {
+          return {
+            ok: false,
+            error: `Break start for ${empName} is 24+ hours after clock-in (${formatStampShort(startD)}).`
+          };
+        }
+        const prevBreaks = Array.isArray(ac.breaks) ? ac.breaks : [];
+        for (const b of prevBreaks) {
+          if (!b.end) continue;
+          const prevEndD = new Date(b.end);
+          if (!Number.isNaN(prevEndD.getTime()) && atMin < Math.floor(prevEndD.getTime() / 60000)) {
+            return {
+              ok: false,
+              error: `Break start cannot be before ${empName}'s previous break ended (${formatStampShort(prevEndD)}).`
+            };
+          }
+        }
+      }
+    } else if (mode === 'end_break_at') {
+      for (const eid of ids) {
+        const ac = tkState.activeClocks[eid];
+        if (!ac || !ac.onBreak || !ac.currentBreakStart) continue;
+        const brkStartD = new Date(ac.currentBreakStart);
+        const brkStartMin = Math.floor(brkStartD.getTime() / 60000);
+        const empName = findEmployee(eid)?.full_name || eid;
+        const diffMin = atMin - brkStartMin;
+
+        if (diffMin < 1) {
+          return {
+            ok: false,
+            error: `Break end must be after ${empName}'s break start (${formatStampShort(brkStartD)}).`
+          };
+        }
+        if (ac.clockInIso) {
+          const shiftMin = atMin - Math.floor(new Date(ac.clockInIso).getTime() / 60000);
+          if (shiftMin >= 24 * 60) {
+            return {
+              ok: false,
+              error: `Break end for ${empName} is 24+ hours after clock-in.`
+            };
+          }
         }
       }
     }
@@ -1505,36 +1565,66 @@
     return { ok: true, clock: clockObj };
   }
 
-  async function startBreak(empId, paid = false) {
+  async function startBreak(empId, paid = false, { atIso = null } = {}) {
     const ac = tkState.activeClocks[empId];
     if (!ac || ac.onBreak) return false;
+
+    const isBackdated = Boolean(atIso);
+    let brkStartD = new Date();
+    if (isBackdated) {
+      const tsCheck = validateCrewActionTimestamp([empId], 'start_break_at', atIso);
+      if (!tsCheck.ok) {
+        notify(tsCheck.error, true);
+        return false;
+      }
+      brkStartD = tsCheck.date;
+    }
+
     ac.onBreak = true;
-    ac.currentBreakStart = new Date().toISOString();
+    ac.currentBreakStart = brkStartD.toISOString();
     ac.currentBreakPaid = Boolean(paid);
     queueOutboxOp({
       type: 'UPSERT_ACTIVE_CLOCK',
       clock: { ...ac, punchPhotos: normalizePunchPhotos(ac.punchPhotos) }
     });
+    if (isBackdated) {
+      recordAudit(
+        empId,
+        'START_BREAK_AT',
+        `Started ${paid ? 'paid' : 'unpaid'} break (set to ${formatStampShort(brkStartD)})`
+      );
+    }
     await persistLocal();
     emitChange();
     flushOutbox();
     return true;
   }
 
-  async function endBreak(empId, { punchPhoto = null } = {}) {
+  async function endBreak(empId, { punchPhoto = null, atIso = null } = {}) {
     const ac = tkState.activeClocks[empId];
     if (!ac || !ac.onBreak) return null;
+
+    const isBackdated = Boolean(atIso);
+    let endD = new Date();
+    if (isBackdated) {
+      const tsCheck = validateCrewActionTimestamp([empId], 'end_break_at', atIso);
+      if (!tsCheck.ok) {
+        notify(tsCheck.error, true);
+        return null;
+      }
+      endD = tsCheck.date;
+    }
 
     if (requiresSelfClockPhoto() && !punchPhoto) {
       notify('A verification photo is required to end your break.', true);
       return null;
     }
 
-    const mins = Math.max(1, Math.round((Date.now() - new Date(ac.currentBreakStart).getTime()) / 60000));
+    const mins = Math.max(1, Math.round((endD.getTime() - new Date(ac.currentBreakStart).getTime()) / 60000));
     ac.breaks = Array.isArray(ac.breaks) ? ac.breaks : [];
     ac.breaks.push({
       start: ac.currentBreakStart,
-      end: new Date().toISOString(),
+      end: endD.toISOString(),
       minutes: mins,
       paid: Boolean(ac.currentBreakPaid)
     });
@@ -1553,8 +1643,12 @@
       type: 'UPSERT_ACTIVE_CLOCK',
       clock: { ...ac, punchPhotos: [...existingPhotos] }
     });
-    if (punchPhoto) {
-      recordAudit(empId, 'END_BREAK', `Ended break (${mins}m, Photo Verified)`);
+    if (isBackdated || punchPhoto) {
+      recordAudit(
+        empId,
+        isBackdated ? 'END_BREAK_AT' : 'END_BREAK',
+        `Ended break (${mins}m${isBackdated ? `, set to ${formatStampShort(endD)}` : ''}${punchPhoto ? ', Photo Verified' : ''})`
+      );
     }
     await persistLocal();
     emitChange();
