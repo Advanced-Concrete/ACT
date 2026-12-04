@@ -1821,11 +1821,16 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       return -40;
     }
 
+    function getDisplayAmountNum(item) {
+      const raw = (item.ocr_amount !== null && item.ocr_amount !== undefined) ? item.ocr_amount : item.amount;
+      return Number(raw) || 0;
+    }
+
     // True once all 7 receipt fields are present (sufficient for green status for Crew/Supervisors/PMs)
     function hasAllReceiptInfo(item) {
       const hasImage = Boolean(item.receipt_image);
       const hasVendor = Boolean(item.vendor || item.ocr_vendor);
-      const hasAmount = item.amount !== null && item.amount !== undefined;
+      const hasAmount = (item.amount !== null && item.amount !== undefined) || (item.ocr_amount !== null && item.ocr_amount !== undefined);
       const hasDate = Boolean(item.post_date || item.ocr_post_date);
       const hasCard = Boolean(item.last_four || item.ocr_last_four);
       const hasJob = Boolean(item.job_id && (!window.isCustomEntryId(item.job_id) || window.getCustomEntryText(item.job_id)));
@@ -1839,13 +1844,20 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     }
 
     // Visual stage per role:
-    // - Admin: 'matched' (Green = all 7 fields + linked), 'unlinked_ready' (Yellow = all 7 fields, awaiting statement), 'missing' (Red)
-    // - Crew/Supervisor/PM: 'matched' (Green = all 7 fields), 'missing' (Red/incomplete)
+    // - Admin:
+    //   'matched'        (Green)  = all 7 fields + linked to statement
+    //   'unlinked_ready' (Yellow) = all 7 fields filled out, awaiting statement link
+    //   'linked_missing' (Blue)   = linked to statement line, still missing info
+    //   'missing'        (Red)    = unlinked missing info OR open statement line with no receipt photo
+    // - Crew/Supervisor/PM:
+    //   'matched'        (Green)  = all 7 fields filled out
+    //   'missing'        (Red)    = missing any required field
     function getReceiptVisualStage(item, forAdmin = (currentRole === 'admin')) {
       const allInfo = hasAllReceiptInfo(item);
       if (forAdmin) {
         if (allInfo && item.reconciled_with_statement) return 'matched';
         if (allInfo && !item.reconciled_with_statement) return 'unlinked_ready';
+        if (!allInfo && item.reconciled_with_statement) return 'linked_missing';
         return 'missing';
       }
       return allInfo ? 'matched' : 'missing';
@@ -1855,7 +1867,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const stage = getReceiptVisualStage(item, currentRole === 'admin');
       if (stage === 'matched') {
         return {
-          bannerClass: 'p-2.5 rounded-xl bg-emerald-950/60 border border-emerald-500/40 text-emerald-200 text-xs flex items-center justify-between',
+          bannerClass: 'p-2.5 rounded-xl bg-emerald-950/60 border border-emerald-500/40 text-emerald-200 text-xs flex items-center justify-between gap-2',
           text: currentRole === 'admin'
             ? '✓ Fully Reconciled & Linked to Statement'
             : '✓ Complete — All Receipt Information Entered'
@@ -1863,12 +1875,18 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       }
       if (stage === 'unlinked_ready') {
         return {
-          bannerClass: 'p-2.5 rounded-xl bg-amber-950/60 border border-amber-500/50 text-amber-200 text-xs flex items-center justify-between',
+          bannerClass: 'p-2.5 rounded-xl bg-amber-950/60 border border-amber-500/50 text-amber-200 text-xs flex items-center justify-between gap-2',
           text: '⏳ All Info Complete — Awaiting Statement Link'
         };
       }
+      if (stage === 'linked_missing') {
+        return {
+          bannerClass: 'p-2.5 rounded-xl bg-sky-950/60 border border-sky-500/50 text-sky-200 text-xs flex items-center justify-between gap-2',
+          text: 'ℹ Linked to Statement — Missing Required Field(s)'
+        };
+      }
       return {
-        bannerClass: 'p-2.5 rounded-xl bg-red-950/60 border border-red-500/40 text-red-200 text-xs flex items-center justify-between',
+        bannerClass: 'p-2.5 rounded-xl bg-red-950/60 border border-red-500/40 text-red-200 text-xs flex items-center justify-between gap-2',
         text: '⚠ Incomplete — Requires All 4 Fields + Job Name & Cost Code'
       };
     }
@@ -3391,18 +3409,19 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
     function setAdminFilter(f) {
       adminFilter = f;
-      ['all', 'missing', 'matched'].forEach(k => {
+      const inactiveStyles = {
+        all: 'px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 text-slate-300 border border-slate-700',
+        missing: 'px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 text-red-300 border border-red-500/30',
+        linked_missing: 'px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 text-sky-300 border border-sky-500/30',
+        unlinked_ready: 'px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 text-amber-300 border border-amber-500/40',
+        matched: 'px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 text-emerald-300 border border-emerald-500/30'
+      };
+      ['all', 'missing', 'linked_missing', 'unlinked_ready', 'matched'].forEach(k => {
         const btn = document.getElementById(`filterBtn_${k}`);
         if (!btn) return;
-        if (k === f) {
-          btn.className = 'px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 text-white shadow';
-        } else if (k === 'missing') {
-          btn.className = 'px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 text-red-300 border border-red-500/30';
-        } else if (k === 'matched') {
-          btn.className = 'px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 text-emerald-300 border border-emerald-500/30';
-        } else {
-          btn.className = 'px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 text-slate-300 border border-slate-700';
-        }
+        btn.className = k === f
+          ? 'px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 text-white shadow'
+          : inactiveStyles[k];
       });
       renderAdminView();
     }
@@ -3529,12 +3548,16 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           ? 'bg-emerald-950/30 border-emerald-500/40 hover:bg-emerald-950/50'
           : stage === 'unlinked_ready'
             ? 'bg-amber-950/35 border-amber-500/50 hover:bg-amber-950/55'
-            : 'bg-red-950/30 border-red-500/40 hover:bg-red-950/50';
+            : stage === 'linked_missing'
+              ? 'bg-sky-950/35 border-sky-500/45 hover:bg-sky-950/55'
+              : 'bg-red-950/30 border-red-500/40 hover:bg-red-950/50';
         const amtStyle = stage === 'matched'
           ? 'text-emerald-400'
           : stage === 'unlinked_ready'
             ? 'text-amber-300'
-            : 'text-red-400';
+            : stage === 'linked_missing'
+              ? 'text-sky-400'
+              : 'text-red-400';
 
         return `
           <div onclick="viewReceiptModal('${s.id}')" class="cursor-pointer p-2.5 rounded-xl border ${cardStyle} flex items-center justify-between gap-2 text-xs transition">
@@ -3544,6 +3567,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
                 <div class="flex flex-wrap items-center gap-1.5">
                   ${v ? `<span class="font-bold text-white">${escCoreHtml(v)}</span>` : redFieldBadge('Vendor')}
                   ${stage === 'unlinked_ready' ? `<span class="inline-block px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold text-[10px]">Awaiting Statement</span>` : ''}
+                  ${stage === 'linked_missing' ? `<span class="inline-block px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-bold text-[10px]">Linked to Statement</span>` : ''}
                 </div>
                 <div class="text-[11px] text-slate-400 flex flex-wrap gap-1 items-center">
                   ${d ? `<span>${d}</span>` : redFieldBadge('Date')}
@@ -3569,20 +3593,38 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     function renderAdminView() {
       state.statementLines.forEach(s => refreshItemStatus(s));
 
-      const matched = state.statementLines.filter(s => s.status === 'matched');
+      const matched = state.statementLines.filter(s => getReceiptVisualStage(s, true) === 'matched');
+      const unlinkedReady = state.statementLines.filter(s => getReceiptVisualStage(s, true) === 'unlinked_ready');
+      const linkedMissing = state.statementLines.filter(s => getReceiptVisualStage(s, true) === 'linked_missing');
       const missing = state.statementLines.filter(s => s.status === 'missing');
       const activeEmpCount = state.employees.filter(e => e.active !== false).length;
 
-      document.getElementById('kpiTotalCards').textContent = activeEmpCount;
-      document.getElementById('kpiMatchedCount').textContent = matched.length;
-      document.getElementById('kpiMatchedDollars').textContent = formatCurrencyKpi(matched.reduce((a, b) => a + (Number(b.amount) || 0), 0));
-      document.getElementById('kpiMissingCount').textContent = missing.length;
-      document.getElementById('kpiMissingDollars').textContent = formatCurrencyKpi(missing.reduce((a, b) => a + (Number(b.amount) || 0), 0));
+      const setTxt = (id, val) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = val;
+      };
 
-      const exportCountEl = document.getElementById('exportRecordCount');
-      if (exportCountEl) exportCountEl.textContent = state.statementLines.length;
+      setTxt('kpiMatchedCount', matched.length);
+      setTxt('kpiMatchedDollars', formatCurrencyKpi(matched.reduce((a, b) => a + getDisplayAmountNum(b), 0)));
+      setTxt('kpiUnlinkedReadyCount', unlinkedReady.length);
+      setTxt('kpiUnlinkedReadyDollars', formatCurrencyKpi(unlinkedReady.reduce((a, b) => a + getDisplayAmountNum(b), 0)));
+      setTxt('kpiLinkedMissingCount', linkedMissing.length);
+      setTxt('kpiLinkedMissingDollars', formatCurrencyKpi(linkedMissing.reduce((a, b) => a + getDisplayAmountNum(b), 0)));
+      setTxt('kpiMissingCount', missing.length);
+      setTxt('kpiMissingDollars', formatCurrencyKpi(missing.reduce((a, b) => a + getDisplayAmountNum(b), 0)));
 
-      const filtered = state.statementLines.filter(s => adminFilter === 'all' ? true : s.status === adminFilter);
+      setTxt('exportRecordCount', state.statementLines.length);
+
+      const filtered = state.statementLines.filter(s => {
+        if (adminFilter === 'all') return true;
+        if (adminFilter === 'matched') return s.status === 'matched';
+        if (adminFilter === 'missing') return s.status === 'missing';
+        const stage = getReceiptVisualStage(s, true);
+        if (adminFilter === 'linked_missing') return stage === 'linked_missing';
+        if (adminFilter === 'unlinked_ready') return stage === 'unlinked_ready';
+        return true;
+      });
+
       document.getElementById('reconcileFeedContainer').innerHTML = filtered.map(line => {
         const displayVendor = line.ocr_vendor || line.vendor;
         const displayAmount = (line.ocr_amount !== null && line.ocr_amount !== undefined) ? line.ocr_amount : line.amount;
@@ -3599,12 +3641,16 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           ? 'bg-emerald-950/30 border border-emerald-500/30 hover:bg-emerald-950/50'
           : stage === 'unlinked_ready'
             ? 'bg-amber-950/40 border border-amber-500/50 hover:bg-amber-950/60'
-            : 'bg-red-950/40 border border-red-500/40 hover:bg-red-950/60';
+            : stage === 'linked_missing'
+              ? 'bg-sky-950/40 border border-sky-500/45 hover:bg-sky-950/60'
+              : 'bg-red-950/40 border border-red-500/40 hover:bg-red-950/60';
         const amtStyle = stage === 'matched'
           ? 'text-emerald-400'
           : stage === 'unlinked_ready'
             ? 'text-amber-300'
-            : 'text-red-400';
+            : stage === 'linked_missing'
+              ? 'text-sky-400'
+              : 'text-red-400';
 
         return `
           <div onclick="viewReceiptModal('${line.id}')" class="cursor-pointer p-3 rounded-xl ${rowStyle} flex flex-wrap justify-between items-center gap-2 text-xs transition">
@@ -3618,6 +3664,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
                   ${displayVendor ? `<span class="font-bold text-white">${escCoreHtml(displayVendor)}</span>` : redFieldBadge('Vendor')}
                   ${displayLast4 ? `<span class="text-slate-300">(•••• ${displayLast4}${emp ? ' — ' + escCoreHtml(emp.full_name) : ''})</span>` : redFieldBadge('Card Last 4')}
                   ${stage === 'unlinked_ready' ? `<span class="inline-block px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold text-[10px]">Awaiting Statement Link</span>` : ''}
+                  ${stage === 'linked_missing' ? `<span class="inline-block px-2 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-bold text-[10px]">Linked to Statement</span>` : ''}
                 </div>
                 <div class="text-[11px] text-slate-400 flex flex-wrap items-center gap-1.5">
                   ${displayDate ? `<span>${displayDate}</span>` : redFieldBadge('Date')}
@@ -3637,7 +3684,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             </div>
           </div>
         `;
-      }).join('') || `<div class="bg-slate-800 border border-slate-700 rounded-2xl p-6 text-center text-xs text-slate-400">No items to display.</div>`;
+      }).join('') || `<div class="bg-slate-800 border border-slate-700 rounded-2xl p-6 text-center text-xs text-slate-400">No items match this view.</div>`;
 
       const inactiveCount = state.employees.length - activeEmpCount;
       const summaryBadge = document.getElementById('rosterSummaryBadge');
@@ -3824,7 +3871,9 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           ? 'COMPLETE'
           : adminStage === 'unlinked_ready'
             ? 'AWAITING_STATEMENT'
-            : 'INCOMPLETE';
+            : adminStage === 'linked_missing'
+              ? 'LINKED_MISSING_INFO'
+              : 'INCOMPLETE';
 
         return [
           displayDate || 'MISSING',
