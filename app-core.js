@@ -678,6 +678,31 @@
       }
     }
 
+    // Ensures linked records inherit clean statement Date, Card Last 4, Amount & Vendor
+    function hydrateLinkedStatementFields(item, cardsList = state.cards) {
+      if (!item) return item;
+      if (item.post_date) item.post_date = normalizeOcrDate(item.post_date) || item.post_date;
+      if (item.ocr_post_date) item.ocr_post_date = normalizeOcrDate(item.ocr_post_date) || item.ocr_post_date;
+
+      if (item.reconciled_with_statement) {
+        item.vendor = item.vendor || item.ocr_vendor || null;
+        item.amount = (item.amount !== null && item.amount !== undefined) ? item.amount : item.ocr_amount;
+        item.post_date = item.post_date || item.ocr_post_date || null;
+        item.last_four = item.last_four || item.ocr_last_four || null;
+
+        if (item.last_four && Array.isArray(cardsList)) {
+          const card = cardsList.find(c => c.last_four === item.last_four);
+          if (card) item.card_id = card.id;
+        }
+
+        if (item.vendor) item.ocr_vendor = item.vendor;
+        if (item.amount !== null && item.amount !== undefined) item.ocr_amount = item.amount;
+        if (item.post_date) item.ocr_post_date = item.post_date;
+        if (item.last_four) item.ocr_last_four = item.last_four;
+      }
+      return item;
+    }
+
     async function loadStateFromDB() {
       let localState = getDefaultRosterState();
       try {
@@ -724,11 +749,11 @@
           }
           if (!ccRes.error && ccRes.data) localState.costCodes = ccRes.data;
           if (!stmtRes.error && stmtRes.data) {
-            localState.statementLines = stmtRes.data.map(row => ({
+            localState.statementLines = stmtRes.data.map(row => hydrateLinkedStatementFields({
               ...row,
               amount: row.amount !== null && row.amount !== undefined ? Number(row.amount) : null,
               ocr_amount: row.ocr_amount !== null && row.ocr_amount !== undefined ? Number(row.ocr_amount) : null
-            }));
+            }, localState.cards));
           }
           if (!cfgRes.error && cfgRes.data?.ocr_api_key) {
             localState.ocrApiKey = cfgRes.data.ocr_api_key;
@@ -1336,6 +1361,8 @@
       if (!rawDate || typeof rawDate !== 'string') return null;
       const t = rawDate.trim();
       if (/^\d{4}-\d{2}-\d{2}$/.test(t)) return t;
+      const isoPrefix = t.match(/^(\d{4}-\d{2}-\d{2})[T\s]/);
+      if (isoPrefix) return isoPrefix[1];
       let m = t.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/);
       if (m) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
       m = t.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})$/);
@@ -1822,17 +1849,37 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     }
 
     function getDisplayAmountNum(item) {
-      const raw = (item.ocr_amount !== null && item.ocr_amount !== undefined) ? item.ocr_amount : item.amount;
+      const raw = item.reconciled_with_statement
+        ? ((item.amount !== null && item.amount !== undefined) ? item.amount : item.ocr_amount)
+        : ((item.ocr_amount !== null && item.ocr_amount !== undefined) ? item.ocr_amount : item.amount);
       return Number(raw) || 0;
+    }
+
+    function getResolvedDisplayFields(item) {
+      if (item.reconciled_with_statement) {
+        return {
+          vendor: item.vendor || item.ocr_vendor || null,
+          amount: (item.amount !== null && item.amount !== undefined) ? item.amount : item.ocr_amount,
+          date: normalizeOcrDate(item.post_date || item.ocr_post_date) || null,
+          last4: item.last_four || item.ocr_last_four || null
+        };
+      }
+      return {
+        vendor: item.ocr_vendor || item.vendor || null,
+        amount: (item.ocr_amount !== null && item.ocr_amount !== undefined) ? item.ocr_amount : item.amount,
+        date: normalizeOcrDate(item.ocr_post_date || item.post_date) || null,
+        last4: item.ocr_last_four || item.last_four || null
+      };
     }
 
     // True once all 7 receipt fields are present (sufficient for green status for Crew/Supervisors/PMs)
     function hasAllReceiptInfo(item) {
+      const fields = getResolvedDisplayFields(item);
       const hasImage = Boolean(item.receipt_image);
-      const hasVendor = Boolean(item.vendor || item.ocr_vendor);
-      const hasAmount = (item.amount !== null && item.amount !== undefined) || (item.ocr_amount !== null && item.ocr_amount !== undefined);
-      const hasDate = Boolean(item.post_date || item.ocr_post_date);
-      const hasCard = Boolean(item.last_four || item.ocr_last_four);
+      const hasVendor = Boolean(fields.vendor);
+      const hasAmount = fields.amount !== null && fields.amount !== undefined;
+      const hasDate = Boolean(fields.date);
+      const hasCard = Boolean(fields.last4);
       const hasJob = Boolean(item.job_id && (!window.isCustomEntryId(item.job_id) || window.getCustomEntryText(item.job_id)));
       const hasCostCode = Boolean(item.cost_code_id && (!window.isCustomEntryId(item.cost_code_id) || window.getCustomEntryText(item.cost_code_id)));
       return hasImage && hasVendor && hasAmount && hasDate && hasCard && hasJob && hasCostCode;
@@ -1892,11 +1939,15 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     }
 
     function refreshItemStatus(item) {
+      hydrateLinkedStatementFields(item);
       item.status = isItemFullyReconciled(item) ? 'matched' : 'missing';
     }
 
     function findBestStatementMatch(payload, excludeId = null) {
       if (payload.amount === null || payload.amount === undefined) return null;
+
+      const knownCards = new Set((state.cards || []).map(c => c.last_four).filter(Boolean));
+      const payloadCardIsKnown = Boolean(payload.last_four && knownCards.has(payload.last_four));
 
       let bestCandidate = null;
       let bestScore = -999;
@@ -1909,18 +1960,25 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         const amtDiff = Math.abs(Number(s.amount) - Number(payload.amount));
         if (amtDiff > 0.02) continue;
 
+        const vScore = vendorSimilarityScore(payload.vendor, s.vendor);
         let score = 50;
 
         if (payload.last_four && s.last_four) {
-          if (payload.last_four !== s.last_four) continue;
-          score += 40;
+          if (payload.last_four === s.last_four) {
+            score += 40;
+          } else if (knownCards.size === 0 || payloadCardIsKnown) {
+            // Hard disqualify mismatch between two real company cards
+            continue;
+          } else if (vScore < 20) {
+            // OCR read a non-roster 4-digit number (e.g. store/terminal #): require a strong vendor match to link
+            continue;
+          }
         }
 
         const dScore = dateProximityScore(payload.post_date, s.post_date);
         if (dScore < 0) continue;
         score += dScore;
-
-        score += vendorSimilarityScore(payload.vendor, s.vendor);
+        score += vScore;
 
         if (score > bestScore) {
           bestScore = score;
@@ -1931,31 +1989,50 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       return bestScore >= 50 ? bestCandidate : null;
     }
 
+    function applyReceiptOntoStatementLine(targetStmt, receiptData) {
+      targetStmt.receipt_image = receiptData.receipt_image;
+      targetStmt.job_id = receiptData.job_id || targetStmt.job_id;
+      targetStmt.cost_code_id = receiptData.cost_code_id || targetStmt.cost_code_id;
+
+      // Bank statement values take priority and backfill missing/misread OCR fields
+      targetStmt.vendor = targetStmt.vendor || receiptData.vendor || null;
+      targetStmt.amount = (targetStmt.amount !== null && targetStmt.amount !== undefined)
+        ? targetStmt.amount
+        : receiptData.amount;
+      targetStmt.post_date = normalizeOcrDate(targetStmt.post_date) || normalizeOcrDate(receiptData.post_date) || null;
+      targetStmt.last_four = targetStmt.last_four || receiptData.last_four || null;
+
+      if (targetStmt.last_four) {
+        const matchedCard = state.cards.find(c => c.last_four === targetStmt.last_four);
+        if (matchedCard) targetStmt.card_id = matchedCard.id;
+      }
+
+      targetStmt.ocr_vendor = targetStmt.vendor;
+      targetStmt.ocr_amount = targetStmt.amount;
+      targetStmt.ocr_post_date = targetStmt.post_date;
+      targetStmt.ocr_last_four = targetStmt.last_four;
+      targetStmt.is_statement_row = true;
+      targetStmt.reconciled_with_statement = true;
+      refreshItemStatus(targetStmt);
+      return targetStmt;
+    }
+
     function integrateUploadedReceipt(payload) {
       const match = findBestStatementMatch(payload);
 
       if (match) {
-        match.job_id = payload.job_id || match.job_id;
-        match.cost_code_id = payload.cost_code_id || match.cost_code_id;
-        match.receipt_image = payload.receipt_image;
-        match.ocr_vendor = payload.vendor;
-        match.ocr_amount = payload.amount;
-        match.ocr_post_date = payload.post_date;
-        match.ocr_last_four = payload.last_four;
-        match.reconciled_with_statement = true;
-        refreshItemStatus(match);
-        return match;
+        return applyReceiptOntoStatementLine(match, payload);
       } else {
         const newItem = {
           id: payload.id || ('stmt-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6)),
-          post_date: payload.post_date,
+          post_date: normalizeOcrDate(payload.post_date) || null,
           card_id: payload.card_id,
           last_four: payload.last_four,
           vendor: payload.vendor,
           amount: payload.amount,
           ocr_vendor: payload.vendor,
           ocr_amount: payload.amount,
-          ocr_post_date: payload.post_date,
+          ocr_post_date: normalizeOcrDate(payload.post_date) || null,
           ocr_last_four: payload.last_four,
           reconciled_with_statement: false,
           status: 'missing',
@@ -1978,19 +2055,14 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           vendor: rcpt.ocr_vendor || rcpt.vendor,
           amount: rcpt.ocr_amount !== undefined ? rcpt.ocr_amount : rcpt.amount,
           post_date: rcpt.ocr_post_date || rcpt.post_date,
-          last_four: rcpt.ocr_last_four || rcpt.last_four
+          last_four: rcpt.ocr_last_four || rcpt.last_four,
+          job_id: rcpt.job_id,
+          cost_code_id: rcpt.cost_code_id,
+          receipt_image: rcpt.receipt_image
         };
         const match = findBestStatementMatch(payload, rcpt.id);
         if (match && match.id !== rcpt.id) {
-          match.receipt_image = rcpt.receipt_image;
-          match.job_id = rcpt.job_id || match.job_id;
-          match.cost_code_id = rcpt.cost_code_id || match.cost_code_id;
-          match.ocr_vendor = payload.vendor;
-          match.ocr_amount = payload.amount;
-          match.ocr_post_date = payload.post_date;
-          match.ocr_last_four = payload.last_four;
-          match.reconciled_with_statement = true;
-          refreshItemStatus(match);
+          applyReceiptOntoStatementLine(match, payload);
           removedIds.add(rcpt.id);
           deleteSupabaseRecord('statement_lines', rcpt.id);
         } else {
@@ -2254,10 +2326,12 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const item = state.statementLines.find(x => x.id === itemId);
       if (!item) return;
 
-      const displayVendor = item.ocr_vendor || item.vendor;
-      const displayAmount = (item.ocr_amount !== null && item.ocr_amount !== undefined) ? item.ocr_amount : item.amount;
-      const displayDate = item.ocr_post_date || item.post_date;
-      const displayLast4 = item.ocr_last_four || item.last_four;
+      hydrateLinkedStatementFields(item);
+      const resolved = getResolvedDisplayFields(item);
+      const displayVendor = resolved.vendor;
+      const displayAmount = resolved.amount;
+      const displayDate = resolved.date;
+      const displayLast4 = resolved.last4;
 
       const card = displayLast4 ? state.cards.find(c => c.last_four === displayLast4) : null;
       const emp = card ? state.employees.find(e => e.id === card.assigned_employee_id) : null;
@@ -2282,20 +2356,49 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
            jobCostCodes.map(c => `<option value="${c.id}" ${item.cost_code_id === c.id ? 'selected' : ''}>${escCoreHtml(c.name)}</option>`).join(''))
         : `<option value="">-- Select a Job Name First --</option>`;
 
-      const openStatements = state.statementLines.filter(s => s.id !== item.id && !s.receipt_image);
-      const manualAssignOptions = `<option value="">-- Keep Current / Select Statement Line to Link --</option>` +
+      // Rank open statement lines so exact amount / vendor / card matches float to the top
+      const openStatements = state.statementLines
+        .filter(s => s.id !== item.id && !s.receipt_image)
+        .sort((a, b) => {
+          const scoreLine = (s) => {
+            let sc = 0;
+            if (displayAmount !== null && displayAmount !== undefined && s.amount !== null && s.amount !== undefined) {
+              const diff = Math.abs(Number(s.amount) - Number(displayAmount));
+              if (diff <= 0.02) sc += 100;
+              else if (diff <= 5) sc += 30;
+            }
+            if (displayLast4 && s.last_four && displayLast4 === s.last_four) sc += 40;
+            sc += vendorSimilarityScore(displayVendor, s.vendor);
+            return sc;
+          };
+          return scoreLine(b) - scoreLine(a);
+        });
+
+      const linkedStmtDate = displayDate || 'No Date';
+      const linkedStmtVendor = displayVendor || 'Unknown Vendor';
+      const linkedStmtAmtStr = (displayAmount !== null && displayAmount !== undefined) ? `$${Number(displayAmount).toFixed(2)}` : 'No Amt';
+      const linkedStmtLast4 = displayLast4 || '----';
+      const shortLinkedVendor = linkedStmtVendor.length > 22 ? linkedStmtVendor.slice(0, 22) + '…' : linkedStmtVendor;
+
+      const defaultOptionLabel = item.reconciled_with_statement
+        ? `Linked: ${linkedStmtDate} • ${shortLinkedVendor} • ${linkedStmtAmtStr} (•••• ${linkedStmtLast4})`
+        : `-- Select Open Statement Line (${openStatements.length} open) --`;
+
+      const manualAssignOptions = `<option value="">${escCoreHtml(defaultOptionLabel)}</option>` +
         openStatements.map(s => {
           const sCard = s.last_four ? state.cards.find(c => c.last_four === s.last_four) : null;
           const sEmp = sCard ? state.employees.find(e => e.id === sCard.assigned_employee_id) : null;
           const amtStr = s.amount !== null ? `$${Number(s.amount).toFixed(2)}` : 'No Amt';
-          return `<option value="${s.id}">${s.post_date || 'No Date'} • ${escCoreHtml(s.vendor || 'Unknown')} • ${amtStr} (•••• ${s.last_four || '----'}${sEmp ? ' ' + escCoreHtml(sEmp.full_name) : ''})</option>`;
+          const rawV = s.vendor || 'Unknown';
+          const shortV = rawV.length > 24 ? rawV.slice(0, 24) + '…' : rawV;
+          return `<option value="${s.id}">${s.post_date || 'No Date'} • ${escCoreHtml(shortV)} • ${amtStr} (•••• ${s.last_four || '----'}${sEmp ? ' ' + escCoreHtml(sEmp.full_name) : ''})</option>`;
         }).join('');
 
       const bannerCfg = getReceiptBannerConfig(item);
 
       document.getElementById('modalTitle').textContent = 'Receipt, Coding & Statement Assignment';
       document.getElementById('modalBody').innerHTML = `
-        <div class="space-y-3">
+        <div class="space-y-3 min-w-0 overflow-x-hidden">
           ${item.receipt_image
             ? `<div class="space-y-2">
                  <div onclick="openReceiptZoomById('${item.id}')" class="relative cursor-pointer rounded-xl overflow-auto border border-slate-700 bg-black max-h-[42vh] flex items-center justify-center p-1">
@@ -2374,18 +2477,32 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           </div>
 
           ${item.receipt_image && currentRole === 'admin' ? `
-            <div class="bg-slate-950 rounded-xl p-3 border border-slate-800 space-y-2 text-xs">
-              <div class="flex items-center justify-between">
-                <label class="font-bold text-indigo-300">Manual Statement Line Assignment (Backup / Override)</label>
-                ${item.reconciled_with_statement ? `<button onclick="unlinkReceiptFromStatement('${item.id}')" class="text-[11px] text-amber-400 hover:underline font-semibold">Unlink from Statement</button>` : ''}
+            <div class="bg-slate-950 rounded-xl p-3 border border-slate-800 space-y-2.5 text-xs min-w-0 overflow-hidden">
+              <div class="flex items-center justify-between gap-2">
+                <label class="font-bold text-indigo-300">Statement Line Assignment</label>
+                ${item.reconciled_with_statement ? `<button onclick="unlinkReceiptFromStatement('${item.id}')" class="text-[11px] text-amber-400 hover:underline font-semibold shrink-0">Unlink from Statement</button>` : ''}
               </div>
-              <p class="text-[11px] text-slate-400">If automatic matching missed this receipt due to a missing date or different total, manually assign this receipt image to an open statement transaction:</p>
-              <div class="flex gap-2">
-                <select id="manualStmtSelect_${item.id}" class="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-white">
+              ${item.reconciled_with_statement ? `
+                <div class="p-2.5 rounded-lg bg-slate-900 border border-emerald-500/40 space-y-1">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-[10px] font-bold uppercase tracking-wider text-emerald-400">Currently Linked Statement Line</span>
+                    <span class="font-mono font-bold text-emerald-400 text-xs shrink-0">${escCoreHtml(linkedStmtAmtStr)}</span>
+                  </div>
+                  <div class="text-xs font-bold text-white break-words">${escCoreHtml(linkedStmtVendor)}</div>
+                  <div class="text-[11px] text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span class="font-mono">${escCoreHtml(linkedStmtDate)}</span>
+                    <span>• •••• ${escCoreHtml(linkedStmtLast4)}${emp ? ' — ' + escCoreHtml(emp.full_name) : ''}</span>
+                  </div>
+                </div>
+              ` : `
+                <p class="text-[11px] text-slate-400">Select an open statement line below (closest matches listed first) and tap the button to link and auto-fill Date, Card #, Vendor &amp; Total:</p>
+              `}
+              <div class="space-y-2 min-w-0">
+                <select id="manualStmtSelect_${item.id}" class="w-full max-w-full min-w-0 truncate bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2.5 text-xs text-white">
                   ${manualAssignOptions}
                 </select>
-                <button onclick="manuallyLinkReceiptToStatement('${item.id}')" class="px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shrink-0">
-                  Link Receipt
+                <button type="button" onclick="manuallyLinkReceiptToStatement('${item.id}')" class="w-full py-2.5 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow transition">
+                  ${item.reconciled_with_statement ? 'Reassign to Selected Statement Line' : 'Link Receipt & Auto-Fill from Statement'}
                 </button>
               </div>
             </div>
@@ -2608,22 +2725,25 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const targetStmt = state.statementLines.find(x => x.id === targetStmtId);
       if (!targetStmt) return;
 
-      targetStmt.receipt_image = sourceItem.receipt_image;
-      targetStmt.ocr_vendor = sourceItem.ocr_vendor || sourceItem.vendor || targetStmt.vendor;
-      targetStmt.ocr_amount = (sourceItem.ocr_amount !== null && sourceItem.ocr_amount !== undefined) ? sourceItem.ocr_amount : (sourceItem.amount !== null ? sourceItem.amount : targetStmt.amount);
-      targetStmt.ocr_post_date = sourceItem.ocr_post_date || sourceItem.post_date || targetStmt.post_date;
-      targetStmt.ocr_last_four = sourceItem.ocr_last_four || sourceItem.last_four || targetStmt.last_four;
-      targetStmt.job_id = sourceItem.job_id || targetStmt.job_id;
-      targetStmt.cost_code_id = sourceItem.cost_code_id || targetStmt.cost_code_id;
-      targetStmt.reconciled_with_statement = true;
-      refreshItemStatus(targetStmt);
+      const wasStatementLine = Boolean(sourceItem.is_statement_row || sourceItem.reconciled_with_statement);
 
-      if (sourceItem.is_statement_row) {
+      applyReceiptOntoStatementLine(targetStmt, {
+        receipt_image: sourceItem.receipt_image,
+        vendor: sourceItem.ocr_vendor || sourceItem.vendor,
+        amount: (sourceItem.ocr_amount !== null && sourceItem.ocr_amount !== undefined) ? sourceItem.ocr_amount : sourceItem.amount,
+        post_date: sourceItem.ocr_post_date || sourceItem.post_date,
+        last_four: sourceItem.ocr_last_four || sourceItem.last_four,
+        job_id: sourceItem.job_id,
+        cost_code_id: sourceItem.cost_code_id
+      });
+
+      if (wasStatementLine) {
         sourceItem.receipt_image = null;
         sourceItem.ocr_vendor = null;
         sourceItem.ocr_amount = null;
         sourceItem.ocr_post_date = null;
         sourceItem.ocr_last_four = null;
+        sourceItem.is_statement_row = true;
         sourceItem.reconciled_with_statement = false;
         refreshItemStatus(sourceItem);
         saveSingleStatementLine(sourceItem);
@@ -2634,7 +2754,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
       renderAll();
       viewReceiptModal(targetStmt.id);
-      showSimpleToast('Receipt Linked to Statement Line', false);
+      showSimpleToast('Receipt Linked & Auto-Filled from Statement', false);
       saveSingleStatementLine(targetStmt);
     }
 
@@ -3536,10 +3656,11 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
       const myUploaded = state.statementLines.filter(s => s.receipt_image && (!card || !s.last_four || s.last_four === card.last_four));
       document.getElementById('crewHistoryList').innerHTML = myUploaded.map(s => {
-        const v = s.ocr_vendor || s.vendor;
-        const a = (s.ocr_amount !== null && s.ocr_amount !== undefined) ? s.ocr_amount : s.amount;
-        const d = s.ocr_post_date || s.post_date;
-        const c4 = s.ocr_last_four || s.last_four;
+        const fields = getResolvedDisplayFields(s);
+        const v = fields.vendor;
+        const a = fields.amount;
+        const d = fields.date;
+        const c4 = fields.last4;
         const job = findJobAnywhere(s.job_id);
         const cc = findCostCodeAnywhere(s.cost_code_id);
         const stage = getReceiptVisualStage(s, currentRole === 'admin');
@@ -3621,10 +3742,11 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       });
 
       document.getElementById('reconcileFeedContainer').innerHTML = filtered.map(line => {
-        const displayVendor = line.ocr_vendor || line.vendor;
-        const displayAmount = (line.ocr_amount !== null && line.ocr_amount !== undefined) ? line.ocr_amount : line.amount;
-        const displayDate = line.ocr_post_date || line.post_date;
-        const displayLast4 = line.ocr_last_four || line.last_four;
+        const fields = getResolvedDisplayFields(line);
+        const displayVendor = fields.vendor;
+        const displayAmount = fields.amount;
+        const displayDate = fields.date;
+        const displayLast4 = fields.last4;
 
         const card = displayLast4 ? state.cards.find(c => c.last_four === displayLast4) : null;
         const emp = card ? state.employees.find(e => e.id === card.assigned_employee_id) : null;
@@ -3847,10 +3969,11 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         'Receipt_Image_URL'
       ];
       const rows = state.statementLines.map(l => {
-        const displayLast4 = l.ocr_last_four || l.last_four;
-        const displayVendor = l.ocr_vendor || l.vendor;
-        const displayAmount = (l.ocr_amount !== null && l.ocr_amount !== undefined) ? l.ocr_amount : l.amount;
-        const displayDate = l.ocr_post_date || l.post_date;
+        const fields = getResolvedDisplayFields(l);
+        const displayLast4 = fields.last4;
+        const displayVendor = fields.vendor;
+        const displayAmount = fields.amount;
+        const displayDate = fields.date;
 
         const card = displayLast4 ? state.cards.find(c => c.last_four === displayLast4) : null;
         const emp = card ? state.employees.find(e => e.id === card.assigned_employee_id) : null;
