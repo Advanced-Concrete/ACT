@@ -4,6 +4,7 @@
 
     // GEMINI API KEY (Managed by Admin via UI)
     const GEMINI_API_KEY = "";
+    const STRICT_OCR_MODEL = 'gemini-4-hydrogen';
 
     if (window.pdfjsLib) {
       window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
@@ -68,13 +69,46 @@
     }
 
     let cachedWorkingModel = null;
+    let cachedHydrogenModel = null;
 
-    async function callGeminiWithFallback(payload) {
+    async function postGeminiModelRequest(modelName, cleanPayload, key, timeoutMs = 20000) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(key)}`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+      try {
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(cleanPayload),
+          signal: controller.signal
+        });
+        clearTimeout(timer);
+
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok && data?.candidates?.length) {
+          return { ok: true, status: resp.status, data, model: modelName };
+        }
+        return {
+          ok: false,
+          status: resp.status,
+          errorReason: `${modelName}: ${data?.error?.message || 'HTTP ' + resp.status}`
+        };
+      } catch (fetchErr) {
+        clearTimeout(timer);
+        const msg = fetchErr.name === 'AbortError' ? `Timed out (${Math.round(timeoutMs / 1000)}s)` : (fetchErr.message || 'Network error');
+        return { ok: false, status: 0, errorReason: `${modelName}: ${msg}` };
+      }
+    }
+
+    async function callGeminiWithFallback(payload, options = {}) {
       try {
         const key = getCleanApiKey();
         if (!key) {
           return { ok: false, errorReason: 'No API Key configured. Please paste and save your Gemini API Key.' };
         }
+
+        const strictHydrogen = Boolean(options && options.strictHydrogen);
 
         // 1. Strip all thinkingConfig parameters so v1beta never throws a 503/400 schema error
         const cleanPayload = { ...payload };
@@ -83,21 +117,72 @@
           delete cleanPayload.generationConfig.thinkingConfig;
         }
 
-        // 2. Query /v1beta/models to get the exact live Flash models enabled for this key
-        let candidateModels = ['gemini-3.8-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
+        // STRICT MODE: Receipt OCR runs exclusively on Gemini 4 Hydrogen (zero fallback to Flash)
+        if (strictHydrogen) {
+          const primaryModel = cachedHydrogenModel || STRICT_OCR_MODEL;
+          const firstTry = await postGeminiModelRequest(primaryModel, cleanPayload, key, 20000);
+          if (firstTry.ok) {
+            cachedHydrogenModel = primaryModel;
+            return { ok: true, data: firstTry.data, model: primaryModel };
+          }
+
+          // Only on 404 (slug mismatch, e.g. preview suffix), check /v1beta/models strictly for a Hydrogen model
+          if (firstTry.status === 404) {
+            try {
+              const listResp = await fetch(
+                `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`
+              );
+              if (listResp.ok) {
+                const listData = await listResp.json();
+                const hydrogenModels = (listData.models || [])
+                  .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+                  .map(m => m.name.replace(/^models\//, ''))
+                  .filter(name => /hydrogen/i.test(name) && name !== primaryModel)
+                  .sort((a, b) => {
+                    const aIs4 = /gemini-4/i.test(a) ? 0 : 1;
+                    const bIs4 = /gemini-4/i.test(b) ? 0 : 1;
+                    return aIs4 - bIs4;
+                  });
+
+                const errors = [firstTry.errorReason];
+                for (const altHydrogen of hydrogenModels) {
+                  const res = await postGeminiModelRequest(altHydrogen, cleanPayload, key, 20000);
+                  if (res.ok) {
+                    cachedHydrogenModel = altHydrogen;
+                    return { ok: true, data: res.data, model: altHydrogen };
+                  }
+                  errors.push(res.errorReason);
+                }
+
+                if (hydrogenModels.length === 0) {
+                  return {
+                    ok: false,
+                    errorReason: `Gemini 4 Hydrogen (${STRICT_OCR_MODEL}) is not available on this API key.`
+                  };
+                }
+                return { ok: false, errorReason: errors.join(' | ') };
+              }
+            } catch (e) {}
+          }
+
+          return { ok: false, errorReason: firstTry.errorReason };
+        }
+
+        // STANDARD MODE (PDF Form Mapper & non-receipt helpers): prefers Hydrogen, falls back to Flash
+        let candidateModels = [STRICT_OCR_MODEL, 'gemini-3.8-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
         try {
           const listResp = await fetch(
             `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`
           );
           if (listResp.ok) {
             const listData = await listResp.json();
-            const liveFlashModels = (listData.models || [])
+            const liveFastModels = (listData.models || [])
               .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
               .map(m => m.name.replace(/^models\//, ''))
-              .filter(name => /flash/i.test(name) && !/^gemini-2\.5-flash$/i.test(name));
+              .filter(name => (/hydrogen/i.test(name) || /flash/i.test(name)) && !/^gemini-2\.5-flash$/i.test(name));
 
-            if (liveFlashModels.length > 0) {
-              candidateModels = [...new Set(['gemini-3.8-flash', ...liveFlashModels])];
+            if (liveFastModels.length > 0) {
+              candidateModels = [...new Set([STRICT_OCR_MODEL, ...liveFastModels])];
             }
           } else {
             const errData = await listResp.json().catch(() => ({}));
@@ -106,11 +191,8 @@
               errorReason: errData?.error?.message || `API Key rejected (HTTP ${listResp.status})`
             };
           }
-        } catch (e) {
-          // If model list fetch fails, continue with default candidateModels
-        }
+        } catch (e) {}
 
-        // Prioritize the last model that succeeded during this session
         if (cachedWorkingModel && candidateModels.includes(cachedWorkingModel)) {
           candidateModels = [
             cachedWorkingModel,
@@ -118,34 +200,14 @@
           ];
         }
 
-        // 3. Try candidate models with a 12-second timeout per model
         const errors = [];
         for (const modelName of candidateModels) {
-          const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(key)}`;
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 12000);
-
-          try {
-            const resp = await fetch(url, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(cleanPayload),
-              signal: controller.signal
-            });
-            clearTimeout(timer);
-
-            const data = await resp.json().catch(() => ({}));
-            if (resp.ok && data?.candidates?.length) {
-              cachedWorkingModel = modelName;
-              return { ok: true, data };
-            }
-
-            errors.push(`${modelName}: ${data?.error?.message || 'HTTP ' + resp.status}`);
-          } catch (fetchErr) {
-            clearTimeout(timer);
-            const msg = fetchErr.name === 'AbortError' ? 'Timed out (12s)' : (fetchErr.message || 'Network error');
-            errors.push(`${modelName}: ${msg}`);
+          const res = await postGeminiModelRequest(modelName, cleanPayload, key, 15000);
+          if (res.ok) {
+            cachedWorkingModel = modelName;
+            return { ok: true, data: res.data, model: modelName };
           }
+          errors.push(res.errorReason);
         }
 
         return { ok: false, errorReason: errors.join(' | ') };
@@ -312,6 +374,8 @@
     async function saveCanvasKey() {
       const val = document.getElementById('canvasKeyInput').value.trim();
       state.ocrApiKey = val;
+      cachedWorkingModel = null;
+      cachedHydrogenModel = null;
       try { localStorage.setItem('fieldops_canvas_key', val); } catch (e) {}
 
       // Push the OCR key to Supabase so all crew phones receive it automatically
@@ -338,6 +402,8 @@
 
     async function clearSavedApiKey() {
       state.ocrApiKey = '';
+      cachedWorkingModel = null;
+      cachedHydrogenModel = null;
       try { localStorage.removeItem('fieldops_canvas_key'); } catch (e) {}
 
       if (supabaseClient && isOnline) {
@@ -363,13 +429,13 @@
     async function testActiveKeyConnection() {
       const out = document.getElementById('keyDiagnosticResult');
       if (!out) return;
-      out.innerHTML = `<p class="text-indigo-300 animate-pulse">Verifying OCR connection with Gemini API...</p>`;
+      out.innerHTML = `<p class="text-indigo-300 animate-pulse">Verifying Gemini 4 Hydrogen OCR connection...</p>`;
       const res = await callGeminiWithFallback({
         contents: [{ role: 'user', parts: [{ text: 'Return JSON: {"ok":true}' }] }]
-      });
+      }, { strictHydrogen: true });
       out.innerHTML = res.ok
-        ? `<div class="p-3 rounded-xl bg-emerald-950 border border-emerald-500 text-emerald-200 font-semibold">✓ OCR API Key Verified & Ready!</div>`
-        : `<div class="p-3 rounded-xl bg-red-950 border border-red-500 text-red-200">Error: ${res.errorReason}</div>`;
+        ? `<div class="p-3 rounded-xl bg-emerald-950 border border-emerald-500 text-emerald-200 font-semibold">✓ OCR API Key Verified & Ready! (Model: ${escCoreHtml(res.model || STRICT_OCR_MODEL)})</div>`
+        : `<div class="p-3 rounded-xl bg-red-950 border border-red-500 text-red-200">Error: ${escCoreHtml(res.errorReason)}</div>`;
     }
 
     // =========================================================================
@@ -1272,7 +1338,7 @@ CRITICAL RULES:
             responseMimeType: 'application/json',
             thinkingConfig: { thinkingBudget: 0 }
           }
-        });
+        }, { strictHydrogen: true });
 
         if (!apiResult.ok) {
           return { vendor: null, amount: null, post_date: null, last_four: null, errorReason: apiResult.errorReason };
@@ -1329,21 +1395,33 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             responseMimeType: 'application/json',
             thinkingConfig: { thinkingBudget: 0 }
           }
-        });
+        }, { strictHydrogen: true });
 
-        if (!res.ok) return null;
+        if (!res.ok) return { ok: false, receipts: null, errorReason: res.errorReason };
         const rawText = (res.data?.candidates?.[0]?.content?.parts || []).filter(p => !p.thought && p.text).map(p => p.text).join('\n');
         const cleaned = rawText.replace(/```json|```/gi, '').trim();
         const parsed = JSON.parse(cleaned.match(/\{[\s\S]*\}/)?.[0] || cleaned);
         if (Array.isArray(parsed.receipts) && parsed.receipts.length > 0) {
-          return parsed.receipts;
+          return { ok: true, receipts: parsed.receipts, errorReason: null };
         }
-      } catch (e) {}
-      return null;
+        return { ok: true, receipts: null, errorReason: null };
+      } catch (e) {
+        return { ok: true, receipts: null, errorReason: null };
+      }
     }
 
     async function splitAndScanReceipts(processedMedia) {
-      const detected = await detectAndScanReceiptsFast(processedMedia);
+      const detRes = await detectAndScanReceiptsFast(processedMedia);
+      if (!detRes.ok) {
+        return [{
+          index: 1,
+          totalSplit: 1,
+          displayDataUrl: processedMedia.displayDataUrl,
+          ocr: { vendor: null, amount: null, post_date: null, last_four: null, errorReason: detRes.errorReason }
+        }];
+      }
+
+      const detected = detRes.receipts;
 
       if (detected && detected.length > 1 && processedMedia.sourceCanvas) {
         const validBoxes = detected.filter(r =>
@@ -1478,7 +1556,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const container = document.getElementById('crewStagedReceiptsContainer');
       const submitBtn = document.getElementById('submitReceiptBtn');
 
-      statusBadge.textContent = 'Detecting & Scanning via Blind OCR...';
+      statusBadge.textContent = 'Scanning via Gemini 4 Hydrogen...';
       statusBadge.className = 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-indigo-500/20 text-indigo-300 animate-pulse';
       container.innerHTML = `<div class="p-6 text-center text-xs text-slate-400">Checking for single or multiple receipts & reading printed values...</div>`;
 
@@ -1496,16 +1574,21 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
       renderCrewStagedReceiptsUI();
 
+      const firstErr = stagedReceiptsList.find(r => r.errorReason)?.errorReason;
       const totalCount = stagedReceiptsList.length;
       const anyMissing = stagedReceiptsList.some(r => !r.vendor || r.amount === null || !r.post_date || !r.last_four);
 
-      if (totalCount > 1) {
+      if (firstErr) {
+        statusBadge.textContent = 'Hydrogen OCR Error';
+        statusBadge.className = 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-red-500/20 text-red-300 border border-red-500/40';
+        showSimpleToast(firstErr, true);
+      } else if (totalCount > 1) {
         statusBadge.textContent = `Split into ${totalCount} Receipts • ${anyMissing ? 'Review Highlighted Fields' : 'All Complete'}`;
         statusBadge.className = anyMissing
           ? 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40'
           : 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-emerald-500/20 text-emerald-300';
       } else {
-        statusBadge.textContent = anyMissing ? 'OCR Incomplete' : 'OCR Complete';
+        statusBadge.textContent = anyMissing ? 'OCR Incomplete' : 'OCR Complete (4 Hydrogen)';
         statusBadge.className = anyMissing
           ? 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-red-500/20 text-red-300 border border-red-500/40'
           : 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-emerald-500/20 text-emerald-300';
@@ -1535,6 +1618,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         return `
           <div class="p-3 rounded-xl bg-slate-950/70 border border-slate-800 space-y-2.5">
             ${stagedReceiptsList.length > 1 ? `<div class="text-xs font-bold text-emerald-400">Receipt ${idx + 1} of ${stagedReceiptsList.length}</div>` : ''}
+            ${r.errorReason ? `<div class="p-2 rounded-lg bg-red-950 border border-red-500/60 text-[11px] text-red-200 font-semibold">${escCoreHtml(r.errorReason)}</div>` : ''}
             <div onclick="openFullscreenZoom(stagedReceiptsList[${idx}].receipt_image)" class="relative cursor-pointer rounded-xl overflow-auto border border-slate-800 bg-black flex items-center justify-center max-h-72">
               <img src="${r.receipt_image}" class="w-auto h-auto max-h-64 object-contain mx-auto" alt="Receipt Preview" />
               <div class="sticky bottom-2 right-2 bg-black/80 text-white text-[11px] font-semibold px-2.5 py-1 rounded-lg pointer-events-none border border-slate-700">Tap to Full-Screen Zoom</div>
@@ -1880,7 +1964,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
       for (let i = 0; i < savedPhotos.length; i += CONCURRENCY) {
         const chunk = savedPhotos.slice(i, i + CONCURRENCY);
-        prog.textContent = `Scanning photos ${i + 1}–${Math.min(i + chunk.length, savedPhotos.length)} of ${savedPhotos.length}...`;
+        prog.textContent = `Scanning photos ${i + 1}–${Math.min(i + chunk.length, savedPhotos.length)} of ${savedPhotos.length} (Gemini 4 Hydrogen)...`;
 
         const chunkResults = await Promise.all(chunk.map(async photo => {
           const media = await loadExistingReceiptImageToMedia(photo.receipt_image);
@@ -1924,12 +2008,19 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const savedJob = item.job_id;
       const savedCc = item.cost_code_id;
 
-      document.getElementById('modalBody').innerHTML = `<div class="p-6 text-center text-indigo-300 font-bold animate-pulse">Decoding image, running Blind OCR & re-comparing against statement lines...</div>`;
+      document.getElementById('modalBody').innerHTML = `<div class="p-6 text-center text-indigo-300 font-bold animate-pulse">Running Gemini 4 Hydrogen Blind OCR & re-comparing against statement lines...</div>`;
 
       const media = await loadExistingReceiptImageToMedia(savedImg);
       if (!media.ok) {
         closeModal();
         showSimpleToast(media.error, true);
+        return;
+      }
+
+      const ocr = await extractReceiptOcrStrict(media);
+      if (ocr.errorReason) {
+        viewReceiptModal(itemId);
+        showSimpleToast(ocr.errorReason, true);
         return;
       }
 
@@ -1946,7 +2037,6 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         await deleteSupabaseRecord('statement_lines', itemId);
       }
 
-      const ocr = await extractReceiptOcrStrict(media);
       const card = ocr.last_four ? state.cards.find(c => c.last_four === ocr.last_four) : null;
       const newId = 'rcpt-single-' + Date.now();
 
@@ -1965,7 +2055,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       await saveState();
       renderAll();
       closeModal();
-      showSimpleToast(media.recovered ? 'Recovered HEIC & Rescanned!' : 'Blind OCR Rescan Complete', false);
+      showSimpleToast(media.recovered ? 'Recovered HEIC & Rescanned (4 Hydrogen)!' : 'Blind OCR Rescan Complete (4 Hydrogen)', false);
     }
 
     async function splitExistingReceiptModal(itemId) {
@@ -1973,7 +2063,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       if (!item || !item.receipt_image) return;
 
       const modalBody = document.getElementById('modalBody');
-      modalBody.innerHTML = `<div class="p-6 text-center text-indigo-300 font-bold animate-pulse">Detecting multiple receipts, cropping into separate images, and scanning each individually...</div>`;
+      modalBody.innerHTML = `<div class="p-6 text-center text-indigo-300 font-bold animate-pulse">Detecting multiple receipts via Gemini 4 Hydrogen, cropping, and scanning each individually...</div>`;
 
       const processed = await loadExistingReceiptImageToMedia(item.receipt_image);
       if (!processed.ok) {
@@ -1983,6 +2073,11 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       }
 
       const splitResults = await splitAndScanReceipts(processed);
+      if (splitResults.length === 1 && splitResults[0].ocr.errorReason) {
+        viewReceiptModal(itemId);
+        showSimpleToast(splitResults[0].ocr.errorReason, true);
+        return;
+      }
 
       if (item.is_statement_row || item.reconciled_with_statement) {
         item.receipt_image = null;
@@ -3006,7 +3101,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
       for (let i = 0; i < files.length; i += CONCURRENCY) {
         const chunk = files.slice(i, i + CONCURRENCY);
-        statusEl.textContent = `Converting & scanning files ${i + 1}–${Math.min(i + chunk.length, files.length)} of ${files.length}...`;
+        statusEl.textContent = `Converting & scanning files ${i + 1}–${Math.min(i + chunk.length, files.length)} of ${files.length} (Gemini 4 Hydrogen)...`;
 
         // Decode HEIC/images sequentially per chunk to prevent mobile WASM out-of-memory crashes
         const decodedChunk = [];
@@ -3020,7 +3115,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           }
         }
 
-        // Run Gemini OCR in parallel on the successfully decoded JPEG canvases
+        // Run Gemini 4 Hydrogen OCR in parallel on the successfully decoded JPEG canvases
         const chunkData = await Promise.all(decodedChunk.map(async ({ file, processed }) => {
           const splitItems = await splitAndScanReceipts(processed);
           return { file, splitItems };
