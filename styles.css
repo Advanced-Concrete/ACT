@@ -834,3 +834,44 @@ html.act-light .bp-m-label.bg-slate-900\/90 {
 #drawerOptionsSection button > span:nth-child(2) {
   display: none !important;
 }
+
+/* Outdoor Light Mode: high-contrast text inside tinted alert & status cards */
+html.act-light #crewMissingText,
+html.act-light .text-red-100,
+html.act-light .text-red-200 {
+  color: #7f1d1d !important;
+}
+
+html.act-light .text-rose-100,
+html.act-light .text-rose-200 {
+  color: #881337 !important;
+}
+
+html.act-light .text-amber-100,
+html.act-light .text-amber-200 {
+  color: #78350f !important;
+}
+
+html.act-light .text-emerald-100,
+html.act-light .text-emerald-200 {
+  color: #065f46 !important;
+}
+
+html.act-light .text-sky-100,
+html.act-light .text-sky-200 {
+  color: #075985 !important;
+}
+
+html.act-light .text-indigo-100,
+html.act-light .text-indigo-200 {
+  color: #312e81 !important;
+}
+
+html.act-light .text-violet-100,
+html.act-light .text-violet-200 {
+  color: #4c1d95 !important;
+}
+
+html.act-light .placeholder-red-300::placeholder {
+  color: #b91c1c !important;
+}
