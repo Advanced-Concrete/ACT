@@ -458,8 +458,22 @@
     };
 
     async function renderPdfToStitchedMedia(file) {
-      const arrayBuffer = await file.arrayBuffer();
-      const pdf = await window.pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+      if (!window.pdfjsLib) {
+        throw new Error('PDF engine (pdf.js) failed to load. Refresh the page and try again.');
+      }
+      if (!window.pdfjsLib.GlobalWorkerOptions.workerSrc) {
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+      }
+
+      const rawBytes = new Uint8Array(await file.arrayBuffer());
+      let pdf;
+      try {
+        pdf = await window.pdfjsLib.getDocument({ data: rawBytes.slice() }).promise;
+      } catch (workerErr) {
+        console.warn('[PDF] Worker load failed, retrying inline without worker:', workerErr);
+        pdf = await window.pdfjsLib.getDocument({ data: rawBytes.slice(), disableWorker: true }).promise;
+      }
+
       const totalPages = Math.max(1, pdf.numPages || 1);
 
       const pageNums = [];
@@ -546,11 +560,11 @@
       const lowerName = (file.name || '').toLowerCase();
       const magic = await inspectImageMagicBytes(file);
 
-      if ((file.type === 'application/pdf' || lowerName.endsWith('.pdf') || magic === 'pdf') && window.pdfjsLib) {
+      if (file.type === 'application/pdf' || lowerName.endsWith('.pdf') || magic === 'pdf') {
         try {
           return await renderPdfToStitchedMedia(file);
         } catch (e) {
-          return { ok: false, error: `Could not render PDF "${file.name}": ${e.message}` };
+          return { ok: false, error: `Could not render PDF "${file.name}": ${e.message || e}` };
         }
       }
 
@@ -1055,6 +1069,15 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       renderCrewStagedReceiptsUI();
     }
 
+    function scrollCrewInspectionIntoView() {
+      const box = document.getElementById('crewInspectionBox');
+      if (box && !box.classList.contains('hidden')) {
+        try {
+          box.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        } catch (e) {}
+      }
+    }
+
     function findPotentialDuplicateReceipt(payload, excludeId = null) {
       if (payload.amount === null || payload.amount === undefined) return null;
       const pAmt = Number(payload.amount);
@@ -1141,30 +1164,59 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     }
 
     async function handleCrewSingleFile(event) {
-      const file = event.target.files?.[0];
-      event.target.value = '';
+      const inputEl = event.target;
+      const file = inputEl?.files?.[0];
       if (!file) return;
 
-      document.getElementById('captureButtonsGrid').classList.add('hidden');
-      document.getElementById('crewInspectionBox').classList.remove('hidden');
+      document.getElementById('captureButtonsGrid')?.classList.add('hidden');
+      document.getElementById('crewInspectionBox')?.classList.remove('hidden');
 
       const statusBadge = document.getElementById('ocrStatusBadge');
       const container = document.getElementById('crewStagedReceiptsContainer');
       const submitBtn = document.getElementById('submitReceiptBtn');
-      submitBtn.disabled = true;
-      submitBtn.textContent = 'Converting & Scanning Receipt(s)...';
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Converting & Scanning Receipt(s)...';
+      }
       if (statusBadge) {
         statusBadge.textContent = 'Preparing Photo / PDF...';
         statusBadge.className = 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-indigo-500/20 text-indigo-300 animate-pulse';
       }
       if (container) {
-        container.innerHTML = `<div class="p-6 text-center text-xs text-slate-400">Preparing image (converting HEIC or stitching multi-page PDF)...</div>`;
+        container.innerHTML = `<div class="p-6 text-center text-xs text-slate-300 font-semibold">Preparing "${escCoreHtml(file.name)}" (converting HEIC or stitching PDF pages)...</div>`;
       }
 
-      const processed = await processFileToDataUrl(file);
+      showSimpleToast(`Processing ${file.name}...`, false);
+      setTimeout(scrollCrewInspectionIntoView, 60);
+
+      let processed = null;
+      try {
+        processed = await processFileToDataUrl(file);
+      } catch (err) {
+        processed = { ok: false, error: err?.message || 'Unexpected error reading file.' };
+      } finally {
+        try { inputEl.value = ''; } catch (e) {}
+      }
+
       if (!processed || !processed.ok) {
-        resetCrewFormInputs();
-        showSimpleToast(processed?.error || 'Could not process receipt image.', true);
+        const errMsg = processed?.error || 'Could not process receipt file.';
+        if (statusBadge) {
+          statusBadge.textContent = 'File Load Error';
+          statusBadge.className = 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-red-500/20 text-red-300 border border-red-500/40';
+        }
+        if (container) {
+          container.innerHTML = `
+            <div class="p-4 rounded-xl bg-red-950/90 border border-red-500 text-red-100 text-xs space-y-2.5">
+              <div class="font-bold">Could not open "${escCoreHtml(file.name)}"</div>
+              <div class="text-[11px] opacity-90">${escCoreHtml(errMsg)}</div>
+              <button type="button" onclick="resetCrewFormInputs()" class="w-full py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs border border-slate-700">
+                Try Another File
+              </button>
+            </div>
+          `;
+        }
+        showSimpleToast(errMsg, true);
+        setTimeout(scrollCrewInspectionIntoView, 60);
         return;
       }
 
@@ -1264,6 +1316,8 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       submitBtn.textContent = targetStmt
         ? 'Submit & Link Directly to Statement'
         : (totalCount > 1 ? `Submit All ${totalCount} Split Receipts` : 'Submit Receipt');
+
+      setTimeout(scrollCrewInspectionIntoView, 80);
     }
 
     function renderCrewStagedReceiptsUI() {
@@ -3144,6 +3198,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const textEl = document.getElementById('crewMissingText');
       if (alertEl) alertEl.classList.toggle('hidden', myMissing.length === 0);
       if (textEl) {
+        textEl.className = 'text-xs text-red-100 space-y-2 max-h-60 overflow-y-auto custom-scroll pr-1';
         textEl.innerHTML = myMissing.map(m => `
           <button type="button" onclick="openMissingReceiptUploadPrompt('${m.id}')"
             class="w-full text-left flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-black/15 hover:bg-black/25 border border-red-500/40 transition">
