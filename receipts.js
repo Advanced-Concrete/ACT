@@ -32,7 +32,7 @@
     }
 
     // =========================================================================
-    // 1. CURRENCY, REFUND, JOB SORTING & ROSTER CARD HELPERS
+    // 1. CURRENCY, REFUND, JOB/CODE SORTING & ROSTER CARD HELPERS
     // =========================================================================
     function sortJobsAlphabetically(jobsList) {
       return [...(jobsList || [])].sort((a, b) =>
@@ -42,6 +42,30 @@
           { numeric: true, sensitivity: 'base' }
         )
       );
+    }
+
+    function sortCostCodesNumerically(codesList) {
+      return [...(codesList || [])].sort((a, b) => {
+        const aKey = String(a?.sage_cost_code || a?.name || '').trim();
+        const bKey = String(b?.sage_cost_code || b?.name || '').trim();
+        const aNum = aKey.match(/^(\d+(?:\.\d+)?)/);
+        const bNum = bKey.match(/^(\d+(?:\.\d+)?)/);
+        if (aNum && bNum) {
+          const diff = parseFloat(aNum[1]) - parseFloat(bNum[1]);
+          if (diff !== 0) return diff;
+        } else if (aNum && !bNum) {
+          return -1;
+        } else if (!aNum && bNum) {
+          return 1;
+        }
+        const cmp = aKey.localeCompare(bKey, undefined, { numeric: true, sensitivity: 'base' });
+        if (cmp !== 0) return cmp;
+        return String(a?.name || '').trim().localeCompare(
+          String(b?.name || '').trim(),
+          undefined,
+          { numeric: true, sensitivity: 'base' }
+        );
+      });
     }
 
     function formatSignedCurrency(val) {
@@ -2197,7 +2221,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         sortedModalJobs.map(j => `<option value="${j.id}" ${!isNotListed && item.job_id === j.id ? 'selected' : ''}>${escCoreHtml(j.name)}${j.active === false ? ' (Inactive)' : ''}</option>`).join('') +
         `<option value="${window.NOT_LISTED_JOB_ID}" ${isNotListed ? 'selected' : ''}>Not Listed</option>`;
 
-      const jobCostCodes = (!isNotListed && item.job_id) ? getCostCodesForJob(item.job_id) : [];
+      const jobCostCodes = (!isNotListed && item.job_id) ? sortCostCodesNumerically(getCostCodesForJob(item.job_id)) : [];
       const ccOptions = (!isNotListed && item.job_id)
         ? (`<option value="">-- Select Cost Code (${jobCostCodes.length} for this Job) --</option>` +
            jobCostCodes.map(c => `<option value="${c.id}" ${item.cost_code_id === c.id ? 'selected' : ''}>${escCoreHtml(c.name)}</option>`).join(''))
@@ -3092,7 +3116,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         return;
       }
 
-      const jobCodes = getCostCodesForJob(selectedJobId);
+      const jobCodes = sortCostCodesNumerically(getCostCodesForJob(selectedJobId));
       crewCcEl.innerHTML = jobCodes.length
         ? `<option value="">-- Select Cost Code (${jobCodes.length} available) --</option>` +
           jobCodes.map(c => `<option value="${c.id}" ${c.id === prevCcId ? 'selected' : ''}>${escCoreHtml(c.name)}</option>`).join('')
