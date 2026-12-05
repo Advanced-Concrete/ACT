@@ -1,14 +1,23 @@
 // =========================================================================
 // ACT MASTER - RECEIPTS & STATEMENT RECONCILIATION (receipts.js)
 // Multi-tier iPhone HEIC decoding, vertical multi-page PDF invoice stitching,
-// strict Gemini 4 Hydrogen OCR, card payment filtering, negative refund/credit
-// tracking, roster-aware statement matching, collision protection & Sage CSV.
+// fast 4-image batched Gemini 4 Hydrogen OCR w/ rolling worker pool & 429
+// backoff, card payment filtering, negative refund/credit tracking,
+// roster-aware statement matching, parallel Storage uploads & Sage CSV.
 // Depends on globals from app-core.js.
 // =========================================================================
 
     let stagedReceiptsList = [];
     let lastProcessedMedia = null;
     const modalNotListedItems = new Set();
+
+    // Serialize WASM HEIC decoding so concurrent bulk workers never OOM mobile browsers
+    let heicDecodeTail = Promise.resolve();
+    function withHeicDecodeLock(fn) {
+      const next = heicDecodeTail.then(fn, fn);
+      heicDecodeTail = next.catch(() => {});
+      return next;
+    }
 
     // =========================================================================
     // 1. CURRENCY, REFUND & ROSTER CARD HELPERS
@@ -60,7 +69,6 @@
       return touched;
     }
 
-    // Ensures linked records inherit clean statement Date, Amount, Vendor & real roster Card Last 4
     function hydrateLinkedStatementFields(item, cardsList = state.cards) {
       if (!item) return item;
       if (item.post_date) item.post_date = normalizeOcrDate(item.post_date) || item.post_date;
@@ -111,10 +119,7 @@
         const res = integrateUploadedReceipt(item);
         if (res) touched.push(res);
       });
-      for (const rec of touched) {
-        await saveSingleStatementLine(rec);
-      }
-      await saveState();
+      await persistBatchStatementLines(touched, []);
       if (showToast) showSimpleToast(`Synced ${queued.length} Offline Receipt(s)`, false);
     };
 
@@ -123,7 +128,85 @@
     };
 
     // =========================================================================
-    // 2. IMAGE PROCESSING, MULTI-TIER HEIC DECODER & VERTICAL PDF STITCHING
+    // 2. FAST PARALLEL STORAGE UPLOADS & TARGETED SUPABASE SYNC
+    // =========================================================================
+    async function runWorkerPool(items, concurrency, workerFn) {
+      const results = new Array(items.length);
+      let cursor = 0;
+      const workerCount = Math.min(Math.max(1, concurrency), items.length);
+
+      async function worker() {
+        while (cursor < items.length) {
+          const idx = cursor++;
+          results[idx] = await workerFn(items[idx], idx);
+        }
+      }
+
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      return results;
+    }
+
+    async function persistBatchStatementLines(touchedItems = [], deletedIds = [], onStatus = null) {
+      // Deduplicate touched items that still exist in state.statementLines
+      const liveIds = new Set(state.statementLines.map(s => s.id));
+      const uniqueMap = new Map();
+      (touchedItems || []).forEach(item => {
+        if (item && liveIds.has(item.id)) uniqueMap.set(item.id, item);
+      });
+      const uniqueTouched = Array.from(uniqueMap.values());
+      const cleanDeleted = [...new Set((deletedIds || []).filter(Boolean))];
+
+      // 1. Upload any new base64 receipt JPEGs to Supabase Storage 6 in parallel
+      if (supabaseClient && isOnline) {
+        const toUpload = uniqueTouched.filter(
+          item => item.receipt_image && /^data:image\/(jpeg|jpg|png|webp);base64,/i.test(item.receipt_image)
+        );
+        if (toUpload.length > 0) {
+          let uploaded = 0;
+          await runWorkerPool(toUpload, 6, async item => {
+            item.receipt_image = await ensureReceiptUploadedToStorage(item.id, item.receipt_image);
+            uploaded++;
+            if (onStatus) onStatus(`Uploading receipt photos ${uploaded}/${toUpload.length}...`);
+          });
+        }
+      }
+
+      // 2. Write local IndexedDB snapshot once
+      try {
+        const db = await openDatabase();
+        db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
+      } catch (e) {}
+
+      if (!supabaseClient || !isOnline) return;
+
+      // 3. Delete merged/removed rows in chunks of 50
+      if (cleanDeleted.length > 0) {
+        if (onStatus) onStatus(`Syncing ${uniqueTouched.length} record(s) to cloud...`);
+        for (let i = 0; i < cleanDeleted.length; i += 50) {
+          const slice = cleanDeleted.slice(i, i + 50);
+          try {
+            await supabaseClient.from('statement_lines').delete().in('id', slice);
+          } catch (e) {}
+        }
+      }
+
+      // 4. Upsert ONLY touched statement_lines in chunks of 50
+      if (uniqueTouched.length > 0) {
+        if (onStatus) onStatus(`Saving ${uniqueTouched.length} record(s) to Supabase...`);
+        const mapped = uniqueTouched.map(mapStatementLineForSupabase);
+        for (let i = 0; i < mapped.length; i += 50) {
+          const slice = mapped.slice(i, i + 50);
+          try {
+            await supabaseClient.from('statement_lines').upsert(slice);
+          } catch (err) {
+            console.warn('Batch statement_lines upsert warning:', err);
+          }
+        }
+      }
+    }
+
+    // =========================================================================
+    // 3. IMAGE PROCESSING, MULTI-TIER HEIC DECODER & VERTICAL PDF STITCHING
     // =========================================================================
     function scaleCanvasMax(sourceEl, maxDim) {
       let w = sourceEl.width || sourceEl.naturalWidth || 1000;
@@ -139,7 +222,6 @@
       return c;
     }
 
-    // Scales tall stitched PDFs by width and height independently so text never shrinks too narrow
     function scaleCanvasBounds(sourceEl, maxWidth, maxHeight) {
       const sw = sourceEl.width || sourceEl.naturalWidth || 1000;
       const sh = sourceEl.height || sourceEl.naturalHeight || 1000;
@@ -232,38 +314,39 @@
         if (nativeBlob && nativeBlob.size > 0) return nativeBlob;
       } catch (e) {}
 
-      const heicToFn = typeof window.HeicTo === 'function'
-        ? window.HeicTo
-        : (window.HeicTo && typeof window.HeicTo.heicTo === 'function' ? window.HeicTo.heicTo : null);
-      if (heicToFn) {
-        try {
-          const out = await heicToFn({ blob: file, type: 'image/jpeg', quality });
-          if (out && out.size > 0) return out;
-        } catch (e) {
-          console.warn('[HEIC] HeicTo decode failed, trying fallback:', e);
+      return withHeicDecodeLock(async () => {
+        const heicToFn = typeof window.HeicTo === 'function'
+          ? window.HeicTo
+          : (window.HeicTo && typeof window.HeicTo.heicTo === 'function' ? window.HeicTo.heicTo : null);
+        if (heicToFn) {
+          try {
+            const out = await heicToFn({ blob: file, type: 'image/jpeg', quality });
+            if (out && out.size > 0) return out;
+          } catch (e) {
+            console.warn('[HEIC] HeicTo decode failed, trying fallback:', e);
+          }
         }
-      }
 
-      if (typeof window.heic2any === 'function') {
-        try {
-          const out = await window.heic2any({ blob: file, toType: 'image/jpeg', quality });
-          const first = Array.isArray(out) ? out[0] : out;
-          if (first && first.size > 0) return first;
-        } catch (e) {
-          console.warn('[HEIC] heic2any fallback failed:', e);
+        if (typeof window.heic2any === 'function') {
+          try {
+            const out = await window.heic2any({ blob: file, toType: 'image/jpeg', quality });
+            const first = Array.isArray(out) ? out[0] : out;
+            if (first && first.size > 0) return first;
+          } catch (e) {
+            console.warn('[HEIC] heic2any fallback failed:', e);
+          }
         }
-      }
 
-      throw new Error('Could not convert iPhone HEIC image to JPEG.');
+        throw new Error('Could not convert iPhone HEIC image to JPEG.');
+      });
     };
 
-    // Renders single or multi-page PDF invoices stitched vertically so Page 1 vendor & last-page totals are always captured
+    // Renders single or multi-page PDF invoices stitched vertically so Page 1 vendor & last-page totals are captured
     async function renderPdfToStitchedMedia(file) {
       const arrayBuffer = await file.arrayBuffer();
       const pdf = await window.pdfjsLib.getDocument({ data: arrayBuffer }).promise;
       const totalPages = Math.max(1, pdf.numPages || 1);
 
-      // Stitch up to 6 pages; if longer, include pages 1..5 plus the final page where the grand total lives
       const pageNums = [];
       if (totalPages <= 6) {
         for (let p = 1; p <= totalPages; p++) pageNums.push(p);
@@ -299,7 +382,6 @@
         totalH += separatorH * (renderedPages.length - 1);
       }
 
-      // Guard against mobile canvas memory ceiling (~5600px vertical cap while keeping text legible)
       const safeMaxHeight = 5600;
       const downscale = totalH > safeMaxHeight ? (safeMaxHeight / totalH) : 1;
       const stitched = document.createElement('canvas');
@@ -340,7 +422,7 @@
         pageCount: totalPages,
         sourceCanvas: stitched,
         displayDataUrl: displayCanvas.toDataURL('image/jpeg', isMulti ? 0.84 : 0.88),
-        ocrBase64: ocrCanvas.toDataURL('image/jpeg', 0.82).split(',')[1],
+        ocrBase64: ocrCanvas.toDataURL('image/jpeg', 0.80).split(',')[1],
         mimeType: 'image/jpeg'
       };
     }
@@ -377,12 +459,12 @@
 
       let masterCanvas = null;
       try {
-        masterCanvas = await decodeBlobToCanvas(workingBlob, 2400);
+        masterCanvas = await decodeBlobToCanvas(workingBlob, 2200);
       } catch (firstErr) {
         if (!triedHeicConvert) {
           try {
             const converted = await window.actConvertHeicToJpegBlob(file, 0.90);
-            masterCanvas = await decodeBlobToCanvas(converted, 2400);
+            masterCanvas = await decodeBlobToCanvas(converted, 2200);
           } catch (retryErr) {
             return {
               ok: false,
@@ -397,8 +479,9 @@
         }
       }
 
-      const displayDataUrl = masterCanvas.toDataURL('image/jpeg', 0.88);
-      const ocrBase64 = scaleCanvasMax(masterCanvas, 1500).toDataURL('image/jpeg', 0.82).split(',')[1];
+      // Full-res display copy for zoom viewer; compact 1024px/0.70 payload strictly for fast OCR
+      const displayDataUrl = masterCanvas.toDataURL('image/jpeg', 0.86);
+      const ocrBase64 = scaleCanvasMax(masterCanvas, 1024).toDataURL('image/jpeg', 0.70).split(',')[1];
       return {
         ok: true,
         isMultiPagePdf: false,
@@ -411,7 +494,7 @@
     }
 
     // =========================================================================
-    // 3. STRICT GEMINI 4 HYDROGEN BLIND OCR & MULTI-RECEIPT SPLITTER
+    // 4. GEMINI 4 HYDROGEN OCR (RETRY BACKOFF + 4-IMAGE MULTI-BATCH + SPLITTER)
     // =========================================================================
     function normalizeOcrAmount(raw) {
       if (raw === null || raw === undefined || raw === '') return null;
@@ -431,6 +514,21 @@
       if (!str || str.toLowerCase() === 'null') return null;
       const d = str.replace(/\D/g, '');
       return d.length === 4 ? d : (d.length > 4 ? d.slice(-4) : null);
+    }
+
+    async function callGeminiHydrogenWithRetry(payload, maxRetries = 3) {
+      let lastRes = null;
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        const res = await callGeminiWithFallback(payload, { strictHydrogen: true });
+        if (res.ok) return res;
+        lastRes = res;
+        const msg = String(res.errorReason || '');
+        const isTransient = /429|quota|rate|exhausted|503|502|500|overloaded|timed out|network/i.test(msg);
+        if (!isTransient || attempt === maxRetries) break;
+        const waitMs = Math.round((1100 * Math.pow(2, attempt)) + Math.random() * 450);
+        await new Promise(r => setTimeout(r, waitMs));
+      }
+      return lastRes || { ok: false, errorReason: 'Gemini 4 Hydrogen request failed.' };
     }
 
     async function extractReceiptOcrStrict(processedMedia) {
@@ -456,7 +554,7 @@ CRITICAL RULES:
 5. "last_four": Look ONLY for a masked payment card number such as 'XXXX2862', '************2862', 'CARD # 2862', 'VISA 2862', 'MC 2862', or 'ACCT # ...2862'. NEVER use store numbers (like '#0062' or '#5087'), zip codes, invoice numbers, or auth codes.`;
 
       try {
-        const apiResult = await callGeminiWithFallback({
+        const apiResult = await callGeminiHydrogenWithRetry({
           contents: [{
             role: 'user',
             parts: [
@@ -469,7 +567,7 @@ CRITICAL RULES:
             responseMimeType: 'application/json',
             thinkingConfig: { thinkingBudget: 0 }
           }
-        }, { strictHydrogen: true });
+        });
 
         if (!apiResult.ok) {
           return { vendor: null, amount: null, post_date: null, last_four: null, errorReason: apiResult.errorReason };
@@ -499,6 +597,126 @@ CRITICAL RULES:
       }
     }
 
+    // Batches up to 4 receipt photos in ONE Gemini 4 Hydrogen call (~4x faster bulk OCR)
+    async function batchScanReceiptsMultiImage(mediaList) {
+      if (!Array.isArray(mediaList) || mediaList.length === 0) return [];
+      if (mediaList.length === 1) {
+        const single = await splitAndScanReceipts(mediaList[0]);
+        return [single];
+      }
+
+      const prompt = `You are a strict blind receipt OCR engine. You are given ${mediaList.length} separate images labeled IMAGE 1 through IMAGE ${mediaList.length}.
+Read ONLY text visibly printed in each image. Do NOT mix data between images and do NOT guess.
+Return ONLY valid JSON with one object per image in order:
+{
+  "results": [
+    {
+      "image_index": 1,
+      "has_multiple_receipts": false,
+      "vendor": "Store/Merchant name or null",
+      "amount": 0.00,
+      "is_refund": false,
+      "date": "YYYY-MM-DD or null",
+      "last_four": "4-digit masked payment card number (e.g. XXXX2862) or null"
+    }
+  ]
+}
+RULES:
+1. "has_multiple_receipts": Set true ONLY if that single image physically shows 2 or more separate paper receipts laid side-by-side or in a grid.
+2. "amount": Final TOTAL charged or refunded. If it is a REFUND, RETURN, or CREDIT MEMO, set "is_refund": true and return a NEGATIVE number (e.g. -45.20).
+3. "last_four": ONLY masked payment card digits. NEVER store numbers (like #0062), zip codes, invoice numbers, or auth codes.`;
+
+      const parts = [{ text: prompt }];
+      mediaList.forEach((m, idx) => {
+        parts.push({ text: `IMAGE ${idx + 1}:` });
+        parts.push({ inlineData: { mimeType: m.mimeType, data: m.ocrBase64 } });
+      });
+
+      const byIndex = new Map();
+      let batchApiError = null;
+
+      try {
+        const apiRes = await callGeminiHydrogenWithRetry({
+          contents: [{ role: 'user', parts }],
+          generationConfig: {
+            temperature: 0,
+            responseMimeType: 'application/json',
+            thinkingConfig: { thinkingBudget: 0 }
+          }
+        });
+
+        if (apiRes.ok) {
+          const rawText = (apiRes.data?.candidates?.[0]?.content?.parts || []).filter(p => !p.thought && p.text).map(p => p.text).join('\n');
+          const cleaned = rawText.replace(/```json|```/gi, '').trim();
+          const parsed = JSON.parse(cleaned.match(/\{[\s\S]*\}/)?.[0] || cleaned);
+          if (Array.isArray(parsed.results)) {
+            parsed.results.forEach((entry, arrPos) => {
+              const idx = Number.isInteger(entry?.image_index) ? entry.image_index : (arrPos + 1);
+              if (idx >= 1 && idx <= mediaList.length && !byIndex.has(idx)) {
+                byIndex.set(idx, entry);
+              }
+            });
+          }
+        } else {
+          batchApiError = apiRes.errorReason;
+        }
+      } catch (e) {
+        batchApiError = e.message;
+      }
+
+      // Resolve each image: use batch result directly, split only if flagged multi-receipt, or fall back if omitted
+      const finalOutputs = new Array(mediaList.length);
+      for (let i = 0; i < mediaList.length; i++) {
+        const media = mediaList[i];
+        const entry = byIndex.get(i + 1);
+
+        if (!entry) {
+          if (batchApiError && /API Key|not available|rejected/i.test(batchApiError)) {
+            finalOutputs[i] = [{
+              index: 1,
+              totalSplit: 1,
+              displayDataUrl: media.displayDataUrl,
+              ocr: { vendor: null, amount: null, post_date: null, last_four: null, errorReason: batchApiError }
+            }];
+          } else {
+            const fallbackOcr = await extractReceiptOcrStrict(media);
+            finalOutputs[i] = [{
+              index: 1,
+              totalSplit: 1,
+              displayDataUrl: media.displayDataUrl,
+              ocr: fallbackOcr
+            }];
+          }
+          continue;
+        }
+
+        if (entry.has_multiple_receipts === true && !media.isMultiPagePdf && media.sourceCanvas) {
+          finalOutputs[i] = await splitAndScanReceipts(media);
+          continue;
+        }
+
+        const vendor = (typeof entry.vendor === 'string' && entry.vendor.trim() && entry.vendor.trim().toLowerCase() !== 'null')
+          ? entry.vendor.trim().toUpperCase() : null;
+        let amt = normalizeOcrAmount(entry.amount);
+        if (amt !== null && entry.is_refund === true) amt = -Math.abs(amt);
+
+        finalOutputs[i] = [{
+          index: 1,
+          totalSplit: 1,
+          displayDataUrl: media.displayDataUrl,
+          ocr: {
+            vendor,
+            amount: amt,
+            post_date: normalizeOcrDate(entry.date),
+            last_four: normalizeOcrLastFour(entry.last_four),
+            errorReason: null
+          }
+        }];
+      }
+
+      return finalOutputs;
+    }
+
     async function detectAndScanReceiptsFast(processedMedia) {
       const prompt = `Examine this image for physical paper receipts or invoices.
 If multiple separate receipts are laid out side-by-side or in a grid, return an entry for EACH separate receipt ordered left-to-right, top-to-bottom. If there is only 1 receipt, return 1 entry.
@@ -519,7 +737,7 @@ Return ONLY JSON in this exact format:
 Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read the final total for amount. If a receipt is a REFUND, RETURN, or CREDIT MEMO, set is_refund: true and return amount as a negative number (e.g. -45.20).`;
 
       try {
-        const res = await callGeminiWithFallback({
+        const res = await callGeminiHydrogenWithRetry({
           contents: [{
             role: 'user',
             parts: [
@@ -532,7 +750,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             responseMimeType: 'application/json',
             thinkingConfig: { thinkingBudget: 0 }
           }
-        }, { strictHydrogen: true });
+        });
 
         if (!res.ok) return { ok: false, receipts: null, errorReason: res.errorReason };
         const rawText = (res.data?.candidates?.[0]?.content?.parts || []).filter(p => !p.thought && p.text).map(p => p.text).join('\n');
@@ -548,7 +766,6 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     }
 
     async function splitAndScanReceipts(processedMedia) {
-      // Vertically stitched multi-page PDFs are a single invoice — skip the multi-receipt box splitter
       if (processedMedia.isMultiPagePdf) {
         const pdfOcr = await extractReceiptOcrStrict(processedMedia);
         return [{
@@ -584,8 +801,8 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             const cropCan = cropCanvasNormalized(processedMedia.sourceCanvas, item.box_2d);
             const cropMedia = {
               sourceCanvas: cropCan,
-              displayDataUrl: scaleCanvasMax(cropCan, 1800).toDataURL('image/jpeg', 0.88),
-              ocrBase64: scaleCanvasMax(cropCan, 1100).toDataURL('image/jpeg', 0.82).split(',')[1],
+              displayDataUrl: scaleCanvasMax(cropCan, 1800).toDataURL('image/jpeg', 0.86),
+              ocrBase64: scaleCanvasMax(cropCan, 1024).toDataURL('image/jpeg', 0.72).split(',')[1],
               mimeType: 'image/jpeg'
             };
 
@@ -667,7 +884,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     }
 
     // =========================================================================
-    // 4. CREW SINGLE / MULTI-RECEIPT CAPTURE WORKFLOW
+    // 5. CREW SINGLE / MULTI-RECEIPT CAPTURE WORKFLOW
     // =========================================================================
     async function handleCrewSingleFile(event) {
       const file = event.target.files?.[0];
@@ -887,9 +1104,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       if (!isOnline) {
         saveState();
       } else {
-        for (const item of createdOrUpdated) {
-          await saveSingleStatementLine(item);
-        }
+        await persistBatchStatementLines(createdOrUpdated, []);
       }
     }
 
@@ -915,7 +1130,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     }
 
     // =========================================================================
-    // 5. RECONCILIATION ENGINE (SIGNED AMOUNTS, ROSTER CARDS & COLLISION GUARD)
+    // 6. RECONCILIATION ENGINE (SIGNED AMOUNTS, ROSTER CARDS & COLLISION GUARD)
     // =========================================================================
     function vendorSimilarityScore(v1, v2) {
       if (!v1 || !v2) return 0;
@@ -1041,10 +1256,9 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
       for (const s of state.statementLines) {
         if (excludeId && s.id === excludeId) continue;
-        if (s.receipt_image) continue; // Never overwrite an already-linked statement line
+        if (s.receipt_image) continue;
         if (s.amount === null || s.amount === undefined) continue;
 
-        // Signed comparison ensures a +$50.00 charge never auto-links to a -$50.00 refund
         const amtDiff = Math.abs(Number(s.amount) - Number(payload.amount));
         if (amtDiff > 0.02) continue;
 
@@ -1197,7 +1411,6 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           applyReceiptOntoStatementLine(match, payload);
           matchedItems.push(match);
           removedIds.add(rcpt.id);
-          deleteSupabaseRecord('statement_lines', rcpt.id);
         } else {
           refreshItemStatus(rcpt);
         }
@@ -1207,7 +1420,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         state.statementLines = state.statementLines.filter(s => !removedIds.has(s.id));
       }
       state.statementLines.forEach(s => refreshItemStatus(s));
-      return { matchedCount: matchedItems.length, matchedItems };
+      return { matchedCount: matchedItems.length, matchedItems, removedIds: Array.from(removedIds) };
     }
 
     async function reconcileOpenReceiptsNow() {
@@ -1219,36 +1432,10 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
       try {
         const scrubbed = scrubBogusStatementCardNumbers(state.statementLines, state.cards);
-        const { matchedCount, matchedItems } = reconcileAllExistingItems();
-
-        const touchedMap = new Map();
-        scrubbed.forEach(item => {
-          if (state.statementLines.some(s => s.id === item.id)) touchedMap.set(item.id, item);
-        });
-        matchedItems.forEach(item => touchedMap.set(item.id, item));
-        const touchedList = Array.from(touchedMap.values());
+        const { matchedCount, matchedItems, removedIds } = reconcileAllExistingItems();
 
         renderAll();
-
-        try {
-          const db = await openDatabase();
-          db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
-        } catch (e) {}
-
-        if (supabaseClient && isOnline && touchedList.length > 0) {
-          try {
-            for (const item of touchedList) {
-              if (item.receipt_image && /^data:image\/(jpeg|jpg|png|webp);base64,/i.test(item.receipt_image)) {
-                item.receipt_image = await ensureReceiptUploadedToStorage(item.id, item.receipt_image);
-              }
-            }
-            await supabaseClient
-              .from('statement_lines')
-              .upsert(touchedList.map(mapStatementLineForSupabase));
-          } catch (err) {
-            console.warn('Re-match sync warning:', err);
-          }
-        }
+        await persistBatchStatementLines([...scrubbed, ...matchedItems], removedIds);
 
         if (matchedCount > 0 || scrubbed.length > 0) {
           const parts = [];
@@ -1267,7 +1454,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     }
 
     // =========================================================================
-    // 6. RESCANNING & SPLITTING EXISTING RECEIPTS
+    // 7. FAST BULK RESCANNING & SPLITTING (ROLLING 4-WORKER POOL, 4 IMGS/CALL)
     // =========================================================================
     async function loadExistingReceiptImageToMedia(imgSrc) {
       try {
@@ -1277,17 +1464,17 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           img.onload = () => {
             const isTallStitched = img.naturalHeight > img.naturalWidth * 2.1;
             const masterCanvas = isTallStitched
-              ? scaleCanvasBounds(img, 1800, 5600)
-              : scaleCanvasMax(img, 2400);
+              ? scaleCanvasBounds(img, 1600, 5200)
+              : scaleCanvasMax(img, 1800);
             const ocrCanvas = isTallStitched
               ? scaleCanvasBounds(masterCanvas, 1450, 4800)
-              : scaleCanvasMax(masterCanvas, 1500);
+              : scaleCanvasMax(masterCanvas, 1024);
             resolve({
               ok: true,
               isMultiPagePdf: isTallStitched,
               sourceCanvas: masterCanvas,
               displayDataUrl: imgSrc,
-              ocrBase64: ocrCanvas.toDataURL('image/jpeg', 0.82).split(',')[1],
+              ocrBase64: ocrCanvas.toDataURL('image/jpeg', isTallStitched ? 0.80 : 0.70).split(',')[1],
               mimeType: 'image/jpeg'
             });
           };
@@ -1300,14 +1487,14 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           const resp = await fetch(imgSrc);
           const blob = await resp.blob();
           const jpegBlob = await window.actConvertHeicToJpegBlob(blob, 0.90);
-          const masterCanvas = await decodeBlobToCanvas(jpegBlob, 2400);
+          const masterCanvas = await decodeBlobToCanvas(jpegBlob, 2200);
           return {
             ok: true,
             recovered: true,
             isMultiPagePdf: false,
             sourceCanvas: masterCanvas,
-            displayDataUrl: masterCanvas.toDataURL('image/jpeg', 0.88),
-            ocrBase64: scaleCanvasMax(masterCanvas, 1500).toDataURL('image/jpeg', 0.82).split(',')[1],
+            displayDataUrl: masterCanvas.toDataURL('image/jpeg', 0.86),
+            ocrBase64: scaleCanvasMax(masterCanvas, 1024).toDataURL('image/jpeg', 0.70).split(',')[1],
             mimeType: 'image/jpeg'
           };
         } catch (recErr) {
@@ -1316,63 +1503,172 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       }
     }
 
-    async function rescanAndReconcileAllReceipts() {
-      const itemsWithPhotos = state.statementLines.filter(s => Boolean(s.receipt_image));
-      if (!itemsWithPhotos.length) {
+    function rescanAndReconcileAllReceipts() {
+      const allWithPhotos = state.statementLines.filter(s => Boolean(s.receipt_image));
+      if (!allWithPhotos.length) {
         showSimpleToast('No Uploaded Receipt Photos to Rescan', true);
+        return;
+      }
+
+      const openWithPhotos = allWithPhotos.filter(s => getReceiptVisualStage(s, true) !== 'matched');
+
+      // If all photos are already open/incomplete, launch immediately without an extra prompt
+      if (openWithPhotos.length === allWithPhotos.length) {
+        executeBulkReceiptRescan('open');
+        return;
+      }
+
+      document.getElementById('modalTitle').textContent = 'Rescan & Re-Reconcile Photos';
+      document.getElementById('modalBody').innerHTML = `
+        <div class="space-y-3 text-xs">
+          <p class="text-slate-300 leading-relaxed">
+            You have <strong class="text-white">${allWithPhotos.length}</strong> total receipt photo(s):
+            <strong class="text-emerald-400">${allWithPhotos.length - openWithPhotos.length}</strong> already matched &amp; complete, and
+            <strong class="text-amber-300">${openWithPhotos.length}</strong> unlinked or missing info.
+          </p>
+          <p class="text-[11px] text-slate-400">
+            Bulk scan sends 4 photos per Gemini 4 Hydrogen call across 4 rolling workers for maximum speed.
+          </p>
+          <div class="space-y-2 pt-1">
+            ${openWithPhotos.length > 0 ? `
+              <button type="button" onclick="closeModal(); executeBulkReceiptRescan('open');"
+                class="w-full py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition">
+                Rescan Open / Incomplete Only (${openWithPhotos.length} photo${openWithPhotos.length === 1 ? '' : 's'})
+              </button>
+            ` : ''}
+            <button type="button" onclick="closeModal(); executeBulkReceiptRescan('all');"
+              class="w-full py-3 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600 font-bold text-xs transition">
+              Force Rescan All Photos (${allWithPhotos.length})
+            </button>
+            <button type="button" onclick="closeModal();"
+              class="w-full py-2.5 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-400 font-bold text-xs transition">
+              Cancel
+            </button>
+          </div>
+        </div>
+      `;
+      document.getElementById('appModal').classList.remove('hidden');
+    }
+
+    async function executeBulkReceiptRescan(scope = 'open') {
+      const targetItems = state.statementLines.filter(s => {
+        if (!s.receipt_image) return false;
+        if (scope === 'open') return getReceiptVisualStage(s, true) !== 'matched';
+        return true;
+      });
+
+      if (!targetItems.length) {
+        showSimpleToast('No Photos Need Rescanning', false);
         return;
       }
 
       const prog = document.getElementById('reconcileRescanProgress');
       const btn = document.getElementById('btnRescanAllReceipts');
-      prog.classList.remove('hidden');
-      btn.disabled = true;
+      if (prog) {
+        prog.classList.remove('hidden');
+        prog.textContent = `Preparing ${targetItems.length} photo(s) for 4× batched Gemini 4 Hydrogen scan...`;
+      }
+      if (btn) btn.disabled = true;
 
-      scrubBogusStatementCardNumbers(state.statementLines, state.cards);
+      try {
+        const scrubbed = scrubBogusStatementCardNumbers(state.statementLines, state.cards);
+        const total = targetItems.length;
+        const BATCH_SIZE = 4;
+        const WORKER_COUNT = 4;
 
-      const savedPhotos = itemsWithPhotos.map(item => ({
-        oldId: item.id,
-        isStmt: item.is_statement_row || item.reconciled_with_statement,
-        receipt_image: item.receipt_image,
-        job_id: item.job_id,
-        cost_code_id: item.cost_code_id
-      }));
-
-      state.statementLines = state.statementLines.filter(s => {
-        if (!s.receipt_image) return true;
-        if (s.is_statement_row || s.reconciled_with_statement) {
-          s.receipt_image = null;
-          s.ocr_vendor = null;
-          s.ocr_amount = null;
-          s.ocr_post_date = null;
-          s.ocr_last_four = null;
-          s.reconciled_with_statement = false;
-          s.status = 'missing';
-          return true;
+        // Build mini-batches of 4 photos for rolling workers
+        const batches = [];
+        for (let i = 0; i < targetItems.length; i += BATCH_SIZE) {
+          batches.push(targetItems.slice(i, i + BATCH_SIZE).map(item => ({
+            oldId: item.id,
+            isStmt: Boolean(item.is_statement_row || item.reconciled_with_statement),
+            receipt_image: item.receipt_image,
+            job_id: item.job_id,
+            cost_code_id: item.cost_code_id
+          })));
         }
-        deleteSupabaseRecord('statement_lines', s.id);
-        return false;
-      });
 
-      const CONCURRENCY = 3;
-      let completed = 0;
+        let scannedCount = 0;
+        let failedCount = 0;
+        const scannedRecords = [];
 
-      for (let i = 0; i < savedPhotos.length; i += CONCURRENCY) {
-        const chunk = savedPhotos.slice(i, i + CONCURRENCY);
-        prog.textContent = `Scanning photos ${i + 1}–${Math.min(i + chunk.length, savedPhotos.length)} of ${savedPhotos.length} (Gemini 4 Hydrogen)...`;
+        // Scan first BEFORE mutating state so a network drop never loses any photo
+        await runWorkerPool(batches, WORKER_COUNT, async batch => {
+          const loaded = await Promise.all(batch.map(async photo => {
+            const media = await loadExistingReceiptImageToMedia(photo.receipt_image);
+            return { photo, media };
+          }));
 
-        const chunkResults = await Promise.all(chunk.map(async photo => {
-          const media = await loadExistingReceiptImageToMedia(photo.receipt_image);
-          if (!media.ok) return { photo, splitResults: [] };
-          const splitResults = await splitAndScanReceipts(media);
-          return { photo, splitResults };
-        }));
+          const standardGroup = [];
+          const pdfGroup = [];
+          for (const entry of loaded) {
+            if (!entry.media || !entry.media.ok) {
+              failedCount++;
+              scannedCount++;
+              continue;
+            }
+            if (entry.media.isMultiPagePdf) pdfGroup.push(entry);
+            else standardGroup.push(entry);
+          }
 
-        chunkResults.forEach(({ photo, splitResults }, cIdx) => {
+          if (standardGroup.length > 0) {
+            const batchResults = await batchScanReceiptsMultiImage(standardGroup.map(g => g.media));
+            standardGroup.forEach((g, idx) => {
+              g.media.sourceCanvas = null; // Free mobile canvas memory immediately
+              const parts = batchResults[idx] || [];
+              const hasHardErr = parts.length === 1 && parts[0].ocr?.errorReason;
+              if (hasHardErr) failedCount++;
+              else scannedRecords.push({ photo: g.photo, splitResults: parts });
+              scannedCount++;
+            });
+          }
+
+          for (const g of pdfGroup) {
+            const ocr = await extractReceiptOcrStrict(g.media);
+            g.media.sourceCanvas = null;
+            if (ocr.errorReason) {
+              failedCount++;
+            } else {
+              scannedRecords.push({
+                photo: g.photo,
+                splitResults: [{ index: 1, totalSplit: 1, displayDataUrl: g.media.displayDataUrl, ocr }]
+              });
+            }
+            scannedCount++;
+          }
+
+          if (prog) {
+            prog.textContent = `Fast-scanned ${scannedCount} of ${total} photo(s) (4× Gemini 4 Hydrogen)...`;
+          }
+        });
+
+        // Apply only the successfully scanned items
+        const touched = [...scrubbed];
+        const deletedIds = [];
+        const successfulOldIds = new Set(scannedRecords.map(r => r.photo.oldId));
+
+        state.statementLines = state.statementLines.filter(s => {
+          if (!successfulOldIds.has(s.id)) return true;
+          if (s.is_statement_row || s.reconciled_with_statement) {
+            s.receipt_image = null;
+            s.ocr_vendor = null;
+            s.ocr_amount = null;
+            s.ocr_post_date = null;
+            s.ocr_last_four = null;
+            s.reconciled_with_statement = false;
+            s.status = 'missing';
+            touched.push(s);
+            return true;
+          }
+          deletedIds.push(s.id);
+          return false;
+        });
+
+        scannedRecords.forEach(({ photo, splitResults }, rIdx) => {
           splitResults.forEach((part, pIdx) => {
             const card = part.ocr.last_four ? state.cards.find(c => c.last_four === part.ocr.last_four) : null;
-            integrateUploadedReceipt({
-              id: `rescan-${Date.now()}-${i + cIdx}-${pIdx}`,
+            const merged = integrateUploadedReceipt({
+              id: `rescan-${Date.now()}-${rIdx}-${pIdx}`,
               post_date: part.ocr.post_date,
               card_id: card ? card.id : null,
               last_four: part.ocr.last_four,
@@ -1382,17 +1678,21 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
               cost_code_id: photo.cost_code_id,
               receipt_image: part.displayDataUrl
             });
+            if (merged) touched.push(merged);
           });
-          completed++;
         });
-        renderAdminView();
-      }
 
-      prog.classList.add('hidden');
-      btn.disabled = false;
-      await saveState();
-      renderAll();
-      showSimpleToast(`Rescanned & Reconciled ${completed} Photo(s)`, false);
+        await persistBatchStatementLines(touched, deletedIds, msg => {
+          if (prog) prog.textContent = msg;
+        });
+
+        renderAll();
+        const failSuffix = failedCount > 0 ? ` (${failedCount} skipped/error)` : '';
+        showSimpleToast(`Rescanned ${scannedRecords.length} Photo(s)${failSuffix}`, failedCount > 0);
+      } finally {
+        if (prog) prog.classList.add('hidden');
+        if (btn) btn.disabled = false;
+      }
     }
 
     async function rescanSingleExistingReceipt(itemId) {
@@ -1467,7 +1767,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         showSimpleToast(processed.error, true);
         return;
       }
-      processed.isMultiPagePdf = false; // Explicit user click on Split Multi-Receipt
+      processed.isMultiPagePdf = false;
 
       const splitResults = await splitAndScanReceipts(processed);
       if (splitResults.length === 1 && splitResults[0].ocr.errorReason) {
@@ -1475,6 +1775,9 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         showSimpleToast(splitResults[0].ocr.errorReason, true);
         return;
       }
+
+      const touched = [];
+      const deletedIds = [];
 
       if (item.is_statement_row || item.reconciled_with_statement) {
         item.receipt_image = null;
@@ -1484,13 +1787,12 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         item.ocr_last_four = null;
         item.reconciled_with_statement = false;
         item.status = 'missing';
-        saveSingleStatementLine(item);
+        touched.push(item);
       } else {
         state.statementLines = state.statementLines.filter(x => x.id !== itemId);
-        deleteSupabaseRecord('statement_lines', itemId);
+        deletedIds.push(itemId);
       }
 
-      const touched = [];
       splitResults.forEach((part, idx) => {
         const card = part.ocr.last_four ? state.cards.find(c => c.last_four === part.ocr.last_four) : null;
         const created = integrateUploadedReceipt({
@@ -1510,13 +1812,11 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       closeModal();
       renderAll();
       showSimpleToast(splitResults.length > 1 ? `Split into ${splitResults.length} Receipts` : 'Rescanned Receipt', false);
-      for (const rec of touched) {
-        saveSingleStatementLine(rec);
-      }
+      persistBatchStatementLines(touched, deletedIds);
     }
 
     // =========================================================================
-    // 7. RECEIPT INSPECTION, CODING & MANUAL STATEMENT ASSIGNMENT MODAL
+    // 8. RECEIPT INSPECTION, CODING & MANUAL STATEMENT ASSIGNMENT MODAL
     // =========================================================================
     function redFieldBadge(label) {
       return `<span class="inline-block px-2 py-0.5 rounded bg-red-950 border border-red-500 text-red-200 font-bold text-[10px]">Missing: ${label}</span>`;
@@ -1575,7 +1875,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
               const signedDiff = Math.abs(Number(s.amount) - Number(displayAmount));
               const absDiff = Math.abs(Math.abs(Number(s.amount)) - Math.abs(Number(displayAmount)));
               if (signedDiff <= 0.02) sc += 120;
-              else if (absDiff <= 0.02) sc += 75; // Float matching refund/charge magnitude near top for manual linking
+              else if (absDiff <= 0.02) sc += 75;
               else if (absDiff <= 5) sc += 25;
             }
             if (displayLast4 && s.last_four && displayLast4 === s.last_four) sc += 40;
@@ -2007,7 +2307,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     }
 
     // =========================================================================
-    // 8. STATEMENT CSV IMPORTER (SKIP CARD PAYMENTS, PRESERVE REFUNDS/CREDITS)
+    // 9. STATEMENT CSV IMPORTER & FAST 4× BATCH RECEIPT IMPORTER
     // =========================================================================
     function parseStrictDateCell(str) {
       if (!str) return null;
@@ -2062,6 +2362,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       let added = 0;
       let skippedPayments = 0;
       let refundCount = 0;
+      const newlyAdded = [];
 
       for (const file of files) {
         const rawText = await file.text();
@@ -2136,7 +2437,6 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             }
           }
 
-          // Skip credit card bill payments (Autopay, Payment - Thank You, etc.)
           if (isCardBillPaymentRow(vendor, category, transType)) {
             skippedPayments++;
             continue;
@@ -2149,10 +2449,10 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             const dVal = parseStrictCurrencyCell(cols[colMap.debit]);
             const cVal = parseStrictCurrencyCell(cols[colMap.credit]);
             if (dVal !== null && Math.abs(dVal) > 0) {
-              amount = Math.abs(dVal); // Charge / Expense (+)
+              amount = Math.abs(dVal);
               fromSplitCols = true;
             } else if (cVal !== null && Math.abs(cVal) > 0) {
-              amount = -Math.abs(cVal); // Refund / Return (-)
+              amount = -Math.abs(cVal);
               fromSplitCols = true;
             }
           }
@@ -2198,7 +2498,6 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           stagingRows.push({ rowIndex: i, postDate, vendor, last4, amount, fromSplitCols, transType });
         }
 
-        // Auto-detect banks that export charges as negative numbers (e.g. Chase/BofA single-column CSVs)
         const singleColAmts = stagingRows.filter(r => !r.fromSplitCols && r.amount !== null && r.amount !== 0);
         const negCount = singleColAmts.filter(r => r.amount < 0).length;
         const posCount = singleColAmts.filter(r => r.amount > 0).length;
@@ -2215,7 +2514,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           if (finalAmt !== null && finalAmt < 0) refundCount++;
 
           const card = r.last4 ? state.cards.find(c => c.last_four === r.last4) : null;
-          state.statementLines.push({
+          const rowObj = {
             id: `stmt-${Date.now()}-${added}-${r.rowIndex}`,
             post_date: r.postDate,
             card_id: card ? card.id : null,
@@ -2228,14 +2527,16 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             job_id: null,
             cost_code_id: null,
             receipt_image: null
-          });
+          };
+          state.statementLines.push(rowObj);
+          newlyAdded.push(rowObj);
           added++;
         }
       }
 
-      scrubBogusStatementCardNumbers(state.statementLines, state.cards);
-      reconcileAllExistingItems();
-      await saveState();
+      const scrubbed = scrubBogusStatementCardNumbers(state.statementLines, state.cards);
+      const { matchedItems, removedIds } = reconcileAllExistingItems();
+      await persistBatchStatementLines([...newlyAdded, ...scrubbed, ...matchedItems], removedIds);
       openAdminPage('reconcile');
 
       const summaryParts = [`Imported ${added} Statement Line${added === 1 ? '' : 's'}`];
@@ -2252,60 +2553,99 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       if (!files.length) return;
 
       const statusEl = document.getElementById('importBatchStatus');
-      let filesProcessed = 0;
-      let filesFailed = 0;
-      let totalReceiptsCreated = 0;
-      const CONCURRENCY = 3;
+      const totalFiles = files.length;
+      const BATCH_SIZE = 4;
+      const WORKER_COUNT = 4;
 
-      for (let i = 0; i < files.length; i += CONCURRENCY) {
-        const chunk = files.slice(i, i + CONCURRENCY);
-        statusEl.textContent = `Converting & scanning files ${i + 1}–${Math.min(i + chunk.length, files.length)} of ${files.length} (Gemini 4 Hydrogen)...`;
-
-        const decodedChunk = [];
-        for (const file of chunk) {
-          const processed = await processFileToDataUrl(file);
-          if (processed && processed.ok) {
-            decodedChunk.push({ file, processed });
-          } else {
-            filesFailed++;
-            console.warn('[Batch Import] Skipped unreadable file:', file.name, processed?.error);
-          }
-        }
-
-        const chunkData = await Promise.all(decodedChunk.map(async ({ file, processed }) => {
-          const splitItems = await splitAndScanReceipts(processed);
-          return { file, splitItems };
-        }));
-
-        chunkData.forEach(({ splitItems }, cIdx) => {
-          splitItems.forEach((item, sIdx) => {
-            const card = item.ocr.last_four ? state.cards.find(c => c.last_four === item.ocr.last_four) : null;
-            integrateUploadedReceipt({
-              id: `batch-${Date.now()}-${i + cIdx}-${sIdx}`,
-              post_date: item.ocr.post_date,
-              card_id: card ? card.id : null,
-              last_four: item.ocr.last_four,
-              vendor: item.ocr.vendor,
-              amount: item.ocr.amount,
-              job_id: null,
-              cost_code_id: null,
-              receipt_image: item.displayDataUrl
-            });
-            totalReceiptsCreated++;
-          });
-          filesProcessed++;
-        });
+      const fileBatches = [];
+      for (let i = 0; i < files.length; i += BATCH_SIZE) {
+        fileBatches.push(files.slice(i, i + BATCH_SIZE));
       }
 
-      await saveState();
+      let filesDone = 0;
+      let filesProcessed = 0;
+      let filesFailed = 0;
+      const collectedParts = [];
+
+      if (statusEl) {
+        statusEl.textContent = `Converting & fast-scanning 0 of ${totalFiles} file(s) (4× Gemini 4 Hydrogen)...`;
+      }
+
+      await runWorkerPool(fileBatches, WORKER_COUNT, async batch => {
+        // Decode batch (normal images parallel, HEIC auto-serialized via withHeicDecodeLock)
+        const decoded = await Promise.all(batch.map(async file => {
+          const media = await processFileToDataUrl(file);
+          return { file, media };
+        }));
+
+        const standardGroup = [];
+        const pdfGroup = [];
+        for (const entry of decoded) {
+          if (!entry.media || !entry.media.ok) {
+            filesFailed++;
+            filesDone++;
+            console.warn('[Batch Import] Skipped unreadable file:', entry.file.name, entry.media?.error);
+            continue;
+          }
+          if (entry.media.isMultiPagePdf) pdfGroup.push(entry);
+          else standardGroup.push(entry);
+        }
+
+        if (standardGroup.length > 0) {
+          const batchResults = await batchScanReceiptsMultiImage(standardGroup.map(g => g.media));
+          standardGroup.forEach((g, idx) => {
+            g.media.sourceCanvas = null; // Free canvas memory immediately
+            const parts = batchResults[idx] || [];
+            parts.forEach(part => collectedParts.push(part));
+            filesProcessed++;
+            filesDone++;
+          });
+        }
+
+        for (const g of pdfGroup) {
+          const ocr = await extractReceiptOcrStrict(g.media);
+          g.media.sourceCanvas = null;
+          collectedParts.push({ index: 1, totalSplit: 1, displayDataUrl: g.media.displayDataUrl, ocr });
+          filesProcessed++;
+          filesDone++;
+        }
+
+        if (statusEl) {
+          statusEl.textContent = `Fast-scanned ${filesDone} of ${totalFiles} file(s) (${collectedParts.length} receipt(s) found)...`;
+        }
+      });
+
+      const touched = [];
+      collectedParts.forEach((item, idx) => {
+        const card = item.ocr.last_four ? state.cards.find(c => c.last_four === item.ocr.last_four) : null;
+        const integrated = integrateUploadedReceipt({
+          id: `batch-${Date.now()}-${idx}`,
+          post_date: item.ocr.post_date,
+          card_id: card ? card.id : null,
+          last_four: item.ocr.last_four,
+          vendor: item.ocr.vendor,
+          amount: item.ocr.amount,
+          job_id: null,
+          cost_code_id: null,
+          receipt_image: item.displayDataUrl
+        });
+        if (integrated) touched.push(integrated);
+      });
+
+      await persistBatchStatementLines(touched, [], msg => {
+        if (statusEl) statusEl.textContent = msg;
+      });
+
       const failNote = filesFailed > 0 ? ` (${filesFailed} unreadable file(s) skipped)` : '';
-      statusEl.textContent = `Completed: Scanned ${filesProcessed} file(s) into ${totalReceiptsCreated} receipt(s).${failNote}`;
+      if (statusEl) {
+        statusEl.textContent = `Completed: Scanned ${filesProcessed} file(s) into ${collectedParts.length} receipt(s).${failNote}`;
+      }
       openAdminPage('reconcile');
-      showSimpleToast(`Scanned ${totalReceiptsCreated} Receipt(s)${failNote}`, filesFailed > 0);
+      showSimpleToast(`Scanned ${collectedParts.length} Receipt(s)${failNote}`, filesFailed > 0);
     }
 
     // =========================================================================
-    // 9. CREW & ADMIN RECONCILER VIEW RENDERERS + SAGE CSV EXPORT
+    // 10. CREW & ADMIN RECONCILER VIEW RENDERERS + SAGE CSV EXPORT
     // =========================================================================
     function setAdminFilter(f) {
       adminFilter = f;
