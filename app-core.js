@@ -678,7 +678,51 @@
       }
     }
 
-    // Ensures linked records inherit clean statement Date, Card Last 4, Amount & Vendor
+    // Roster card verification & bogus vendor store-number detection
+    function isKnownRosterCard(last4, cardsList = state.cards) {
+      if (!last4) return false;
+      const clean = String(last4).replace(/\D/g, '');
+      if (clean.length !== 4) return false;
+      return Array.isArray(cardsList) && cardsList.some(c => c.last_four === clean);
+    }
+
+    function isStoreNumberFromVendor(last4, vendor, cardsList = state.cards) {
+      if (!last4 || !vendor || !Array.isArray(cardsList) || cardsList.length === 0) return false;
+      const clean4 = String(last4).replace(/\D/g, '');
+      if (clean4.length !== 4) return false;
+      if (isKnownRosterCard(clean4, cardsList)) return false;
+      const re = new RegExp(`(?:#|\\b)${clean4}\\b`);
+      return re.test(String(vendor));
+    }
+
+    function scrubBogusStatementCardNumbers(lines = state.statementLines, cardsList = state.cards) {
+      if (!Array.isArray(lines) || !Array.isArray(cardsList) || cardsList.length === 0) return [];
+      const touched = [];
+      for (const s of lines) {
+        let changed = false;
+        if (isStoreNumberFromVendor(s.last_four, s.vendor, cardsList)) {
+          if (s.reconciled_with_statement && isKnownRosterCard(s.ocr_last_four, cardsList)) {
+            s.last_four = s.ocr_last_four;
+            const c = cardsList.find(x => x.last_four === s.last_four);
+            s.card_id = c ? c.id : null;
+          } else {
+            s.last_four = null;
+            s.card_id = null;
+          }
+          changed = true;
+        }
+        if (isStoreNumberFromVendor(s.ocr_last_four, s.ocr_vendor || s.vendor, cardsList)) {
+          s.ocr_last_four = isKnownRosterCard(s.last_four, cardsList) ? s.last_four : null;
+          changed = true;
+        }
+        if (changed) {
+          touched.push(s);
+        }
+      }
+      return touched;
+    }
+
+    // Ensures linked records inherit clean statement Date, Amount, Vendor & real roster Card Last 4
     function hydrateLinkedStatementFields(item, cardsList = state.cards) {
       if (!item) return item;
       if (item.post_date) item.post_date = normalizeOcrDate(item.post_date) || item.post_date;
@@ -688,17 +732,28 @@
         item.vendor = item.vendor || item.ocr_vendor || null;
         item.amount = (item.amount !== null && item.amount !== undefined) ? item.amount : item.ocr_amount;
         item.post_date = item.post_date || item.ocr_post_date || null;
-        item.last_four = item.last_four || item.ocr_last_four || null;
 
-        if (item.last_four && Array.isArray(cardsList)) {
-          const card = cardsList.find(c => c.last_four === item.last_four);
+        const stmtCardKnown = isKnownRosterCard(item.last_four, cardsList);
+        const ocrCardKnown = isKnownRosterCard(item.ocr_last_four, cardsList);
+        const stmtCardBogus = isStoreNumberFromVendor(item.last_four, item.vendor, cardsList);
+        const ocrCardBogus = isStoreNumberFromVendor(item.ocr_last_four, item.ocr_vendor || item.vendor, cardsList);
+
+        let bestLast4 = null;
+        if (stmtCardKnown) bestLast4 = item.last_four;
+        else if (ocrCardKnown) bestLast4 = item.ocr_last_four;
+        else if (!stmtCardBogus && item.last_four) bestLast4 = item.last_four;
+        else if (!ocrCardBogus && item.ocr_last_four) bestLast4 = item.ocr_last_four;
+
+        item.last_four = bestLast4;
+        if (bestLast4 && Array.isArray(cardsList)) {
+          const card = cardsList.find(c => c.last_four === bestLast4);
           if (card) item.card_id = card.id;
         }
 
         if (item.vendor) item.ocr_vendor = item.vendor;
         if (item.amount !== null && item.amount !== undefined) item.ocr_amount = item.amount;
         if (item.post_date) item.ocr_post_date = item.post_date;
-        if (item.last_four) item.ocr_last_four = item.last_four;
+        item.ocr_last_four = bestLast4;
       }
       return item;
     }
@@ -763,7 +818,9 @@
           console.warn('Supabase pull fallback to IndexedDB:', err);
         }
       }
-      return ensurePreloadedRoster(localState);
+      const finalized = ensurePreloadedRoster(localState);
+      scrubBogusStatementCardNumbers(finalized.statementLines, finalized.cards);
+      return finalized;
     }
 
     async function pullFromSupabase(showToast = false) {
@@ -943,7 +1000,10 @@
           const hasIdFirst = /^[A-Za-z0-9_-]{1,10}$/.test(cols[0]) && /\d/.test(cols[0]) && cols[1] && /[a-zA-Z]{2,}/.test(cols[1]);
           const sageId = hasIdFirst ? cols[0].trim() : null;
           const fullName = (hasIdFirst ? cols[1] : cols[0] || '').trim();
-          const possibleCard = (hasIdFirst ? (cols[2] || '') : (cols[1] || '')).replace(/\D/g, '').slice(-4);
+          const rawCardDigits = (hasIdFirst ? (cols[2] || '') : (cols[1] || '')).replace(/\D/g, '');
+          const possibleCard = rawCardDigits.length >= 4
+            ? rawCardDigits.slice(-4)
+            : (rawCardDigits.length >= 1 ? rawCardDigits.padStart(4, '0') : '');
           if (!fullName) continue;
 
           let emp = state.employees.find(e =>
@@ -1943,50 +2003,73 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       item.status = isItemFullyReconciled(item) ? 'matched' : 'missing';
     }
 
-    function findBestStatementMatch(payload, excludeId = null) {
+    function findBestStatementMatchDetailed(payload, excludeId = null) {
       if (payload.amount === null || payload.amount === undefined) return null;
 
       const knownCards = new Set((state.cards || []).map(c => c.last_four).filter(Boolean));
-      const payloadCardIsKnown = Boolean(payload.last_four && knownCards.has(payload.last_four));
+      const hasRoster = knownCards.size > 0;
+      const payloadLast4 = isStoreNumberFromVendor(payload.last_four, payload.vendor) ? null : payload.last_four;
+      const payloadCardIsKnown = Boolean(payloadLast4 && knownCards.has(payloadLast4));
 
-      let bestCandidate = null;
       let bestScore = -999;
+      let topMatches = [];
 
       for (const s of state.statementLines) {
         if (excludeId && s.id === excludeId) continue;
-        if (s.receipt_image) continue;
+        if (s.receipt_image) continue; // Never overwrite an already-linked statement line
         if (s.amount === null || s.amount === undefined) continue;
 
         const amtDiff = Math.abs(Number(s.amount) - Number(payload.amount));
         if (amtDiff > 0.02) continue;
 
         const vScore = vendorSimilarityScore(payload.vendor, s.vendor);
-        let score = 50;
+        const dScore = dateProximityScore(payload.post_date, s.post_date);
+        if (dScore < 0) continue; // > 7 days apart
 
-        if (payload.last_four && s.last_four) {
-          if (payload.last_four === s.last_four) {
+        const stmtLast4 = isStoreNumberFromVendor(s.last_four, s.vendor) ? null : s.last_four;
+        const stmtCardIsKnown = Boolean(stmtLast4 && knownCards.has(stmtLast4));
+
+        let cardExactMatch = false;
+        let score = 50 + dScore + vScore;
+
+        if (payloadLast4 && stmtLast4) {
+          if (payloadLast4 === stmtLast4) {
+            cardExactMatch = true;
             score += 40;
-          } else if (knownCards.size === 0 || payloadCardIsKnown) {
-            // Hard disqualify mismatch between two real company cards
+          } else if (!hasRoster || (payloadCardIsKnown && stmtCardIsKnown)) {
+            // Hard reject mismatch between two real company cards (protects same-amount/same-day collisions)
             continue;
           } else if (vScore < 20) {
-            // OCR read a non-roster 4-digit number (e.g. store/terminal #): require a strong vendor match to link
+            // Non-roster/misread card number on one side -> require strong vendor match
             continue;
           }
         }
 
-        const dScore = dateProximityScore(payload.post_date, s.post_date);
-        if (dScore < 0) continue;
-        score += dScore;
-        score += vScore;
-
         if (score > bestScore) {
           bestScore = score;
-          bestCandidate = s;
+          topMatches = [{ line: s, cardExactMatch, score }];
+        } else if (score === bestScore) {
+          topMatches.push({ line: s, cardExactMatch, score });
         }
       }
 
-      return bestScore >= 50 ? bestCandidate : null;
+      if (bestScore < 50 || topMatches.length === 0) return null;
+
+      // Ambiguity protection: if 2+ open statement lines tie for the top score without a unique card match, do not guess
+      if (topMatches.length > 1) {
+        const cardMatchedTies = topMatches.filter(m => m.cardExactMatch);
+        if (cardMatchedTies.length === 1) {
+          return cardMatchedTies[0];
+        }
+        return null;
+      }
+
+      return topMatches[0];
+    }
+
+    function findBestStatementMatch(payload, excludeId = null) {
+      const res = findBestStatementMatchDetailed(payload, excludeId);
+      return res ? res.line : null;
     }
 
     function applyReceiptOntoStatementLine(targetStmt, receiptData) {
@@ -1994,23 +2077,34 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       targetStmt.job_id = receiptData.job_id || targetStmt.job_id;
       targetStmt.cost_code_id = receiptData.cost_code_id || targetStmt.cost_code_id;
 
-      // Bank statement values take priority and backfill missing/misread OCR fields
+      // Bank statement values backfill missing/misread OCR fields; real roster card always wins over a bogus store #
       targetStmt.vendor = targetStmt.vendor || receiptData.vendor || null;
       targetStmt.amount = (targetStmt.amount !== null && targetStmt.amount !== undefined)
         ? targetStmt.amount
         : receiptData.amount;
       targetStmt.post_date = normalizeOcrDate(targetStmt.post_date) || normalizeOcrDate(receiptData.post_date) || null;
-      targetStmt.last_four = targetStmt.last_four || receiptData.last_four || null;
 
-      if (targetStmt.last_four) {
-        const matchedCard = state.cards.find(c => c.last_four === targetStmt.last_four);
+      const stmtCardKnown = isKnownRosterCard(targetStmt.last_four);
+      const rcptCardKnown = isKnownRosterCard(receiptData.last_four);
+      const stmtCardBogus = isStoreNumberFromVendor(targetStmt.last_four, targetStmt.vendor);
+      const rcptCardBogus = isStoreNumberFromVendor(receiptData.last_four, receiptData.vendor || targetStmt.vendor);
+
+      let resolvedLast4 = null;
+      if (stmtCardKnown) resolvedLast4 = targetStmt.last_four;
+      else if (rcptCardKnown) resolvedLast4 = receiptData.last_four;
+      else if (!stmtCardBogus && targetStmt.last_four) resolvedLast4 = targetStmt.last_four;
+      else if (!rcptCardBogus && receiptData.last_four) resolvedLast4 = receiptData.last_four;
+
+      targetStmt.last_four = resolvedLast4;
+      if (resolvedLast4) {
+        const matchedCard = state.cards.find(c => c.last_four === resolvedLast4);
         if (matchedCard) targetStmt.card_id = matchedCard.id;
       }
 
       targetStmt.ocr_vendor = targetStmt.vendor;
       targetStmt.ocr_amount = targetStmt.amount;
       targetStmt.ocr_post_date = targetStmt.post_date;
-      targetStmt.ocr_last_four = targetStmt.last_four;
+      targetStmt.ocr_last_four = resolvedLast4;
       targetStmt.is_statement_row = true;
       targetStmt.reconciled_with_statement = true;
       refreshItemStatus(targetStmt);
@@ -2049,6 +2143,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     function reconcileAllExistingItems() {
       const standaloneReceipts = state.statementLines.filter(s => s.receipt_image && !s.reconciled_with_statement && !s.is_statement_row);
       const removedIds = new Set();
+      const matchedItems = [];
 
       for (const rcpt of standaloneReceipts) {
         const payload = {
@@ -2060,9 +2155,28 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           cost_code_id: rcpt.cost_code_id,
           receipt_image: rcpt.receipt_image
         };
-        const match = findBestStatementMatch(payload, rcpt.id);
-        if (match && match.id !== rcpt.id) {
+        const matchRes = findBestStatementMatchDetailed(payload, rcpt.id);
+        if (matchRes && matchRes.line && matchRes.line.id !== rcpt.id) {
+          const match = matchRes.line;
+
+          // If this match is not card-verified, refuse to auto-link if another unlinked receipt from a different real card competes for the same line
+          const hasCompetingReceipt = !matchRes.cardExactMatch && standaloneReceipts.some(other => {
+            if (other.id === rcpt.id || removedIds.has(other.id)) return false;
+            const oAmt = (other.ocr_amount !== undefined && other.ocr_amount !== null) ? other.ocr_amount : other.amount;
+            if (oAmt === null || oAmt === undefined || Math.abs(Number(oAmt) - Number(payload.amount)) > 0.02) return false;
+            const oDate = other.ocr_post_date || other.post_date;
+            if (dateProximityScore(oDate, match.post_date) < 0) return false;
+            const oCard = other.ocr_last_four || other.last_four;
+            return Boolean(oCard && payload.last_four && oCard !== payload.last_four && isKnownRosterCard(oCard));
+          });
+
+          if (hasCompetingReceipt) {
+            refreshItemStatus(rcpt);
+            continue;
+          }
+
           applyReceiptOntoStatementLine(match, payload);
+          matchedItems.push(match);
           removedIds.add(rcpt.id);
           deleteSupabaseRecord('statement_lines', rcpt.id);
         } else {
@@ -2074,6 +2188,64 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         state.statementLines = state.statementLines.filter(s => !removedIds.has(s.id));
       }
       state.statementLines.forEach(s => refreshItemStatus(s));
+      return { matchedCount: matchedItems.length, matchedItems };
+    }
+
+    // Fast zero-OCR cleanup & re-match pass (scrubs bogus #store numbers and links open receipts)
+    async function reconcileOpenReceiptsNow() {
+      const btn = document.getElementById('btnRematchOpenReceipts');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Matching...';
+      }
+
+      try {
+        const scrubbed = scrubBogusStatementCardNumbers(state.statementLines, state.cards);
+        const { matchedCount, matchedItems } = reconcileAllExistingItems();
+
+        const touchedMap = new Map();
+        scrubbed.forEach(item => {
+          if (state.statementLines.some(s => s.id === item.id)) touchedMap.set(item.id, item);
+        });
+        matchedItems.forEach(item => touchedMap.set(item.id, item));
+        const touchedList = Array.from(touchedMap.values());
+
+        renderAll();
+
+        try {
+          const db = await openDatabase();
+          db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
+        } catch (e) {}
+
+        if (supabaseClient && isOnline && touchedList.length > 0) {
+          try {
+            for (const item of touchedList) {
+              if (item.receipt_image && /^data:image\/(jpeg|jpg|png|webp);base64,/i.test(item.receipt_image)) {
+                item.receipt_image = await ensureReceiptUploadedToStorage(item.id, item.receipt_image);
+              }
+            }
+            await supabaseClient
+              .from('statement_lines')
+              .upsert(touchedList.map(mapStatementLineForSupabase));
+          } catch (err) {
+            console.warn('Re-match sync warning:', err);
+          }
+        }
+
+        if (matchedCount > 0 || scrubbed.length > 0) {
+          const parts = [];
+          if (matchedCount > 0) parts.push(`Linked ${matchedCount} receipt${matchedCount === 1 ? '' : 's'}`);
+          if (scrubbed.length > 0) parts.push(`Cleaned ${scrubbed.length} store #${scrubbed.length === 1 ? '' : 's'}`);
+          showSimpleToast(parts.join(' • '), false);
+        } else {
+          showSimpleToast('All Open Receipts Already Checked', false);
+        }
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = '⚡ Re-Match Open';
+        }
+      }
     }
 
     async function loadExistingReceiptImageToMedia(imgSrc) {
@@ -2127,6 +2299,8 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const btn = document.getElementById('btnRescanAllReceipts');
       prog.classList.remove('hidden');
       btn.disabled = true;
+
+      scrubBogusStatementCardNumbers(state.statementLines, state.cards);
 
       const savedPhotos = itemsWithPhotos.map(item => ({
         oldId: item.id,
@@ -2369,6 +2543,8 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             }
             if (displayLast4 && s.last_four && displayLast4 === s.last_four) sc += 40;
             sc += vendorSimilarityScore(displayVendor, s.vendor);
+            const ds = dateProximityScore(displayDate, s.post_date);
+            if (ds > 0) sc += ds;
             return sc;
           };
           return scoreLine(b) - scoreLine(a);
@@ -2391,7 +2567,8 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           const amtStr = s.amount !== null ? `$${Number(s.amount).toFixed(2)}` : 'No Amt';
           const rawV = s.vendor || 'Unknown';
           const shortV = rawV.length > 24 ? rawV.slice(0, 24) + '…' : rawV;
-          return `<option value="${s.id}">${s.post_date || 'No Date'} • ${escCoreHtml(shortV)} • ${amtStr} (•••• ${s.last_four || '----'}${sEmp ? ' ' + escCoreHtml(sEmp.full_name) : ''})</option>`;
+          const cardLabel = s.last_four ? `•••• ${s.last_four}${sEmp ? ' ' + escCoreHtml(sEmp.full_name) : ''}` : 'No Card #';
+          return `<option value="${s.id}">${s.post_date || 'No Date'} • ${escCoreHtml(shortV)} • ${amtStr} (${cardLabel})</option>`;
         }).join('');
 
       const bannerCfg = getReceiptBannerConfig(item);
@@ -3285,8 +3462,14 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           let last4 = null;
 
           if (colMap.card >= 0 && cols[colMap.card]) {
-            const digits = cols[colMap.card].replace(/\D/g, '');
-            if (digits.length >= 4) last4 = digits.slice(-4);
+            const rawCardCell = cols[colMap.card].trim();
+            const digits = rawCardCell.replace(/\D/g, '');
+            if (digits.length >= 4) {
+              last4 = digits.slice(-4);
+            } else if (digits.length >= 1 && digits.length <= 3 && !/[a-zA-Z]/.test(rawCardCell) && !rawCardCell.includes('.')) {
+              // Restore leading zeros stripped by Excel / Capital One CSV (e.g. 762 -> 0762, 926 -> 0926)
+              last4 = digits.padStart(4, '0');
+            }
           }
 
           if (!postDate) {
@@ -3306,25 +3489,38 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             amount = Math.abs(amount);
           }
 
-          if (!last4) {
+          if (!vendor) {
             for (let c = 0; c < cols.length; c++) {
-              if (c === colMap.date || c === colMap.amount) continue;
+              if (c === colMap.date || c === colMap.card || c === colMap.amount || c === colMap.debit) continue;
               const cell = cols[c];
-              if (parseStrictDateCell(cell) || cell.includes('.')) continue;
+              if (!cell || parseStrictDateCell(cell) || parseStrictCurrencyCell(cell) !== null) continue;
+              if (/[a-zA-Z]{2,}/.test(cell)) { vendor = cell; break; }
+            }
+          }
+
+          // Only run fallback card scan when CSV had no Card column, and strictly ignore Vendor cells, letters & #store numbers
+          if (!last4 && colMap.card === -1) {
+            for (let c = 0; c < cols.length; c++) {
+              if (c === colMap.date || c === colMap.amount || c === colMap.debit || c === colMap.vendor) continue;
+              const cell = (cols[c] || '').trim();
+              if (!cell || parseStrictDateCell(cell) || cell.includes('.') || cell.includes('#') || /[a-zA-Z]/.test(cell)) continue;
               const d = cell.replace(/\D/g, '');
               if (d.length === 4 || (d.length >= 12 && d.length <= 19)) {
                 last4 = d.slice(-4);
                 break;
               }
+              if (d.length >= 1 && d.length <= 3) {
+                const padded = d.padStart(4, '0');
+                if (isKnownRosterCard(padded)) {
+                  last4 = padded;
+                  break;
+                }
+              }
             }
           }
 
-          if (!vendor) {
-            for (let c = 0; c < cols.length; c++) {
-              const cell = cols[c];
-              if (!cell || parseStrictDateCell(cell) || parseStrictCurrencyCell(cell) !== null) continue;
-              if (/[a-zA-Z]{2,}/.test(cell)) { vendor = cell; break; }
-            }
+          if (last4 && isStoreNumberFromVendor(last4, vendor)) {
+            last4 = null;
           }
 
           if (amount === null && !postDate) continue;
@@ -3348,6 +3544,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         }
       }
 
+      scrubBogusStatementCardNumbers(state.statementLines, state.cards);
       reconcileAllExistingItems();
       await saveState();
       openAdminPage('reconcile');
@@ -3713,6 +3910,18 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
     function renderAdminView() {
       state.statementLines.forEach(s => refreshItemStatus(s));
+
+      // Inject lightweight zero-OCR "Re-Match Open" button next to Rescan
+      const rescanBtn = document.getElementById('btnRescanAllReceipts');
+      if (rescanBtn && rescanBtn.parentNode && !document.getElementById('btnRematchOpenReceipts')) {
+        const rematchBtn = document.createElement('button');
+        rematchBtn.id = 'btnRematchOpenReceipts';
+        rematchBtn.type = 'button';
+        rematchBtn.onclick = reconcileOpenReceiptsNow;
+        rematchBtn.className = 'px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/40 transition';
+        rematchBtn.textContent = '⚡ Re-Match Open';
+        rescanBtn.parentNode.insertBefore(rematchBtn, rescanBtn);
+      }
 
       const matched = state.statementLines.filter(s => getReceiptVisualStage(s, true) === 'matched');
       const unlinkedReady = state.statementLines.filter(s => getReceiptVisualStage(s, true) === 'unlinked_ready');
