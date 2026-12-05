@@ -2,14 +2,26 @@
 // ACT MASTER - RECEIPTS & STATEMENT RECONCILIATION (receipts.js)
 // Multi-tier iPhone HEIC decoding, vertical multi-page PDF invoice stitching,
 // fast 4-image batched Gemini 4 Hydrogen OCR w/ rolling worker pool & 429
-// backoff, card payment filtering, negative refund/credit tracking,
-// roster-aware statement matching, parallel Storage uploads & Sage CSV.
+// backoff, Tap-to-Upload missing charges, Auto-default Card & active Time
+// Clock job, Duplicate Receipt catch, Supabase Realtime sync, card payment
+// filtering, negative refund/credit tracking, roster-aware matching & CSV.
 // Depends on globals from app-core.js.
 // =========================================================================
 
     let stagedReceiptsList = [];
     let lastProcessedMedia = null;
     const modalNotListedItems = new Set();
+
+    // Group 2 automation state
+    let targetedStatementId = null;
+    let crewJobUserTouched = false;
+    let crewAutoSelectedJobName = '';
+    let lastCrewViewEmpId = null;
+    let bulkOperationInFlight = false;
+    let receiptsRealtimeChannel = null;
+    let receiptsRealtimePullTimer = null;
+    let receiptsRealtimePullInFlight = false;
+    let lastLocalReceiptWriteAt = 0;
 
     // Serialize WASM HEIC decoding so concurrent bulk workers never OOM mobile browsers
     let heicDecodeTail = Promise.resolve();
@@ -109,6 +121,7 @@
       if (!loadedState || !Array.isArray(loadedState.statementLines)) return;
       loadedState.statementLines.forEach(row => hydrateLinkedStatementFields(row, loadedState.cards));
       scrubBogusStatementCardNumbers(loadedState.statementLines, loadedState.cards);
+      initReceiptsRealtime();
     };
 
     window.flushOfflineReceiptsQueue = async function flushOfflineReceiptsQueue(showToast = false) {
@@ -116,7 +129,12 @@
       const queued = state.offlineQueue.splice(0, state.offlineQueue.length);
       const touched = [];
       queued.forEach(item => {
-        const res = integrateUploadedReceipt(item);
+        let res = null;
+        if (item.target_statement_id) {
+          const target = state.statementLines.find(s => s.id === item.target_statement_id && !s.receipt_image);
+          if (target) res = applyReceiptOntoStatementLine(target, item);
+        }
+        if (!res) res = integrateUploadedReceipt(item);
         if (res) touched.push(res);
       });
       await persistBatchStatementLines(touched, []);
@@ -128,8 +146,73 @@
     };
 
     // =========================================================================
-    // 2. FAST PARALLEL STORAGE UPLOADS & TARGETED SUPABASE SYNC
+    // 2. SUPABASE REALTIME SYNC + PARALLEL STORAGE UPLOADS & TARGETED SYNC
     // =========================================================================
+    function initReceiptsRealtime() {
+      if (!supabaseClient || !isOnline || receiptsRealtimeChannel) return;
+      try {
+        receiptsRealtimeChannel = supabaseClient
+          .channel('act-receipts-live')
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'statement_lines' },
+            () => {
+              if (bulkOperationInFlight) return;
+              if (Date.now() - lastLocalReceiptWriteAt < 1400) return;
+              clearTimeout(receiptsRealtimePullTimer);
+              receiptsRealtimePullTimer = setTimeout(pullStatementLinesRealtime, 750);
+            }
+          )
+          .subscribe();
+      } catch (e) {
+        receiptsRealtimeChannel = null;
+      }
+    }
+
+    async function pullStatementLinesRealtime() {
+      if (!supabaseClient || !isOnline || receiptsRealtimePullInFlight || bulkOperationInFlight) return;
+      if (typeof pendingSingleLineSaveTimer !== 'undefined' && pendingSingleLineSaveTimer) return;
+      if (typeof pendingSingleLineItem !== 'undefined' && pendingSingleLineItem) return;
+
+      receiptsRealtimePullInFlight = true;
+      try {
+        const { data, error } = await supabaseClient
+          .from('statement_lines')
+          .select('*')
+          .order('post_date', { ascending: false });
+
+        if (error || !Array.isArray(data)) return;
+
+        const nextLines = data.map(row => hydrateLinkedStatementFields({
+          ...row,
+          amount: row.amount !== null && row.amount !== undefined ? Number(row.amount) : null,
+          ocr_amount: row.ocr_amount !== null && row.ocr_amount !== undefined ? Number(row.ocr_amount) : null
+        }, state.cards));
+
+        scrubBogusStatementCardNumbers(nextLines, state.cards);
+        state.statementLines = nextLines;
+
+        try {
+          const db = await openDatabase();
+          db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
+        } catch (e) {}
+
+        // Refresh background views cleanly without disturbing an open modal or active typing
+        const activeTag = document.activeElement?.tagName;
+        const isTyping = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
+        if (typeof window.renderReceiptsAdminView === 'function') {
+          window.renderReceiptsAdminView();
+        }
+        if (!isTyping && stagedReceiptsList.length === 0 && typeof renderCrewView === 'function') {
+          renderCrewView();
+        }
+      } catch (err) {
+        console.warn('[Receipts] Realtime pull skipped:', err?.message || err);
+      } finally {
+        receiptsRealtimePullInFlight = false;
+      }
+    }
+
     async function runWorkerPool(items, concurrency, workerFn) {
       const results = new Array(items.length);
       let cursor = 0;
@@ -147,7 +230,7 @@
     }
 
     async function persistBatchStatementLines(touchedItems = [], deletedIds = [], onStatus = null) {
-      // Deduplicate touched items that still exist in state.statementLines
+      lastLocalReceiptWriteAt = Date.now();
       const liveIds = new Set(state.statementLines.map(s => s.id));
       const uniqueMap = new Map();
       (touchedItems || []).forEach(item => {
@@ -203,6 +286,7 @@
           }
         }
       }
+      lastLocalReceiptWriteAt = Date.now();
     }
 
     // =========================================================================
@@ -306,7 +390,6 @@
       });
     }
 
-    // Shared multi-tier iPhone HEIC -> JPEG converter (Native -> heic-to/libheif 1.23 -> heic2any)
     window.actConvertHeicToJpegBlob = async function actConvertHeicToJpegBlob(file, quality = 0.90) {
       try {
         const nativeCanvas = await decodeBlobToCanvas(file, 2400);
@@ -341,7 +424,6 @@
       });
     };
 
-    // Renders single or multi-page PDF invoices stitched vertically so Page 1 vendor & last-page totals are captured
     async function renderPdfToStitchedMedia(file) {
       const arrayBuffer = await file.arrayBuffer();
       const pdf = await window.pdfjsLib.getDocument({ data: arrayBuffer }).promise;
@@ -479,7 +561,6 @@
         }
       }
 
-      // Full-res display copy for zoom viewer; compact 1024px/0.70 payload strictly for fast OCR
       const displayDataUrl = masterCanvas.toDataURL('image/jpeg', 0.86);
       const ocrBase64 = scaleCanvasMax(masterCanvas, 1024).toDataURL('image/jpeg', 0.70).split(',')[1];
       return {
@@ -597,7 +678,6 @@ CRITICAL RULES:
       }
     }
 
-    // Batches up to 4 receipt photos in ONE Gemini 4 Hydrogen call (~4x faster bulk OCR)
     async function batchScanReceiptsMultiImage(mediaList) {
       if (!Array.isArray(mediaList) || mediaList.length === 0) return [];
       if (mediaList.length === 1) {
@@ -664,7 +744,6 @@ RULES:
         batchApiError = e.message;
       }
 
-      // Resolve each image: use batch result directly, split only if flagged multi-receipt, or fall back if omitted
       const finalOutputs = new Array(mediaList.length);
       for (let i = 0; i < mediaList.length; i++) {
         const media = mediaList[i];
@@ -884,8 +963,150 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     }
 
     // =========================================================================
-    // 5. CREW SINGLE / MULTI-RECEIPT CAPTURE WORKFLOW
+    // 5. TAP-TO-UPLOAD MISSING CHARGES, DUPLICATE CATCH & CREW CAPTURE WORKFLOW
     // =========================================================================
+    function openMissingReceiptUploadPrompt(stmtId) {
+      const stmt = state.statementLines.find(s => s.id === stmtId);
+      if (!stmt) return;
+      const amtStr = formatSignedCurrency(stmt.amount || 0);
+      const isRef = Number(stmt.amount) < 0;
+
+      document.getElementById('modalTitle').textContent = 'Upload Missing Receipt';
+      document.getElementById('modalBody').innerHTML = `
+        <div class="space-y-3.5 text-xs">
+          <div class="p-3 rounded-xl bg-slate-950 border border-emerald-500/40 space-y-1">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[10px] font-bold uppercase tracking-wider text-emerald-400">Linking Directly To Statement Line</span>
+              <span class="font-mono font-extrabold ${isRef ? 'text-sky-300' : 'text-emerald-400'} text-sm">${escCoreHtml(amtStr)}</span>
+            </div>
+            <div class="text-sm font-bold text-white break-words">${escCoreHtml(stmt.vendor || 'Unknown Vendor')}</div>
+            <div class="text-[11px] text-slate-400 font-mono">
+              ${escCoreHtml(stmt.post_date || 'No Date')}${stmt.last_four ? ` • •••• ${escCoreHtml(stmt.last_four)}` : ''}
+            </div>
+          </div>
+
+          <p class="text-[11px] text-slate-300 leading-relaxed">
+            Take a picture or choose a saved photo/PDF. It will automatically attach to this charge and fill in any faded or missing fields from the statement.
+          </p>
+
+          <div class="grid grid-cols-2 gap-2.5">
+            <button type="button" onclick="triggerTargetedReceiptCapture('${stmt.id}', 'camera')"
+              class="py-3.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition">
+              📷 Take Picture
+            </button>
+            <button type="button" onclick="triggerTargetedReceiptCapture('${stmt.id}', 'file')"
+              class="py-3.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-white border border-slate-600 font-bold text-xs transition">
+              📎 Choose Photo / PDF
+            </button>
+          </div>
+
+          <button type="button" onclick="closeModal()"
+            class="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-400 font-bold text-xs transition">
+            Cancel
+          </button>
+        </div>
+      `;
+      document.getElementById('appModal').classList.remove('hidden');
+    }
+
+    function triggerTargetedReceiptCapture(stmtId, source) {
+      targetedStatementId = stmtId;
+      document.getElementById('appModal')?.classList.add('hidden');
+      const inputId = source === 'camera' ? 'cameraInput' : 'singleFileInput';
+      const el = document.getElementById(inputId);
+      if (el) el.click();
+    }
+
+    function clearTargetedStatementLink() {
+      targetedStatementId = null;
+      renderCrewStagedReceiptsUI();
+    }
+
+    function findPotentialDuplicateReceipt(payload, excludeId = null) {
+      if (payload.amount === null || payload.amount === undefined) return null;
+      const pAmt = Number(payload.amount);
+      const pDateMs = payload.post_date ? Date.parse(payload.post_date) : NaN;
+      const pCard = payload.last_four || null;
+
+      const checkList = [
+        ...state.statementLines.filter(s => Boolean(s.receipt_image)),
+        ...(state.offlineQueue || []).filter(q => Boolean(q.receipt_image))
+      ];
+
+      for (const existing of checkList) {
+        if (excludeId && existing.id === excludeId) continue;
+        const fields = existing.id && state.statementLines.includes(existing)
+          ? getResolvedDisplayFields(existing)
+          : {
+              vendor: existing.vendor,
+              amount: existing.amount,
+              date: normalizeOcrDate(existing.post_date),
+              last4: existing.last_four
+            };
+
+        if (fields.amount === null || fields.amount === undefined) continue;
+        if (Math.abs(Number(fields.amount) - pAmt) > 0.02) continue;
+
+        const eDateMs = fields.date ? Date.parse(fields.date) : NaN;
+        const bothHaveDates = !isNaN(pDateMs) && !isNaN(eDateMs);
+        if (bothHaveDates) {
+          const diffDays = Math.abs(pDateMs - eDateMs) / (1000 * 60 * 60 * 24);
+          if (diffDays > 1) continue;
+        }
+
+        const vScore = vendorSimilarityScore(payload.vendor, fields.vendor);
+
+        if (pCard && fields.last4) {
+          if (pCard !== fields.last4) continue; // Different card spending same amount is NOT a duplicate
+          if (bothHaveDates || vScore >= 20) return { item: existing, fields };
+        } else {
+          if (bothHaveDates && vScore >= 20) return { item: existing, fields };
+        }
+      }
+
+      return null;
+    }
+
+    function showDuplicateReceiptWarningModal(duplicateMatch) {
+      const { item, fields } = duplicateMatch;
+      const card = fields.last4 ? state.cards.find(c => c.last_four === fields.last4) : null;
+      const emp = card ? state.employees.find(e => e.id === card.assigned_employee_id) : null;
+      const job = findJobAnywhere(item.job_id);
+
+      document.getElementById('modalTitle').textContent = 'Possible Duplicate Receipt';
+      document.getElementById('modalBody').innerHTML = `
+        <div class="space-y-3 text-xs">
+          <div class="p-3 rounded-xl bg-amber-950/70 border border-amber-500/50 text-amber-200 font-semibold leading-relaxed">
+            A receipt with the same total, date, and card is already uploaded. Review below to avoid a duplicate entry:
+          </div>
+
+          <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 flex items-center gap-3">
+            ${item.receipt_image ? `<img src="${item.receipt_image}" class="w-14 h-14 rounded-lg object-cover border border-slate-700 shrink-0" />` : ''}
+            <div class="min-w-0 space-y-0.5">
+              <div class="font-bold text-white truncate">${escCoreHtml(fields.vendor || 'Unknown Vendor')}</div>
+              <div class="font-mono font-bold text-emerald-400">${formatSignedCurrency(fields.amount)}</div>
+              <div class="text-[11px] text-slate-400">
+                ${escCoreHtml(fields.date || 'No Date')}${fields.last4 ? ` • •••• ${escCoreHtml(fields.last4)}${emp ? ' (' + escCoreHtml(emp.full_name) + ')' : ''}` : ''}
+              </div>
+              ${job ? `<div class="text-[11px] text-emerald-300 font-semibold truncate">Job: ${escCoreHtml(job.name)}</div>` : ''}
+            </div>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2 pt-1">
+            <button type="button" onclick="closeModal()"
+              class="py-3 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-white border border-slate-600 font-bold text-xs transition">
+              Cancel Upload
+            </button>
+            <button type="button" onclick="closeModal(); submitCrewReceipt(true);"
+              class="py-3 px-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs shadow transition">
+              Submit Anyway
+            </button>
+          </div>
+        </div>
+      `;
+      document.getElementById('appModal').classList.remove('hidden');
+    }
+
     async function handleCrewSingleFile(event) {
       const file = event.target.files?.[0];
       event.target.value = '';
@@ -936,16 +1157,54 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
       const splitItems = await splitAndScanReceipts(processed);
 
-      stagedReceiptsList = splitItems.map((item, i) => ({
-        fileName: splitItems.length > 1 ? `${fileName} (Receipt ${i + 1} of ${splitItems.length})` : fileName,
-        receipt_image: item.displayDataUrl,
-        vendor: item.ocr.vendor,
-        amount: item.ocr.amount,
-        post_date: item.ocr.post_date,
-        last_four: item.ocr.last_four,
-        errorReason: item.ocr.errorReason,
-        pageCount: processed.pageCount || 1
-      }));
+      const activeEmpCard = activeCrewEmployeeId
+        ? state.cards.find(c => c.assigned_employee_id === activeCrewEmployeeId)
+        : null;
+      const targetStmt = targetedStatementId
+        ? state.statementLines.find(s => s.id === targetedStatementId && !s.receipt_image)
+        : null;
+
+      stagedReceiptsList = splitItems.map((item, i) => {
+        let vendor = item.ocr.vendor;
+        let amount = item.ocr.amount;
+        let postDate = item.ocr.post_date;
+        let lastFour = item.ocr.last_four;
+        let cardAutoFilled = false;
+        let cardMismatchWarning = '';
+
+        // If user tapped a specific Missing Receipt row (single receipt), backfill missing OCR fields from statement
+        if (targetStmt && splitItems.length === 1) {
+          vendor = vendor || targetStmt.vendor || null;
+          if (amount === null && targetStmt.amount !== null && targetStmt.amount !== undefined) amount = targetStmt.amount;
+          postDate = postDate || normalizeOcrDate(targetStmt.post_date) || null;
+          if (!lastFour && targetStmt.last_four) lastFour = targetStmt.last_four;
+        }
+
+        // Auto-default logged-in user's assigned card if OCR missed it (or read a bogus store #)
+        if ((!lastFour || isStoreNumberFromVendor(lastFour, vendor)) && activeEmpCard?.last_four) {
+          lastFour = activeEmpCard.last_four;
+          cardAutoFilled = true;
+        } else if (lastFour && activeEmpCard?.last_four && lastFour !== activeEmpCard.last_four && isKnownRosterCard(lastFour)) {
+          const otherCard = state.cards.find(c => c.last_four === lastFour);
+          const otherEmp = otherCard ? state.employees.find(e => e.id === otherCard.assigned_employee_id) : null;
+          if (otherEmp) {
+            cardMismatchWarning = `Scanned card •••• ${lastFour} belongs to ${otherEmp.full_name}`;
+          }
+        }
+
+        return {
+          fileName: splitItems.length > 1 ? `${fileName} (Receipt ${i + 1} of ${splitItems.length})` : fileName,
+          receipt_image: item.displayDataUrl,
+          vendor,
+          amount,
+          post_date: postDate,
+          last_four: lastFour,
+          cardAutoFilled,
+          cardMismatchWarning,
+          errorReason: item.ocr.errorReason,
+          pageCount: processed.pageCount || 1
+        };
+      });
 
       renderCrewStagedReceiptsUI();
 
@@ -971,12 +1230,32 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
       submitBtn.disabled = false;
       submitBtn.className = 'w-full py-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white font-bold text-sm shadow-lg transition cursor-pointer';
-      submitBtn.textContent = totalCount > 1 ? `Submit All ${totalCount} Split Receipts` : 'Submit Receipt';
+      submitBtn.textContent = targetStmt
+        ? 'Submit & Link Directly to Statement'
+        : (totalCount > 1 ? `Submit All ${totalCount} Split Receipts` : 'Submit Receipt');
     }
 
     function renderCrewStagedReceiptsUI() {
       const container = document.getElementById('crewStagedReceiptsContainer');
-      container.innerHTML = stagedReceiptsList.map((r, idx) => {
+      if (!container) return;
+
+      const targetStmt = targetedStatementId
+        ? state.statementLines.find(s => s.id === targetedStatementId && !s.receipt_image)
+        : null;
+
+      const targetBannerHtml = targetStmt ? `
+        <div class="p-2.5 rounded-xl bg-emerald-950/60 border border-emerald-500/50 flex items-center justify-between gap-2 text-[11px]">
+          <div class="min-w-0">
+            <div class="font-extrabold text-emerald-300 uppercase tracking-wider text-[10px]">Direct Link Target</div>
+            <div class="font-bold text-white truncate">${escCoreHtml(targetStmt.vendor || 'Unknown')} • ${formatSignedCurrency(targetStmt.amount || 0)} (${escCoreHtml(targetStmt.post_date || 'No Date')})</div>
+          </div>
+          <button type="button" onclick="clearTargetedStatementLink()" class="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-300 font-bold text-[10px] shrink-0">
+            Clear
+          </button>
+        </div>
+      ` : '';
+
+      container.innerHTML = targetBannerHtml + stagedReceiptsList.map((r, idx) => {
         const isRefund = r.amount !== null && r.amount < 0;
         const vClass = r.vendor !== null
           ? 'w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-white font-semibold'
@@ -996,6 +1275,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             ${stagedReceiptsList.length > 1 ? `<div class="text-xs font-bold text-emerald-400">Receipt ${idx + 1} of ${stagedReceiptsList.length}</div>` : ''}
             ${r.pageCount > 1 ? `<div class="text-[11px] font-bold text-sky-300">Stitched ${r.pageCount}-Page PDF Invoice</div>` : ''}
             ${r.errorReason ? `<div class="p-2 rounded-lg bg-red-950 border border-red-500/60 text-[11px] text-red-200 font-semibold">${escCoreHtml(r.errorReason)}</div>` : ''}
+            ${r.cardMismatchWarning ? `<div class="p-2 rounded-lg bg-amber-950/80 border border-amber-500/50 text-[11px] text-amber-200 font-semibold">⚠ ${escCoreHtml(r.cardMismatchWarning)}</div>` : ''}
             <div onclick="openFullscreenZoom(stagedReceiptsList[${idx}].receipt_image)" class="relative cursor-pointer rounded-xl overflow-auto border border-slate-800 bg-black flex items-center justify-center max-h-72">
               <img src="${r.receipt_image}" class="w-auto h-auto max-h-64 object-contain mx-auto" alt="Receipt Preview" />
               <div class="sticky bottom-2 right-2 bg-black/80 text-white text-[11px] font-semibold px-2.5 py-1 rounded-lg pointer-events-none border border-slate-700">Tap to Full-Screen Zoom</div>
@@ -1021,7 +1301,9 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
                 <input type="date" value="${r.post_date || ''}" onchange="handleStagedFieldFix(${idx}, 'post_date', this)" class="${dClass}" />
               </div>
               <div>
-                <label class="block text-[11px] text-slate-400 mb-0.5">Card Last 4</label>
+                <label class="block text-[11px] text-slate-400 mb-0.5">
+                  Card Last 4 ${r.cardAutoFilled ? '<span class="text-emerald-400 font-semibold">(Auto)</span>' : ''}
+                </label>
                 <input type="text" maxlength="4" value="${r.last_four || ''}" placeholder="Missing" oninput="handleStagedFieldFix(${idx}, 'last_four', this)" class="${cClass}" />
               </div>
             </div>
@@ -1049,6 +1331,8 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         const d = val.replace(/\D/g, '').slice(0, 4);
         inputEl.value = d;
         target.last_four = d.length === 4 ? d : null;
+        target.cardAutoFilled = false;
+        target.cardMismatchWarning = '';
         styleFieldForOcrStatus(inputEl, target.last_four !== null, 'Missing');
       } else {
         target[key] = val ? val.toUpperCase() : null;
@@ -1056,7 +1340,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       }
     }
 
-    async function submitCrewReceipt() {
+    async function submitCrewReceipt(forceOverrideDuplicate = false) {
       if (!stagedReceiptsList.length) return;
       const jobSelectVal = document.getElementById('crewJobSelect')?.value || '';
       let jobId = null;
@@ -1072,10 +1356,45 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         costCodeId = document.getElementById('crewCostCodeSelect')?.value || null;
       }
 
+      // Duplicate receipt catch before saving
+      if (!forceOverrideDuplicate) {
+        for (const r of stagedReceiptsList) {
+          const dup = findPotentialDuplicateReceipt(r, targetedStatementId);
+          if (dup) {
+            showDuplicateReceiptWarningModal(dup);
+            return;
+          }
+        }
+      }
+
+      const targetStmt = targetedStatementId
+        ? state.statementLines.find(s => s.id === targetedStatementId && !s.receipt_image)
+        : null;
+
+      // If multiple receipts were split while targeting one line, pick the best amount match for that line
+      let targetReceiptIdx = -1;
+      if (targetStmt) {
+        if (stagedReceiptsList.length === 1) {
+          targetReceiptIdx = 0;
+        } else {
+          let bestDiff = Infinity;
+          stagedReceiptsList.forEach((r, idx) => {
+            if (r.amount !== null && targetStmt.amount !== null) {
+              const diff = Math.abs(Number(r.amount) - Number(targetStmt.amount));
+              if (diff < bestDiff) { bestDiff = diff; targetReceiptIdx = idx; }
+            }
+          });
+          if (targetReceiptIdx === -1) targetReceiptIdx = 0;
+        }
+      }
+
       const createdOrUpdated = [];
+      let linkedDirectly = false;
+
       for (let i = 0; i < stagedReceiptsList.length; i++) {
         const r = stagedReceiptsList[i];
         const matchedCard = r.last_four ? state.cards.find(c => c.last_four === r.last_four) : null;
+        const isDirectTarget = Boolean(targetStmt && i === targetReceiptIdx);
         const payload = {
           id: 'rcpt-' + Date.now() + '-' + i,
           employee_id: activeCrewEmployeeId,
@@ -1086,11 +1405,16 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           amount: r.amount,
           job_id: jobId,
           cost_code_id: costCodeId,
-          receipt_image: r.receipt_image
+          receipt_image: r.receipt_image,
+          target_statement_id: isDirectTarget ? targetStmt.id : null
         };
 
         if (!isOnline) {
           state.offlineQueue.unshift(payload);
+        } else if (isDirectTarget) {
+          const updated = applyReceiptOntoStatementLine(targetStmt, payload);
+          if (updated) createdOrUpdated.push(updated);
+          linkedDirectly = true;
         } else {
           const item = integrateUploadedReceipt(payload);
           if (item) createdOrUpdated.push(item);
@@ -1099,7 +1423,12 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
       resetCrewFormInputs();
       renderAll();
-      showSimpleToast(isOnline ? 'Upload Complete' : 'Upload Queued Offline', !isOnline);
+      showSimpleToast(
+        !isOnline
+          ? 'Upload Queued Offline'
+          : (linkedDirectly ? 'Receipt Linked to Statement!' : 'Upload Complete'),
+        !isOnline
+      );
 
       if (!isOnline) {
         saveState();
@@ -1111,6 +1440,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     function resetCrewFormInputs() {
       stagedReceiptsList = [];
       lastProcessedMedia = null;
+      targetedStatementId = null;
       const box = document.getElementById('crewInspectionBox');
       if (box) box.classList.add('hidden');
       const grid = document.getElementById('captureButtonsGrid');
@@ -1429,6 +1759,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         btn.disabled = true;
         btn.textContent = 'Matching...';
       }
+      bulkOperationInFlight = true;
 
       try {
         const scrubbed = scrubBogusStatementCardNumbers(state.statementLines, state.cards);
@@ -1446,6 +1777,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           showSimpleToast('All Open Receipts Already Checked', false);
         }
       } finally {
+        bulkOperationInFlight = false;
         if (btn) {
           btn.disabled = false;
           btn.textContent = '⚡ Re-Match Open';
@@ -1512,7 +1844,6 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
       const openWithPhotos = allWithPhotos.filter(s => getReceiptVisualStage(s, true) !== 'matched');
 
-      // If all photos are already open/incomplete, launch immediately without an extra prompt
       if (openWithPhotos.length === allWithPhotos.length) {
         executeBulkReceiptRescan('open');
         return;
@@ -1569,6 +1900,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         prog.textContent = `Preparing ${targetItems.length} photo(s) for 4× batched Gemini 4 Hydrogen scan...`;
       }
       if (btn) btn.disabled = true;
+      bulkOperationInFlight = true;
 
       try {
         const scrubbed = scrubBogusStatementCardNumbers(state.statementLines, state.cards);
@@ -1576,7 +1908,6 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         const BATCH_SIZE = 4;
         const WORKER_COUNT = 4;
 
-        // Build mini-batches of 4 photos for rolling workers
         const batches = [];
         for (let i = 0; i < targetItems.length; i += BATCH_SIZE) {
           batches.push(targetItems.slice(i, i + BATCH_SIZE).map(item => ({
@@ -1592,7 +1923,6 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         let failedCount = 0;
         const scannedRecords = [];
 
-        // Scan first BEFORE mutating state so a network drop never loses any photo
         await runWorkerPool(batches, WORKER_COUNT, async batch => {
           const loaded = await Promise.all(batch.map(async photo => {
             const media = await loadExistingReceiptImageToMedia(photo.receipt_image);
@@ -1614,7 +1944,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           if (standardGroup.length > 0) {
             const batchResults = await batchScanReceiptsMultiImage(standardGroup.map(g => g.media));
             standardGroup.forEach((g, idx) => {
-              g.media.sourceCanvas = null; // Free mobile canvas memory immediately
+              g.media.sourceCanvas = null;
               const parts = batchResults[idx] || [];
               const hasHardErr = parts.length === 1 && parts[0].ocr?.errorReason;
               if (hasHardErr) failedCount++;
@@ -1642,7 +1972,6 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           }
         });
 
-        // Apply only the successfully scanned items
         const touched = [...scrubbed];
         const deletedIds = [];
         const successfulOldIds = new Set(scannedRecords.map(r => r.photo.oldId));
@@ -1690,6 +2019,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         const failSuffix = failedCount > 0 ? ` (${failedCount} skipped/error)` : '';
         showSimpleToast(`Rescanned ${scannedRecords.length} Photo(s)${failSuffix}`, failedCount > 0);
       } finally {
+        bulkOperationInFlight = false;
         if (prog) prog.classList.add('hidden');
         if (btn) btn.disabled = false;
       }
@@ -1719,6 +2049,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         return;
       }
 
+      lastLocalReceiptWriteAt = Date.now();
       if (item.is_statement_row || item.reconciled_with_statement) {
         item.receipt_image = null;
         item.ocr_vendor = null;
@@ -2062,6 +2393,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const flipped = -Number(resolved.amount);
       item.amount = flipped;
       if (item.receipt_image) item.ocr_amount = flipped;
+      lastLocalReceiptWriteAt = Date.now();
       refreshItemStatus(item);
       viewReceiptModal(itemId);
       renderAll();
@@ -2095,6 +2427,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         if (item.receipt_image) item.ocr_vendor = v;
       }
 
+      lastLocalReceiptWriteAt = Date.now();
       refreshItemStatus(item);
       viewReceiptModal(itemId);
       renderAll();
@@ -2105,6 +2438,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const item = state.statementLines.find(x => x.id === itemId);
       if (!item) return;
 
+      lastLocalReceiptWriteAt = Date.now();
       if (key === 'job_id' && val === window.NOT_LISTED_JOB_ID) {
         modalNotListedItems.add(itemId);
         if (!window.isCustomEntryId(item.job_id)) {
@@ -2150,6 +2484,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         inputEl.className = `${key === 'job_id' ? 'mt-1.5 ' : ''}w-full bg-slate-900 border ${clean ? 'border-emerald-500/60 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-2 text-xs font-semibold focus:outline-none focus:border-emerald-400`;
       }
 
+      lastLocalReceiptWriteAt = Date.now();
       refreshItemStatus(item);
       const bannerCfg = getReceiptBannerConfig(item);
       const banner = document.getElementById(`modalReconcileBanner_${item.id}`);
@@ -2176,6 +2511,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const targetStmt = state.statementLines.find(x => x.id === targetStmtId);
       if (!targetStmt) return;
 
+      lastLocalReceiptWriteAt = Date.now();
       const wasStatementLine = Boolean(sourceItem.is_statement_row || sourceItem.reconciled_with_statement);
 
       applyReceiptOntoStatementLine(targetStmt, {
@@ -2213,6 +2549,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const item = state.statementLines.find(x => x.id === itemId);
       if (!item || !item.receipt_image) return;
 
+      lastLocalReceiptWriteAt = Date.now();
       const detachedId = 'rcpt-unlinked-' + Date.now();
       const detachedReceipt = {
         id: detachedId,
@@ -2273,6 +2610,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const item = state.statementLines.find(x => x.id === itemId);
       if (!item) return;
 
+      lastLocalReceiptWriteAt = Date.now();
       if (mode === 'photo') {
         if (item.is_statement_row || item.reconciled_with_statement) {
           item.receipt_image = null;
@@ -2359,190 +2697,195 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       event.target.value = '';
       if (!files.length) return;
 
+      bulkOperationInFlight = true;
       let added = 0;
       let skippedPayments = 0;
       let refundCount = 0;
       const newlyAdded = [];
 
-      for (const file of files) {
-        const rawText = await file.text();
-        const cleanText = rawText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-        const lines = cleanText.split('\n').map(l => l.trim()).filter(Boolean);
-        if (!lines.length) continue;
+      try {
+        for (const file of files) {
+          const rawText = await file.text();
+          const cleanText = rawText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+          const lines = cleanText.split('\n').map(l => l.trim()).filter(Boolean);
+          if (!lines.length) continue;
 
-        const firstLine = lines[0];
-        const delimiter = firstLine.includes('\t') ? '\t' : (firstLine.split(';').length > firstLine.split(',').length ? ';' : ',');
-        const rows = lines.map(l => splitCsvRow(l, delimiter));
+          const firstLine = lines[0];
+          const delimiter = firstLine.includes('\t') ? '\t' : (firstLine.split(';').length > firstLine.split(',').length ? ';' : ',');
+          const rows = lines.map(l => splitCsvRow(l, delimiter));
 
-        let headerIdx = -1;
-        let colMap = { date: -1, card: -1, vendor: -1, amount: -1, debit: -1, credit: -1, category: -1, type: -1 };
+          let headerIdx = -1;
+          let colMap = { date: -1, card: -1, vendor: -1, amount: -1, debit: -1, credit: -1, category: -1, type: -1 };
 
-        for (let r = 0; r < Math.min(10, rows.length); r++) {
-          const lowerCols = rows[r].map(c => c.toLowerCase());
-          const hasDate = lowerCols.some(c => c.includes('date') || c.includes('post'));
-          const hasAmt = lowerCols.some(c => c.includes('amount') || c.includes('total') || c.includes('debit') || c.includes('credit') || c.includes('charge'));
-          if (hasDate || hasAmt) {
-            headerIdx = r;
-            lowerCols.forEach((col, idx) => {
-              if (colMap.date === -1 && (col.includes('post date') || col.includes('trans date') || col.includes('transaction date') || col === 'date' || col.includes('date'))) colMap.date = idx;
-              if (colMap.card === -1 && (col.includes('card') || col.includes('last 4') || col.includes('last four') || col.includes('account') || col.includes('acct'))) colMap.card = idx;
-              if (colMap.vendor === -1 && (col.includes('vendor') || col.includes('merchant') || col.includes('description') || col.includes('payee') || col.includes('name') || col.includes('memo'))) colMap.vendor = idx;
-              if (colMap.debit === -1 && col.includes('debit')) colMap.debit = idx;
-              if (colMap.credit === -1 && col.includes('credit') && !col.includes('card')) colMap.credit = idx;
-              if (colMap.amount === -1 && (col.includes('amount') || col.includes('total') || col.includes('charge')) && !col.includes('debit') && !col.includes('credit')) colMap.amount = idx;
-              if (colMap.category === -1 && col.includes('category')) colMap.category = idx;
-              if (colMap.type === -1 && (col === 'type' || col.includes('trans type') || col.includes('transaction type'))) colMap.type = idx;
-            });
-            break;
-          }
-        }
-
-        const startRow = headerIdx >= 0 ? headerIdx + 1 : 0;
-        const hasSplitDebitCredit = (colMap.debit >= 0 && colMap.credit >= 0);
-        const stagingRows = [];
-
-        for (let i = startRow; i < rows.length; i++) {
-          const cols = rows[i];
-          if (cols.length < 2) continue;
-
-          let postDate = colMap.date >= 0 ? parseStrictDateCell(cols[colMap.date]) : null;
-          let vendor = colMap.vendor >= 0 ? cols[colMap.vendor] : null;
-          const category = colMap.category >= 0 ? cols[colMap.category] : '';
-          const transType = colMap.type >= 0 ? cols[colMap.type] : '';
-          let last4 = null;
-
-          if (colMap.card >= 0 && cols[colMap.card]) {
-            const rawCardCell = cols[colMap.card].trim();
-            const digits = rawCardCell.replace(/\D/g, '');
-            if (digits.length >= 4) {
-              last4 = digits.slice(-4);
-            } else if (digits.length >= 1 && digits.length <= 3 && !/[a-zA-Z]/.test(rawCardCell) && !rawCardCell.includes('.')) {
-              last4 = digits.padStart(4, '0');
+          for (let r = 0; r < Math.min(10, rows.length); r++) {
+            const lowerCols = rows[r].map(c => c.toLowerCase());
+            const hasDate = lowerCols.some(c => c.includes('date') || c.includes('post'));
+            const hasAmt = lowerCols.some(c => c.includes('amount') || c.includes('total') || c.includes('debit') || c.includes('credit') || c.includes('charge'));
+            if (hasDate || hasAmt) {
+              headerIdx = r;
+              lowerCols.forEach((col, idx) => {
+                if (colMap.date === -1 && (col.includes('post date') || col.includes('trans date') || col.includes('transaction date') || col === 'date' || col.includes('date'))) colMap.date = idx;
+                if (colMap.card === -1 && (col.includes('card') || col.includes('last 4') || col.includes('last four') || col.includes('account') || col.includes('acct'))) colMap.card = idx;
+                if (colMap.vendor === -1 && (col.includes('vendor') || col.includes('merchant') || col.includes('description') || col.includes('payee') || col.includes('name') || col.includes('memo'))) colMap.vendor = idx;
+                if (colMap.debit === -1 && col.includes('debit')) colMap.debit = idx;
+                if (colMap.credit === -1 && col.includes('credit') && !col.includes('card')) colMap.credit = idx;
+                if (colMap.amount === -1 && (col.includes('amount') || col.includes('total') || col.includes('charge')) && !col.includes('debit') && !col.includes('credit')) colMap.amount = idx;
+                if (colMap.category === -1 && col.includes('category')) colMap.category = idx;
+                if (colMap.type === -1 && (col === 'type' || col.includes('trans type') || col.includes('transaction type'))) colMap.type = idx;
+              });
+              break;
             }
           }
 
-          if (!postDate) {
-            for (let c = 0; c < cols.length; c++) {
-              const d = parseStrictDateCell(cols[c]);
-              if (d) { postDate = d; break; }
-            }
-          }
+          const startRow = headerIdx >= 0 ? headerIdx + 1 : 0;
+          const hasSplitDebitCredit = (colMap.debit >= 0 && colMap.credit >= 0);
+          const stagingRows = [];
 
-          if (!vendor) {
-            for (let c = 0; c < cols.length; c++) {
-              if (c === colMap.date || c === colMap.card || c === colMap.amount || c === colMap.debit || c === colMap.credit) continue;
-              const cell = cols[c];
-              if (!cell || parseStrictDateCell(cell) || parseStrictCurrencyCell(cell) !== null) continue;
-              if (/[a-zA-Z]{2,}/.test(cell)) { vendor = cell; break; }
-            }
-          }
+          for (let i = startRow; i < rows.length; i++) {
+            const cols = rows[i];
+            if (cols.length < 2) continue;
 
-          if (isCardBillPaymentRow(vendor, category, transType)) {
-            skippedPayments++;
-            continue;
-          }
+            let postDate = colMap.date >= 0 ? parseStrictDateCell(cols[colMap.date]) : null;
+            let vendor = colMap.vendor >= 0 ? cols[colMap.vendor] : null;
+            const category = colMap.category >= 0 ? cols[colMap.category] : '';
+            const transType = colMap.type >= 0 ? cols[colMap.type] : '';
+            let last4 = null;
 
-          let amount = null;
-          let fromSplitCols = false;
-
-          if (hasSplitDebitCredit) {
-            const dVal = parseStrictCurrencyCell(cols[colMap.debit]);
-            const cVal = parseStrictCurrencyCell(cols[colMap.credit]);
-            if (dVal !== null && Math.abs(dVal) > 0) {
-              amount = Math.abs(dVal);
-              fromSplitCols = true;
-            } else if (cVal !== null && Math.abs(cVal) > 0) {
-              amount = -Math.abs(cVal);
-              fromSplitCols = true;
-            }
-          }
-
-          if (amount === null && colMap.amount >= 0) {
-            amount = parseStrictCurrencyCell(cols[colMap.amount]);
-          } else if (amount === null && colMap.debit >= 0) {
-            const dVal = parseStrictCurrencyCell(cols[colMap.debit]);
-            if (dVal !== null && Math.abs(dVal) > 0) { amount = Math.abs(dVal); fromSplitCols = true; }
-          } else if (amount === null && colMap.credit >= 0) {
-            const cVal = parseStrictCurrencyCell(cols[colMap.credit]);
-            if (cVal !== null && Math.abs(cVal) > 0) { amount = -Math.abs(cVal); fromSplitCols = true; }
-          }
-
-          if (amount === null) {
-            for (let c = cols.length - 1; c >= 0; c--) {
-              if (c === colMap.date || c === colMap.card || c === colMap.vendor) continue;
-              const a = parseStrictCurrencyCell(cols[c]);
-              if (a !== null && Math.abs(a) > 0) { amount = a; break; }
-            }
-          }
-
-          if (!last4 && colMap.card === -1) {
-            for (let c = 0; c < cols.length; c++) {
-              if (c === colMap.date || c === colMap.amount || c === colMap.debit || c === colMap.credit || c === colMap.vendor) continue;
-              const cell = (cols[c] || '').trim();
-              if (!cell || parseStrictDateCell(cell) || cell.includes('.') || cell.includes('#') || /[a-zA-Z]/.test(cell)) continue;
-              const d = cell.replace(/\D/g, '');
-              if (d.length === 4 || (d.length >= 12 && d.length <= 19)) {
-                last4 = d.slice(-4);
-                break;
-              }
-              if (d.length >= 1 && d.length <= 3) {
-                const padded = d.padStart(4, '0');
-                if (isKnownRosterCard(padded)) { last4 = padded; break; }
+            if (colMap.card >= 0 && cols[colMap.card]) {
+              const rawCardCell = cols[colMap.card].trim();
+              const digits = rawCardCell.replace(/\D/g, '');
+              if (digits.length >= 4) {
+                last4 = digits.slice(-4);
+              } else if (digits.length >= 1 && digits.length <= 3 && !/[a-zA-Z]/.test(rawCardCell) && !rawCardCell.includes('.')) {
+                last4 = digits.padStart(4, '0');
               }
             }
-          }
 
-          if (last4 && isStoreNumberFromVendor(last4, vendor)) last4 = null;
-          if (amount === null && !postDate) continue;
-
-          stagingRows.push({ rowIndex: i, postDate, vendor, last4, amount, fromSplitCols, transType });
-        }
-
-        const singleColAmts = stagingRows.filter(r => !r.fromSplitCols && r.amount !== null && r.amount !== 0);
-        const negCount = singleColAmts.filter(r => r.amount < 0).length;
-        const posCount = singleColAmts.filter(r => r.amount > 0).length;
-        const invertSingleColSigns = singleColAmts.length >= 2 && negCount > posCount && (negCount / singleColAmts.length) >= 0.6;
-
-        for (const r of stagingRows) {
-          let finalAmt = r.amount;
-          if (finalAmt !== null && !r.fromSplitCols) {
-            if (invertSingleColSigns) finalAmt = -finalAmt;
-            if (/\b(refund|return|credit)\b/i.test(r.transType || '') && !/credit\s*card/i.test(r.transType || '')) {
-              finalAmt = -Math.abs(finalAmt);
+            if (!postDate) {
+              for (let c = 0; c < cols.length; c++) {
+                const d = parseStrictDateCell(cols[c]);
+                if (d) { postDate = d; break; }
+              }
             }
-          }
-          if (finalAmt !== null && finalAmt < 0) refundCount++;
 
-          const card = r.last4 ? state.cards.find(c => c.last_four === r.last4) : null;
-          const rowObj = {
-            id: `stmt-${Date.now()}-${added}-${r.rowIndex}`,
-            post_date: r.postDate,
-            card_id: card ? card.id : null,
-            last_four: r.last4,
-            vendor: r.vendor ? r.vendor.toUpperCase() : null,
-            amount: finalAmt,
-            is_statement_row: true,
-            reconciled_with_statement: false,
-            status: 'missing',
-            job_id: null,
-            cost_code_id: null,
-            receipt_image: null
-          };
-          state.statementLines.push(rowObj);
-          newlyAdded.push(rowObj);
-          added++;
+            if (!vendor) {
+              for (let c = 0; c < cols.length; c++) {
+                if (c === colMap.date || c === colMap.card || c === colMap.amount || c === colMap.debit || c === colMap.credit) continue;
+                const cell = cols[c];
+                if (!cell || parseStrictDateCell(cell) || parseStrictCurrencyCell(cell) !== null) continue;
+                if (/[a-zA-Z]{2,}/.test(cell)) { vendor = cell; break; }
+              }
+            }
+
+            if (isCardBillPaymentRow(vendor, category, transType)) {
+              skippedPayments++;
+              continue;
+            }
+
+            let amount = null;
+            let fromSplitCols = false;
+
+            if (hasSplitDebitCredit) {
+              const dVal = parseStrictCurrencyCell(cols[colMap.debit]);
+              const cVal = parseStrictCurrencyCell(cols[colMap.credit]);
+              if (dVal !== null && Math.abs(dVal) > 0) {
+                amount = Math.abs(dVal);
+                fromSplitCols = true;
+              } else if (cVal !== null && Math.abs(cVal) > 0) {
+                amount = -Math.abs(cVal);
+                fromSplitCols = true;
+              }
+            }
+
+            if (amount === null && colMap.amount >= 0) {
+              amount = parseStrictCurrencyCell(cols[colMap.amount]);
+            } else if (amount === null && colMap.debit >= 0) {
+              const dVal = parseStrictCurrencyCell(cols[colMap.debit]);
+              if (dVal !== null && Math.abs(dVal) > 0) { amount = Math.abs(dVal); fromSplitCols = true; }
+            } else if (amount === null && colMap.credit >= 0) {
+              const cVal = parseStrictCurrencyCell(cols[colMap.credit]);
+              if (cVal !== null && Math.abs(cVal) > 0) { amount = -Math.abs(cVal); fromSplitCols = true; }
+            }
+
+            if (amount === null) {
+              for (let c = cols.length - 1; c >= 0; c--) {
+                if (c === colMap.date || c === colMap.card || c === colMap.vendor) continue;
+                const a = parseStrictCurrencyCell(cols[c]);
+                if (a !== null && Math.abs(a) > 0) { amount = a; break; }
+              }
+            }
+
+            if (!last4 && colMap.card === -1) {
+              for (let c = 0; c < cols.length; c++) {
+                if (c === colMap.date || c === colMap.amount || c === colMap.debit || c === colMap.credit || c === colMap.vendor) continue;
+                const cell = (cols[c] || '').trim();
+                if (!cell || parseStrictDateCell(cell) || cell.includes('.') || cell.includes('#') || /[a-zA-Z]/.test(cell)) continue;
+                const d = cell.replace(/\D/g, '');
+                if (d.length === 4 || (d.length >= 12 && d.length <= 19)) {
+                  last4 = d.slice(-4);
+                  break;
+                }
+                if (d.length >= 1 && d.length <= 3) {
+                  const padded = d.padStart(4, '0');
+                  if (isKnownRosterCard(padded)) { last4 = padded; break; }
+                }
+              }
+            }
+
+            if (last4 && isStoreNumberFromVendor(last4, vendor)) last4 = null;
+            if (amount === null && !postDate) continue;
+
+            stagingRows.push({ rowIndex: i, postDate, vendor, last4, amount, fromSplitCols, transType });
+          }
+
+          const singleColAmts = stagingRows.filter(r => !r.fromSplitCols && r.amount !== null && r.amount !== 0);
+          const negCount = singleColAmts.filter(r => r.amount < 0).length;
+          const posCount = singleColAmts.filter(r => r.amount > 0).length;
+          const invertSingleColSigns = singleColAmts.length >= 2 && negCount > posCount && (negCount / singleColAmts.length) >= 0.6;
+
+          for (const r of stagingRows) {
+            let finalAmt = r.amount;
+            if (finalAmt !== null && !r.fromSplitCols) {
+              if (invertSingleColSigns) finalAmt = -finalAmt;
+              if (/\b(refund|return|credit)\b/i.test(r.transType || '') && !/credit\s*card/i.test(r.transType || '')) {
+                finalAmt = -Math.abs(finalAmt);
+              }
+            }
+            if (finalAmt !== null && finalAmt < 0) refundCount++;
+
+            const card = r.last4 ? state.cards.find(c => c.last_four === r.last4) : null;
+            const rowObj = {
+              id: `stmt-${Date.now()}-${added}-${r.rowIndex}`,
+              post_date: r.postDate,
+              card_id: card ? card.id : null,
+              last_four: r.last4,
+              vendor: r.vendor ? r.vendor.toUpperCase() : null,
+              amount: finalAmt,
+              is_statement_row: true,
+              reconciled_with_statement: false,
+              status: 'missing',
+              job_id: null,
+              cost_code_id: null,
+              receipt_image: null
+            };
+            state.statementLines.push(rowObj);
+            newlyAdded.push(rowObj);
+            added++;
+          }
         }
+
+        const scrubbed = scrubBogusStatementCardNumbers(state.statementLines, state.cards);
+        const { matchedItems, removedIds } = reconcileAllExistingItems();
+        await persistBatchStatementLines([...newlyAdded, ...scrubbed, ...matchedItems], removedIds);
+        openAdminPage('reconcile');
+
+        const summaryParts = [`Imported ${added} Statement Line${added === 1 ? '' : 's'}`];
+        if (refundCount > 0) summaryParts.push(`${refundCount} Refund${refundCount === 1 ? '' : 's'}`);
+        if (skippedPayments > 0) summaryParts.push(`Skipped ${skippedPayments} Payment${skippedPayments === 1 ? '' : 's'}`);
+        showSimpleToast(summaryParts.join(' • '), added === 0);
+      } finally {
+        bulkOperationInFlight = false;
       }
-
-      const scrubbed = scrubBogusStatementCardNumbers(state.statementLines, state.cards);
-      const { matchedItems, removedIds } = reconcileAllExistingItems();
-      await persistBatchStatementLines([...newlyAdded, ...scrubbed, ...matchedItems], removedIds);
-      openAdminPage('reconcile');
-
-      const summaryParts = [`Imported ${added} Statement Line${added === 1 ? '' : 's'}`];
-      if (refundCount > 0) summaryParts.push(`${refundCount} Refund${refundCount === 1 ? '' : 's'}`);
-      if (skippedPayments > 0) summaryParts.push(`Skipped ${skippedPayments} Payment${skippedPayments === 1 ? '' : 's'}`);
-      showSimpleToast(summaryParts.join(' • '), added === 0);
     }
 
     async function handleReceiptBatchImport(event) {
@@ -2565,83 +2908,102 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       let filesDone = 0;
       let filesProcessed = 0;
       let filesFailed = 0;
+      let duplicatesSkipped = 0;
       const collectedParts = [];
 
-      if (statusEl) {
-        statusEl.textContent = `Converting & fast-scanning 0 of ${totalFiles} file(s) (4× Gemini 4 Hydrogen)...`;
-      }
-
-      await runWorkerPool(fileBatches, WORKER_COUNT, async batch => {
-        // Decode batch (normal images parallel, HEIC auto-serialized via withHeicDecodeLock)
-        const decoded = await Promise.all(batch.map(async file => {
-          const media = await processFileToDataUrl(file);
-          return { file, media };
-        }));
-
-        const standardGroup = [];
-        const pdfGroup = [];
-        for (const entry of decoded) {
-          if (!entry.media || !entry.media.ok) {
-            filesFailed++;
-            filesDone++;
-            console.warn('[Batch Import] Skipped unreadable file:', entry.file.name, entry.media?.error);
-            continue;
-          }
-          if (entry.media.isMultiPagePdf) pdfGroup.push(entry);
-          else standardGroup.push(entry);
+      bulkOperationInFlight = true;
+      try {
+        if (statusEl) {
+          statusEl.textContent = `Converting & fast-scanning 0 of ${totalFiles} file(s) (4× Gemini 4 Hydrogen)...`;
         }
 
-        if (standardGroup.length > 0) {
-          const batchResults = await batchScanReceiptsMultiImage(standardGroup.map(g => g.media));
-          standardGroup.forEach((g, idx) => {
-            g.media.sourceCanvas = null; // Free canvas memory immediately
-            const parts = batchResults[idx] || [];
-            parts.forEach(part => collectedParts.push(part));
+        await runWorkerPool(fileBatches, WORKER_COUNT, async batch => {
+          const decoded = await Promise.all(batch.map(async file => {
+            const media = await processFileToDataUrl(file);
+            return { file, media };
+          }));
+
+          const standardGroup = [];
+          const pdfGroup = [];
+          for (const entry of decoded) {
+            if (!entry.media || !entry.media.ok) {
+              filesFailed++;
+              filesDone++;
+              console.warn('[Batch Import] Skipped unreadable file:', entry.file.name, entry.media?.error);
+              continue;
+            }
+            if (entry.media.isMultiPagePdf) pdfGroup.push(entry);
+            else standardGroup.push(entry);
+          }
+
+          if (standardGroup.length > 0) {
+            const batchResults = await batchScanReceiptsMultiImage(standardGroup.map(g => g.media));
+            standardGroup.forEach((g, idx) => {
+              g.media.sourceCanvas = null;
+              const parts = batchResults[idx] || [];
+              parts.forEach(part => collectedParts.push(part));
+              filesProcessed++;
+              filesDone++;
+            });
+          }
+
+          for (const g of pdfGroup) {
+            const ocr = await extractReceiptOcrStrict(g.media);
+            g.media.sourceCanvas = null;
+            collectedParts.push({ index: 1, totalSplit: 1, displayDataUrl: g.media.displayDataUrl, ocr });
             filesProcessed++;
             filesDone++;
-          });
-        }
+          }
 
-        for (const g of pdfGroup) {
-          const ocr = await extractReceiptOcrStrict(g.media);
-          g.media.sourceCanvas = null;
-          collectedParts.push({ index: 1, totalSplit: 1, displayDataUrl: g.media.displayDataUrl, ocr });
-          filesProcessed++;
-          filesDone++;
-        }
+          if (statusEl) {
+            statusEl.textContent = `Fast-scanned ${filesDone} of ${totalFiles} file(s) (${collectedParts.length} receipt(s) found)...`;
+          }
+        });
+
+        const touched = [];
+        collectedParts.forEach((item, idx) => {
+          // Auto-skip exact duplicate receipts during bulk folder imports when amount + date + card + vendor all match an existing photo
+          if (item.ocr.amount !== null && item.ocr.post_date && item.ocr.last_four) {
+            const dup = findPotentialDuplicateReceipt(item.ocr);
+            if (dup && vendorSimilarityScore(item.ocr.vendor, dup.fields.vendor) >= 20 && dup.fields.date === item.ocr.post_date) {
+              duplicatesSkipped++;
+              return;
+            }
+          }
+
+          const card = item.ocr.last_four ? state.cards.find(c => c.last_four === item.ocr.last_four) : null;
+          const integrated = integrateUploadedReceipt({
+            id: `batch-${Date.now()}-${idx}`,
+            post_date: item.ocr.post_date,
+            card_id: card ? card.id : null,
+            last_four: item.ocr.last_four,
+            vendor: item.ocr.vendor,
+            amount: item.ocr.amount,
+            job_id: null,
+            cost_code_id: null,
+            receipt_image: item.displayDataUrl
+          });
+          if (integrated) touched.push(integrated);
+        });
+
+        await persistBatchStatementLines(touched, [], msg => {
+          if (statusEl) statusEl.textContent = msg;
+        });
+
+        const addedCount = collectedParts.length - duplicatesSkipped;
+        const notes = [];
+        if (duplicatesSkipped > 0) notes.push(`${duplicatesSkipped} duplicate(s) skipped`);
+        if (filesFailed > 0) notes.push(`${filesFailed} unreadable skipped`);
+        const suffix = notes.length > 0 ? ` (${notes.join(', ')})` : '';
 
         if (statusEl) {
-          statusEl.textContent = `Fast-scanned ${filesDone} of ${totalFiles} file(s) (${collectedParts.length} receipt(s) found)...`;
+          statusEl.textContent = `Completed: Scanned ${filesProcessed} file(s) into ${addedCount} receipt(s).${suffix}`;
         }
-      });
-
-      const touched = [];
-      collectedParts.forEach((item, idx) => {
-        const card = item.ocr.last_four ? state.cards.find(c => c.last_four === item.ocr.last_four) : null;
-        const integrated = integrateUploadedReceipt({
-          id: `batch-${Date.now()}-${idx}`,
-          post_date: item.ocr.post_date,
-          card_id: card ? card.id : null,
-          last_four: item.ocr.last_four,
-          vendor: item.ocr.vendor,
-          amount: item.ocr.amount,
-          job_id: null,
-          cost_code_id: null,
-          receipt_image: item.displayDataUrl
-        });
-        if (integrated) touched.push(integrated);
-      });
-
-      await persistBatchStatementLines(touched, [], msg => {
-        if (statusEl) statusEl.textContent = msg;
-      });
-
-      const failNote = filesFailed > 0 ? ` (${filesFailed} unreadable file(s) skipped)` : '';
-      if (statusEl) {
-        statusEl.textContent = `Completed: Scanned ${filesProcessed} file(s) into ${collectedParts.length} receipt(s).${failNote}`;
+        openAdminPage('reconcile');
+        showSimpleToast(`Scanned ${addedCount} Receipt(s)${suffix}`, filesFailed > 0);
+      } finally {
+        bulkOperationInFlight = false;
       }
-      openAdminPage('reconcile');
-      showSimpleToast(`Scanned ${collectedParts.length} Receipt(s)${failNote}`, filesFailed > 0);
     }
 
     // =========================================================================
@@ -2692,7 +3054,17 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       }
     }
 
-    function updateCrewCostCodeDropdown() {
+    function getActiveClockedInCoding(empId) {
+      if (!empId) return null;
+      const ac = window.ACTTimeEngine?.state?.activeClocks?.[empId];
+      if (!ac || !ac.jobId) return null;
+      return {
+        jobId: ac.jobId,
+        costCodeId: ac.costCodeId || ''
+      };
+    }
+
+    function updateCrewCostCodeDropdown(preferredCcId = '') {
       ensureCrewCustomJobInputs();
       const crewJobEl = document.getElementById('crewJobSelect');
       const crewCcEl = document.getElementById('crewCostCodeSelect');
@@ -2709,7 +3081,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
       if (isNotListed) return;
 
-      const prevCcId = crewCcEl.value;
+      const prevCcId = preferredCcId || crewCcEl.value;
       if (!selectedJobId) {
         crewCcEl.innerHTML = `<option value="">-- Select a Job Name First --</option>`;
         return;
@@ -2726,37 +3098,90 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const emp = state.employees.find(e => e.id === activeCrewEmployeeId) || state.employees.find(e => e.active !== false) || state.employees[0];
       const card = emp ? state.cards.find(c => c.assigned_employee_id === emp.id) : null;
 
+      if (emp?.id !== lastCrewViewEmpId) {
+        lastCrewViewEmpId = emp?.id || null;
+        crewJobUserTouched = false;
+        crewAutoSelectedJobName = '';
+        targetedStatementId = null;
+      }
+
       const nameEl = document.getElementById('crewHeaderName');
       const cardEl = document.getElementById('crewHeaderCard');
       if (nameEl) nameEl.textContent = emp ? emp.full_name : 'No Employee Selected';
       if (cardEl) cardEl.textContent = card ? `•••• ${card.last_four}` : '•••• ----';
 
+      // Tap-to-upload Missing Receipt Needed list
       const myMissing = card ? state.statementLines.filter(s => !s.receipt_image && s.last_four === card.last_four) : [];
       const alertEl = document.getElementById('crewMissingAlert');
       const textEl = document.getElementById('crewMissingText');
       if (alertEl) alertEl.classList.toggle('hidden', myMissing.length === 0);
       if (textEl) {
-        textEl.innerHTML = myMissing.map(m =>
-          `<div>${escCoreHtml(m.vendor || 'Unknown')} — <strong>${formatSignedCurrency(m.amount || 0)}</strong>${Number(m.amount) < 0 ? ' (Refund)' : ''} (${m.post_date || 'No Date'})</div>`
-        ).join('');
+        textEl.innerHTML = myMissing.map(m => `
+          <button type="button" onclick="openMissingReceiptUploadPrompt('${m.id}')"
+            class="w-full text-left flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-black/15 hover:bg-black/25 border border-red-500/40 transition">
+            <div class="min-w-0">
+              <div class="font-bold truncate">${escCoreHtml(m.vendor || 'Unknown')}</div>
+              <div class="text-[11px] opacity-90 font-mono">
+                <strong>${formatSignedCurrency(m.amount || 0)}</strong>${Number(m.amount) < 0 ? ' (Refund)' : ''} • ${escCoreHtml(m.post_date || 'No Date')}
+              </div>
+            </div>
+            <span class="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold text-[11px] shrink-0 shadow-xs">
+              📷 Upload
+            </span>
+          </button>
+        `).join('');
       }
 
       const crewJobEl = document.getElementById('crewJobSelect');
-      const prevCrewJobId = crewJobEl ? crewJobEl.value : '';
+      let desiredJobId = crewJobEl ? crewJobEl.value : '';
+      let desiredCcId = '';
+
+      // Auto-select active clocked-in job & cost code from Timekeeping if user hasn't manually chosen one
+      if (!crewJobUserTouched && !desiredJobId && emp) {
+        const activeClock = getActiveClockedInCoding(emp.id);
+        if (activeClock && activeClock.jobId) {
+          if (window.isCustomEntryId(activeClock.jobId)) {
+            desiredJobId = window.NOT_LISTED_JOB_ID;
+            crewAutoSelectedJobName = window.getCustomEntryText(activeClock.jobId);
+            ensureCrewCustomJobInputs();
+            const cjInp = document.getElementById('crewCustomJobInput');
+            const ccInp = document.getElementById('crewCustomCostCodeInput');
+            if (cjInp && !cjInp.value) cjInp.value = window.getCustomEntryText(activeClock.jobId);
+            if (ccInp && !ccInp.value && window.isCustomEntryId(activeClock.costCodeId)) {
+              ccInp.value = window.getCustomEntryText(activeClock.costCodeId);
+            }
+          } else if (state.jobs.some(j => j.id === activeClock.jobId)) {
+            desiredJobId = activeClock.jobId;
+            desiredCcId = activeClock.costCodeId || '';
+            const jObj = findJobAnywhere(activeClock.jobId);
+            crewAutoSelectedJobName = jObj ? jObj.name : '';
+          }
+        }
+      }
+
       if (crewJobEl) {
-        const jobOpts = state.jobs.map(j => `<option value="${j.id}" ${j.id === prevCrewJobId ? 'selected' : ''}>${escCoreHtml(j.name)}</option>`).join('');
+        const jobOpts = state.jobs.map(j => `<option value="${j.id}" ${j.id === desiredJobId ? 'selected' : ''}>${escCoreHtml(j.name)}</option>`).join('');
         crewJobEl.innerHTML =
           `<option value="">-- Select Job Name --</option>` +
           jobOpts +
-          `<option value="${window.NOT_LISTED_JOB_ID}" ${prevCrewJobId === window.NOT_LISTED_JOB_ID ? 'selected' : ''}>Not Listed</option>`;
+          `<option value="${window.NOT_LISTED_JOB_ID}" ${desiredJobId === window.NOT_LISTED_JOB_ID ? 'selected' : ''}>Not Listed</option>`;
         crewJobEl.onchange = () => {
+          crewJobUserTouched = true;
+          crewAutoSelectedJobName = '';
+          updateCrewAutoJobHint();
           updateCrewCostCodeDropdown();
           if (crewJobEl.value === window.NOT_LISTED_JOB_ID) {
             document.getElementById('crewCustomJobInput')?.focus();
           }
         };
       }
-      updateCrewCostCodeDropdown();
+      updateCrewAutoJobHint();
+      updateCrewCostCodeDropdown(desiredCcId);
+
+      const crewCcEl = document.getElementById('crewCostCodeSelect');
+      if (crewCcEl) {
+        crewCcEl.onchange = () => { crewJobUserTouched = true; };
+      }
 
       const histEl = document.getElementById('crewHistoryList');
       if (!histEl) return;
@@ -2816,6 +3241,23 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           </div>
         `;
       }).join('') || `<p class="text-xs text-slate-500 py-2">No receipts uploaded yet.</p>`;
+    }
+
+    function updateCrewAutoJobHint() {
+      const crewJobEl = document.getElementById('crewJobSelect');
+      if (!crewJobEl || !crewJobEl.parentNode) return;
+      let hintEl = document.getElementById('crewAutoClockJobHint');
+      if (!crewAutoSelectedJobName) {
+        if (hintEl) hintEl.remove();
+        return;
+      }
+      if (!hintEl) {
+        hintEl = document.createElement('div');
+        hintEl.id = 'crewAutoClockJobHint';
+        hintEl.className = 'text-[10px] font-semibold text-sky-400 mt-1';
+        crewJobEl.parentNode.appendChild(hintEl);
+      }
+      hintEl.textContent = '⏱ Auto-selected from your active Time Clock';
     }
 
     window.renderReceiptsAdminView = function renderReceiptsAdminView() {
@@ -2988,7 +3430,36 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       a.click();
     }
 
-    // If app-core.js already hydrated state before receipts.js finished loading, sync UI immediately
+    // =========================================================================
+    // 11. BOOTSTRAP: REALTIME LISTENER & TIMEKEEPING ACTIVE-JOB BRIDGE
+    // =========================================================================
+    window.addEventListener('online', () => {
+      initReceiptsRealtime();
+    });
+
+    function hookTimekeepingActiveJobBridge() {
+      if (window.ACTTimeEngine && typeof window.ACTTimeEngine.subscribe === 'function') {
+        window.ACTTimeEngine.subscribe(() => {
+          if (!crewJobUserTouched && stagedReceiptsList.length === 0) {
+            const crewJobEl = document.getElementById('crewJobSelect');
+            if (crewJobEl && !crewJobEl.value) {
+              renderCrewView();
+            }
+          }
+        });
+      }
+    }
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', () => {
+        initReceiptsRealtime();
+        setTimeout(hookTimekeepingActiveJobBridge, 400);
+      });
+    } else {
+      initReceiptsRealtime();
+      setTimeout(hookTimekeepingActiveJobBridge, 400);
+    }
+
     if (typeof state !== 'undefined' && Array.isArray(state.statementLines) && state.statementLines.length > 0) {
       window.postLoadReceiptsCleanup(state);
       if (typeof renderAll === 'function') renderAll();
