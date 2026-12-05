@@ -1,0 +1,2166 @@
+// =========================================================================
+// ACT MASTER - RECEIPTS ENGINE (receipts-engine.js)
+// Media processing (multi-tier HEIC, vertical PDF stitching), 4x batched
+// Gemini 4 Hydrogen OCR + splitter, signed refund/payment CSV importer w/
+// duplicate protection, roster-aware reconciliation, Storage orphan cleanup,
+// parallel uploads, and Broadcast + tab-focus live sync.
+// Depends on globals from app-core.js.
+// =========================================================================
+
+    let bulkOperationInFlight = false;
+    let receiptsBroadcastChannel = null;
+    let receiptsLivePullTimer = null;
+    let receiptsLivePullInFlight = false;
+    let lastLocalReceiptWriteAt = 0;
+    let lastFocusSyncAt = 0;
+
+    // Shared visual styles per reconciliation stage (used by receipts-ui.js)
+    const RECEIPT_STAGE_STYLES = {
+      matched: {
+        crewCard: 'bg-emerald-950/30 border-emerald-500/40 hover:bg-emerald-950/50',
+        adminRow: 'bg-emerald-950/30 border border-emerald-500/30 hover:bg-emerald-950/50',
+        amount: 'text-emerald-400',
+        banner: 'p-2.5 rounded-xl bg-emerald-950/60 border border-emerald-500/40 text-emerald-200 text-xs flex items-center justify-between gap-2'
+      },
+      unlinked_ready: {
+        crewCard: 'bg-amber-950/35 border-amber-500/50 hover:bg-amber-950/55',
+        adminRow: 'bg-amber-950/40 border border-amber-500/50 hover:bg-amber-950/60',
+        amount: 'text-amber-300',
+        banner: 'p-2.5 rounded-xl bg-amber-950/60 border border-amber-500/50 text-amber-200 text-xs flex items-center justify-between gap-2'
+      },
+      linked_missing: {
+        crewCard: 'bg-sky-950/35 border-sky-500/45 hover:bg-sky-950/55',
+        adminRow: 'bg-sky-950/40 border border-sky-500/45 hover:bg-sky-950/60',
+        amount: 'text-sky-400',
+        banner: 'p-2.5 rounded-xl bg-sky-950/60 border border-sky-500/50 text-sky-200 text-xs flex items-center justify-between gap-2'
+      },
+      missing: {
+        crewCard: 'bg-red-950/30 border-red-500/40 hover:bg-red-950/50',
+        adminRow: 'bg-red-950/40 border border-red-500/40 hover:bg-red-950/60',
+        amount: 'text-red-400',
+        banner: 'p-2.5 rounded-xl bg-red-950/60 border border-red-500/40 text-red-200 text-xs flex items-center justify-between gap-2'
+      }
+    };
+
+    // Serialize WASM HEIC decoding so concurrent bulk workers never OOM mobile browsers
+    let heicDecodeTail = Promise.resolve();
+    function withHeicDecodeLock(fn) {
+      const next = heicDecodeTail.then(fn, fn);
+      heicDecodeTail = next.catch(() => {});
+      return next;
+    }
+
+    function releaseCanvas(canvas) {
+      if (!canvas) return;
+      try {
+        canvas.width = 0;
+        canvas.height = 0;
+      } catch (e) {}
+    }
+
+    // =========================================================================
+    // 1. SORTING, CURRENCY, ROSTER CARD & STATEMENT HYDRATION HELPERS
+    // =========================================================================
+    function sortJobsAlphabetically(jobsList) {
+      return [...(jobsList || [])].sort((a, b) =>
+        String(a?.name || '').trim().localeCompare(
+          String(b?.name || '').trim(),
+          undefined,
+          { numeric: true, sensitivity: 'base' }
+        )
+      );
+    }
+
+    function sortCostCodesNumerically(codesList) {
+      return [...(codesList || [])].sort((a, b) => {
+        const aKey = String(a?.sage_cost_code || a?.name || '').trim();
+        const bKey = String(b?.sage_cost_code || b?.name || '').trim();
+        const aNum = aKey.match(/^(\d+(?:\.\d+)?)/);
+        const bNum = bKey.match(/^(\d+(?:\.\d+)?)/);
+        if (aNum && bNum) {
+          const diff = parseFloat(aNum[1]) - parseFloat(bNum[1]);
+          if (diff !== 0) return diff;
+        } else if (aNum && !bNum) {
+          return -1;
+        } else if (!aNum && bNum) {
+          return 1;
+        }
+        const cmp = aKey.localeCompare(bKey, undefined, { numeric: true, sensitivity: 'base' });
+        if (cmp !== 0) return cmp;
+        return String(a?.name || '').trim().localeCompare(
+          String(b?.name || '').trim(),
+          undefined,
+          { numeric: true, sensitivity: 'base' }
+        );
+      });
+    }
+
+    function formatSignedCurrency(val) {
+      if (val === null || val === undefined || isNaN(Number(val))) return '';
+      const num = Number(val);
+      return `${num < 0 ? '-' : ''}$${Math.abs(num).toFixed(2)}`;
+    }
+
+    function getKnownCardSet(cardsList = state.cards) {
+      const set = new Set();
+      if (Array.isArray(cardsList)) {
+        for (const c of cardsList) {
+          if (c && c.last_four) set.add(String(c.last_four));
+        }
+      }
+      return set;
+    }
+
+    function isKnownRosterCard(last4, cardsOrSet = state.cards) {
+      if (!last4) return false;
+      const clean = String(last4).replace(/\D/g, '');
+      if (clean.length !== 4) return false;
+      if (cardsOrSet instanceof Set) return cardsOrSet.has(clean);
+      return Array.isArray(cardsOrSet) && cardsOrSet.some(c => c.last_four === clean);
+    }
+
+    function isStoreNumberFromVendor(last4, vendor, cardsOrSet = state.cards) {
+      if (!last4 || !vendor) return false;
+      const hasCards = cardsOrSet instanceof Set ? cardsOrSet.size > 0 : (Array.isArray(cardsOrSet) && cardsOrSet.length > 0);
+      if (!hasCards) return false;
+      const clean4 = String(last4).replace(/\D/g, '');
+      if (clean4.length !== 4) return false;
+      if (isKnownRosterCard(clean4, cardsOrSet)) return false;
+      return new RegExp(`(?:#|\\b)${clean4}\\b`).test(String(vendor));
+    }
+
+    function detachReceiptFromStatementRow(item) {
+      if (!item) return;
+      item.receipt_image = null;
+      item.ocr_vendor = null;
+      item.ocr_amount = null;
+      item.ocr_post_date = null;
+      item.ocr_last_four = null;
+      item.reconciled_with_statement = false;
+      item.is_statement_row = true;
+      item.status = 'missing';
+    }
+
+    function scrubBogusStatementCardNumbers(lines = state.statementLines, cardsList = state.cards) {
+      const knownSet = getKnownCardSet(cardsList);
+      if (!Array.isArray(lines) || knownSet.size === 0) return [];
+      const touched = [];
+      for (const s of lines) {
+        let changed = false;
+        if (isStoreNumberFromVendor(s.last_four, s.vendor, knownSet)) {
+          if (s.reconciled_with_statement && isKnownRosterCard(s.ocr_last_four, knownSet)) {
+            s.last_four = s.ocr_last_four;
+            const c = cardsList.find(x => x.last_four === s.last_four);
+            s.card_id = c ? c.id : null;
+          } else {
+            s.last_four = null;
+            s.card_id = null;
+          }
+          changed = true;
+        }
+        if (isStoreNumberFromVendor(s.ocr_last_four, s.ocr_vendor || s.vendor, knownSet)) {
+          s.ocr_last_four = isKnownRosterCard(s.last_four, knownSet) ? s.last_four : null;
+          changed = true;
+        }
+        if (changed) touched.push(s);
+      }
+      return touched;
+    }
+
+    function hydrateLinkedStatementFields(item, cardsList = state.cards, knownSet = null) {
+      if (!item) return item;
+      if (item.post_date) item.post_date = normalizeOcrDate(item.post_date) || item.post_date;
+      if (item.ocr_post_date) item.ocr_post_date = normalizeOcrDate(item.ocr_post_date) || item.ocr_post_date;
+
+      if (item.reconciled_with_statement) {
+        const cardSet = knownSet || getKnownCardSet(cardsList);
+        item.vendor = item.vendor || item.ocr_vendor || null;
+        item.amount = (item.amount !== null && item.amount !== undefined) ? item.amount : item.ocr_amount;
+        item.post_date = item.post_date || item.ocr_post_date || null;
+
+        const stmtCardKnown = isKnownRosterCard(item.last_four, cardSet);
+        const ocrCardKnown = isKnownRosterCard(item.ocr_last_four, cardSet);
+        const stmtCardBogus = isStoreNumberFromVendor(item.last_four, item.vendor, cardSet);
+        const ocrCardBogus = isStoreNumberFromVendor(item.ocr_last_four, item.ocr_vendor || item.vendor, cardSet);
+
+        let bestLast4 = null;
+        if (stmtCardKnown) bestLast4 = item.last_four;
+        else if (ocrCardKnown) bestLast4 = item.ocr_last_four;
+        else if (!stmtCardBogus && item.last_four) bestLast4 = item.last_four;
+        else if (!ocrCardBogus && item.ocr_last_four) bestLast4 = item.ocr_last_four;
+
+        item.last_four = bestLast4;
+        if (bestLast4 && Array.isArray(cardsList)) {
+          const card = cardsList.find(c => c.last_four === bestLast4);
+          if (card) item.card_id = card.id;
+        }
+
+        if (item.vendor) item.ocr_vendor = item.vendor;
+        if (item.amount !== null && item.amount !== undefined) item.ocr_amount = item.amount;
+        if (item.post_date) item.ocr_post_date = item.post_date;
+        item.ocr_last_four = bestLast4;
+      }
+      return item;
+    }
+
+    // Hooks invoked by app-core.js
+    window.postLoadReceiptsCleanup = function postLoadReceiptsCleanup(loadedState) {
+      if (!loadedState || !Array.isArray(loadedState.statementLines)) return;
+      const knownSet = getKnownCardSet(loadedState.cards);
+      loadedState.statementLines.forEach(row => hydrateLinkedStatementFields(row, loadedState.cards, knownSet));
+      scrubBogusStatementCardNumbers(loadedState.statementLines, loadedState.cards);
+      initReceiptsRealtime();
+    };
+
+    window.flushOfflineReceiptsQueue = async function flushOfflineReceiptsQueue(showToast = false) {
+      if (!isOnline || !Array.isArray(state.offlineQueue) || state.offlineQueue.length === 0) return;
+      const queued = state.offlineQueue.splice(0, state.offlineQueue.length);
+      const touched = [];
+      queued.forEach(item => {
+        let res = null;
+        if (item.target_statement_id) {
+          const target = state.statementLines.find(s => s.id === item.target_statement_id && !s.receipt_image);
+          if (target) res = applyReceiptOntoStatementLine(target, item);
+        }
+        if (!res) res = integrateUploadedReceipt(item);
+        if (res) touched.push(res);
+      });
+      await persistBatchStatementLines(touched, []);
+      if (showToast) showSimpleToast(`Synced ${queued.length} Offline Receipt(s)`, false);
+    };
+
+    // =========================================================================
+    // 2. BROADCAST + TAB-FOCUS SYNC, STORAGE ORPHAN CLEANUP & PARALLEL PERSIST
+    // =========================================================================
+    function initReceiptsRealtime() {
+      if (!supabaseClient || !isOnline || receiptsBroadcastChannel) return;
+      try {
+        receiptsBroadcastChannel = supabaseClient
+          .channel('act-receipts-broadcast', { config: { broadcast: { self: false } } })
+          .on('broadcast', { event: 'receipts_updated' }, () => {
+            scheduleReceiptsLivePull(450);
+          })
+          .subscribe();
+      } catch (e) {
+        receiptsBroadcastChannel = null;
+      }
+    }
+
+    function broadcastReceiptsChange() {
+      lastLocalReceiptWriteAt = Date.now();
+      if (!receiptsBroadcastChannel || !isOnline) return;
+      try {
+        receiptsBroadcastChannel.send({
+          type: 'broadcast',
+          event: 'receipts_updated',
+          payload: { ts: lastLocalReceiptWriteAt }
+        });
+      } catch (e) {}
+    }
+
+    function scheduleReceiptsLivePull(delayMs = 500) {
+      if (bulkOperationInFlight) return;
+      if (Date.now() - lastLocalReceiptWriteAt < 1400) return;
+      clearTimeout(receiptsLivePullTimer);
+      receiptsLivePullTimer = setTimeout(pullStatementLinesRealtime, delayMs);
+    }
+
+    async function pullStatementLinesRealtime() {
+      if (!supabaseClient || !isOnline || receiptsLivePullInFlight || bulkOperationInFlight) return;
+      if (typeof pendingSingleLineSaveTimer !== 'undefined' && pendingSingleLineSaveTimer) return;
+      if (typeof pendingSingleLineItem !== 'undefined' && pendingSingleLineItem) return;
+
+      receiptsLivePullInFlight = true;
+      try {
+        const { data, error } = await supabaseClient
+          .from('statement_lines')
+          .select('*')
+          .order('post_date', { ascending: false });
+
+        if (error || !Array.isArray(data)) return;
+
+        const knownSet = getKnownCardSet(state.cards);
+        const nextLines = data.map(row => hydrateLinkedStatementFields({
+          ...row,
+          amount: row.amount !== null && row.amount !== undefined ? Number(row.amount) : null,
+          ocr_amount: row.ocr_amount !== null && row.ocr_amount !== undefined ? Number(row.ocr_amount) : null
+        }, state.cards, knownSet));
+
+        scrubBogusStatementCardNumbers(nextLines, state.cards);
+        state.statementLines = nextLines;
+
+        try {
+          const db = await openDatabase();
+          db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
+        } catch (e) {}
+
+        const activeTag = document.activeElement?.tagName;
+        const isTyping = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
+        const hasStaged = typeof stagedReceiptsList !== 'undefined' && stagedReceiptsList.length > 0;
+        if (typeof window.renderReceiptsAdminView === 'function') {
+          window.renderReceiptsAdminView();
+        }
+        if (!isTyping && !hasStaged && typeof renderCrewView === 'function') {
+          renderCrewView();
+        }
+      } catch (err) {
+        console.warn('[Receipts] Live pull skipped:', err?.message || err);
+      } finally {
+        receiptsLivePullInFlight = false;
+      }
+    }
+
+    function handleAppFocusSync() {
+      if (!isOnline || !supabaseClient || bulkOperationInFlight) return;
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastFocusSyncAt < 8000) return;
+      lastFocusSyncAt = now;
+      scheduleReceiptsLivePull(250);
+    }
+
+    window.addEventListener('online', () => {
+      initReceiptsRealtime();
+      scheduleReceiptsLivePull(400);
+    });
+    document.addEventListener('visibilitychange', handleAppFocusSync);
+    window.addEventListener('focus', handleAppFocusSync);
+
+    function extractReceiptStoragePath(imageUrl) {
+      if (!imageUrl || typeof imageUrl !== 'string') return null;
+      const m = imageUrl.match(/\/storage\/v1\/object\/public\/receipts\/(.+?)(?:\?|$)/i);
+      return m ? decodeURIComponent(m[1]) : null;
+    }
+
+    // Removes an orphaned receipt file from Supabase Storage if no remaining row references it
+    async function deleteReceiptStorageFile(imageUrl) {
+      if (!supabaseClient || !isOnline || !imageUrl) return;
+      const storagePath = extractReceiptStoragePath(imageUrl);
+      if (!storagePath) return;
+      const stillReferenced = (state.statementLines || []).some(s => s.receipt_image === imageUrl);
+      if (stillReferenced) return;
+      try {
+        await supabaseClient.storage.from('receipts').remove([storagePath]);
+      } catch (err) {
+        console.warn('[Receipts] Storage orphan cleanup skipped:', err?.message || err);
+      }
+    }
+
+    async function saveAndBroadcastStatementLine(item) {
+      lastLocalReceiptWriteAt = Date.now();
+      await saveSingleStatementLine(item);
+      broadcastReceiptsChange();
+    }
+
+    async function runWorkerPool(items, concurrency, workerFn) {
+      const results = new Array(items.length);
+      let cursor = 0;
+      const workerCount = Math.min(Math.max(1, concurrency), items.length);
+
+      async function worker() {
+        while (cursor < items.length) {
+          const idx = cursor++;
+          results[idx] = await workerFn(items[idx], idx);
+        }
+      }
+
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      return results;
+    }
+
+    async function persistBatchStatementLines(touchedItems = [], deletedIds = [], onStatus = null) {
+      lastLocalReceiptWriteAt = Date.now();
+      const liveIds = new Set(state.statementLines.map(s => s.id));
+      const uniqueMap = new Map();
+      (touchedItems || []).forEach(item => {
+        if (item && liveIds.has(item.id)) uniqueMap.set(item.id, item);
+      });
+      const uniqueTouched = Array.from(uniqueMap.values());
+      const cleanDeleted = [...new Set((deletedIds || []).filter(Boolean))];
+
+      // 1. Upload any new base64 receipt JPEGs to Supabase Storage 6 in parallel
+      if (supabaseClient && isOnline) {
+        const toUpload = uniqueTouched.filter(
+          item => item.receipt_image && /^data:image\/(jpeg|jpg|png|webp);base64,/i.test(item.receipt_image)
+        );
+        if (toUpload.length > 0) {
+          let uploaded = 0;
+          await runWorkerPool(toUpload, 6, async item => {
+            item.receipt_image = await ensureReceiptUploadedToStorage(item.id, item.receipt_image);
+            uploaded++;
+            if (onStatus) onStatus(`Uploading receipt photos ${uploaded}/${toUpload.length}...`);
+          });
+        }
+      }
+
+      // 2. Write local IndexedDB snapshot once
+      try {
+        const db = await openDatabase();
+        db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
+      } catch (e) {}
+
+      if (!supabaseClient || !isOnline) return;
+
+      // 3. Delete merged/removed rows in chunks of 50
+      if (cleanDeleted.length > 0) {
+        if (onStatus) onStatus(`Syncing ${uniqueTouched.length} record(s) to cloud...`);
+        for (let i = 0; i < cleanDeleted.length; i += 50) {
+          const slice = cleanDeleted.slice(i, i + 50);
+          try {
+            await supabaseClient.from('statement_lines').delete().in('id', slice);
+          } catch (e) {}
+        }
+      }
+
+      // 4. Upsert ONLY touched statement_lines in chunks of 50
+      if (uniqueTouched.length > 0) {
+        if (onStatus) onStatus(`Saving ${uniqueTouched.length} record(s) to Supabase...`);
+        const mapped = uniqueTouched.map(mapStatementLineForSupabase);
+        for (let i = 0; i < mapped.length; i += 50) {
+          const slice = mapped.slice(i, i + 50);
+          try {
+            await supabaseClient.from('statement_lines').upsert(slice);
+          } catch (err) {
+            console.warn('Batch statement_lines upsert warning:', err);
+          }
+        }
+      }
+
+      broadcastReceiptsChange();
+    }
+
+    // =========================================================================
+    // 3. IMAGE PROCESSING, MULTI-TIER HEIC DECODER & VERTICAL PDF STITCHING
+    // =========================================================================
+    function scaleCanvasMax(sourceEl, maxDim) {
+      let w = sourceEl.width || sourceEl.naturalWidth || 1000;
+      let h = sourceEl.height || sourceEl.naturalHeight || 1000;
+      if (w > maxDim || h > maxDim) {
+        if (w > h) { h = Math.round((h * maxDim) / w); w = maxDim; }
+        else { w = Math.round((w * maxDim) / h); h = maxDim; }
+      }
+      const c = document.createElement('canvas');
+      c.width = w;
+      c.height = h;
+      c.getContext('2d').drawImage(sourceEl, 0, 0, w, h);
+      return c;
+    }
+
+    function scaleCanvasBounds(sourceEl, maxWidth, maxHeight) {
+      const sw = sourceEl.width || sourceEl.naturalWidth || 1000;
+      const sh = sourceEl.height || sourceEl.naturalHeight || 1000;
+      const ratio = Math.min(maxWidth / sw, maxHeight / sh, 1);
+      const w = Math.max(1, Math.round(sw * ratio));
+      const h = Math.max(1, Math.round(sh * ratio));
+      const c = document.createElement('canvas');
+      c.width = w;
+      c.height = h;
+      c.getContext('2d').drawImage(sourceEl, 0, 0, w, h);
+      return c;
+    }
+
+    function cropCanvasNormalized(sourceEl, box) {
+      const sw = sourceEl.width || sourceEl.naturalWidth;
+      const sh = sourceEl.height || sourceEl.naturalHeight;
+      let [ymin, xmin, ymax, xmax] = box;
+      const padY = (ymax - ymin) * 0.025;
+      const padX = (xmax - xmin) * 0.025;
+      ymin = Math.max(0, ymin - padY);
+      xmin = Math.max(0, xmin - padX);
+      ymax = Math.min(1000, ymax + padY);
+      xmax = Math.min(1000, xmax + padX);
+
+      const sx = Math.floor((xmin / 1000) * sw);
+      const sy = Math.floor((ymin / 1000) * sh);
+      const cw = Math.max(60, Math.floor(((xmax - xmin) / 1000) * sw));
+      const ch = Math.max(60, Math.floor(((ymax - ymin) / 1000) * sh));
+
+      const c = document.createElement('canvas');
+      c.width = cw;
+      c.height = ch;
+      c.getContext('2d').drawImage(sourceEl, sx, sy, cw, ch, 0, 0, cw, ch);
+      return c;
+    }
+
+    async function inspectImageMagicBytes(blob) {
+      try {
+        const buf = await blob.slice(0, 16).arrayBuffer();
+        const b = new Uint8Array(buf);
+        if (b.length >= 3 && b[0] === 0xFF && b[1] === 0xD8 && b[2] === 0xFF) return 'jpeg';
+        if (b.length >= 4 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47) return 'png';
+        if (b.length >= 4 && b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46) return 'pdf';
+        if (b.length >= 12) {
+          const riff = String.fromCharCode(b[0], b[1], b[2], b[3]);
+          const webp = String.fromCharCode(b[8], b[9], b[10], b[11]);
+          if (riff === 'RIFF' && webp === 'WEBP') return 'webp';
+          const box = String.fromCharCode(b[4], b[5], b[6], b[7]);
+          const brand = String.fromCharCode(b[8], b[9], b[10], b[11]).toLowerCase();
+          if (
+            box === 'ftyp' &&
+            ['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'msf1'].includes(brand)
+          ) {
+            return 'heic';
+          }
+        }
+      } catch (e) {}
+      return 'unknown';
+    }
+
+    function decodeBlobToCanvas(blob, maxDim = 2400) {
+      return new Promise((resolve, reject) => {
+        const objUrl = URL.createObjectURL(blob);
+        const img = new Image();
+        img.colorSpace = 'srgb';
+        img.onload = () => {
+          URL.revokeObjectURL(objUrl);
+          if (!img.naturalWidth || !img.naturalHeight) {
+            return reject(new Error('Image decoded with zero dimensions'));
+          }
+          try {
+            resolve(scaleCanvasMax(img, maxDim));
+          } catch (err) {
+            reject(err);
+          }
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(objUrl);
+          reject(new Error('Browser cannot natively decode this image'));
+        };
+        img.src = objUrl;
+      });
+    }
+
+    window.actConvertHeicToJpegBlob = async function actConvertHeicToJpegBlob(file, quality = 0.90) {
+      try {
+        const nativeCanvas = await decodeBlobToCanvas(file, 2400);
+        const nativeBlob = await new Promise(res => nativeCanvas.toBlob(res, 'image/jpeg', quality));
+        releaseCanvas(nativeCanvas);
+        if (nativeBlob && nativeBlob.size > 0) return nativeBlob;
+      } catch (e) {}
+
+      return withHeicDecodeLock(async () => {
+        const heicToFn = typeof window.HeicTo === 'function'
+          ? window.HeicTo
+          : (window.HeicTo && typeof window.HeicTo.heicTo === 'function' ? window.HeicTo.heicTo : null);
+        if (heicToFn) {
+          try {
+            const out = await heicToFn({ blob: file, type: 'image/jpeg', quality });
+            if (out && out.size > 0) return out;
+          } catch (e) {
+            console.warn('[HEIC] HeicTo decode failed, trying fallback:', e);
+          }
+        }
+
+        if (typeof window.heic2any === 'function') {
+          try {
+            const out = await window.heic2any({ blob: file, toType: 'image/jpeg', quality });
+            const first = Array.isArray(out) ? out[0] : out;
+            if (first && first.size > 0) return first;
+          } catch (e) {
+            console.warn('[HEIC] heic2any fallback failed:', e);
+          }
+        }
+
+        throw new Error('Could not convert iPhone HEIC image to JPEG.');
+      });
+    };
+
+    async function renderPdfToStitchedMedia(file) {
+      if (!window.pdfjsLib) {
+        throw new Error('PDF engine (pdf.js) failed to load. Refresh the page and try again.');
+      }
+      if (!window.pdfjsLib.GlobalWorkerOptions.workerSrc) {
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+      }
+
+      const rawBytes = new Uint8Array(await file.arrayBuffer());
+      let pdf;
+      try {
+        pdf = await window.pdfjsLib.getDocument({ data: rawBytes.slice() }).promise;
+      } catch (workerErr) {
+        console.warn('[PDF] Worker load failed, retrying inline without worker:', workerErr);
+        pdf = await window.pdfjsLib.getDocument({ data: rawBytes.slice(), disableWorker: true }).promise;
+      }
+
+      const totalPages = Math.max(1, pdf.numPages || 1);
+      const pageNums = [];
+      if (totalPages <= 6) {
+        for (let p = 1; p <= totalPages; p++) pageNums.push(p);
+      } else {
+        pageNums.push(1, 2, 3, 4, 5, totalPages);
+      }
+
+      const targetWidth = pageNums.length === 1 ? 1800 : (pageNums.length <= 3 ? 1400 : 1150);
+      const separatorH = 26;
+      const renderedPages = [];
+      let maxW = 0;
+      let totalH = 0;
+
+      for (const pNum of pageNums) {
+        const page = await pdf.getPage(pNum);
+        const baseVp = page.getViewport({ scale: 1 });
+        const scale = Math.min(2.2, Math.max(0.85, targetWidth / (baseVp.width || 612)));
+        const vp = page.getViewport({ scale });
+        const pc = document.createElement('canvas');
+        pc.width = Math.round(vp.width);
+        pc.height = Math.round(vp.height);
+        const pCtx = pc.getContext('2d');
+        pCtx.fillStyle = '#ffffff';
+        pCtx.fillRect(0, 0, pc.width, pc.height);
+        await page.render({ canvasContext: pCtx, viewport: vp }).promise;
+
+        renderedPages.push({ pageNum: pNum, canvas: pc });
+        if (pc.width > maxW) maxW = pc.width;
+        totalH += pc.height;
+      }
+
+      if (renderedPages.length > 1) {
+        totalH += separatorH * (renderedPages.length - 1);
+      }
+
+      const safeMaxHeight = 5600;
+      const downscale = totalH > safeMaxHeight ? (safeMaxHeight / totalH) : 1;
+      const stitched = document.createElement('canvas');
+      stitched.width = Math.max(1, Math.round(maxW * downscale));
+      stitched.height = Math.max(1, Math.round(totalH * downscale));
+
+      const ctx = stitched.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, stitched.width, stitched.height);
+
+      let cursorY = 0;
+      renderedPages.forEach((entry, idx) => {
+        if (idx > 0) {
+          const sepPx = Math.round(separatorH * downscale);
+          ctx.fillStyle = '#e2e8f0';
+          ctx.fillRect(0, cursorY, stitched.width, sepPx);
+          ctx.fillStyle = '#334155';
+          ctx.font = `bold ${Math.max(11, Math.round(13 * downscale))}px sans-serif`;
+          ctx.textBaseline = 'middle';
+          const skippedNote = (entry.pageNum > renderedPages[idx - 1].pageNum + 1) ? ' (Final Page)' : '';
+          ctx.fillText(`--- Page ${entry.pageNum} of ${totalPages}${skippedNote} ---`, 14, cursorY + sepPx / 2);
+          cursorY += sepPx;
+        }
+        const drawW = Math.round(entry.canvas.width * downscale);
+        const drawH = Math.round(entry.canvas.height * downscale);
+        const offsetX = Math.floor((stitched.width - drawW) / 2);
+        ctx.drawImage(entry.canvas, offsetX, cursorY, drawW, drawH);
+        cursorY += drawH;
+        releaseCanvas(entry.canvas);
+      });
+
+      const isMulti = renderedPages.length > 1;
+      const displayCanvas = scaleCanvasBounds(stitched, 1800, 5600);
+      const displayDataUrl = displayCanvas.toDataURL('image/jpeg', isMulti ? 0.84 : 0.88);
+      releaseCanvas(displayCanvas);
+
+      const ocrCanvas = scaleCanvasBounds(stitched, 1450, 4800);
+      const ocrBase64 = ocrCanvas.toDataURL('image/jpeg', 0.80).split(',')[1];
+      releaseCanvas(ocrCanvas);
+
+      return {
+        ok: true,
+        isMultiPagePdf: isMulti,
+        pageCount: totalPages,
+        sourceCanvas: stitched,
+        displayDataUrl,
+        ocrBase64,
+        mimeType: 'image/jpeg'
+      };
+    }
+
+    async function processFileToDataUrl(file) {
+      const lowerName = (file.name || '').toLowerCase();
+      const magic = await inspectImageMagicBytes(file);
+
+      if (file.type === 'application/pdf' || lowerName.endsWith('.pdf') || magic === 'pdf') {
+        try {
+          return await renderPdfToStitchedMedia(file);
+        } catch (e) {
+          return { ok: false, error: `Could not render PDF "${file.name}": ${e.message || e}` };
+        }
+      }
+
+      const looksHeicByMeta = lowerName.endsWith('.heic') || lowerName.endsWith('.heif') || /heic|heif/i.test(file.type || '');
+      const isHeic = magic === 'heic' || (magic === 'unknown' && looksHeicByMeta);
+
+      let workingBlob = file;
+      let triedHeicConvert = false;
+
+      if (isHeic) {
+        triedHeicConvert = true;
+        try {
+          workingBlob = await window.actConvertHeicToJpegBlob(file, 0.90);
+        } catch (heicErr) {
+          return {
+            ok: false,
+            error: `Could not convert HEIC photo "${file.name}". Refresh the page or retake as JPEG.`
+          };
+        }
+      }
+
+      let masterCanvas = null;
+      try {
+        masterCanvas = await decodeBlobToCanvas(workingBlob, 2200);
+      } catch (firstErr) {
+        if (!triedHeicConvert) {
+          try {
+            const converted = await window.actConvertHeicToJpegBlob(file, 0.90);
+            masterCanvas = await decodeBlobToCanvas(converted, 2200);
+          } catch (retryErr) {
+            return { ok: false, error: `Image "${file.name}" could not be decoded as a valid photo.` };
+          }
+        } else {
+          return { ok: false, error: `Converted HEIC "${file.name}" could not be rendered.` };
+        }
+      }
+
+      const displayDataUrl = masterCanvas.toDataURL('image/jpeg', 0.86);
+      const ocrCanvas = scaleCanvasMax(masterCanvas, 1024);
+      const ocrBase64 = ocrCanvas.toDataURL('image/jpeg', 0.70).split(',')[1];
+      releaseCanvas(ocrCanvas);
+
+      return {
+        ok: true,
+        isMultiPagePdf: false,
+        pageCount: 1,
+        sourceCanvas: masterCanvas,
+        displayDataUrl,
+        ocrBase64,
+        mimeType: 'image/jpeg'
+      };
+    }
+
+    async function loadExistingReceiptImageToMedia(imgSrc) {
+      try {
+        return await new Promise((resolve, reject) => {
+          const img = new Image();
+          img.crossOrigin = 'anonymous';
+          img.onload = () => {
+            const isTallStitched = img.naturalHeight > img.naturalWidth * 2.1;
+            const masterCanvas = isTallStitched
+              ? scaleCanvasBounds(img, 1600, 5200)
+              : scaleCanvasMax(img, 1800);
+            const ocrCanvas = isTallStitched
+              ? scaleCanvasBounds(masterCanvas, 1450, 4800)
+              : scaleCanvasMax(masterCanvas, 1024);
+            const ocrBase64 = ocrCanvas.toDataURL('image/jpeg', isTallStitched ? 0.80 : 0.70).split(',')[1];
+            releaseCanvas(ocrCanvas);
+            resolve({
+              ok: true,
+              isMultiPagePdf: isTallStitched,
+              sourceCanvas: masterCanvas,
+              displayDataUrl: imgSrc,
+              ocrBase64,
+              mimeType: 'image/jpeg'
+            });
+          };
+          img.onerror = () => reject(new Error('Image failed to load natively'));
+          img.src = imgSrc;
+        });
+      } catch (e) {
+        try {
+          const resp = await fetch(imgSrc);
+          const blob = await resp.blob();
+          const jpegBlob = await window.actConvertHeicToJpegBlob(blob, 0.90);
+          const masterCanvas = await decodeBlobToCanvas(jpegBlob, 2200);
+          const ocrCanvas = scaleCanvasMax(masterCanvas, 1024);
+          const ocrBase64 = ocrCanvas.toDataURL('image/jpeg', 0.70).split(',')[1];
+          releaseCanvas(ocrCanvas);
+          return {
+            ok: true,
+            recovered: true,
+            isMultiPagePdf: false,
+            sourceCanvas: masterCanvas,
+            displayDataUrl: masterCanvas.toDataURL('image/jpeg', 0.86),
+            ocrBase64,
+            mimeType: 'image/jpeg'
+          };
+        } catch (recErr) {
+          return { ok: false, error: 'Existing image could not be decoded. Please delete and re-upload it.' };
+        }
+      }
+    }
+
+    // =========================================================================
+    // 4. GEMINI 4 HYDROGEN OCR (RETRY BACKOFF + 4-IMAGE MULTI-BATCH + SPLITTER)
+    // =========================================================================
+    function normalizeOcrAmount(raw) {
+      if (raw === null || raw === undefined || raw === '') return null;
+      const str = String(raw).trim();
+      if (!str || str.toLowerCase() === 'null') return null;
+      const isNeg = /^\(.*\)$/.test(str) || str.startsWith('-') || str.endsWith('-') || /\b(?:cr|credit|refund)\b/i.test(str);
+      const cleaned = str.replace(/[^0-9.]/g, '');
+      if (!cleaned) return null;
+      const val = parseFloat(cleaned);
+      if (isNaN(val) || val === 0) return null;
+      return isNeg ? -Math.abs(val) : Math.abs(val);
+    }
+
+    function normalizeOcrLastFour(raw) {
+      if (!raw) return null;
+      const str = String(raw).trim();
+      if (!str || str.toLowerCase() === 'null') return null;
+      const d = str.replace(/\D/g, '');
+      return d.length === 4 ? d : (d.length > 4 ? d.slice(-4) : null);
+    }
+
+    async function callGeminiHydrogenWithRetry(payload, maxRetries = 3) {
+      let lastRes = null;
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        const res = await callGeminiWithFallback(payload, { strictHydrogen: true });
+        if (res.ok) return res;
+        lastRes = res;
+        const msg = String(res.errorReason || '');
+        const isTransient = /429|quota|rate|exhausted|503|502|500|overloaded|timed out|network/i.test(msg);
+        if (!isTransient || attempt === maxRetries) break;
+        const waitMs = Math.round((1100 * Math.pow(2, attempt)) + Math.random() * 450);
+        await new Promise(r => setTimeout(r, waitMs));
+      }
+      return lastRes || { ok: false, errorReason: 'Gemini 4 Hydrogen request failed.' };
+    }
+
+    async function extractReceiptOcrStrict(processedMedia) {
+      const multiPageNote = processedMedia.isMultiPagePdf
+        ? 'NOTE: This image is a vertically stitched multi-page PDF invoice. Read the vendor from the header on Page 1 and the final GRAND TOTAL / AMOUNT PAID / CREDIT TOTAL from the last page.'
+        : '';
+
+      const promptText = `You are a strict, high-precision blind receipt and invoice OCR engine. Read ONLY the text visibly printed on this image. Do NOT guess or fabricate any value.
+${multiPageNote}
+Extract these fields and return ONLY a valid JSON object:
+{
+  "vendor": "Merchant/Store/Supplier name printed at the top (e.g. 'MAVERIK', 'HOME DEPOT', 'ROST FORM & SUPPLY, LLC') or null",
+  "amount": 0.00,
+  "is_refund": false,
+  "date": "YYYY-MM-DD or null",
+  "last_four": "4-digit credit/debit card number or null"
+}
+CRITICAL RULES:
+1. "vendor": Read the primary store/business name header.
+2. "amount": Read the final TOTAL charged or refunded (e.g. 'TOTAL', 'INVOICE TOTAL', 'TOTAL PURCHASES', 'AMOUNT TENDERED', 'BALANCE DUE', 'REFUND TOTAL', 'CREDIT TOTAL'). Do NOT use subtotal or tax alone.
+3. "is_refund" & sign: If this document is a REFUND, MERCHANDISE RETURN, or CREDIT MEMO (money credited back to the card), set "is_refund": true AND return "amount" as a NEGATIVE number (e.g. -45.20). For normal purchases, set "is_refund": false and return a positive number.
+4. "date": Read the transaction/invoice date printed on the document (e.g. '07-31-2026' -> '2026-07-31').
+5. "last_four": Look ONLY for a masked payment card number such as 'XXXX2862', '************2862', 'CARD # 2862', 'VISA 2862', 'MC 2862', or 'ACCT # ...2862'. NEVER use store numbers (like '#0062' or '#5087'), zip codes, invoice numbers, or auth codes.`;
+
+      try {
+        const apiResult = await callGeminiHydrogenWithRetry({
+          contents: [{
+            role: 'user',
+            parts: [
+              { text: promptText },
+              { inlineData: { mimeType: processedMedia.mimeType, data: processedMedia.ocrBase64 } }
+            ]
+          }],
+          generationConfig: {
+            temperature: 0,
+            responseMimeType: 'application/json',
+            thinkingConfig: { thinkingBudget: 0 }
+          }
+        });
+
+        if (!apiResult.ok) {
+          return { vendor: null, amount: null, post_date: null, last_four: null, errorReason: apiResult.errorReason };
+        }
+
+        const rawText = (apiResult.data?.candidates?.[0]?.content?.parts || []).filter(p => !p.thought && p.text).map(p => p.text).join('\n');
+        const cleaned = rawText.replace(/```json|```/gi, '').trim();
+        const parsed = JSON.parse(cleaned.match(/\{[\s\S]*\}/)?.[0] || cleaned);
+
+        const vendor = (typeof parsed.vendor === 'string' && parsed.vendor.trim() && parsed.vendor.trim().toLowerCase() !== 'null')
+          ? parsed.vendor.trim().toUpperCase() : null;
+
+        let amt = normalizeOcrAmount(parsed.amount);
+        if (amt !== null && parsed.is_refund === true) amt = -Math.abs(amt);
+
+        return {
+          vendor,
+          amount: amt,
+          post_date: normalizeOcrDate(parsed.date),
+          last_four: normalizeOcrLastFour(parsed.last_four),
+          errorReason: null
+        };
+      } catch (err) {
+        return { vendor: null, amount: null, post_date: null, last_four: null, errorReason: `OCR Error: ${err.message}` };
+      }
+    }
+
+    async function batchScanReceiptsMultiImage(mediaList) {
+      if (!Array.isArray(mediaList) || mediaList.length === 0) return [];
+      if (mediaList.length === 1) return [await splitAndScanReceipts(mediaList[0])];
+
+      const prompt = `You are a strict blind receipt OCR engine. You are given ${mediaList.length} separate images labeled IMAGE 1 through IMAGE ${mediaList.length}.
+Read ONLY text visibly printed in each image. Do NOT mix data between images and do NOT guess.
+Return ONLY valid JSON with one object per image in order:
+{
+  "results": [
+    {
+      "image_index": 1,
+      "has_multiple_receipts": false,
+      "vendor": "Store/Merchant name or null",
+      "amount": 0.00,
+      "is_refund": false,
+      "date": "YYYY-MM-DD or null",
+      "last_four": "4-digit masked payment card number (e.g. XXXX2862) or null"
+    }
+  ]
+}
+RULES:
+1. "has_multiple_receipts": Set true ONLY if that single image physically shows 2 or more separate paper receipts laid side-by-side or in a grid.
+2. "amount": Final TOTAL charged or refunded. If it is a REFUND, RETURN, or CREDIT MEMO, set "is_refund": true and return a NEGATIVE number (e.g. -45.20).
+3. "last_four": ONLY masked payment card digits. NEVER store numbers (like #0062), zip codes, invoice numbers, or auth codes.`;
+
+      const parts = [{ text: prompt }];
+      mediaList.forEach((m, idx) => {
+        parts.push({ text: `IMAGE ${idx + 1}:` });
+        parts.push({ inlineData: { mimeType: m.mimeType, data: m.ocrBase64 } });
+      });
+
+      const byIndex = new Map();
+      let batchApiError = null;
+
+      try {
+        const apiRes = await callGeminiHydrogenWithRetry({
+          contents: [{ role: 'user', parts }],
+          generationConfig: {
+            temperature: 0,
+            responseMimeType: 'application/json',
+            thinkingConfig: { thinkingBudget: 0 }
+          }
+        });
+
+        if (apiRes.ok) {
+          const rawText = (apiRes.data?.candidates?.[0]?.content?.parts || []).filter(p => !p.thought && p.text).map(p => p.text).join('\n');
+          const cleaned = rawText.replace(/```json|```/gi, '').trim();
+          const parsed = JSON.parse(cleaned.match(/\{[\s\S]*\}/)?.[0] || cleaned);
+          if (Array.isArray(parsed.results)) {
+            parsed.results.forEach((entry, arrPos) => {
+              const idx = Number.isInteger(entry?.image_index) ? entry.image_index : (arrPos + 1);
+              if (idx >= 1 && idx <= mediaList.length && !byIndex.has(idx)) {
+                byIndex.set(idx, entry);
+              }
+            });
+          }
+        } else {
+          batchApiError = apiRes.errorReason;
+        }
+      } catch (e) {
+        batchApiError = e.message;
+      }
+
+      const finalOutputs = new Array(mediaList.length);
+      for (let i = 0; i < mediaList.length; i++) {
+        const media = mediaList[i];
+        const entry = byIndex.get(i + 1);
+
+        if (!entry) {
+          if (batchApiError && /API Key|not available|rejected/i.test(batchApiError)) {
+            finalOutputs[i] = [{
+              index: 1,
+              totalSplit: 1,
+              displayDataUrl: media.displayDataUrl,
+              ocr: { vendor: null, amount: null, post_date: null, last_four: null, errorReason: batchApiError }
+            }];
+          } else {
+            const fallbackOcr = await extractReceiptOcrStrict(media);
+            finalOutputs[i] = [{
+              index: 1,
+              totalSplit: 1,
+              displayDataUrl: media.displayDataUrl,
+              ocr: fallbackOcr
+            }];
+          }
+          continue;
+        }
+
+        if (entry.has_multiple_receipts === true && !media.isMultiPagePdf && media.sourceCanvas) {
+          finalOutputs[i] = await splitAndScanReceipts(media);
+          continue;
+        }
+
+        const vendor = (typeof entry.vendor === 'string' && entry.vendor.trim() && entry.vendor.trim().toLowerCase() !== 'null')
+          ? entry.vendor.trim().toUpperCase() : null;
+        let amt = normalizeOcrAmount(entry.amount);
+        if (amt !== null && entry.is_refund === true) amt = -Math.abs(amt);
+
+        finalOutputs[i] = [{
+          index: 1,
+          totalSplit: 1,
+          displayDataUrl: media.displayDataUrl,
+          ocr: {
+            vendor,
+            amount: amt,
+            post_date: normalizeOcrDate(entry.date),
+            last_four: normalizeOcrLastFour(entry.last_four),
+            errorReason: null
+          }
+        }];
+      }
+
+      return finalOutputs;
+    }
+
+    async function detectAndScanReceiptsFast(processedMedia) {
+      const prompt = `Examine this image for physical paper receipts or invoices.
+If multiple separate receipts are laid out side-by-side or in a grid, return an entry for EACH separate receipt ordered left-to-right, top-to-bottom. If there is only 1 receipt, return 1 entry.
+For each receipt, provide its tight 2D bounding box [ymin, xmin, ymax, xmax] scaled 0 to 1000 AND read the visible text on that receipt:
+Return ONLY JSON in this exact format:
+{
+  "receipts": [
+    {
+      "box_2d": [ymin, xmin, ymax, xmax],
+      "vendor": "Store/Merchant name or null",
+      "amount": 0.00,
+      "is_refund": false,
+      "date": "YYYY-MM-DD or null",
+      "last_four": "4-digit masked payment card number (e.g. from XXXX2862) or null"
+    }
+  ]
+}
+Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read the final total for amount. If a receipt is a REFUND, RETURN, or CREDIT MEMO, set is_refund: true and return amount as a negative number (e.g. -45.20).`;
+
+      try {
+        const res = await callGeminiHydrogenWithRetry({
+          contents: [{
+            role: 'user',
+            parts: [
+              { text: prompt },
+              { inlineData: { mimeType: processedMedia.mimeType, data: processedMedia.ocrBase64 } }
+            ]
+          }],
+          generationConfig: {
+            temperature: 0,
+            responseMimeType: 'application/json',
+            thinkingConfig: { thinkingBudget: 0 }
+          }
+        });
+
+        if (!res.ok) return { ok: false, receipts: null, errorReason: res.errorReason };
+        const rawText = (res.data?.candidates?.[0]?.content?.parts || []).filter(p => !p.thought && p.text).map(p => p.text).join('\n');
+        const cleaned = rawText.replace(/```json|```/gi, '').trim();
+        const parsed = JSON.parse(cleaned.match(/\{[\s\S]*\}/)?.[0] || cleaned);
+        if (Array.isArray(parsed.receipts) && parsed.receipts.length > 0) {
+          return { ok: true, receipts: parsed.receipts, errorReason: null };
+        }
+        return { ok: true, receipts: null, errorReason: null };
+      } catch (e) {
+        return { ok: true, receipts: null, errorReason: null };
+      }
+    }
+
+    async function splitAndScanReceipts(processedMedia) {
+      if (processedMedia.isMultiPagePdf) {
+        const pdfOcr = await extractReceiptOcrStrict(processedMedia);
+        return [{ index: 1, totalSplit: 1, displayDataUrl: processedMedia.displayDataUrl, ocr: pdfOcr }];
+      }
+
+      const detRes = await detectAndScanReceiptsFast(processedMedia);
+      if (!detRes.ok) {
+        return [{
+          index: 1,
+          totalSplit: 1,
+          displayDataUrl: processedMedia.displayDataUrl,
+          ocr: { vendor: null, amount: null, post_date: null, last_four: null, errorReason: detRes.errorReason }
+        }];
+      }
+
+      const detected = detRes.receipts;
+
+      if (detected && detected.length > 1 && processedMedia.sourceCanvas) {
+        const validBoxes = detected.filter(r =>
+          Array.isArray(r.box_2d) &&
+          r.box_2d.length === 4 &&
+          (r.box_2d[2] - r.box_2d[0]) > 70 &&
+          (r.box_2d[3] - r.box_2d[1]) > 60
+        );
+
+        if (validBoxes.length > 1) {
+          return Promise.all(validBoxes.map(async (item, idx) => {
+            const cropCan = cropCanvasNormalized(processedMedia.sourceCanvas, item.box_2d);
+            const dispCan = scaleCanvasMax(cropCan, 1800);
+            const displayDataUrl = dispCan.toDataURL('image/jpeg', 0.86);
+            releaseCanvas(dispCan);
+
+            const ocrCan = scaleCanvasMax(cropCan, 1024);
+            const ocrBase64 = ocrCan.toDataURL('image/jpeg', 0.72).split(',')[1];
+            releaseCanvas(ocrCan);
+            releaseCanvas(cropCan);
+
+            let initAmt = normalizeOcrAmount(item.amount);
+            if (initAmt !== null && item.is_refund === true) initAmt = -Math.abs(initAmt);
+
+            const initialOcr = {
+              vendor: (typeof item.vendor === 'string' && item.vendor.trim() && item.vendor.trim().toLowerCase() !== 'null') ? item.vendor.trim().toUpperCase() : null,
+              amount: initAmt,
+              post_date: normalizeOcrDate(item.date),
+              last_four: normalizeOcrLastFour(item.last_four),
+              errorReason: null
+            };
+
+            if (!initialOcr.vendor || initialOcr.amount === null || !initialOcr.post_date) {
+              const refined = await extractReceiptOcrStrict({ displayDataUrl, ocrBase64, mimeType: 'image/jpeg' });
+              return {
+                index: idx + 1,
+                totalSplit: validBoxes.length,
+                displayDataUrl,
+                ocr: {
+                  vendor: refined.vendor || initialOcr.vendor,
+                  amount: refined.amount !== null ? refined.amount : initialOcr.amount,
+                  post_date: refined.post_date || initialOcr.post_date,
+                  last_four: refined.last_four || initialOcr.last_four,
+                  errorReason: refined.errorReason
+                }
+              };
+            }
+
+            return { index: idx + 1, totalSplit: validBoxes.length, displayDataUrl, ocr: initialOcr };
+          }));
+        }
+      }
+
+      if (detected && detected.length === 1) {
+        const d0 = detected[0];
+        let fastAmt = normalizeOcrAmount(d0.amount);
+        if (fastAmt !== null && d0.is_refund === true) fastAmt = -Math.abs(fastAmt);
+
+        const fastSingle = {
+          vendor: (typeof d0.vendor === 'string' && d0.vendor.trim() && d0.vendor.trim().toLowerCase() !== 'null') ? d0.vendor.trim().toUpperCase() : null,
+          amount: fastAmt,
+          post_date: normalizeOcrDate(d0.date),
+          last_four: normalizeOcrLastFour(d0.last_four),
+          errorReason: null
+        };
+        if (fastSingle.vendor && fastSingle.amount !== null && fastSingle.post_date) {
+          return [{ index: 1, totalSplit: 1, displayDataUrl: processedMedia.displayDataUrl, ocr: fastSingle }];
+        }
+      }
+
+      const singleOcr = await extractReceiptOcrStrict(processedMedia);
+      return [{ index: 1, totalSplit: 1, displayDataUrl: processedMedia.displayDataUrl, ocr: singleOcr }];
+    }
+
+    // =========================================================================
+    // 5. RECONCILIATION & DUPLICATE RECEIPT MATCHING ENGINE
+    // =========================================================================
+    function vendorSimilarityScore(v1, v2) {
+      if (!v1 || !v2) return 0;
+      const clean = s => s.toUpperCase().replace(/[^A-Z0-9\s]/g, ' ').split(/\s+/).filter(w => w.length >= 3);
+      const words1 = clean(v1);
+      const words2 = clean(v2);
+      if (!words1.length || !words2.length) return 0;
+      if (v1.toUpperCase().includes(words2[0]) || v2.toUpperCase().includes(words1[0])) return 25;
+      for (const w1 of words1) {
+        for (const w2 of words2) {
+          if (w1 === w2 || w1.startsWith(w2) || w2.startsWith(w1)) return 20;
+        }
+      }
+      return 0;
+    }
+
+    function dateProximityScore(d1, d2) {
+      if (!d1 || !d2) return 0;
+      const t1 = Date.parse(d1);
+      const t2 = Date.parse(d2);
+      if (isNaN(t1) || isNaN(t2)) return 0;
+      const diffDays = Math.abs(t1 - t2) / (1000 * 60 * 60 * 24);
+      if (diffDays === 0) return 30;
+      if (diffDays <= 4) return 20;
+      if (diffDays <= 7) return 10;
+      return -40;
+    }
+
+    function getDisplayAmountNum(item) {
+      const raw = item.reconciled_with_statement
+        ? ((item.amount !== null && item.amount !== undefined) ? item.amount : item.ocr_amount)
+        : ((item.ocr_amount !== null && item.ocr_amount !== undefined) ? item.ocr_amount : item.amount);
+      return Number(raw) || 0;
+    }
+
+    function getResolvedDisplayFields(item) {
+      if (item.reconciled_with_statement) {
+        return {
+          vendor: item.vendor || item.ocr_vendor || null,
+          amount: (item.amount !== null && item.amount !== undefined) ? item.amount : item.ocr_amount,
+          date: normalizeOcrDate(item.post_date || item.ocr_post_date) || null,
+          last4: item.last_four || item.ocr_last_four || null
+        };
+      }
+      return {
+        vendor: item.ocr_vendor || item.vendor || null,
+        amount: (item.ocr_amount !== null && item.ocr_amount !== undefined) ? item.ocr_amount : item.amount,
+        date: normalizeOcrDate(item.ocr_post_date || item.post_date) || null,
+        last4: item.ocr_last_four || item.last_four || null
+      };
+    }
+
+    function hasAllReceiptInfo(item) {
+      const fields = getResolvedDisplayFields(item);
+      return Boolean(
+        item.receipt_image &&
+        fields.vendor &&
+        fields.amount !== null && fields.amount !== undefined &&
+        fields.date &&
+        fields.last4 &&
+        item.job_id && (!window.isCustomEntryId(item.job_id) || window.getCustomEntryText(item.job_id)) &&
+        item.cost_code_id && (!window.isCustomEntryId(item.cost_code_id) || window.getCustomEntryText(item.cost_code_id))
+      );
+    }
+
+    function isItemFullyReconciled(item) {
+      return hasAllReceiptInfo(item) && Boolean(item.reconciled_with_statement);
+    }
+
+    function getReceiptVisualStage(item, forAdmin = (currentRole === 'admin')) {
+      const allInfo = hasAllReceiptInfo(item);
+      if (forAdmin) {
+        if (allInfo && item.reconciled_with_statement) return 'matched';
+        if (allInfo && !item.reconciled_with_statement) return 'unlinked_ready';
+        if (!allInfo && item.reconciled_with_statement) return 'linked_missing';
+        return 'missing';
+      }
+      return allInfo ? 'matched' : 'missing';
+    }
+
+    function getReceiptBannerConfig(item) {
+      const stage = getReceiptVisualStage(item, currentRole === 'admin');
+      const style = RECEIPT_STAGE_STYLES[stage] || RECEIPT_STAGE_STYLES.missing;
+      if (stage === 'matched') {
+        return {
+          bannerClass: style.banner,
+          text: currentRole === 'admin'
+            ? '✓ Fully Reconciled & Linked to Statement'
+            : '✓ Complete — All Receipt Information Entered'
+        };
+      }
+      if (stage === 'unlinked_ready') {
+        return { bannerClass: style.banner, text: '⏳ All Info Complete — Awaiting Statement Link' };
+      }
+      if (stage === 'linked_missing') {
+        return { bannerClass: style.banner, text: 'ℹ Linked to Statement — Missing Required Field(s)' };
+      }
+      return { bannerClass: style.banner, text: '⚠ Incomplete — Requires All 4 Fields + Job Name & Cost Code' };
+    }
+
+    function refreshItemStatus(item, knownSet = null) {
+      hydrateLinkedStatementFields(item, state.cards, knownSet);
+      item.status = isItemFullyReconciled(item) ? 'matched' : 'missing';
+    }
+
+    function findBestStatementMatchDetailed(payload, excludeId = null) {
+      if (payload.amount === null || payload.amount === undefined) return null;
+
+      const knownCards = getKnownCardSet(state.cards);
+      const hasRoster = knownCards.size > 0;
+      const payloadLast4 = isStoreNumberFromVendor(payload.last_four, payload.vendor, knownCards) ? null : payload.last_four;
+      const payloadCardIsKnown = Boolean(payloadLast4 && knownCards.has(payloadLast4));
+
+      let bestScore = -999;
+      let topMatches = [];
+
+      for (const s of state.statementLines) {
+        if (excludeId && s.id === excludeId) continue;
+        if (s.receipt_image) continue;
+        if (s.amount === null || s.amount === undefined) continue;
+
+        if (Math.abs(Number(s.amount) - Number(payload.amount)) > 0.02) continue;
+
+        const vScore = vendorSimilarityScore(payload.vendor, s.vendor);
+        const dScore = dateProximityScore(payload.post_date, s.post_date);
+        if (dScore < 0) continue;
+
+        const stmtLast4 = isStoreNumberFromVendor(s.last_four, s.vendor, knownCards) ? null : s.last_four;
+        const stmtCardIsKnown = Boolean(stmtLast4 && knownCards.has(stmtLast4));
+
+        let cardExactMatch = false;
+        let score = 50 + dScore + vScore;
+
+        if (payloadLast4 && stmtLast4) {
+          if (payloadLast4 === stmtLast4) {
+            cardExactMatch = true;
+            score += 40;
+          } else if (!hasRoster || (payloadCardIsKnown && stmtCardIsKnown)) {
+            continue;
+          } else if (vScore < 20) {
+            continue;
+          }
+        }
+
+        if (score > bestScore) {
+          bestScore = score;
+          topMatches = [{ line: s, cardExactMatch, score }];
+        } else if (score === bestScore) {
+          topMatches.push({ line: s, cardExactMatch, score });
+        }
+      }
+
+      if (bestScore < 50 || topMatches.length === 0) return null;
+
+      if (topMatches.length > 1) {
+        const cardMatchedTies = topMatches.filter(m => m.cardExactMatch);
+        if (cardMatchedTies.length === 1) return cardMatchedTies[0];
+        return null;
+      }
+
+      return topMatches[0];
+    }
+
+    function findBestStatementMatch(payload, excludeId = null) {
+      const res = findBestStatementMatchDetailed(payload, excludeId);
+      return res ? res.line : null;
+    }
+
+    function findPotentialDuplicateReceipt(payload, excludeId = null) {
+      if (payload.amount === null || payload.amount === undefined) return null;
+      const pAmt = Number(payload.amount);
+      const pDateMs = payload.post_date ? Date.parse(payload.post_date) : NaN;
+      const pCard = payload.last_four || null;
+
+      const checkList = [
+        ...state.statementLines.filter(s => Boolean(s.receipt_image)),
+        ...(state.offlineQueue || []).filter(q => Boolean(q.receipt_image))
+      ];
+
+      for (const existing of checkList) {
+        if (excludeId && existing.id === excludeId) continue;
+        const isLive = state.statementLines.includes(existing);
+        const fields = isLive
+          ? getResolvedDisplayFields(existing)
+          : {
+              vendor: existing.vendor,
+              amount: existing.amount,
+              date: normalizeOcrDate(existing.post_date),
+              last4: existing.last_four
+            };
+
+        if (fields.amount === null || fields.amount === undefined) continue;
+        if (Math.abs(Number(fields.amount) - pAmt) > 0.02) continue;
+
+        const eDateMs = fields.date ? Date.parse(fields.date) : NaN;
+        const bothHaveDates = !isNaN(pDateMs) && !isNaN(eDateMs);
+        if (bothHaveDates && Math.abs(pDateMs - eDateMs) / (1000 * 60 * 60 * 24) > 1) continue;
+
+        const vScore = vendorSimilarityScore(payload.vendor, fields.vendor);
+
+        if (pCard && fields.last4) {
+          if (pCard !== fields.last4) continue;
+          if (bothHaveDates || vScore >= 20) return { item: existing, fields };
+        } else if (bothHaveDates && vScore >= 20) {
+          return { item: existing, fields };
+        }
+      }
+      return null;
+    }
+
+    function applyReceiptOntoStatementLine(targetStmt, receiptData) {
+      const knownSet = getKnownCardSet(state.cards);
+      targetStmt.receipt_image = receiptData.receipt_image;
+      targetStmt.job_id = receiptData.job_id || targetStmt.job_id;
+      targetStmt.cost_code_id = receiptData.cost_code_id || targetStmt.cost_code_id;
+
+      targetStmt.vendor = targetStmt.vendor || receiptData.vendor || null;
+      targetStmt.amount = (targetStmt.amount !== null && targetStmt.amount !== undefined)
+        ? targetStmt.amount
+        : receiptData.amount;
+      targetStmt.post_date = normalizeOcrDate(targetStmt.post_date) || normalizeOcrDate(receiptData.post_date) || null;
+
+      const stmtCardKnown = isKnownRosterCard(targetStmt.last_four, knownSet);
+      const rcptCardKnown = isKnownRosterCard(receiptData.last_four, knownSet);
+      const stmtCardBogus = isStoreNumberFromVendor(targetStmt.last_four, targetStmt.vendor, knownSet);
+      const rcptCardBogus = isStoreNumberFromVendor(receiptData.last_four, receiptData.vendor || targetStmt.vendor, knownSet);
+
+      let resolvedLast4 = null;
+      if (stmtCardKnown) resolvedLast4 = targetStmt.last_four;
+      else if (rcptCardKnown) resolvedLast4 = receiptData.last_four;
+      else if (!stmtCardBogus && targetStmt.last_four) resolvedLast4 = targetStmt.last_four;
+      else if (!rcptCardBogus && receiptData.last_four) resolvedLast4 = receiptData.last_four;
+
+      targetStmt.last_four = resolvedLast4;
+      if (resolvedLast4) {
+        const matchedCard = state.cards.find(c => c.last_four === resolvedLast4);
+        if (matchedCard) targetStmt.card_id = matchedCard.id;
+      }
+
+      targetStmt.ocr_vendor = targetStmt.vendor;
+      targetStmt.ocr_amount = targetStmt.amount;
+      targetStmt.ocr_post_date = targetStmt.post_date;
+      targetStmt.ocr_last_four = resolvedLast4;
+      targetStmt.is_statement_row = true;
+      targetStmt.reconciled_with_statement = true;
+      refreshItemStatus(targetStmt, knownSet);
+      return targetStmt;
+    }
+
+    function integrateUploadedReceipt(payload) {
+      const match = findBestStatementMatch(payload);
+      if (match) return applyReceiptOntoStatementLine(match, payload);
+
+      const newItem = {
+        id: payload.id || ('stmt-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6)),
+        post_date: normalizeOcrDate(payload.post_date) || null,
+        card_id: payload.card_id,
+        last_four: payload.last_four,
+        vendor: payload.vendor,
+        amount: payload.amount,
+        ocr_vendor: payload.vendor,
+        ocr_amount: payload.amount,
+        ocr_post_date: normalizeOcrDate(payload.post_date) || null,
+        ocr_last_four: payload.last_four,
+        reconciled_with_statement: false,
+        status: 'missing',
+        job_id: payload.job_id || null,
+        cost_code_id: payload.cost_code_id || null,
+        receipt_image: payload.receipt_image
+      };
+      refreshItemStatus(newItem);
+      state.statementLines.unshift(newItem);
+      return newItem;
+    }
+
+    function reconcileAllExistingItems() {
+      const knownSet = getKnownCardSet(state.cards);
+      const standaloneReceipts = state.statementLines.filter(s => s.receipt_image && !s.reconciled_with_statement && !s.is_statement_row);
+      const removedIds = new Set();
+      const matchedItems = [];
+
+      for (const rcpt of standaloneReceipts) {
+        const payload = {
+          vendor: rcpt.ocr_vendor || rcpt.vendor,
+          amount: rcpt.ocr_amount !== undefined ? rcpt.ocr_amount : rcpt.amount,
+          post_date: rcpt.ocr_post_date || rcpt.post_date,
+          last_four: rcpt.ocr_last_four || rcpt.last_four,
+          job_id: rcpt.job_id,
+          cost_code_id: rcpt.cost_code_id,
+          receipt_image: rcpt.receipt_image
+        };
+        const matchRes = findBestStatementMatchDetailed(payload, rcpt.id);
+        if (matchRes && matchRes.line && matchRes.line.id !== rcpt.id) {
+          const match = matchRes.line;
+
+          const hasCompetingReceipt = !matchRes.cardExactMatch && standaloneReceipts.some(other => {
+            if (other.id === rcpt.id || removedIds.has(other.id)) return false;
+            const oAmt = (other.ocr_amount !== undefined && other.ocr_amount !== null) ? other.ocr_amount : other.amount;
+            if (oAmt === null || oAmt === undefined || Math.abs(Number(oAmt) - Number(payload.amount)) > 0.02) return false;
+            const oDate = other.ocr_post_date || other.post_date;
+            if (dateProximityScore(oDate, match.post_date) < 0) return false;
+            const oCard = other.ocr_last_four || other.last_four;
+            return Boolean(oCard && payload.last_four && oCard !== payload.last_four && isKnownRosterCard(oCard, knownSet));
+          });
+
+          if (hasCompetingReceipt) {
+            refreshItemStatus(rcpt, knownSet);
+            continue;
+          }
+
+          applyReceiptOntoStatementLine(match, payload);
+          matchedItems.push(match);
+          removedIds.add(rcpt.id);
+        } else {
+          refreshItemStatus(rcpt, knownSet);
+        }
+      }
+
+      if (removedIds.size > 0) {
+        state.statementLines = state.statementLines.filter(s => !removedIds.has(s.id));
+      }
+      state.statementLines.forEach(s => refreshItemStatus(s, knownSet));
+      return { matchedCount: matchedItems.length, matchedItems, removedIds: Array.from(removedIds) };
+    }
+
+    async function reconcileOpenReceiptsNow() {
+      const btn = document.getElementById('btnRematchOpenReceipts');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Matching...';
+      }
+      bulkOperationInFlight = true;
+
+      try {
+        const scrubbed = scrubBogusStatementCardNumbers(state.statementLines, state.cards);
+        const { matchedCount, matchedItems, removedIds } = reconcileAllExistingItems();
+
+        renderAll();
+        await persistBatchStatementLines([...scrubbed, ...matchedItems], removedIds);
+
+        if (matchedCount > 0 || scrubbed.length > 0) {
+          const parts = [];
+          if (matchedCount > 0) parts.push(`Linked ${matchedCount} receipt${matchedCount === 1 ? '' : 's'}`);
+          if (scrubbed.length > 0) parts.push(`Cleaned ${scrubbed.length} store #${scrubbed.length === 1 ? '' : 's'}`);
+          showSimpleToast(parts.join(' • '), false);
+        } else {
+          showSimpleToast('All Open Receipts Already Checked', false);
+        }
+      } finally {
+        bulkOperationInFlight = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = '⚡ Re-Match Open';
+        }
+      }
+    }
+
+    // =========================================================================
+    // 6. BULK RESCAN, SINGLE RESCAN & MULTI-RECEIPT SPLIT ACTIONS
+    // =========================================================================
+    async function executeBulkReceiptRescan(scope = 'open') {
+      const targetItems = state.statementLines.filter(s => {
+        if (!s.receipt_image) return false;
+        return scope === 'open' ? getReceiptVisualStage(s, true) !== 'matched' : true;
+      });
+
+      if (!targetItems.length) {
+        showSimpleToast('No Photos Need Rescanning', false);
+        return;
+      }
+
+      const prog = document.getElementById('reconcileRescanProgress');
+      const btn = document.getElementById('btnRescanAllReceipts');
+      if (prog) {
+        prog.classList.remove('hidden');
+        prog.textContent = `Preparing ${targetItems.length} photo(s) for 4× batched Gemini 4 Hydrogen scan...`;
+      }
+      if (btn) btn.disabled = true;
+      bulkOperationInFlight = true;
+
+      try {
+        const scrubbed = scrubBogusStatementCardNumbers(state.statementLines, state.cards);
+        const total = targetItems.length;
+        const BATCH_SIZE = 4;
+        const WORKER_COUNT = 4;
+
+        const batches = [];
+        for (let i = 0; i < targetItems.length; i += BATCH_SIZE) {
+          batches.push(targetItems.slice(i, i + BATCH_SIZE).map(item => ({
+            oldId: item.id,
+            receipt_image: item.receipt_image,
+            job_id: item.job_id,
+            cost_code_id: item.cost_code_id
+          })));
+        }
+
+        let scannedCount = 0;
+        let failedCount = 0;
+        const scannedRecords = [];
+
+        await runWorkerPool(batches, WORKER_COUNT, async batch => {
+          const loaded = await Promise.all(batch.map(async photo => ({
+            photo,
+            media: await loadExistingReceiptImageToMedia(photo.receipt_image)
+          })));
+
+          const standardGroup = [];
+          const pdfGroup = [];
+          for (const entry of loaded) {
+            if (!entry.media || !entry.media.ok) {
+              failedCount++;
+              scannedCount++;
+              continue;
+            }
+            if (entry.media.isMultiPagePdf) pdfGroup.push(entry);
+            else standardGroup.push(entry);
+          }
+
+          if (standardGroup.length > 0) {
+            const batchResults = await batchScanReceiptsMultiImage(standardGroup.map(g => g.media));
+            standardGroup.forEach((g, idx) => {
+              releaseCanvas(g.media.sourceCanvas);
+              g.media.sourceCanvas = null;
+              const parts = batchResults[idx] || [];
+              const hasHardErr = parts.length === 1 && parts[0].ocr?.errorReason;
+              if (hasHardErr) failedCount++;
+              else scannedRecords.push({ photo: g.photo, splitResults: parts });
+              scannedCount++;
+            });
+          }
+
+          for (const g of pdfGroup) {
+            const ocr = await extractReceiptOcrStrict(g.media);
+            releaseCanvas(g.media.sourceCanvas);
+            g.media.sourceCanvas = null;
+            if (ocr.errorReason) failedCount++;
+            else {
+              scannedRecords.push({
+                photo: g.photo,
+                splitResults: [{ index: 1, totalSplit: 1, displayDataUrl: g.media.displayDataUrl, ocr }]
+              });
+            }
+            scannedCount++;
+          }
+
+          if (prog) {
+            prog.textContent = `Fast-scanned ${scannedCount} of ${total} photo(s) (4× Gemini 4 Hydrogen)...`;
+          }
+        });
+
+        const touched = [...scrubbed];
+        const deletedIds = [];
+        const successfulOldIds = new Set(scannedRecords.map(r => r.photo.oldId));
+
+        state.statementLines = state.statementLines.filter(s => {
+          if (!successfulOldIds.has(s.id)) return true;
+          if (s.is_statement_row || s.reconciled_with_statement) {
+            detachReceiptFromStatementRow(s);
+            touched.push(s);
+            return true;
+          }
+          deletedIds.push(s.id);
+          return false;
+        });
+
+        scannedRecords.forEach(({ photo, splitResults }, rIdx) => {
+          splitResults.forEach((part, pIdx) => {
+            const card = part.ocr.last_four ? state.cards.find(c => c.last_four === part.ocr.last_four) : null;
+            const merged = integrateUploadedReceipt({
+              id: `rescan-${Date.now()}-${rIdx}-${pIdx}`,
+              post_date: part.ocr.post_date,
+              card_id: card ? card.id : null,
+              last_four: part.ocr.last_four,
+              vendor: part.ocr.vendor,
+              amount: part.ocr.amount,
+              job_id: photo.job_id,
+              cost_code_id: photo.cost_code_id,
+              receipt_image: part.displayDataUrl
+            });
+            if (merged) touched.push(merged);
+          });
+        });
+
+        await persistBatchStatementLines(touched, deletedIds, msg => {
+          if (prog) prog.textContent = msg;
+        });
+
+        renderAll();
+        const failSuffix = failedCount > 0 ? ` (${failedCount} skipped/error)` : '';
+        showSimpleToast(`Rescanned ${scannedRecords.length} Photo(s)${failSuffix}`, failedCount > 0);
+      } finally {
+        bulkOperationInFlight = false;
+        if (prog) prog.classList.add('hidden');
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function rescanSingleExistingReceipt(itemId) {
+      const item = state.statementLines.find(x => x.id === itemId);
+      if (!item || !item.receipt_image) return;
+
+      const savedImg = item.receipt_image;
+      const savedJob = item.job_id;
+      const savedCc = item.cost_code_id;
+
+      document.getElementById('modalBody').innerHTML = `<div class="p-6 text-center text-indigo-300 font-bold animate-pulse">Running Gemini 4 Hydrogen Blind OCR & re-comparing against statement lines...</div>`;
+
+      const media = await loadExistingReceiptImageToMedia(savedImg);
+      if (!media.ok) {
+        closeModal();
+        showSimpleToast(media.error, true);
+        return;
+      }
+
+      const ocr = await extractReceiptOcrStrict(media);
+      releaseCanvas(media.sourceCanvas);
+      if (ocr.errorReason) {
+        if (typeof viewReceiptModal === 'function') viewReceiptModal(itemId);
+        showSimpleToast(ocr.errorReason, true);
+        return;
+      }
+
+      const touched = [];
+      const deletedIds = [];
+      if (item.is_statement_row || item.reconciled_with_statement) {
+        detachReceiptFromStatementRow(item);
+        touched.push(item);
+      } else {
+        state.statementLines = state.statementLines.filter(x => x.id !== itemId);
+        deletedIds.push(itemId);
+      }
+
+      const card = ocr.last_four ? state.cards.find(c => c.last_four === ocr.last_four) : null;
+      const updatedItem = integrateUploadedReceipt({
+        id: 'rcpt-single-' + Date.now(),
+        post_date: ocr.post_date,
+        card_id: card ? card.id : null,
+        last_four: ocr.last_four,
+        vendor: ocr.vendor,
+        amount: ocr.amount,
+        job_id: savedJob,
+        cost_code_id: savedCc,
+        receipt_image: media.displayDataUrl
+      });
+      if (updatedItem) touched.push(updatedItem);
+
+      renderAll();
+      closeModal();
+      showSimpleToast(media.recovered ? 'Recovered HEIC & Rescanned (4 Hydrogen)!' : 'Blind OCR Rescan Complete (4 Hydrogen)', false);
+      await persistBatchStatementLines(touched, deletedIds);
+      if (media.recovered) deleteReceiptStorageFile(savedImg);
+    }
+
+    async function splitExistingReceiptModal(itemId) {
+      const item = state.statementLines.find(x => x.id === itemId);
+      if (!item || !item.receipt_image) return;
+
+      const originalImg = item.receipt_image;
+      document.getElementById('modalBody').innerHTML = `<div class="p-6 text-center text-indigo-300 font-bold animate-pulse">Detecting multiple receipts via Gemini 4 Hydrogen, cropping, and scanning each individually...</div>`;
+
+      const processed = await loadExistingReceiptImageToMedia(originalImg);
+      if (!processed.ok) {
+        closeModal();
+        showSimpleToast(processed.error, true);
+        return;
+      }
+      processed.isMultiPagePdf = false;
+
+      const splitResults = await splitAndScanReceipts(processed);
+      releaseCanvas(processed.sourceCanvas);
+      if (splitResults.length === 1 && splitResults[0].ocr.errorReason) {
+        if (typeof viewReceiptModal === 'function') viewReceiptModal(itemId);
+        showSimpleToast(splitResults[0].ocr.errorReason, true);
+        return;
+      }
+
+      const touched = [];
+      const deletedIds = [];
+
+      if (item.is_statement_row || item.reconciled_with_statement) {
+        detachReceiptFromStatementRow(item);
+        touched.push(item);
+      } else {
+        state.statementLines = state.statementLines.filter(x => x.id !== itemId);
+        deletedIds.push(itemId);
+      }
+
+      splitResults.forEach((part, idx) => {
+        const card = part.ocr.last_four ? state.cards.find(c => c.last_four === part.ocr.last_four) : null;
+        const created = integrateUploadedReceipt({
+          id: `split-${Date.now()}-${idx}`,
+          post_date: part.ocr.post_date,
+          card_id: card ? card.id : null,
+          last_four: part.ocr.last_four,
+          vendor: part.ocr.vendor,
+          amount: part.ocr.amount,
+          job_id: item.job_id,
+          cost_code_id: item.cost_code_id,
+          receipt_image: part.displayDataUrl
+        });
+        if (created) touched.push(created);
+      });
+
+      closeModal();
+      renderAll();
+      showSimpleToast(splitResults.length > 1 ? `Split into ${splitResults.length} Receipts` : 'Rescanned Receipt', false);
+      await persistBatchStatementLines(touched, deletedIds);
+      if (splitResults.length > 1) deleteReceiptStorageFile(originalImg);
+    }
+
+    // =========================================================================
+    // 7. STATEMENT CSV IMPORTER (DUPLICATE PROTECTION + PAYMENTS & REFUNDS)
+    // =========================================================================
+    function parseStrictDateCell(str) {
+      if (!str) return null;
+      const s = String(str).trim();
+      let m = s.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
+      if (m) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+      m = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/);
+      if (m) {
+        let yr = m[3].length === 2 ? (parseInt(m[3], 10) > 50 ? '19' : '20') + m[3] : m[3];
+        return `${yr}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`;
+      }
+      return null;
+    }
+
+    function parseStrictCurrencyCell(str) {
+      if (str === null || str === undefined) return null;
+      const s = String(str).trim();
+      if (!s) return null;
+      if (parseStrictDateCell(s)) return null;
+      let isNeg = false;
+      let clean = s;
+      if (/^\(.*\)$/.test(clean)) { isNeg = true; clean = clean.slice(1, -1).trim(); }
+      if (/\bCR$/i.test(clean)) { isNeg = true; clean = clean.replace(/\bCR$/i, '').trim(); }
+      if (clean.startsWith('-')) { isNeg = true; clean = clean.slice(1).trim(); }
+      else if (clean.endsWith('-')) { isNeg = true; clean = clean.slice(0, -1).trim(); }
+      clean = clean.replace(/[$,\s]/g, '');
+      if (!/^\d+(\.\d{1,4})?$/.test(clean)) return null;
+      const num = parseFloat(clean);
+      if (isNaN(num)) return null;
+      return isNeg ? -num : num;
+    }
+
+    function normalizeStatementVendorKey(vendor) {
+      return String(vendor || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    }
+
+    function isCardBillPaymentRow(vendor, category, transType) {
+      const v = String(vendor || '').trim().toUpperCase();
+      const cat = String(category || '').trim().toUpperCase();
+      const typ = String(transType || '').trim().toUpperCase();
+      if (typ === 'PAYMENT' || cat === 'PAYMENT') return true;
+      return /\b(PAYMENT\s*[-–—]?\s*THANK\s*YOU|THANK\s*YOU\s*[-–—]?\s*PAYMENT|CAPITAL\s*ONE\s*(?:AUTO)?PAY|AUTOPAY\s*(?:PYMT|PMT|PAYMENT)?|AUTO[-\s]?PMT|ONLINE\s*(?:PAYMENT|PYMT|PMT)|MOBILE\s*(?:PAYMENT|PYMT|PMT)|ELECTRONIC\s*(?:PAYMENT|PYMT|PMT)|CREDIT\s*CARD\s*PAYMENT|PAYMENT\s*RECEIVED|AUTOMATIC\s*PAYMENT|ACH\s*(?:PAYMENT|PYMT|PMT)|WEB\s*(?:PAYMENT|PYMT|PMT)|CHECK\s*PAYMENT|CRCARDPMT|EPAYMENT|BILL\s*PAY(?:MENT)?)\b/i.test(v);
+    }
+
+    async function handleStatementImport(event) {
+      const inputEl = event.target;
+      const files = Array.from(inputEl?.files || []);
+      if (!files.length) return;
+
+      bulkOperationInFlight = true;
+      let added = 0;
+      let skippedDuplicates = 0;
+      let skippedPayments = 0;
+      let backfilledCards = 0;
+      let refundCount = 0;
+      const newlyAdded = [];
+      const backfilledLines = [];
+
+      try {
+        const knownSet = getKnownCardSet(state.cards);
+
+        for (const file of files) {
+          const rawText = await file.text();
+          const cleanText = rawText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+          const lines = cleanText.split('\n').map(l => l.trim()).filter(Boolean);
+          if (!lines.length) continue;
+
+          const firstLine = lines[0];
+          const delimiter = firstLine.includes('\t') ? '\t' : (firstLine.split(';').length > firstLine.split(',').length ? ';' : ',');
+          const rows = lines.map(l => splitCsvRow(l, delimiter));
+
+          let headerIdx = -1;
+          let colMap = { date: -1, card: -1, vendor: -1, amount: -1, debit: -1, credit: -1, category: -1, type: -1 };
+
+          for (let r = 0; r < Math.min(10, rows.length); r++) {
+            const lowerCols = rows[r].map(c => c.toLowerCase());
+            const hasDate = lowerCols.some(c => c.includes('date') || c.includes('post'));
+            const hasAmt = lowerCols.some(c => c.includes('amount') || c.includes('total') || c.includes('debit') || c.includes('credit') || c.includes('charge'));
+            if (hasDate || hasAmt) {
+              headerIdx = r;
+              lowerCols.forEach((col, idx) => {
+                if (colMap.date === -1 && (col.includes('post date') || col.includes('trans date') || col.includes('transaction date') || col === 'date' || col.includes('date'))) colMap.date = idx;
+                if (colMap.card === -1 && (col.includes('card') || col.includes('last 4') || col.includes('last four') || col.includes('account') || col.includes('acct'))) colMap.card = idx;
+                if (colMap.vendor === -1 && (col.includes('vendor') || col.includes('merchant') || col.includes('description') || col.includes('payee') || col.includes('name') || col.includes('memo'))) colMap.vendor = idx;
+                if (colMap.debit === -1 && col.includes('debit')) colMap.debit = idx;
+                if (colMap.credit === -1 && col.includes('credit') && !col.includes('card')) colMap.credit = idx;
+                if (colMap.amount === -1 && (col.includes('amount') || col.includes('total') || col.includes('charge')) && !col.includes('debit') && !col.includes('credit')) colMap.amount = idx;
+                if (colMap.category === -1 && col.includes('category')) colMap.category = idx;
+                if (colMap.type === -1 && (col === 'type' || col.includes('trans type') || col.includes('transaction type'))) colMap.type = idx;
+              });
+              break;
+            }
+          }
+
+          const startRow = headerIdx >= 0 ? headerIdx + 1 : 0;
+          const hasSplitDebitCredit = (colMap.debit >= 0 && colMap.credit >= 0);
+          const stagingRows = [];
+
+          for (let i = startRow; i < rows.length; i++) {
+            const cols = rows[i];
+            if (cols.length < 2) continue;
+
+            let postDate = colMap.date >= 0 ? parseStrictDateCell(cols[colMap.date]) : null;
+            let vendor = colMap.vendor >= 0 ? cols[colMap.vendor] : null;
+            const category = colMap.category >= 0 ? cols[colMap.category] : '';
+            const transType = colMap.type >= 0 ? cols[colMap.type] : '';
+            let last4 = null;
+
+            if (colMap.card >= 0 && cols[colMap.card]) {
+              const rawCardCell = cols[colMap.card].trim();
+              const digits = rawCardCell.replace(/\D/g, '');
+              if (digits.length >= 4) last4 = digits.slice(-4);
+              else if (digits.length >= 1 && digits.length <= 3 && !/[a-zA-Z]/.test(rawCardCell) && !rawCardCell.includes('.')) {
+                last4 = digits.padStart(4, '0');
+              }
+            }
+
+            if (!postDate) {
+              for (let c = 0; c < cols.length; c++) {
+                const d = parseStrictDateCell(cols[c]);
+                if (d) { postDate = d; break; }
+              }
+            }
+
+            if (!vendor) {
+              for (let c = 0; c < cols.length; c++) {
+                if (c === colMap.date || c === colMap.card || c === colMap.amount || c === colMap.debit || c === colMap.credit) continue;
+                const cell = cols[c];
+                if (!cell || parseStrictDateCell(cell) || parseStrictCurrencyCell(cell) !== null) continue;
+                if (/[a-zA-Z]{2,}/.test(cell)) { vendor = cell; break; }
+              }
+            }
+
+            if (isCardBillPaymentRow(vendor, category, transType)) {
+              skippedPayments++;
+              continue;
+            }
+
+            let amount = null;
+            let fromSplitCols = false;
+
+            if (hasSplitDebitCredit) {
+              const dVal = parseStrictCurrencyCell(cols[colMap.debit]);
+              const cVal = parseStrictCurrencyCell(cols[colMap.credit]);
+              if (dVal !== null && Math.abs(dVal) > 0) { amount = Math.abs(dVal); fromSplitCols = true; }
+              else if (cVal !== null && Math.abs(cVal) > 0) { amount = -Math.abs(cVal); fromSplitCols = true; }
+            }
+
+            if (amount === null && colMap.amount >= 0) {
+              amount = parseStrictCurrencyCell(cols[colMap.amount]);
+            } else if (amount === null && colMap.debit >= 0) {
+              const dVal = parseStrictCurrencyCell(cols[colMap.debit]);
+              if (dVal !== null && Math.abs(dVal) > 0) { amount = Math.abs(dVal); fromSplitCols = true; }
+            } else if (amount === null && colMap.credit >= 0) {
+              const cVal = parseStrictCurrencyCell(cols[colMap.credit]);
+              if (cVal !== null && Math.abs(cVal) > 0) { amount = -Math.abs(cVal); fromSplitCols = true; }
+            }
+
+            if (amount === null) {
+              for (let c = cols.length - 1; c >= 0; c--) {
+                if (c === colMap.date || c === colMap.card || c === colMap.vendor) continue;
+                const a = parseStrictCurrencyCell(cols[c]);
+                if (a !== null && Math.abs(a) > 0) { amount = a; break; }
+              }
+            }
+
+            if (!last4 && colMap.card === -1) {
+              for (let c = 0; c < cols.length; c++) {
+                if (c === colMap.date || c === colMap.amount || c === colMap.debit || c === colMap.credit || c === colMap.vendor) continue;
+                const cell = (cols[c] || '').trim();
+                if (!cell || parseStrictDateCell(cell) || cell.includes('.') || cell.includes('#') || /[a-zA-Z]/.test(cell)) continue;
+                const d = cell.replace(/\D/g, '');
+                if (d.length === 4 || (d.length >= 12 && d.length <= 19)) { last4 = d.slice(-4); break; }
+                if (d.length >= 1 && d.length <= 3) {
+                  const padded = d.padStart(4, '0');
+                  if (isKnownRosterCard(padded, knownSet)) { last4 = padded; break; }
+                }
+              }
+            }
+
+            if (last4 && isStoreNumberFromVendor(last4, vendor, knownSet)) last4 = null;
+            if (amount === null && !postDate) continue;
+
+            stagingRows.push({ rowIndex: i, postDate, vendor, last4, amount, fromSplitCols, transType });
+          }
+
+          // Auto-detect banks that export charges as negative numbers
+          const singleColAmts = stagingRows.filter(r => !r.fromSplitCols && r.amount !== null && r.amount !== 0);
+          const negCount = singleColAmts.filter(r => r.amount < 0).length;
+          const posCount = singleColAmts.filter(r => r.amount > 0).length;
+          const invertSingleColSigns = singleColAmts.length >= 2 && negCount > posCount && (negCount / singleColAmts.length) >= 0.6;
+
+          // Build per-file existing statement slots for occurrence-accurate duplicate protection
+          const existingSlots = state.statementLines
+            .filter(s => s.is_statement_row || s.reconciled_with_statement)
+            .map(s => ({
+              line: s,
+              date: normalizeOcrDate(s.post_date) || '',
+              amtKey: (s.amount !== null && s.amount !== undefined) ? Number(s.amount).toFixed(2) : '',
+              vendorKey: normalizeStatementVendorKey(s.vendor),
+              last4: isStoreNumberFromVendor(s.last_four, s.vendor, knownSet) ? '' : (s.last_four || ''),
+              claimed: false
+            }));
+
+          for (const r of stagingRows) {
+            let finalAmt = r.amount;
+            if (finalAmt !== null && !r.fromSplitCols) {
+              if (invertSingleColSigns) finalAmt = -finalAmt;
+              if (/\b(refund|return|credit)\b/i.test(r.transType || '') && !/credit\s*card/i.test(r.transType || '')) {
+                finalAmt = -Math.abs(finalAmt);
+              }
+            }
+
+            const dateKey = r.postDate || '';
+            const amtKey = (finalAmt !== null && finalAmt !== undefined) ? Number(finalAmt).toFixed(2) : '';
+            const vendorUpper = r.vendor ? r.vendor.toUpperCase() : null;
+            const vendorKey = normalizeStatementVendorKey(vendorUpper);
+            const cardKey = r.last4 || '';
+
+            // 1-to-1 slot match: skips overlapping re-imports while preserving genuine same-day duplicate charges
+            let dupSlot = existingSlots.find(slot =>
+              !slot.claimed &&
+              slot.date === dateKey &&
+              slot.amtKey === amtKey &&
+              slot.vendorKey === vendorKey &&
+              slot.last4 === cardKey
+            );
+            if (!dupSlot && cardKey) {
+              dupSlot = existingSlots.find(slot =>
+                !slot.claimed &&
+                slot.date === dateKey &&
+                slot.amtKey === amtKey &&
+                slot.vendorKey === vendorKey &&
+                !slot.last4
+              );
+            }
+
+            if (dupSlot) {
+              dupSlot.claimed = true;
+              skippedDuplicates++;
+              // Backfill missing card # on previously scrubbed rows (e.g. leading-zero cards)
+              if (!dupSlot.line.last_four && cardKey) {
+                dupSlot.line.last_four = cardKey;
+                const matchedCard = state.cards.find(c => c.last_four === cardKey);
+                if (matchedCard) dupSlot.line.card_id = matchedCard.id;
+                if (dupSlot.line.reconciled_with_statement) dupSlot.line.ocr_last_four = cardKey;
+                refreshItemStatus(dupSlot.line, knownSet);
+                backfilledLines.push(dupSlot.line);
+                backfilledCards++;
+              }
+              continue;
+            }
+
+            if (finalAmt !== null && finalAmt < 0) refundCount++;
+
+            const card = r.last4 ? state.cards.find(c => c.last_four === r.last4) : null;
+            const rowObj = {
+              id: `stmt-${Date.now()}-${added}-${r.rowIndex}`,
+              post_date: r.postDate,
+              card_id: card ? card.id : null,
+              last_four: r.last4,
+              vendor: vendorUpper,
+              amount: finalAmt,
+              is_statement_row: true,
+              reconciled_with_statement: false,
+              status: 'missing',
+              job_id: null,
+              cost_code_id: null,
+              receipt_image: null
+            };
+            state.statementLines.push(rowObj);
+            newlyAdded.push(rowObj);
+            added++;
+          }
+        }
+
+        const scrubbed = scrubBogusStatementCardNumbers(state.statementLines, state.cards);
+        const { matchedItems, removedIds } = reconcileAllExistingItems();
+        await persistBatchStatementLines([...newlyAdded, ...backfilledLines, ...scrubbed, ...matchedItems], removedIds);
+        openAdminPage('reconcile');
+
+        const summaryParts = [`Imported ${added} New Line${added === 1 ? '' : 's'}`];
+        if (refundCount > 0) summaryParts.push(`${refundCount} Refund${refundCount === 1 ? '' : 's'}`);
+        if (skippedDuplicates > 0) summaryParts.push(`Skipped ${skippedDuplicates} Duplicate${skippedDuplicates === 1 ? '' : 's'}`);
+        if (backfilledCards > 0) summaryParts.push(`Fixed ${backfilledCards} Card #${backfilledCards === 1 ? '' : 's'}`);
+        if (skippedPayments > 0) summaryParts.push(`Skipped ${skippedPayments} Payment${skippedPayments === 1 ? '' : 's'}`);
+        showSimpleToast(summaryParts.join(' • '), added === 0 && backfilledCards === 0);
+      } finally {
+        bulkOperationInFlight = false;
+        try { inputEl.value = ''; } catch (e) {}
+      }
+    }
+
+    async function handleReceiptBatchImport(event) {
+      const inputEl = event.target;
+      const files = Array.from(inputEl?.files || []).filter(f =>
+        f && !f.name.startsWith('.') && (/\.(jpe?g|png|webp|heic|heif|pdf)$/i.test(f.name) || f.type.startsWith('image/') || f.type === 'application/pdf')
+      );
+      if (!files.length) return;
+
+      const statusEl = document.getElementById('importBatchStatus');
+      const totalFiles = files.length;
+      const BATCH_SIZE = 4;
+      const WORKER_COUNT = 4;
+
+      const fileBatches = [];
+      for (let i = 0; i < files.length; i += BATCH_SIZE) {
+        fileBatches.push(files.slice(i, i + BATCH_SIZE));
+      }
+
+      let filesDone = 0;
+      let filesProcessed = 0;
+      let filesFailed = 0;
+      let duplicatesSkipped = 0;
+      const collectedParts = [];
+
+      bulkOperationInFlight = true;
+      try {
+        if (statusEl) {
+          statusEl.textContent = `Converting & fast-scanning 0 of ${totalFiles} file(s) (4× Gemini 4 Hydrogen)...`;
+        }
+
+        await runWorkerPool(fileBatches, WORKER_COUNT, async batch => {
+          const decoded = await Promise.all(batch.map(async file => ({
+            file,
+            media: await processFileToDataUrl(file)
+          })));
+
+          const standardGroup = [];
+          const pdfGroup = [];
+          for (const entry of decoded) {
+            if (!entry.media || !entry.media.ok) {
+              filesFailed++;
+              filesDone++;
+              console.warn('[Batch Import] Skipped unreadable file:', entry.file.name, entry.media?.error);
+              continue;
+            }
+            if (entry.media.isMultiPagePdf) pdfGroup.push(entry);
+            else standardGroup.push(entry);
+          }
+
+          if (standardGroup.length > 0) {
+            const batchResults = await batchScanReceiptsMultiImage(standardGroup.map(g => g.media));
+            standardGroup.forEach((g, idx) => {
+              releaseCanvas(g.media.sourceCanvas);
+              g.media.sourceCanvas = null;
+              const parts = batchResults[idx] || [];
+              parts.forEach(part => collectedParts.push(part));
+              filesProcessed++;
+              filesDone++;
+            });
+          }
+
+          for (const g of pdfGroup) {
+            const ocr = await extractReceiptOcrStrict(g.media);
+            releaseCanvas(g.media.sourceCanvas);
+            g.media.sourceCanvas = null;
+            collectedParts.push({ index: 1, totalSplit: 1, displayDataUrl: g.media.displayDataUrl, ocr });
+            filesProcessed++;
+            filesDone++;
+          }
+
+          if (statusEl) {
+            statusEl.textContent = `Fast-scanned ${filesDone} of ${totalFiles} file(s) (${collectedParts.length} receipt(s) found)...`;
+          }
+        });
+
+        const touched = [];
+        collectedParts.forEach((item, idx) => {
+          if (item.ocr.amount !== null && item.ocr.post_date && item.ocr.last_four) {
+            const dup = findPotentialDuplicateReceipt(item.ocr);
+            if (dup && vendorSimilarityScore(item.ocr.vendor, dup.fields.vendor) >= 20 && dup.fields.date === item.ocr.post_date) {
+              duplicatesSkipped++;
+              return;
+            }
+          }
+
+          const card = item.ocr.last_four ? state.cards.find(c => c.last_four === item.ocr.last_four) : null;
+          const integrated = integrateUploadedReceipt({
+            id: `batch-${Date.now()}-${idx}`,
+            post_date: item.ocr.post_date,
+            card_id: card ? card.id : null,
+            last_four: item.ocr.last_four,
+            vendor: item.ocr.vendor,
+            amount: item.ocr.amount,
+            job_id: null,
+            cost_code_id: null,
+            receipt_image: item.displayDataUrl
+          });
+          if (integrated) touched.push(integrated);
+        });
+
+        await persistBatchStatementLines(touched, [], msg => {
+          if (statusEl) statusEl.textContent = msg;
+        });
+
+        const addedCount = collectedParts.length - duplicatesSkipped;
+        const notes = [];
+        if (duplicatesSkipped > 0) notes.push(`${duplicatesSkipped} duplicate(s) skipped`);
+        if (filesFailed > 0) notes.push(`${filesFailed} unreadable skipped`);
+        const suffix = notes.length > 0 ? ` (${notes.join(', ')})` : '';
+
+        if (statusEl) {
+          statusEl.textContent = `Completed: Scanned ${filesProcessed} file(s) into ${addedCount} receipt(s).${suffix}`;
+        }
+        openAdminPage('reconcile');
+        showSimpleToast(`Scanned ${addedCount} Receipt(s)${suffix}`, filesFailed > 0);
+      } finally {
+        bulkOperationInFlight = false;
+        try { inputEl.value = ''; } catch (e) {}
+      }
+    }
