@@ -33,7 +33,7 @@
     return null;
   }
 
-    function getActiveSession() {
+  function getActiveSession() {
     const role =
       (typeof getActiveUserEffectiveRole === 'function' && getActiveUserEffectiveRole()) ||
       (typeof currentRole !== 'undefined' && currentRole) ||
@@ -69,7 +69,6 @@
       displayName
     };
   }
-
 
   function isLoggedIn() {
     const loginEl = document.getElementById('loginScreen');
@@ -239,7 +238,7 @@
     const session = getActiveSession();
     const client = getSupabaseClient();
     if (!session.employeeId || !client) {
-      notifyToast('Please sign in first before enabling alerts.', true);
+      notifyToast('Please sign in first before enabling notifications.', true);
       return false;
     }
 
@@ -293,18 +292,18 @@
       );
       if (upErr) throw upErr;
 
-      notifyToast('Receipt alerts enabled on this device!', false);
+      notifyToast('Notifications enabled on this device!', false);
       await refreshPushUiState();
       return true;
     } catch (err) {
       console.error('[ACT Push] Enable error:', err);
-      notifyToast(`Could not enable alerts: ${err.message || err}`, true);
+      notifyToast(`Could not enable notifications: ${err.message || err}`, true);
       return false;
     }
   }
 
   async function disablePushOnThisDevice() {
-    if (!confirm('Turn off receipt push notifications on this device?')) return;
+    if (!confirm('Turn off push notifications on this device?')) return;
     const client = getSupabaseClient();
     try {
       const sub = await getCurrentSubscription();
@@ -315,11 +314,11 @@
           await client.from('push_subscriptions').delete().eq('endpoint', endpoint);
         }
       }
-      notifyToast('Receipt alerts turned off for this device.', false);
+      notifyToast('Notifications turned off for this device.', false);
       await refreshPushUiState();
     } catch (err) {
       console.error('[ACT Push] Disable error:', err);
-      notifyToast(`Could not disable alerts: ${err.message || err}`, true);
+      notifyToast(`Could not disable notifications: ${err.message || err}`, true);
     }
   }
 
@@ -348,7 +347,7 @@
         class="w-full flex items-center justify-between gap-2 px-3 py-3 rounded-xl bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-left text-sm font-semibold text-slate-100 transition">
         <span class="flex items-center gap-2.5">
           <span class="text-base">🔔</span>
-          <span id="actPushUserToggleLabel">Receipt Alerts</span>
+          <span id="actPushUserToggleLabel">Notifications</span>
         </span>
         <span id="actPushUserStatusPill" class="text-[11px] font-bold px-2 py-0.5 rounded-full bg-slate-700 text-slate-300">...</span>
       </button>
@@ -378,7 +377,7 @@
       };
     }
 
-        const adminBtn = document.getElementById('actPushAdminOpenBtn');
+    const adminBtn = document.getElementById('actPushAdminOpenBtn');
     if (adminBtn) {
       adminBtn.onclick = () => {
         if (typeof closeSideMenu === 'function') {
@@ -387,7 +386,6 @@
         openAdminPushModal();
       };
     }
-
   }
 
   function removeOptInBanner() {
@@ -409,8 +407,8 @@
         <div class="flex items-start gap-3">
           <div class="text-xl leading-none mt-0.5">📲</div>
           <div class="flex-1 text-xs leading-relaxed text-slate-200">
-            <div class="font-bold text-sm text-white mb-0.5">Enable Missing Receipt Alerts</div>
-            On iPhone, tap <strong>Share → Add to Home Screen</strong>, then open ACT from your Home Screen to turn on alerts.
+            <div class="font-bold text-sm text-white mb-0.5">Enable Notifications</div>
+            On iPhone, tap <strong>Share → Add to Home Screen</strong>, then open ACT from your Home Screen to turn on notifications.
           </div>
           <button id="actPushBannerClose" type="button" class="text-slate-400 hover:text-white text-lg px-1 leading-none">&times;</button>
         </div>
@@ -420,8 +418,8 @@
         <div class="flex items-center gap-3">
           <div class="text-xl leading-none">🔔</div>
           <div class="flex-1 min-w-0">
-            <div class="font-bold text-sm text-white">Turn on receipt alerts?</div>
-            <div class="text-xs text-slate-300">Get notified only when a card receipt is missing.</div>
+            <div class="font-bold text-sm text-white">Turn on notifications?</div>
+            <div class="text-xs text-slate-300">Get notified about ACT alerts and updates.</div>
           </div>
           <button id="actPushBannerEnable" type="button"
             class="shrink-0 px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs">
@@ -784,67 +782,68 @@
     const { employees, subsByEmp, missingGroups, dismissedLines, settings, logs } = adminDataCache;
     const autoOn = settings.auto_remind_enabled !== false;
     const pendingCsv = settings.pending_csv_alert_at;
- const pendingFollowup = !pendingCsv ? settings.pending_followup_alert_at : null;
+    const pendingFollowup = !pendingCsv ? settings.pending_followup_alert_at : null;
 
- const pendingBannerHtml = pendingCsv
-   ? `
-     <div class="rounded-xl bg-amber-500/15 border border-amber-400/40 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-       <div class="text-xs text-amber-100">
-         <div class="font-bold text-sm text-amber-300">24-Hour Post-CSV Alert Queued</div>
-         Scheduled to fire on <strong>${esc(formatDateTime(pendingCsv))}</strong> (followed by a +48h reminder for any still missing).
-       </div>
-       <div class="flex items-center gap-2 shrink-0">
-         <button id="actPushSendCsvNowBtn" type="button"
-           class="px-3 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs">
-           Send Now
-         </button>
-         <button id="actPushCancelCsvTimerBtn" type="button"
-           class="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs border border-slate-600">
-           Cancel Timer
-         </button>
-       </div>
-     </div>
-   `
-   : pendingFollowup
-   ? `
-     <div class="rounded-xl bg-amber-500/15 border border-amber-400/40 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-       <div class="text-xs text-amber-100">
-         <div class="font-bold text-sm text-amber-300">48-Hour Follow-Up Alert Queued</div>
-         Final reminder scheduled for <strong>${esc(formatDateTime(pendingFollowup))}</strong> (only for remaining missing receipts).
-       </div>
-       <div class="flex items-center gap-2 shrink-0">
-         <button id="actPushSendFollowupNowBtn" type="button"
-           class="px-3 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs">
-           Send Now
-         </button>
-         <button id="actPushCancelFollowupTimerBtn" type="button"
-           class="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs border border-slate-600">
-           Cancel Follow-Up
-         </button>
-       </div>
-     </div>
-   `
-   : '';
+    const pendingBannerHtml = pendingCsv
+      ? `
+        <div class="rounded-xl bg-amber-500/15 border border-amber-400/40 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div class="text-xs text-amber-100">
+            <div class="font-bold text-sm text-amber-300">24-Hour Post-CSV Alert Queued</div>
+            Scheduled to fire on <strong>${esc(formatDateTime(pendingCsv))}</strong> (followed by a +48h reminder for any still missing).
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <button id="actPushSendCsvNowBtn" type="button"
+              class="px-3 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs">
+              Send Now
+            </button>
+            <button id="actPushCancelCsvTimerBtn" type="button"
+              class="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs border border-slate-600">
+              Cancel Timer
+            </button>
+          </div>
+        </div>
+      `
+      : pendingFollowup
+      ? `
+        <div class="rounded-xl bg-amber-500/15 border border-amber-400/40 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div class="text-xs text-amber-100">
+            <div class="font-bold text-sm text-amber-300">48-Hour Follow-Up Alert Queued</div>
+            Final reminder scheduled for <strong>${esc(formatDateTime(pendingFollowup))}</strong> (only for remaining missing receipts).
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <button id="actPushSendFollowupNowBtn" type="button"
+              class="px-3 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs">
+              Send Now
+            </button>
+            <button id="actPushCancelFollowupTimerBtn" type="button"
+              class="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs border border-slate-600">
+              Cancel Follow-Up
+            </button>
+          </div>
+        </div>
+      `
+      : '';
 
- const scheduleCardHtml = `
-   <div class="rounded-xl bg-slate-800/70 border border-slate-700 p-3.5 flex items-center justify-between gap-3">
-     <div>
-       <div class="text-sm font-bold text-white">Automatic Reminders</div>
-       <div class="text-xs text-slate-400">
-         24h after CSV upload + 48h follow-up
-         ${settings.last_auto_sent_at ? ` • Last auto-sent ${esc(formatDateTime(settings.last_auto_sent_at))}` : ''}
-       </div>
-     </div>
-     <button id="actPushAutoToggleBtn" type="button"
-       class="shrink-0 px-3.5 py-2 rounded-xl font-bold text-xs transition ${
-         autoOn
-           ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 hover:bg-emerald-500/30'
-           : 'bg-slate-700 text-slate-300 border border-slate-600 hover:bg-slate-600'
-       }">
-       ${autoOn ? 'Auto: ON' : 'Auto: PAUSED'}
-     </button>
-   </div>
- `;
+    const scheduleCardHtml = `
+      <div class="rounded-xl bg-slate-800/70 border border-slate-700 p-3.5 flex items-center justify-between gap-3">
+        <div>
+          <div class="text-sm font-bold text-white">Automatic Reminders</div>
+          <div class="text-xs text-slate-400">
+            24h after CSV upload + 48h follow-up
+            ${settings.last_auto_sent_at ? ` • Last auto-sent ${esc(formatDateTime(settings.last_auto_sent_at))}` : ''}
+          </div>
+        </div>
+        <button id="actPushAutoToggleBtn" type="button"
+          class="shrink-0 px-3.5 py-2 rounded-xl font-bold text-xs transition ${
+            autoOn
+              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 hover:bg-emerald-500/30'
+              : 'bg-slate-700 text-slate-300 border border-slate-600 hover:bg-slate-600'
+          }">
+          ${autoOn ? 'Auto: ON' : 'Auto: PAUSED'}
+        </button>
+      </div>
+    `;
+
     const tabsHtml = `
       <div class="grid grid-cols-3 gap-2 p-1 rounded-xl bg-slate-950/70 border border-slate-800">
         <button data-push-tab="missing" type="button"
@@ -1175,45 +1174,45 @@
         await renderAdminPushModalBody(true);
       };
     }
-   
-    // 48h follow-up timer actions
- const sendFollowupNowBtn = document.getElementById('actPushSendFollowupNowBtn');
- if (sendFollowupNowBtn) {
-   sendFollowupNowBtn.onclick = async () => {
-     if (!confirm('Send the 48-hour follow-up alert now to everyone still missing a receipt and clear the timer?')) return;
-     sendFollowupNowBtn.disabled = true;
-     sendFollowupNowBtn.textContent = 'Sending...';
-     try {
-       const res = await invokePushEdgeFunction({
-         mode: 'group_missing',
-         clear_pending_followup_timer: true
-       });
-       notifyToast(`Sent ${res.stats?.delivered || 0} follow-up alert(s) to ${res.stats?.targetEmployees || 0} cardholder(s).`, false);
-       await renderAdminPushModalBody(true);
-     } catch (err) {
-       notifyToast(err.message || 'Failed to send follow-up alerts.', true);
-       sendFollowupNowBtn.disabled = false;
-       sendFollowupNowBtn.textContent = 'Send Now';
-     }
-   };
- }
 
- const cancelFollowupBtn = document.getElementById('actPushCancelFollowupTimerBtn');
- if (cancelFollowupBtn && client) {
-   cancelFollowupBtn.onclick = async () => {
-     if (!confirm('Cancel the queued 48-hour follow-up alert?')) return;
-     const { error } = await client
-       .from('push_settings')
-       .update({ pending_followup_alert_at: null, updated_at: new Date().toISOString() })
-       .eq('id', 'default');
-     if (error) {
-       notifyToast(`Failed to cancel follow-up: ${error.message}`, true);
-       return;
-     }
-     notifyToast('48-hour follow-up alert cancelled.', false);
-     await renderAdminPushModalBody(true);
-   };
- }
+    // 48h follow-up timer actions
+    const sendFollowupNowBtn = document.getElementById('actPushSendFollowupNowBtn');
+    if (sendFollowupNowBtn) {
+      sendFollowupNowBtn.onclick = async () => {
+        if (!confirm('Send the 48-hour follow-up alert now to everyone still missing a receipt and clear the timer?')) return;
+        sendFollowupNowBtn.disabled = true;
+        sendFollowupNowBtn.textContent = 'Sending...';
+        try {
+          const res = await invokePushEdgeFunction({
+            mode: 'group_missing',
+            clear_pending_followup_timer: true
+          });
+          notifyToast(`Sent ${res.stats?.delivered || 0} follow-up alert(s) to ${res.stats?.targetEmployees || 0} cardholder(s).`, false);
+          await renderAdminPushModalBody(true);
+        } catch (err) {
+          notifyToast(err.message || 'Failed to send follow-up alerts.', true);
+          sendFollowupNowBtn.disabled = false;
+          sendFollowupNowBtn.textContent = 'Send Now';
+        }
+      };
+    }
+
+    const cancelFollowupBtn = document.getElementById('actPushCancelFollowupTimerBtn');
+    if (cancelFollowupBtn && client) {
+      cancelFollowupBtn.onclick = async () => {
+        if (!confirm('Cancel the queued 48-hour follow-up alert?')) return;
+        const { error } = await client
+          .from('push_settings')
+          .update({ pending_followup_alert_at: null, updated_at: new Date().toISOString() })
+          .eq('id', 'default');
+        if (error) {
+          notifyToast(`Failed to cancel follow-up: ${error.message}`, true);
+          return;
+        }
+        notifyToast('48-hour follow-up alert cancelled.', false);
+        await renderAdminPushModalBody(true);
+      };
+    }
 
     // Expand / collapse employee missing lines
     document.querySelectorAll('[data-expand-emp]').forEach((btn) => {
@@ -1323,7 +1322,7 @@
         try {
           const res = await invokePushEdgeFunction({ mode: 'test_self' });
           if ((res.stats?.delivered || 0) === 0) {
-            notifyToast('No active push subscription found for your login. Tap "Receipt Alerts" in the menu to enable first.', true);
+            notifyToast('No active push subscription found for your login. Tap "Notifications" in the menu to enable first.', true);
           } else {
             notifyToast('Test push sent! Check your notifications.', false);
           }
