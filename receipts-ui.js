@@ -1,0 +1,1444 @@
+// =========================================================================
+// ACT MASTER - RECEIPTS UI & MODALS (receipts-ui.js)
+// Crew "My Card" screen, Tap-to-Upload missing charges, active Time Clock
+// job bridge, Duplicate Receipt warning modal, single-pass Admin Reconciler
+// feed/KPIs, and Receipt Inspection / Coding / Statement Assignment modal.
+// Depends on globals from app-core.js and receipts-engine.js.
+// =========================================================================
+
+    let stagedReceiptsList = [];
+    let lastProcessedMedia = null;
+    const modalNotListedItems = new Set();
+
+    let targetedStatementId = null;
+    let crewJobUserTouched = false;
+    let crewAutoSelectedJobName = '';
+    let lastCrewViewEmpId = null;
+
+    window.onReceiptsModalClose = function onReceiptsModalClose() {
+      modalNotListedItems.clear();
+    };
+
+    // =========================================================================
+    // 1. FAST LOOKUP MAPS & SHARED BADGE / STYLE HELPERS
+    // =========================================================================
+    function buildReceiptsLookupMaps() {
+      const cardByLast4 = new Map();
+      (state.cards || []).forEach(c => {
+        if (c && c.last_four) cardByLast4.set(c.last_four, c);
+      });
+
+      const empById = new Map();
+      (state.employees || []).forEach(e => {
+        if (e && e.id) empById.set(e.id, e);
+      });
+
+      const jobById = new Map();
+      const jobPool = (Array.isArray(state.allJobs) && state.allJobs.length) ? state.allJobs : (state.jobs || []);
+      jobPool.forEach(j => {
+        if (j && j.id) jobById.set(j.id, j);
+      });
+
+      const ccById = new Map();
+      (state.costCodes || []).forEach(c => {
+        if (c && c.id) ccById.set(c.id, c);
+      });
+
+      return { cardByLast4, empById, jobById, ccById };
+    }
+
+    function resolveJobFast(jobId, jobById) {
+      if (!jobId) return null;
+      if (window.isCustomEntryId(jobId)) return findJobAnywhere(jobId);
+      return jobById.get(jobId) || findJobAnywhere(jobId);
+    }
+
+    function resolveCostCodeFast(ccId, ccById) {
+      if (!ccId) return null;
+      if (window.isCustomEntryId(ccId)) return findCostCodeAnywhere(ccId);
+      return ccById.get(ccId) || findCostCodeAnywhere(ccId);
+    }
+
+    function redFieldBadge(label) {
+      return `<span class="inline-block px-2 py-0.5 rounded bg-red-950 border border-red-500 text-red-200 font-bold text-[10px]">Missing: ${label}</span>`;
+    }
+
+    function refundBadgeHtml() {
+      return `<span class="inline-block px-2 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-bold text-[10px]">REFUND / CREDIT</span>`;
+    }
+
+    function styleFieldForOcrStatus(inputEl, isExtracted, placeholder) {
+      inputEl.className = isExtracted
+        ? 'w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-white font-semibold focus:outline-none focus:border-emerald-500'
+        : 'w-full bg-red-950/90 border-2 border-red-500 rounded-lg px-2.5 py-2 text-xs text-red-100 placeholder-red-300 font-bold focus:outline-none';
+      inputEl.placeholder = isExtracted ? '' : (placeholder || 'Missing');
+    }
+
+    function openReceiptZoomById(itemId) {
+      const item = state.statementLines.find(x => x.id === itemId);
+      if (item && item.receipt_image) openFullscreenZoom(item.receipt_image);
+    }
+
+    // =========================================================================
+    // 2. CREW TAP-TO-UPLOAD, DUPLICATE CATCH & RECEIPT CAPTURE WORKFLOW
+    // =========================================================================
+    function openMissingReceiptUploadPrompt(stmtId) {
+      const stmt = state.statementLines.find(s => s.id === stmtId);
+      if (!stmt) return;
+      const amtStr = formatSignedCurrency(stmt.amount || 0);
+      const isRef = Number(stmt.amount) < 0;
+
+      document.getElementById('modalTitle').textContent = 'Upload Missing Receipt';
+      document.getElementById('modalBody').innerHTML = `
+        <div class="space-y-3.5 text-xs">
+          <div class="p-3 rounded-xl bg-slate-950 border border-emerald-500/40 space-y-1">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[10px] font-bold uppercase tracking-wider text-emerald-400">Linking Directly To Statement Line</span>
+              <span class="font-mono font-extrabold ${isRef ? 'text-sky-300' : 'text-emerald-400'} text-sm">${escCoreHtml(amtStr)}</span>
+            </div>
+            <div class="text-sm font-bold text-white break-words">${escCoreHtml(stmt.vendor || 'Unknown Vendor')}</div>
+            <div class="text-[11px] text-slate-400 font-mono">
+              ${escCoreHtml(stmt.post_date || 'No Date')}${stmt.last_four ? ` • •••• ${escCoreHtml(stmt.last_four)}` : ''}
+            </div>
+          </div>
+
+          <p class="text-[11px] text-slate-300 leading-relaxed">
+            Take a picture or choose a saved photo/PDF. It will automatically attach to this charge and fill in any faded or missing fields from the statement.
+          </p>
+
+          <div class="grid grid-cols-2 gap-2.5">
+            <button type="button" onclick="triggerTargetedReceiptCapture('${stmt.id}', 'camera')"
+              class="py-3.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition">
+              📷 Take Picture
+            </button>
+            <button type="button" onclick="triggerTargetedReceiptCapture('${stmt.id}', 'file')"
+              class="py-3.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-white border border-slate-600 font-bold text-xs transition">
+              📎 Choose Photo / PDF
+            </button>
+          </div>
+
+          <button type="button" onclick="closeModal()"
+            class="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-400 font-bold text-xs transition">
+            Cancel
+          </button>
+        </div>
+      `;
+      document.getElementById('appModal').classList.remove('hidden');
+    }
+
+    function triggerTargetedReceiptCapture(stmtId, source) {
+      targetedStatementId = stmtId;
+      document.getElementById('appModal')?.classList.add('hidden');
+      const inputId = source === 'camera' ? 'cameraInput' : 'singleFileInput';
+      const el = document.getElementById(inputId);
+      if (el) el.click();
+    }
+
+    function clearTargetedStatementLink() {
+      targetedStatementId = null;
+      renderCrewStagedReceiptsUI();
+    }
+
+    function scrollCrewInspectionIntoView() {
+      const box = document.getElementById('crewInspectionBox');
+      if (box && !box.classList.contains('hidden')) {
+        try { box.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (e) {}
+      }
+    }
+
+    function showDuplicateReceiptWarningModal(duplicateMatch) {
+      const { item, fields } = duplicateMatch;
+      const card = fields.last4 ? state.cards.find(c => c.last_four === fields.last4) : null;
+      const emp = card ? state.employees.find(e => e.id === card.assigned_employee_id) : null;
+      const job = findJobAnywhere(item.job_id);
+
+      document.getElementById('modalTitle').textContent = 'Possible Duplicate Receipt';
+      document.getElementById('modalBody').innerHTML = `
+        <div class="space-y-3 text-xs">
+          <div class="p-3 rounded-xl bg-amber-950/70 border border-amber-500/50 text-amber-200 font-semibold leading-relaxed">
+            A receipt with the same total, date, and card is already uploaded. Review below to avoid a duplicate entry:
+          </div>
+
+          <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 flex items-center gap-3">
+            ${item.receipt_image ? `<img src="${item.receipt_image}" class="w-14 h-14 rounded-lg object-cover border border-slate-700 shrink-0" />` : ''}
+            <div class="min-w-0 space-y-0.5">
+              <div class="font-bold text-white truncate">${escCoreHtml(fields.vendor || 'Unknown Vendor')}</div>
+              <div class="font-mono font-bold text-emerald-400">${formatSignedCurrency(fields.amount)}</div>
+              <div class="text-[11px] text-slate-400">
+                ${escCoreHtml(fields.date || 'No Date')}${fields.last4 ? ` • •••• ${escCoreHtml(fields.last4)}${emp ? ' (' + escCoreHtml(emp.full_name) + ')' : ''}` : ''}
+              </div>
+              ${job ? `<div class="text-[11px] text-emerald-300 font-semibold truncate">Job: ${escCoreHtml(job.name)}</div>` : ''}
+            </div>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2 pt-1">
+            <button type="button" onclick="closeModal()"
+              class="py-3 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-white border border-slate-600 font-bold text-xs transition">
+              Cancel Upload
+            </button>
+            <button type="button" onclick="closeModal(); submitCrewReceipt(true);"
+              class="py-3 px-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs shadow transition">
+              Submit Anyway
+            </button>
+          </div>
+        </div>
+      `;
+      document.getElementById('appModal').classList.remove('hidden');
+    }
+
+    async function handleCrewSingleFile(event) {
+      const inputEl = event.target;
+      const file = inputEl?.files?.[0];
+      if (!file) return;
+
+      document.getElementById('captureButtonsGrid')?.classList.add('hidden');
+      document.getElementById('crewInspectionBox')?.classList.remove('hidden');
+
+      const statusBadge = document.getElementById('ocrStatusBadge');
+      const container = document.getElementById('crewStagedReceiptsContainer');
+      const submitBtn = document.getElementById('submitReceiptBtn');
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Converting & Scanning Receipt(s)...';
+      }
+      if (statusBadge) {
+        statusBadge.textContent = 'Preparing Photo / PDF...';
+        statusBadge.className = 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-indigo-500/20 text-indigo-300 animate-pulse';
+      }
+      if (container) {
+        container.innerHTML = `<div class="p-6 text-center text-xs text-slate-300 font-semibold">Preparing "${escCoreHtml(file.name)}" (converting HEIC or stitching PDF pages)...</div>`;
+      }
+
+      showSimpleToast(`Processing ${file.name}...`, false);
+      setTimeout(scrollCrewInspectionIntoView, 60);
+
+      let processed = null;
+      try {
+        processed = await processFileToDataUrl(file);
+      } catch (err) {
+        processed = { ok: false, error: err?.message || 'Unexpected error reading file.' };
+      } finally {
+        try { inputEl.value = ''; } catch (e) {}
+      }
+
+      if (!processed || !processed.ok) {
+        const errMsg = processed?.error || 'Could not process receipt file.';
+        if (statusBadge) {
+          statusBadge.textContent = 'File Load Error';
+          statusBadge.className = 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-red-500/20 text-red-300 border border-red-500/40';
+        }
+        if (container) {
+          container.innerHTML = `
+            <div class="p-4 rounded-xl bg-red-950/90 border border-red-500 text-red-100 text-xs space-y-2.5">
+              <div class="font-bold">Could not open "${escCoreHtml(file.name)}"</div>
+              <div class="text-[11px] opacity-90">${escCoreHtml(errMsg)}</div>
+              <button type="button" onclick="resetCrewFormInputs()" class="w-full py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs border border-slate-700">
+                Try Another File
+              </button>
+            </div>
+          `;
+        }
+        showSimpleToast(errMsg, true);
+        setTimeout(scrollCrewInspectionIntoView, 60);
+        return;
+      }
+
+      if (lastProcessedMedia?.processed?.sourceCanvas) {
+        releaseCanvas(lastProcessedMedia.processed.sourceCanvas);
+      }
+      lastProcessedMedia = { file, processed };
+      await runOcrAndPopulateCrewStaged(file.name, processed);
+    }
+
+    async function retryCurrentReceiptOcr() {
+      if (lastProcessedMedia) {
+        await runOcrAndPopulateCrewStaged(lastProcessedMedia.file.name, lastProcessedMedia.processed);
+      }
+    }
+
+    async function runOcrAndPopulateCrewStaged(fileName, processed) {
+      const statusBadge = document.getElementById('ocrStatusBadge');
+      const container = document.getElementById('crewStagedReceiptsContainer');
+      const submitBtn = document.getElementById('submitReceiptBtn');
+
+      const pageNote = processed.isMultiPagePdf ? ` (${processed.pageCount}-page stitched PDF)` : '';
+      statusBadge.textContent = `Scanning via Gemini 4 Hydrogen${pageNote}...`;
+      statusBadge.className = 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-indigo-500/20 text-indigo-300 animate-pulse';
+      container.innerHTML = `<div class="p-6 text-center text-xs text-slate-400">Reading printed values via Gemini 4 Hydrogen...</div>`;
+
+      const splitItems = await splitAndScanReceipts(processed);
+
+      const knownSet = getKnownCardSet(state.cards);
+      const activeEmpCard = activeCrewEmployeeId
+        ? state.cards.find(c => c.assigned_employee_id === activeCrewEmployeeId)
+        : null;
+      const targetStmt = targetedStatementId
+        ? state.statementLines.find(s => s.id === targetedStatementId && !s.receipt_image)
+        : null;
+
+      stagedReceiptsList = splitItems.map((item, i) => {
+        let vendor = item.ocr.vendor;
+        let amount = item.ocr.amount;
+        let postDate = item.ocr.post_date;
+        let lastFour = item.ocr.last_four;
+        let cardAutoFilled = false;
+        let cardMismatchWarning = '';
+
+        if (targetStmt && splitItems.length === 1) {
+          vendor = vendor || targetStmt.vendor || null;
+          if (amount === null && targetStmt.amount !== null && targetStmt.amount !== undefined) amount = targetStmt.amount;
+          postDate = postDate || normalizeOcrDate(targetStmt.post_date) || null;
+          if (!lastFour && targetStmt.last_four) lastFour = targetStmt.last_four;
+        }
+
+        if ((!lastFour || isStoreNumberFromVendor(lastFour, vendor, knownSet)) && activeEmpCard?.last_four) {
+          lastFour = activeEmpCard.last_four;
+          cardAutoFilled = true;
+        } else if (lastFour && activeEmpCard?.last_four && lastFour !== activeEmpCard.last_four && isKnownRosterCard(lastFour, knownSet)) {
+          const otherCard = state.cards.find(c => c.last_four === lastFour);
+          const otherEmp = otherCard ? state.employees.find(e => e.id === otherCard.assigned_employee_id) : null;
+          if (otherEmp) {
+            cardMismatchWarning = `Scanned card •••• ${lastFour} belongs to ${otherEmp.full_name}`;
+          }
+        }
+
+        return {
+          fileName: splitItems.length > 1 ? `${fileName} (Receipt ${i + 1} of ${splitItems.length})` : fileName,
+          receipt_image: item.displayDataUrl,
+          vendor,
+          amount,
+          post_date: postDate,
+          last_four: lastFour,
+          cardAutoFilled,
+          cardMismatchWarning,
+          errorReason: item.ocr.errorReason,
+          pageCount: processed.pageCount || 1
+        };
+      });
+
+      renderCrewStagedReceiptsUI();
+
+      const firstErr = stagedReceiptsList.find(r => r.errorReason)?.errorReason;
+      const totalCount = stagedReceiptsList.length;
+      const anyMissing = stagedReceiptsList.some(r => !r.vendor || r.amount === null || !r.post_date || !r.last_four);
+
+      if (firstErr) {
+        statusBadge.textContent = 'Hydrogen OCR Error';
+        statusBadge.className = 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-red-500/20 text-red-300 border border-red-500/40';
+        showSimpleToast(firstErr, true);
+      } else if (totalCount > 1) {
+        statusBadge.textContent = `Split into ${totalCount} Receipts • ${anyMissing ? 'Review Highlighted Fields' : 'All Complete'}`;
+        statusBadge.className = anyMissing
+          ? 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40'
+          : 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-emerald-500/20 text-emerald-300';
+      } else {
+        statusBadge.textContent = anyMissing ? 'OCR Incomplete' : `OCR Complete (4 Hydrogen${pageNote})`;
+        statusBadge.className = anyMissing
+          ? 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-red-500/20 text-red-300 border border-red-500/40'
+          : 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-emerald-500/20 text-emerald-300';
+      }
+
+      submitBtn.disabled = false;
+      submitBtn.className = 'w-full py-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white font-bold text-sm shadow-lg transition cursor-pointer';
+      submitBtn.textContent = targetStmt
+        ? 'Submit & Link Directly to Statement'
+        : (totalCount > 1 ? `Submit All ${totalCount} Split Receipts` : 'Submit Receipt');
+
+      setTimeout(scrollCrewInspectionIntoView, 80);
+    }
+
+    function renderCrewStagedReceiptsUI() {
+      const container = document.getElementById('crewStagedReceiptsContainer');
+      if (!container) return;
+
+      const targetStmt = targetedStatementId
+        ? state.statementLines.find(s => s.id === targetedStatementId && !s.receipt_image)
+        : null;
+
+      const targetBannerHtml = targetStmt ? `
+        <div class="p-2.5 rounded-xl bg-emerald-950/60 border border-emerald-500/50 flex items-center justify-between gap-2 text-[11px]">
+          <div class="min-w-0">
+            <div class="font-extrabold text-emerald-300 uppercase tracking-wider text-[10px]">Direct Link Target</div>
+            <div class="font-bold text-white truncate">${escCoreHtml(targetStmt.vendor || 'Unknown')} • ${formatSignedCurrency(targetStmt.amount || 0)} (${escCoreHtml(targetStmt.post_date || 'No Date')})</div>
+          </div>
+          <button type="button" onclick="clearTargetedStatementLink()" class="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-300 font-bold text-[10px] shrink-0">
+            Clear
+          </button>
+        </div>
+      ` : '';
+
+      container.innerHTML = targetBannerHtml + stagedReceiptsList.map((r, idx) => {
+        const isRefund = r.amount !== null && r.amount < 0;
+        const vClass = r.vendor !== null
+          ? 'w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-white font-semibold'
+          : 'w-full bg-red-950/90 border-2 border-red-500 rounded-lg px-2.5 py-2 text-xs text-red-100 placeholder-red-300 font-bold';
+        const aClass = r.amount !== null
+          ? `w-full bg-slate-950 border ${isRefund ? 'border-sky-500 text-sky-300' : 'border-slate-700 text-white'} rounded-lg px-2.5 py-2 text-xs font-mono font-bold`
+          : 'w-full bg-red-950/90 border-2 border-red-500 rounded-lg px-2.5 py-2 text-xs text-red-100 placeholder-red-300 font-mono font-bold';
+        const dClass = r.post_date !== null
+          ? 'w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-white'
+          : 'w-full bg-red-950/90 border-2 border-red-500 rounded-lg px-2.5 py-2 text-xs text-red-100 placeholder-red-300 font-bold';
+        const cClass = r.last_four !== null
+          ? 'w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-white font-mono font-bold'
+          : 'w-full bg-red-950/90 border-2 border-red-500 rounded-lg px-2.5 py-2 text-xs text-red-100 placeholder-red-300 font-mono font-bold';
+
+        return `
+          <div class="p-3 rounded-xl bg-slate-950/70 border border-slate-800 space-y-2.5">
+            ${stagedReceiptsList.length > 1 ? `<div class="text-xs font-bold text-emerald-400">Receipt ${idx + 1} of ${stagedReceiptsList.length}</div>` : ''}
+            ${r.pageCount > 1 ? `<div class="text-[11px] font-bold text-sky-300">Stitched ${r.pageCount}-Page PDF Invoice</div>` : ''}
+            ${r.errorReason ? `<div class="p-2 rounded-lg bg-red-950 border border-red-500/60 text-[11px] text-red-200 font-semibold">${escCoreHtml(r.errorReason)}</div>` : ''}
+            ${r.cardMismatchWarning ? `<div class="p-2 rounded-lg bg-amber-950/80 border border-amber-500/50 text-[11px] text-amber-200 font-semibold">⚠ ${escCoreHtml(r.cardMismatchWarning)}</div>` : ''}
+            <div onclick="openFullscreenZoom(stagedReceiptsList[${idx}].receipt_image)" class="relative cursor-pointer rounded-xl overflow-auto border border-slate-800 bg-black flex items-center justify-center max-h-72">
+              <img src="${r.receipt_image}" class="w-auto h-auto max-h-64 object-contain mx-auto" alt="Receipt Preview" />
+              <div class="sticky bottom-2 right-2 bg-black/80 text-white text-[11px] font-semibold px-2.5 py-1 rounded-lg pointer-events-none border border-slate-700">Tap to Full-Screen Zoom</div>
+            </div>
+            <div class="grid grid-cols-3 gap-2 pt-1">
+              <div class="col-span-2">
+                <label class="block text-[11px] text-slate-400 mb-0.5">Vendor (Scanned)</label>
+                <input type="text" value="${escCoreHtml(r.vendor || '')}" placeholder="Missing: Vendor" oninput="handleStagedFieldFix(${idx}, 'vendor', this)" class="${vClass}" />
+              </div>
+              <div>
+                <div class="flex items-center justify-between mb-0.5">
+                  <label class="text-[11px] text-slate-400">Total ($)</label>
+                  <button type="button" onclick="toggleStagedRefundSign(${idx})" class="text-[10px] font-bold px-1.5 py-0.5 rounded ${isRefund ? 'bg-sky-500/25 text-sky-300 border border-sky-400/50' : 'bg-slate-800 text-slate-400 border border-slate-700'}">
+                    ${isRefund ? 'Refund (−)' : 'Charge (+)'}
+                  </button>
+                </div>
+                <input type="number" step="0.01" value="${r.amount !== null ? r.amount.toFixed(2) : ''}" placeholder="Missing" oninput="handleStagedFieldFix(${idx}, 'amount', this)" class="${aClass}" />
+              </div>
+            </div>
+            <div class="grid grid-cols-2 gap-2">
+              <div>
+                <label class="block text-[11px] text-slate-400 mb-0.5">Receipt Date</label>
+                <input type="date" value="${r.post_date || ''}" onchange="handleStagedFieldFix(${idx}, 'post_date', this)" class="${dClass}" />
+              </div>
+              <div>
+                <label class="block text-[11px] text-slate-400 mb-0.5">
+                  Card Last 4 ${r.cardAutoFilled ? '<span class="text-emerald-400 font-semibold">(Auto)</span>' : ''}
+                </label>
+                <input type="text" maxlength="4" value="${r.last_four || ''}" placeholder="Missing" oninput="handleStagedFieldFix(${idx}, 'last_four', this)" class="${cClass}" />
+              </div>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function toggleStagedRefundSign(idx) {
+      const target = stagedReceiptsList[idx];
+      if (!target || target.amount === null) return;
+      target.amount = -target.amount;
+      renderCrewStagedReceiptsUI();
+    }
+
+    function handleStagedFieldFix(idx, key, inputEl) {
+      const target = stagedReceiptsList[idx];
+      if (!target) return;
+      const val = inputEl.value.trim();
+      if (key === 'amount') {
+        const n = parseFloat(val);
+        target.amount = (!isNaN(n) && n !== 0) ? n : null;
+        styleFieldForOcrStatus(inputEl, target.amount !== null, 'Missing');
+      } else if (key === 'last_four') {
+        const d = val.replace(/\D/g, '').slice(0, 4);
+        inputEl.value = d;
+        target.last_four = d.length === 4 ? d : null;
+        target.cardAutoFilled = false;
+        target.cardMismatchWarning = '';
+        styleFieldForOcrStatus(inputEl, target.last_four !== null, 'Missing');
+      } else {
+        target[key] = val ? val.toUpperCase() : null;
+        styleFieldForOcrStatus(inputEl, target[key] !== null, 'Missing');
+      }
+    }
+
+    async function submitCrewReceipt(forceOverrideDuplicate = false) {
+      if (!stagedReceiptsList.length) return;
+      const jobSelectVal = document.getElementById('crewJobSelect')?.value || '';
+      let jobId = null;
+      let costCodeId = null;
+
+      if (jobSelectVal === window.NOT_LISTED_JOB_ID) {
+        const customJob = (document.getElementById('crewCustomJobInput')?.value || '').trim();
+        const customCc = (document.getElementById('crewCustomCostCodeInput')?.value || '').trim();
+        jobId = window.makeCustomEntryId(customJob);
+        costCodeId = window.makeCustomEntryId(customCc);
+      } else {
+        jobId = jobSelectVal || null;
+        costCodeId = document.getElementById('crewCostCodeSelect')?.value || null;
+      }
+
+      if (!forceOverrideDuplicate) {
+        for (const r of stagedReceiptsList) {
+          const dup = findPotentialDuplicateReceipt(r, targetedStatementId);
+          if (dup) {
+            showDuplicateReceiptWarningModal(dup);
+            return;
+          }
+        }
+      }
+
+      const targetStmt = targetedStatementId
+        ? state.statementLines.find(s => s.id === targetedStatementId && !s.receipt_image)
+        : null;
+
+      let targetReceiptIdx = -1;
+      if (targetStmt) {
+        if (stagedReceiptsList.length === 1) {
+          targetReceiptIdx = 0;
+        } else {
+          let bestDiff = Infinity;
+          stagedReceiptsList.forEach((r, idx) => {
+            if (r.amount !== null && targetStmt.amount !== null) {
+              const diff = Math.abs(Number(r.amount) - Number(targetStmt.amount));
+              if (diff < bestDiff) { bestDiff = diff; targetReceiptIdx = idx; }
+            }
+          });
+          if (targetReceiptIdx === -1) targetReceiptIdx = 0;
+        }
+      }
+
+      const createdOrUpdated = [];
+      let linkedDirectly = false;
+
+      for (let i = 0; i < stagedReceiptsList.length; i++) {
+        const r = stagedReceiptsList[i];
+        const matchedCard = r.last_four ? state.cards.find(c => c.last_four === r.last_four) : null;
+        const isDirectTarget = Boolean(targetStmt && i === targetReceiptIdx);
+        const payload = {
+          id: 'rcpt-' + Date.now() + '-' + i,
+          employee_id: activeCrewEmployeeId,
+          card_id: matchedCard ? matchedCard.id : null,
+          last_four: r.last_four,
+          post_date: r.post_date,
+          vendor: r.vendor,
+          amount: r.amount,
+          job_id: jobId,
+          cost_code_id: costCodeId,
+          receipt_image: r.receipt_image,
+          target_statement_id: isDirectTarget ? targetStmt.id : null
+        };
+
+        if (!isOnline) {
+          state.offlineQueue.unshift(payload);
+        } else if (isDirectTarget) {
+          const updated = applyReceiptOntoStatementLine(targetStmt, payload);
+          if (updated) createdOrUpdated.push(updated);
+          linkedDirectly = true;
+        } else {
+          const item = integrateUploadedReceipt(payload);
+          if (item) createdOrUpdated.push(item);
+        }
+      }
+
+      resetCrewFormInputs();
+      renderAll();
+      showSimpleToast(
+        !isOnline
+          ? 'Upload Queued Offline'
+          : (linkedDirectly ? 'Receipt Linked to Statement!' : 'Upload Complete'),
+        !isOnline
+      );
+
+      if (!isOnline) {
+        saveState();
+      } else {
+        await persistBatchStatementLines(createdOrUpdated, []);
+      }
+    }
+
+    function resetCrewFormInputs() {
+      if (lastProcessedMedia?.processed?.sourceCanvas) {
+        releaseCanvas(lastProcessedMedia.processed.sourceCanvas);
+      }
+      stagedReceiptsList = [];
+      lastProcessedMedia = null;
+      targetedStatementId = null;
+      const box = document.getElementById('crewInspectionBox');
+      if (box) box.classList.add('hidden');
+      const grid = document.getElementById('captureButtonsGrid');
+      if (grid) grid.classList.remove('hidden');
+      const cont = document.getElementById('crewStagedReceiptsContainer');
+      if (cont) cont.innerHTML = '';
+      const customJobInp = document.getElementById('crewCustomJobInput');
+      if (customJobInp) customJobInp.value = '';
+      const customCcInp = document.getElementById('crewCustomCostCodeInput');
+      if (customCcInp) customCcInp.value = '';
+      const btn = document.getElementById('submitReceiptBtn');
+      if (btn) {
+        btn.disabled = true;
+        btn.className = 'w-full py-4 rounded-xl bg-slate-700 text-slate-400 font-bold text-sm transition cursor-not-allowed';
+        btn.textContent = 'Take Picture to Submit';
+      }
+    }
+
+    // =========================================================================
+    // 3. BULK RESCAN PROMPT & RECEIPT INSPECTION / CODING MODAL
+    // =========================================================================
+    function rescanAndReconcileAllReceipts() {
+      const allWithPhotos = state.statementLines.filter(s => Boolean(s.receipt_image));
+      if (!allWithPhotos.length) {
+        showSimpleToast('No Uploaded Receipt Photos to Rescan', true);
+        return;
+      }
+
+      const openWithPhotos = allWithPhotos.filter(s => getReceiptVisualStage(s, true) !== 'matched');
+      if (openWithPhotos.length === allWithPhotos.length) {
+        executeBulkReceiptRescan('open');
+        return;
+      }
+
+      document.getElementById('modalTitle').textContent = 'Rescan & Re-Reconcile Photos';
+      document.getElementById('modalBody').innerHTML = `
+        <div class="space-y-3 text-xs">
+          <p class="text-slate-300 leading-relaxed">
+            You have <strong class="text-white">${allWithPhotos.length}</strong> total receipt photo(s):
+            <strong class="text-emerald-400">${allWithPhotos.length - openWithPhotos.length}</strong> already matched &amp; complete, and
+            <strong class="text-amber-300">${openWithPhotos.length}</strong> unlinked or missing info.
+          </p>
+          <p class="text-[11px] text-slate-400">
+            Bulk scan sends 4 photos per Gemini 4 Hydrogen call across 4 rolling workers for maximum speed.
+          </p>
+          <div class="space-y-2 pt-1">
+            ${openWithPhotos.length > 0 ? `
+              <button type="button" onclick="closeModal(); executeBulkReceiptRescan('open');"
+                class="w-full py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition">
+                Rescan Open / Incomplete Only (${openWithPhotos.length} photo${openWithPhotos.length === 1 ? '' : 's'})
+              </button>
+            ` : ''}
+            <button type="button" onclick="closeModal(); executeBulkReceiptRescan('all');"
+              class="w-full py-3 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600 font-bold text-xs transition">
+              Force Rescan All Photos (${allWithPhotos.length})
+            </button>
+            <button type="button" onclick="closeModal();"
+              class="w-full py-2.5 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-400 font-bold text-xs transition">
+              Cancel
+            </button>
+          </div>
+        </div>
+      `;
+      document.getElementById('appModal').classList.remove('hidden');
+    }
+
+    function viewReceiptModal(itemId) {
+      const item = state.statementLines.find(x => x.id === itemId);
+      if (!item) return;
+
+      const maps = buildReceiptsLookupMaps();
+      hydrateLinkedStatementFields(item);
+      const resolved = getResolvedDisplayFields(item);
+      const displayVendor = resolved.vendor;
+      const displayAmount = resolved.amount;
+      const displayDate = resolved.date;
+      const displayLast4 = resolved.last4;
+      const isRefund = displayAmount !== null && displayAmount !== undefined && Number(displayAmount) < 0;
+
+      const card = displayLast4 ? maps.cardByLast4.get(displayLast4) : null;
+      const emp = card ? maps.empById.get(card.assigned_employee_id) : null;
+
+      const isCustomJob = window.isCustomEntryId(item.job_id);
+      const isNotListed = isCustomJob || modalNotListedItems.has(item.id);
+      const customJobText = isCustomJob ? window.getCustomEntryText(item.job_id) : '';
+      const customCcText = window.isCustomEntryId(item.cost_code_id) ? window.getCustomEntryText(item.cost_code_id) : '';
+
+      const currentAssignedJob = (!isCustomJob && item.job_id) ? resolveJobFast(item.job_id, maps.jobById) : null;
+      const modalJobsPool = [...state.jobs];
+      if (currentAssignedJob && !modalJobsPool.some(j => j.id === currentAssignedJob.id)) {
+        modalJobsPool.push(currentAssignedJob);
+      }
+      const sortedModalJobs = sortJobsAlphabetically(modalJobsPool);
+      const jobOptions = `<option value="">-- Select Job Name (Required) --</option>` +
+        sortedModalJobs.map(j => `<option value="${j.id}" ${!isNotListed && item.job_id === j.id ? 'selected' : ''}>${escCoreHtml(j.name)}${j.active === false ? ' (Inactive)' : ''}</option>`).join('') +
+        `<option value="${window.NOT_LISTED_JOB_ID}" ${isNotListed ? 'selected' : ''}>Not Listed</option>`;
+
+      const jobCostCodes = (!isNotListed && item.job_id) ? sortCostCodesNumerically(getCostCodesForJob(item.job_id)) : [];
+      const ccOptions = (!isNotListed && item.job_id)
+        ? (`<option value="">-- Select Cost Code (${jobCostCodes.length} for this Job) --</option>` +
+           jobCostCodes.map(c => `<option value="${c.id}" ${item.cost_code_id === c.id ? 'selected' : ''}>${escCoreHtml(c.name)}</option>`).join(''))
+        : `<option value="">-- Select a Job Name First --</option>`;
+
+      const openStatements = state.statementLines
+        .filter(s => s.id !== item.id && !s.receipt_image)
+        .sort((a, b) => {
+          const scoreLine = (s) => {
+            let sc = 0;
+            if (displayAmount !== null && displayAmount !== undefined && s.amount !== null && s.amount !== undefined) {
+              const signedDiff = Math.abs(Number(s.amount) - Number(displayAmount));
+              const absDiff = Math.abs(Math.abs(Number(s.amount)) - Math.abs(Number(displayAmount)));
+              if (signedDiff <= 0.02) sc += 120;
+              else if (absDiff <= 0.02) sc += 75;
+              else if (absDiff <= 5) sc += 25;
+            }
+            if (displayLast4 && s.last_four && displayLast4 === s.last_four) sc += 40;
+            sc += vendorSimilarityScore(displayVendor, s.vendor);
+            const ds = dateProximityScore(displayDate, s.post_date);
+            if (ds > 0) sc += ds;
+            return sc;
+          };
+          return scoreLine(b) - scoreLine(a);
+        });
+
+      const linkedStmtDate = displayDate || 'No Date';
+      const linkedStmtVendor = displayVendor || 'Unknown Vendor';
+      const linkedStmtAmtStr = (displayAmount !== null && displayAmount !== undefined) ? formatSignedCurrency(displayAmount) : 'No Amt';
+      const linkedStmtLast4 = displayLast4 || '----';
+      const shortLinkedVendor = linkedStmtVendor.length > 22 ? linkedStmtVendor.slice(0, 22) + '…' : linkedStmtVendor;
+
+      const defaultOptionLabel = item.reconciled_with_statement
+        ? `Linked: ${linkedStmtDate} • ${shortLinkedVendor} • ${linkedStmtAmtStr} (•••• ${linkedStmtLast4})`
+        : `-- Select Open Statement Line (${openStatements.length} open) --`;
+
+      const manualAssignOptions = `<option value="">${escCoreHtml(defaultOptionLabel)}</option>` +
+        openStatements.map(s => {
+          const sCard = s.last_four ? maps.cardByLast4.get(s.last_four) : null;
+          const sEmp = sCard ? maps.empById.get(sCard.assigned_employee_id) : null;
+          const amtStr = s.amount !== null ? formatSignedCurrency(s.amount) : 'No Amt';
+          const rawV = s.vendor || 'Unknown';
+          const shortV = rawV.length > 24 ? rawV.slice(0, 24) + '…' : rawV;
+          const cardLabel = s.last_four ? `•••• ${s.last_four}${sEmp ? ' ' + escCoreHtml(sEmp.full_name) : ''}` : 'No Card #';
+          return `<option value="${s.id}">${s.post_date || 'No Date'} • ${escCoreHtml(shortV)} • ${amtStr} (${cardLabel})</option>`;
+        }).join('');
+
+      const bannerCfg = getReceiptBannerConfig(item);
+
+      document.getElementById('modalTitle').textContent = 'Receipt, Coding & Statement Assignment';
+      document.getElementById('modalBody').innerHTML = `
+        <div class="space-y-3 min-w-0 overflow-x-hidden">
+          ${item.receipt_image
+            ? `<div class="space-y-2">
+                 <div onclick="openReceiptZoomById('${item.id}')" class="relative cursor-pointer rounded-xl overflow-auto border border-slate-700 bg-black max-h-[42vh] flex items-center justify-center p-1">
+                   <img src="${item.receipt_image}" class="w-auto h-auto max-h-[40vh] object-contain mx-auto rounded-lg" />
+                   <div class="sticky bottom-2 right-2 bg-slate-900/90 text-emerald-300 border border-emerald-500/40 px-3 py-1.5 rounded-xl font-bold text-xs shadow-lg pointer-events-none">
+                     🔍 Tap Image for Full-Screen Zoom
+                   </div>
+                 </div>
+                 <div class="grid grid-cols-3 gap-2">
+                   <button onclick="openReceiptZoomById('${item.id}')" class="py-2 px-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold text-[11px] border border-slate-700">
+                     Full-Screen Zoom
+                   </button>
+                   <button onclick="rescanSingleExistingReceipt('${item.id}')" class="py-2 px-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] shadow">
+                     Rescan Blind OCR
+                   </button>
+                   <button onclick="splitExistingReceiptModal('${item.id}')" class="py-2 px-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-[11px] shadow">
+                     Split Multi-Receipt
+                   </button>
+                 </div>
+               </div>`
+            : `<div class="p-6 bg-slate-950 border border-slate-800 rounded-xl text-center text-slate-500">No receipt image attached to this statement transaction yet.</div>`
+          }
+
+          <div id="modalReconcileBanner_${item.id}" class="${bannerCfg.bannerClass}">
+            <span id="modalReconcileText_${item.id}" class="font-bold">${bannerCfg.text}</span>
+            ${currentRole === 'admin' ? `<span class="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-black/30 shrink-0">${item.reconciled_with_statement ? 'Linked to Statement' : 'Unlinked'}</span>` : ''}
+          </div>
+
+          <div class="bg-slate-950 rounded-xl p-3 border border-slate-800 space-y-2.5 text-xs">
+            <div class="grid grid-cols-2 gap-2.5">
+              <div>
+                <label class="text-slate-400 block mb-1">Vendor</label>
+                <input type="text" value="${escCoreHtml(displayVendor || '')}" placeholder="Enter Vendor" onchange="updateItemField('${item.id}', 'vendor', this.value)" class="w-full bg-slate-900 border ${displayVendor ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-bold" />
+              </div>
+              <div>
+                <div class="flex items-center justify-between mb-1">
+                  <label class="text-slate-400">Total ($)</label>
+                  <button type="button" onclick="toggleItemRefundSign('${item.id}')" class="text-[10px] font-bold px-1.5 py-0.5 rounded ${isRefund ? 'bg-sky-500/25 text-sky-300 border border-sky-400/50' : 'bg-slate-800 text-slate-400 border border-slate-700'}">
+                    ${isRefund ? 'Refund (−)' : 'Charge (+)'}
+                  </button>
+                </div>
+                <input type="number" step="0.01" value="${displayAmount !== null && displayAmount !== undefined ? Number(displayAmount).toFixed(2) : ''}" placeholder="0.00" onchange="updateItemField('${item.id}', 'amount', this.value)" class="w-full bg-slate-900 border ${displayAmount !== null && displayAmount !== undefined ? (isRefund ? 'border-sky-500 text-sky-300' : 'border-slate-700 text-emerald-400') : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold" />
+              </div>
+              <div>
+                <label class="text-slate-400 block mb-1">Date</label>
+                <input type="date" value="${displayDate || ''}" onchange="updateItemField('${item.id}', 'post_date', this.value)" class="w-full bg-slate-900 border ${displayDate ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono" />
+              </div>
+              <div>
+                <label class="text-slate-400 block mb-1">Card Last 4 ${emp ? `(${escCoreHtml(emp.full_name)})` : ''}</label>
+                <input type="text" maxlength="4" value="${displayLast4 || ''}" placeholder="1234" onchange="updateItemField('${item.id}', 'last_four', this.value)" class="w-full bg-slate-900 border ${displayLast4 ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold" />
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-800/80">
+              <div>
+                <label class="text-slate-300 font-semibold block mb-1">Job Name <span class="text-red-400">*</span></label>
+                <select onchange="updateItemCoding('${item.id}', 'job_id', this.value)" class="w-full bg-slate-900 border ${item.job_id || isNotListed ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2 py-2 text-xs">
+                  ${jobOptions}
+                </select>
+                ${isNotListed ? `
+                  <input type="text" id="modalCustomJobInput_${item.id}" value="${escCoreHtml(customJobText)}" placeholder="Enter Job Name..."
+                    oninput="updateModalCustomCoding('${item.id}', 'job_id', this, false)"
+                    onchange="updateModalCustomCoding('${item.id}', 'job_id', this, true)"
+                    class="mt-1.5 w-full bg-slate-900 border ${customJobText ? 'border-emerald-500/60 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-2 text-xs font-semibold focus:outline-none focus:border-emerald-400" />
+                ` : ''}
+              </div>
+              <div>
+                <label class="text-slate-300 font-semibold block mb-1">Cost Code <span class="text-red-400">*</span></label>
+                ${isNotListed ? `
+                  <input type="text" id="modalCustomCcInput_${item.id}" value="${escCoreHtml(customCcText)}" placeholder="Enter Cost Code..."
+                    oninput="updateModalCustomCoding('${item.id}', 'cost_code_id', this, false)"
+                    onchange="updateModalCustomCoding('${item.id}', 'cost_code_id', this, true)"
+                    class="w-full bg-slate-900 border ${customCcText ? 'border-emerald-500/60 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-2 text-xs font-semibold focus:outline-none focus:border-emerald-400" />
+                ` : `
+                  <select onchange="updateItemCoding('${item.id}', 'cost_code_id', this.value)" class="w-full bg-slate-900 border ${item.cost_code_id ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2 py-2 text-xs">
+                    ${ccOptions}
+                  </select>
+                `}
+              </div>
+            </div>
+          </div>
+
+          ${item.receipt_image && currentRole === 'admin' ? `
+            <div class="bg-slate-950 rounded-xl p-3 border border-slate-800 space-y-2.5 text-xs min-w-0 overflow-hidden">
+              <div class="flex items-center justify-between gap-2">
+                <label class="font-bold text-indigo-300">Statement Line Assignment</label>
+                ${item.reconciled_with_statement ? `<button onclick="unlinkReceiptFromStatement('${item.id}')" class="text-[11px] text-amber-400 hover:underline font-semibold shrink-0">Unlink from Statement</button>` : ''}
+              </div>
+              ${item.reconciled_with_statement ? `
+                <div class="p-2.5 rounded-lg bg-slate-900 border border-emerald-500/40 space-y-1">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-[10px] font-bold uppercase tracking-wider text-emerald-400">Currently Linked Statement Line</span>
+                    <span class="font-mono font-bold ${isRefund ? 'text-sky-300' : 'text-emerald-400'} text-xs shrink-0">${escCoreHtml(linkedStmtAmtStr)}</span>
+                  </div>
+                  <div class="text-xs font-bold text-white break-words">${escCoreHtml(linkedStmtVendor)}</div>
+                  <div class="text-[11px] text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span class="font-mono">${escCoreHtml(linkedStmtDate)}</span>
+                    <span>• •••• ${escCoreHtml(linkedStmtLast4)}${emp ? ' — ' + escCoreHtml(emp.full_name) : ''}</span>
+                  </div>
+                </div>
+              ` : `
+                <p class="text-[11px] text-slate-400">Select an open statement line below (closest matches listed first) and tap the button to link and auto-fill Date, Card #, Vendor &amp; Total:</p>
+              `}
+              <div class="space-y-2 min-w-0">
+                <select id="manualStmtSelect_${item.id}" class="w-full max-w-full min-w-0 truncate bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2.5 text-xs text-white">
+                  ${manualAssignOptions}
+                </select>
+                <button type="button" onclick="manuallyLinkReceiptToStatement('${item.id}')" class="w-full py-2.5 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow transition">
+                  ${item.reconciled_with_statement ? 'Reassign to Selected Statement Line' : 'Link Receipt & Auto-Fill from Statement'}
+                </button>
+              </div>
+            </div>
+          ` : ''}
+
+          <div class="pt-2 border-t border-slate-800 space-y-2">
+            <div id="deleteConfirmBox_${item.id}" class="hidden p-3 rounded-xl bg-red-950 border border-red-500 space-y-2">
+              <p id="deleteConfirmText_${item.id}" class="text-xs font-bold text-red-200">Are you sure you want to delete this item?</p>
+              <div class="flex gap-2">
+                <button id="deleteConfirmYesBtn_${item.id}" class="flex-1 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white font-bold text-xs">Yes, Confirm Delete</button>
+                <button onclick="cancelDeleteConfirmation('${item.id}')" class="flex-1 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs">Cancel</button>
+              </div>
+            </div>
+
+            <div class="flex flex-wrap gap-2">
+              ${item.receipt_image ? `
+                <button onclick="promptDeleteConfirmation('${item.id}', 'photo')" class="flex-1 py-2.5 px-3 rounded-xl bg-red-950/70 hover:bg-red-900/80 text-red-200 border border-red-500/40 font-bold text-xs transition">
+                  Delete Receipt Photo
+                </button>
+              ` : ''}
+              ${currentRole === 'admin' ? `
+                <button onclick="promptDeleteConfirmation('${item.id}', 'entire')" class="flex-1 py-2.5 px-3 rounded-xl bg-red-900/40 hover:bg-red-900/70 text-red-300 border border-red-500/30 font-bold text-xs transition">
+                  Delete Entire Record
+                </button>
+              ` : ''}
+            </div>
+          </div>
+        </div>
+      `;
+      document.getElementById('appModal').classList.remove('hidden');
+    }
+
+    function toggleItemRefundSign(itemId) {
+      const item = state.statementLines.find(x => x.id === itemId);
+      if (!item) return;
+      const resolved = getResolvedDisplayFields(item);
+      if (resolved.amount === null || resolved.amount === undefined) return;
+      const flipped = -Number(resolved.amount);
+      item.amount = flipped;
+      if (item.receipt_image) item.ocr_amount = flipped;
+      refreshItemStatus(item);
+      viewReceiptModal(itemId);
+      renderAll();
+      saveAndBroadcastStatementLine(item);
+    }
+
+    function updateItemField(itemId, fieldKey, rawValue) {
+      const item = state.statementLines.find(x => x.id === itemId);
+      if (!item) return;
+      const val = String(rawValue || '').trim();
+
+      if (fieldKey === 'amount') {
+        const num = parseFloat(val);
+        const parsed = (!isNaN(num) && num !== 0) ? num : null;
+        item.amount = parsed;
+        if (item.receipt_image) item.ocr_amount = parsed;
+      } else if (fieldKey === 'last_four') {
+        const d = val.replace(/\D/g, '').slice(-4);
+        const clean4 = d.length === 4 ? d : null;
+        item.last_four = clean4;
+        if (item.receipt_image) item.ocr_last_four = clean4;
+        const card = clean4 ? state.cards.find(c => c.last_four === clean4) : null;
+        item.card_id = card ? card.id : null;
+      } else if (fieldKey === 'post_date') {
+        const norm = normalizeOcrDate(val) || val || null;
+        item.post_date = norm;
+        if (item.receipt_image) item.ocr_post_date = norm;
+      } else if (fieldKey === 'vendor') {
+        const v = val ? val.toUpperCase() : null;
+        item.vendor = v;
+        if (item.receipt_image) item.ocr_vendor = v;
+      }
+
+      refreshItemStatus(item);
+      viewReceiptModal(itemId);
+      renderAll();
+      saveAndBroadcastStatementLine(item);
+    }
+
+    function updateItemCoding(itemId, key, val) {
+      const item = state.statementLines.find(x => x.id === itemId);
+      if (!item) return;
+
+      if (key === 'job_id' && val === window.NOT_LISTED_JOB_ID) {
+        modalNotListedItems.add(itemId);
+        if (!window.isCustomEntryId(item.job_id)) {
+          item.job_id = null;
+          item.cost_code_id = null;
+        }
+        refreshItemStatus(item);
+        viewReceiptModal(itemId);
+        document.getElementById(`modalCustomJobInput_${itemId}`)?.focus();
+        renderAll();
+        saveAndBroadcastStatementLine(item);
+        return;
+      }
+
+      if (key === 'job_id') modalNotListedItems.delete(itemId);
+      item[key] = val || null;
+
+      if (key === 'job_id') {
+        const validCodes = getCostCodesForJob(item.job_id);
+        if (item.cost_code_id && (window.isCustomEntryId(item.cost_code_id) || !validCodes.some(c => c.id === item.cost_code_id))) {
+          const prevCc = state.costCodes.find(c => c.id === item.cost_code_id);
+          const sameCodeInNewJob = prevCc && prevCc.sage_cost_code
+            ? validCodes.find(c => c.sage_cost_code === prevCc.sage_cost_code)
+            : null;
+          item.cost_code_id = sameCodeInNewJob ? sameCodeInNewJob.id : null;
+        }
+      }
+
+      refreshItemStatus(item);
+      viewReceiptModal(itemId);
+      renderAll();
+      saveAndBroadcastStatementLine(item);
+    }
+
+    function updateModalCustomCoding(itemId, key, inputEl, isCommit = true) {
+      const item = state.statementLines.find(x => x.id === itemId);
+      if (!item) return;
+      modalNotListedItems.add(itemId);
+      const clean = String(inputEl?.value || '').trim();
+      item[key] = window.makeCustomEntryId(clean);
+
+      if (inputEl) {
+        inputEl.className = `${key === 'job_id' ? 'mt-1.5 ' : ''}w-full bg-slate-900 border ${clean ? 'border-emerald-500/60 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-2 text-xs font-semibold focus:outline-none focus:border-emerald-400`;
+      }
+
+      refreshItemStatus(item);
+      const bannerCfg = getReceiptBannerConfig(item);
+      const banner = document.getElementById(`modalReconcileBanner_${item.id}`);
+      const bannerText = document.getElementById(`modalReconcileText_${item.id}`);
+      if (banner) banner.className = bannerCfg.bannerClass;
+      if (bannerText) bannerText.textContent = bannerCfg.text;
+
+      if (isCommit) {
+        renderAll();
+        saveAndBroadcastStatementLine(item);
+      } else {
+        lastLocalReceiptWriteAt = Date.now();
+        scheduleSingleLineSave(item, false);
+      }
+    }
+
+    async function manuallyLinkReceiptToStatement(sourceId) {
+      const sourceItem = state.statementLines.find(x => x.id === sourceId);
+      const selectEl = document.getElementById(`manualStmtSelect_${sourceId}`);
+      if (!sourceItem || !selectEl || !selectEl.value) {
+        showSimpleToast('Select a Statement Line First', true);
+        return;
+      }
+      const targetStmtId = selectEl.value;
+      const targetStmt = state.statementLines.find(x => x.id === targetStmtId);
+      if (!targetStmt) return;
+
+      const wasStatementLine = Boolean(sourceItem.is_statement_row || sourceItem.reconciled_with_statement);
+
+      applyReceiptOntoStatementLine(targetStmt, {
+        receipt_image: sourceItem.receipt_image,
+        vendor: sourceItem.ocr_vendor || sourceItem.vendor,
+        amount: (sourceItem.ocr_amount !== null && sourceItem.ocr_amount !== undefined) ? sourceItem.ocr_amount : sourceItem.amount,
+        post_date: sourceItem.ocr_post_date || sourceItem.post_date,
+        last_four: sourceItem.ocr_last_four || sourceItem.last_four,
+        job_id: sourceItem.job_id,
+        cost_code_id: sourceItem.cost_code_id
+      });
+
+      const touched = [targetStmt];
+      const deletedIds = [];
+
+      if (wasStatementLine) {
+        detachReceiptFromStatementRow(sourceItem);
+        touched.push(sourceItem);
+      } else {
+        state.statementLines = state.statementLines.filter(x => x.id !== sourceId);
+        deletedIds.push(sourceId);
+      }
+
+      renderAll();
+      viewReceiptModal(targetStmt.id);
+      showSimpleToast('Receipt Linked & Auto-Filled from Statement', false);
+      await persistBatchStatementLines(touched, deletedIds);
+    }
+
+    async function unlinkReceiptFromStatement(itemId) {
+      const item = state.statementLines.find(x => x.id === itemId);
+      if (!item || !item.receipt_image) return;
+
+      const detachedId = 'rcpt-unlinked-' + Date.now();
+      const detachedReceipt = {
+        id: detachedId,
+        post_date: item.ocr_post_date || item.post_date,
+        card_id: item.card_id,
+        last_four: item.ocr_last_four || item.last_four,
+        vendor: item.ocr_vendor || item.vendor,
+        amount: item.ocr_amount !== null && item.ocr_amount !== undefined ? item.ocr_amount : item.amount,
+        ocr_vendor: item.ocr_vendor || item.vendor,
+        ocr_amount: item.ocr_amount !== null && item.ocr_amount !== undefined ? item.ocr_amount : item.amount,
+        ocr_post_date: item.ocr_post_date || item.post_date,
+        ocr_last_four: item.ocr_last_four || item.last_four,
+        reconciled_with_statement: false,
+        is_statement_row: false,
+        status: 'missing',
+        job_id: item.job_id,
+        cost_code_id: item.cost_code_id,
+        receipt_image: item.receipt_image
+      };
+      refreshItemStatus(detachedReceipt);
+      detachReceiptFromStatementRow(item);
+
+      state.statementLines.unshift(detachedReceipt);
+      renderAll();
+      viewReceiptModal(detachedId);
+      showSimpleToast('Receipt Unlinked from Statement', true);
+      await persistBatchStatementLines([item, detachedReceipt], []);
+    }
+
+    function promptDeleteConfirmation(itemId, mode) {
+      const box = document.getElementById(`deleteConfirmBox_${itemId}`);
+      const txt = document.getElementById(`deleteConfirmText_${itemId}`);
+      const yesBtn = document.getElementById(`deleteConfirmYesBtn_${itemId}`);
+      if (!box || !txt || !yesBtn) return;
+
+      txt.textContent = mode === 'photo'
+        ? 'Confirm Delete: Remove this uploaded receipt image?'
+        : 'Confirm Delete: Permanently remove this entire record?';
+      yesBtn.onclick = () => executeConfirmedDelete(itemId, mode);
+      box.classList.remove('hidden');
+    }
+
+    function cancelDeleteConfirmation(itemId) {
+      const box = document.getElementById(`deleteConfirmBox_${itemId}`);
+      if (box) box.classList.add('hidden');
+    }
+
+    async function executeConfirmedDelete(itemId, mode) {
+      const item = state.statementLines.find(x => x.id === itemId);
+      if (!item) return;
+
+      const oldImgUrl = item.receipt_image;
+      const touched = [];
+      const deletedIds = [];
+
+      if (mode === 'photo' && (item.is_statement_row || item.reconciled_with_statement)) {
+        detachReceiptFromStatementRow(item);
+        touched.push(item);
+        showSimpleToast('Receipt Photo Deleted', true);
+      } else {
+        state.statementLines = state.statementLines.filter(x => x.id !== itemId);
+        deletedIds.push(itemId);
+        showSimpleToast(mode === 'photo' ? 'Receipt Photo Deleted' : 'Record Deleted', true);
+      }
+
+      closeModal();
+      renderAll();
+      await persistBatchStatementLines(touched, deletedIds);
+      if (oldImgUrl) await deleteReceiptStorageFile(oldImgUrl);
+    }
+
+    // =========================================================================
+    // 4. CREW "MY CARD" & SINGLE-PASS ADMIN RECONCILER VIEW RENDERERS
+    // =========================================================================
+    function setAdminFilter(f) {
+      adminFilter = f;
+      const inactiveStyles = {
+        all: 'px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 text-slate-300 border border-slate-700',
+        missing: 'px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 text-red-300 border border-red-500/30',
+        linked_missing: 'px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 text-sky-300 border border-sky-500/30',
+        unlinked_ready: 'px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 text-amber-300 border border-amber-500/40',
+        matched: 'px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 text-emerald-300 border border-emerald-500/30'
+      };
+      ['all', 'missing', 'linked_missing', 'unlinked_ready', 'matched'].forEach(k => {
+        const btn = document.getElementById(`filterBtn_${k}`);
+        if (!btn) return;
+        btn.className = k === f
+          ? 'px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 text-white shadow'
+          : inactiveStyles[k];
+      });
+      renderAdminView();
+    }
+
+    function ensureCrewCustomJobInputs() {
+      const crewJobEl = document.getElementById('crewJobSelect');
+      if (crewJobEl && !document.getElementById('crewCustomJobWrap')) {
+        const jobWrap = document.createElement('div');
+        jobWrap.id = 'crewCustomJobWrap';
+        jobWrap.className = 'hidden mt-2';
+        jobWrap.innerHTML = `
+          <input type="text" id="crewCustomJobInput" placeholder="Enter Job Name..."
+            class="w-full bg-slate-950 border border-emerald-500/60 rounded-xl px-3 py-2.5 text-xs text-white font-semibold focus:outline-none focus:border-emerald-400" />
+        `;
+        crewJobEl.insertAdjacentElement('afterend', jobWrap);
+      }
+
+      const crewCcEl = document.getElementById('crewCostCodeSelect');
+      if (crewCcEl && !document.getElementById('crewCustomCcWrap')) {
+        const ccWrap = document.createElement('div');
+        ccWrap.id = 'crewCustomCcWrap';
+        ccWrap.className = 'hidden';
+        ccWrap.innerHTML = `
+          <input type="text" id="crewCustomCostCodeInput" placeholder="Enter Cost Code..."
+            class="w-full bg-slate-950 border border-emerald-500/60 rounded-xl px-3 py-2.5 text-xs text-white font-semibold focus:outline-none focus:border-emerald-400" />
+        `;
+        crewCcEl.insertAdjacentElement('afterend', ccWrap);
+      }
+    }
+
+    function getActiveClockedInCoding(empId) {
+      if (!empId) return null;
+      const ac = window.ACTTimeEngine?.state?.activeClocks?.[empId];
+      if (!ac || !ac.jobId) return null;
+      return { jobId: ac.jobId, costCodeId: ac.costCodeId || '' };
+    }
+
+    function updateCrewAutoJobHint() {
+      const crewJobEl = document.getElementById('crewJobSelect');
+      if (!crewJobEl || !crewJobEl.parentNode) return;
+      let hintEl = document.getElementById('crewAutoClockJobHint');
+      if (!crewAutoSelectedJobName) {
+        if (hintEl) hintEl.remove();
+        return;
+      }
+      if (!hintEl) {
+        hintEl = document.createElement('div');
+        hintEl.id = 'crewAutoClockJobHint';
+        hintEl.className = 'text-[10px] font-semibold text-sky-400 mt-1';
+        crewJobEl.parentNode.appendChild(hintEl);
+      }
+      hintEl.textContent = '⏱ Auto-selected from your active Time Clock';
+    }
+
+    function updateCrewCostCodeDropdown(preferredCcId = '') {
+      ensureCrewCustomJobInputs();
+      const crewJobEl = document.getElementById('crewJobSelect');
+      const crewCcEl = document.getElementById('crewCostCodeSelect');
+      const customJobWrap = document.getElementById('crewCustomJobWrap');
+      const customCcWrap = document.getElementById('crewCustomCcWrap');
+      if (!crewCcEl) return;
+
+      const selectedJobId = crewJobEl ? crewJobEl.value : '';
+      const isNotListed = selectedJobId === window.NOT_LISTED_JOB_ID;
+
+      if (customJobWrap) customJobWrap.classList.toggle('hidden', !isNotListed);
+      if (customCcWrap) customCcWrap.classList.toggle('hidden', !isNotListed);
+      crewCcEl.classList.toggle('hidden', isNotListed);
+
+      if (isNotListed) return;
+
+      const prevCcId = preferredCcId || crewCcEl.value;
+      if (!selectedJobId) {
+        crewCcEl.innerHTML = `<option value="">-- Select a Job Name First --</option>`;
+        return;
+      }
+
+      const jobCodes = sortCostCodesNumerically(getCostCodesForJob(selectedJobId));
+      crewCcEl.innerHTML = jobCodes.length
+        ? `<option value="">-- Select Cost Code (${jobCodes.length} available) --</option>` +
+          jobCodes.map(c => `<option value="${c.id}" ${c.id === prevCcId ? 'selected' : ''}>${escCoreHtml(c.name)}</option>`).join('')
+        : `<option value="">-- No Cost Codes Found for This Job --</option>`;
+    }
+
+    function renderCrewView() {
+      const maps = buildReceiptsLookupMaps();
+      const emp = (activeCrewEmployeeId ? maps.empById.get(activeCrewEmployeeId) : null)
+        || state.employees.find(e => e.active !== false)
+        || state.employees[0];
+      const card = emp ? state.cards.find(c => c.assigned_employee_id === emp.id) : null;
+
+      if (emp?.id !== lastCrewViewEmpId) {
+        lastCrewViewEmpId = emp?.id || null;
+        crewJobUserTouched = false;
+        crewAutoSelectedJobName = '';
+        targetedStatementId = null;
+      }
+
+      const nameEl = document.getElementById('crewHeaderName');
+      const cardEl = document.getElementById('crewHeaderCard');
+      if (nameEl) nameEl.textContent = emp ? emp.full_name : 'No Employee Selected';
+      if (cardEl) cardEl.textContent = card ? `•••• ${card.last_four}` : '•••• ----';
+
+      const myMissing = [];
+      const myUploaded = [];
+      for (const s of state.statementLines) {
+        if (!s.receipt_image) {
+          if (card && s.last_four === card.last_four) myMissing.push(s);
+        } else if (!card || !s.last_four || s.last_four === card.last_four) {
+          myUploaded.push(s);
+        }
+      }
+
+      const alertEl = document.getElementById('crewMissingAlert');
+      const textEl = document.getElementById('crewMissingText');
+      if (alertEl) alertEl.classList.toggle('hidden', myMissing.length === 0);
+      if (textEl) {
+        textEl.className = 'text-xs text-red-100 space-y-2 max-h-60 overflow-y-auto custom-scroll pr-1';
+        textEl.innerHTML = myMissing.map(m => `
+          <button type="button" onclick="openMissingReceiptUploadPrompt('${m.id}')"
+            class="w-full text-left flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-black/15 hover:bg-black/25 border border-red-500/40 transition">
+            <div class="min-w-0">
+              <div class="font-bold truncate">${escCoreHtml(m.vendor || 'Unknown')}</div>
+              <div class="text-[11px] opacity-90 font-mono">
+                <strong>${formatSignedCurrency(m.amount || 0)}</strong>${Number(m.amount) < 0 ? ' (Refund)' : ''} • ${escCoreHtml(m.post_date || 'No Date')}
+              </div>
+            </div>
+            <span class="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold text-[11px] shrink-0 shadow-xs">
+              📷 Upload
+            </span>
+          </button>
+        `).join('');
+      }
+
+      const crewJobEl = document.getElementById('crewJobSelect');
+      let desiredJobId = crewJobEl ? crewJobEl.value : '';
+      let desiredCcId = '';
+
+      if (!crewJobUserTouched && !desiredJobId && emp) {
+        const activeClock = getActiveClockedInCoding(emp.id);
+        if (activeClock && activeClock.jobId) {
+          if (window.isCustomEntryId(activeClock.jobId)) {
+            desiredJobId = window.NOT_LISTED_JOB_ID;
+            crewAutoSelectedJobName = window.getCustomEntryText(activeClock.jobId);
+            ensureCrewCustomJobInputs();
+            const cjInp = document.getElementById('crewCustomJobInput');
+            const ccInp = document.getElementById('crewCustomCostCodeInput');
+            if (cjInp && !cjInp.value) cjInp.value = window.getCustomEntryText(activeClock.jobId);
+            if (ccInp && !ccInp.value && window.isCustomEntryId(activeClock.costCodeId)) {
+              ccInp.value = window.getCustomEntryText(activeClock.costCodeId);
+            }
+          } else if (state.jobs.some(j => j.id === activeClock.jobId)) {
+            desiredJobId = activeClock.jobId;
+            desiredCcId = activeClock.costCodeId || '';
+            const jObj = resolveJobFast(activeClock.jobId, maps.jobById);
+            crewAutoSelectedJobName = jObj ? jObj.name : '';
+          }
+        }
+      }
+
+      if (crewJobEl) {
+        const sortedCrewJobs = sortJobsAlphabetically(state.jobs);
+        const jobOpts = sortedCrewJobs.map(j => `<option value="${j.id}" ${j.id === desiredJobId ? 'selected' : ''}>${escCoreHtml(j.name)}</option>`).join('');
+        crewJobEl.innerHTML =
+          `<option value="">-- Select Job Name --</option>` +
+          jobOpts +
+          `<option value="${window.NOT_LISTED_JOB_ID}" ${desiredJobId === window.NOT_LISTED_JOB_ID ? 'selected' : ''}>Not Listed</option>`;
+        crewJobEl.onchange = () => {
+          crewJobUserTouched = true;
+          crewAutoSelectedJobName = '';
+          updateCrewAutoJobHint();
+          updateCrewCostCodeDropdown();
+          if (crewJobEl.value === window.NOT_LISTED_JOB_ID) {
+            document.getElementById('crewCustomJobInput')?.focus();
+          }
+        };
+      }
+      updateCrewAutoJobHint();
+      updateCrewCostCodeDropdown(desiredCcId);
+
+      const crewCcEl = document.getElementById('crewCostCodeSelect');
+      if (crewCcEl) {
+        crewCcEl.onchange = () => { crewJobUserTouched = true; };
+      }
+
+      const histEl = document.getElementById('crewHistoryList');
+      if (!histEl) return;
+
+      const isAdminView = currentRole === 'admin';
+      histEl.innerHTML = myUploaded.map(s => {
+        const fields = getResolvedDisplayFields(s);
+        const isRefund = fields.amount !== null && fields.amount !== undefined && Number(fields.amount) < 0;
+        const job = resolveJobFast(s.job_id, maps.jobById);
+        const cc = resolveCostCodeFast(s.cost_code_id, maps.ccById);
+        const stage = getReceiptVisualStage(s, isAdminView);
+        const styles = RECEIPT_STAGE_STYLES[stage] || RECEIPT_STAGE_STYLES.missing;
+        const amtStyle = isRefund ? 'text-sky-300' : styles.amount;
+
+        return `
+          <div onclick="viewReceiptModal('${s.id}')" class="cursor-pointer p-2.5 rounded-xl border ${styles.crewCard} flex items-center justify-between gap-2 text-xs transition">
+            <div class="flex items-center gap-2.5 truncate">
+              <img src="${s.receipt_image}" class="w-10 h-10 rounded-lg object-cover border border-slate-700 shrink-0" />
+              <div class="space-y-0.5 truncate">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  ${fields.vendor ? `<span class="font-bold text-white">${escCoreHtml(fields.vendor)}</span>` : redFieldBadge('Vendor')}
+                  ${isRefund ? refundBadgeHtml() : ''}
+                  ${stage === 'unlinked_ready' ? `<span class="inline-block px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold text-[10px]">Awaiting Statement</span>` : ''}
+                  ${stage === 'linked_missing' ? `<span class="inline-block px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-bold text-[10px]">Linked to Statement</span>` : ''}
+                </div>
+                <div class="text-[11px] text-slate-400 flex flex-wrap gap-1 items-center">
+                  ${fields.date ? `<span>${fields.date}</span>` : redFieldBadge('Date')}
+                  ${fields.last4 ? `<span>• •••• ${fields.last4}</span>` : redFieldBadge('Card #')}
+                  ${!job ? redFieldBadge('Job') : ''}
+                  ${!cc ? redFieldBadge('Cost Code') : ''}
+                </div>
+              </div>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              ${fields.amount !== null && fields.amount !== undefined ? `<span class="font-mono font-bold ${amtStyle}">${formatSignedCurrency(fields.amount)}</span>` : redFieldBadge('Total $')}
+              <span class="px-2 py-1 rounded bg-slate-800 text-slate-300 text-[11px] font-semibold">Inspect</span>
+            </div>
+          </div>
+        `;
+      }).join('') || `<p class="text-xs text-slate-500 py-2">No receipts uploaded yet.</p>`;
+    }
+
+    window.renderReceiptsAdminView = function renderReceiptsAdminView() {
+      const rescanBtn = document.getElementById('btnRescanAllReceipts');
+      if (rescanBtn && rescanBtn.parentNode && !document.getElementById('btnRematchOpenReceipts')) {
+        const rematchBtn = document.createElement('button');
+        rematchBtn.id = 'btnRematchOpenReceipts';
+        rematchBtn.type = 'button';
+        rematchBtn.onclick = reconcileOpenReceiptsNow;
+        rematchBtn.className = 'px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/40 transition';
+        rematchBtn.textContent = '⚡ Re-Match Open';
+        rescanBtn.parentNode.insertBefore(rematchBtn, rescanBtn);
+      }
+
+      const knownSet = getKnownCardSet(state.cards);
+      const maps = buildReceiptsLookupMaps();
+
+      // Single pass: hydrate, count KPI buckets, sum dollars, and collect visible rows
+      const counts = { matched: 0, unlinked_ready: 0, linked_missing: 0, missing: 0 };
+      const dollars = { matched: 0, unlinked_ready: 0, linked_missing: 0, missing: 0 };
+      const visibleEntries = [];
+
+      for (const line of state.statementLines) {
+        refreshItemStatus(line, knownSet);
+        const stage = getReceiptVisualStage(line, true);
+        counts[stage]++;
+        dollars[stage] += getDisplayAmountNum(line);
+        if (adminFilter === 'all' || adminFilter === stage) {
+          visibleEntries.push({ line, stage });
+        }
+      }
+
+      const setTxt = (id, val) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = val;
+      };
+
+      setTxt('kpiMatchedCount', counts.matched);
+      setTxt('kpiMatchedDollars', formatCurrencyKpi(dollars.matched));
+      setTxt('kpiUnlinkedReadyCount', counts.unlinked_ready);
+      setTxt('kpiUnlinkedReadyDollars', formatCurrencyKpi(dollars.unlinked_ready));
+      setTxt('kpiLinkedMissingCount', counts.linked_missing);
+      setTxt('kpiLinkedMissingDollars', formatCurrencyKpi(dollars.linked_missing));
+      setTxt('kpiMissingCount', counts.missing);
+      setTxt('kpiMissingDollars', formatCurrencyKpi(dollars.missing));
+      setTxt('exportRecordCount', state.statementLines.length);
+
+      if (typeof window.renderReceiptsExportControls === 'function') {
+        window.renderReceiptsExportControls();
+      }
+
+      const feedEl = document.getElementById('reconcileFeedContainer');
+      if (!feedEl) return;
+
+      feedEl.innerHTML = visibleEntries.map(({ line, stage }) => {
+        const fields = getResolvedDisplayFields(line);
+        const isRefund = fields.amount !== null && fields.amount !== undefined && Number(fields.amount) < 0;
+        const card = fields.last4 ? maps.cardByLast4.get(fields.last4) : null;
+        const emp = card ? maps.empById.get(card.assigned_employee_id) : null;
+        const job = resolveJobFast(line.job_id, maps.jobById);
+        const cc = resolveCostCodeFast(line.cost_code_id, maps.ccById);
+        const styles = RECEIPT_STAGE_STYLES[stage] || RECEIPT_STAGE_STYLES.missing;
+        const amtStyle = isRefund ? 'text-sky-300' : styles.amount;
+
+        return `
+          <div onclick="viewReceiptModal('${line.id}')" class="cursor-pointer p-3 rounded-xl ${styles.adminRow} flex flex-wrap justify-between items-center gap-2 text-xs transition">
+            <div class="flex items-center gap-3 min-w-0">
+              ${line.receipt_image
+                ? `<img src="${line.receipt_image}" class="w-11 h-11 rounded-lg object-cover border border-slate-700 shrink-0" />`
+                : `<div class="w-11 h-11 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-center text-[10px] font-bold text-red-400 shrink-0">NONE</div>`
+              }
+              <div class="space-y-1 min-w-0">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  ${fields.vendor ? `<span class="font-bold text-white">${escCoreHtml(fields.vendor)}</span>` : redFieldBadge('Vendor')}
+                  ${fields.last4 ? `<span class="text-slate-300">(•••• ${fields.last4}${emp ? ' — ' + escCoreHtml(emp.full_name) : ''})</span>` : redFieldBadge('Card Last 4')}
+                  ${isRefund ? refundBadgeHtml() : ''}
+                  ${stage === 'unlinked_ready' ? `<span class="inline-block px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold text-[10px]">Awaiting Statement Link</span>` : ''}
+                  ${stage === 'linked_missing' ? `<span class="inline-block px-2 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-bold text-[10px]">Linked to Statement</span>` : ''}
+                </div>
+                <div class="text-[11px] text-slate-400 flex flex-wrap items-center gap-1.5">
+                  ${fields.date ? `<span>${fields.date}</span>` : redFieldBadge('Date')}
+                  ${job ? `<span class="text-emerald-300 font-semibold">• ${escCoreHtml(job.name)}${job.isCustom ? ' (Manual)' : ''}</span>` : redFieldBadge('Job Name')}
+                  ${cc ? `<span class="text-indigo-300 font-semibold">• ${escCoreHtml(cc.name)}</span>` : redFieldBadge('Cost Code')}
+                </div>
+              </div>
+            </div>
+            <div class="flex items-center gap-2.5 shrink-0">
+              ${fields.amount !== null && fields.amount !== undefined
+                ? `<span class="font-mono font-bold text-sm ${amtStyle}">${formatSignedCurrency(fields.amount)}</span>`
+                : redFieldBadge('Total $')
+              }
+              <button onclick="event.stopPropagation(); viewReceiptModal('${line.id}')" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs border border-slate-700">
+                ${line.receipt_image ? 'Inspect / Assign' : 'Edit / Code'}
+              </button>
+            </div>
+          </div>
+        `;
+      }).join('') || `<div class="bg-slate-800 border border-slate-700 rounded-2xl p-6 text-center text-xs text-slate-400">No items match this view.</div>`;
+    };
+
+    // =========================================================================
+    // 5. BOOTSTRAP: BROADCAST SYNC & TIMEKEEPING ACTIVE-JOB BRIDGE
+    // =========================================================================
+    function hookTimekeepingActiveJobBridge() {
+      if (window.ACTTimeEngine && typeof window.ACTTimeEngine.subscribe === 'function') {
+        window.ACTTimeEngine.subscribe(() => {
+          if (!crewJobUserTouched && stagedReceiptsList.length === 0) {
+            const crewJobEl = document.getElementById('crewJobSelect');
+            if (crewJobEl && !crewJobEl.value) renderCrewView();
+          }
+        });
+      }
+    }
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', () => {
+        initReceiptsRealtime();
+        setTimeout(hookTimekeepingActiveJobBridge, 400);
+      });
+    } else {
+      initReceiptsRealtime();
+      setTimeout(hookTimekeepingActiveJobBridge, 400);
+    }
+
+    if (typeof state !== 'undefined' && Array.isArray(state.statementLines) && state.statementLines.length > 0) {
+      window.postLoadReceiptsCleanup(state);
+      if (typeof renderAll === 'function') renderAll();
+    }
