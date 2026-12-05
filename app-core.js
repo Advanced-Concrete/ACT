@@ -1,7 +1,8 @@
 // =========================================================================
 // ACT MASTER - APP CORE (app-core.js)
 // Shared core infrastructure: Gemini API client, Fullscreen Zoom viewer,
-// Supabase & IndexedDB storage, Auth/Navigation, Roster/Jobs/Cost Codes.
+// Supabase & IndexedDB storage, Auth/Navigation, card-gated Receipts
+// visibility, and Roster/Jobs/Cost Codes management.
 // Receipt OCR, UI & Exports live in receipts-engine.js, receipts-ui.js,
 // and receipts-export.js.
 // =========================================================================
@@ -9,6 +10,7 @@
     // GEMINI API KEY (Managed by Admin via UI)
     const GEMINI_API_KEY = "";
     const STRICT_OCR_MODEL = 'gemini-4-hydrogen';
+    const CARDLESS_DEFAULT_FEATURE = 'blueprints';
 
     if (window.pdfjsLib) {
       window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
@@ -495,6 +497,47 @@
     let toastTimer = null;
     let pendingSingleLineSaveTimer = null;
     let pendingSingleLineItem = null;
+    let redirectingCardlessUser = false;
+
+    function userHasAssignedCard(empId = activeCrewEmployeeId) {
+      if (!empId) return false;
+      return (state.cards || []).some(
+        c => c && c.assigned_employee_id === empId && String(c.last_four || '').trim().length > 0
+      );
+    }
+
+    function canCurrentUserAccessReceipts() {
+      if (currentRole === 'admin') return true;
+      return userHasAssignedCard(activeCrewEmployeeId);
+    }
+
+    function installCardlessReceiptGuard() {
+      if (typeof window.selectMenuFeature === 'function' && !window.selectMenuFeature._cardlessGuarded) {
+        const origSelect = window.selectMenuFeature;
+        const wrappedSelect = function (featureKey, ...args) {
+          if (featureKey === 'receipts' && !canCurrentUserAccessReceipts()) {
+            document.getElementById('viewCrew')?.classList.add('hidden');
+            return origSelect.call(this, CARDLESS_DEFAULT_FEATURE, ...args);
+          }
+          return origSelect.call(this, featureKey, ...args);
+        };
+        wrappedSelect._cardlessGuarded = true;
+        window.selectMenuFeature = wrappedSelect;
+      }
+
+      if (typeof window.openMyPersonalCardView === 'function' && !window.openMyPersonalCardView._cardlessGuarded) {
+        const origMyCard = window.openMyPersonalCardView;
+        const wrappedMyCard = function (...args) {
+          if (!userHasAssignedCard(activeCrewEmployeeId)) {
+            showSimpleToast('No company card assigned to this profile.', true);
+            return;
+          }
+          return origMyCard.apply(this, args);
+        };
+        wrappedMyCard._cardlessGuarded = true;
+        window.openMyPersonalCardView = wrappedMyCard;
+      }
+    }
 
     function openDatabase() {
       return new Promise((resolve, reject) => {
@@ -1137,6 +1180,7 @@
       errEl.classList.add('hidden');
       document.getElementById('loginPinInput').value = '';
       document.getElementById('loginScreen').classList.add('hidden');
+      installCardlessReceiptGuard();
 
       if (selectedUser === 'ADMIN') {
         currentRole = 'admin';
@@ -1154,6 +1198,7 @@
         activeCrewEmployeeId = selectedUser;
         const effRole = resolveCoreEmployeeRole(empRecord);
         const roleEl = document.getElementById('drawerUserRole');
+        const hasCard = userHasAssignedCard(selectedUser);
 
         if (effRole === 'admin') {
           currentRole = 'admin';
@@ -1173,6 +1218,7 @@
             roleEl.textContent = 'Project Manager';
             roleEl.className = 'text-[11px] font-semibold text-indigo-400';
           }
+          if (!hasCard) document.getElementById('viewCrew')?.classList.add('hidden');
           updateTopBarIndicators();
           selectMenuFeature('pm_portal');
         } else if (effRole === 'supervisor') {
@@ -1183,9 +1229,10 @@
             roleEl.textContent = 'Supervisor';
             roleEl.className = 'text-[11px] font-semibold text-amber-400';
           }
-          document.getElementById('topBarPageTitle').textContent = 'Receipts';
+          if (!hasCard) document.getElementById('viewCrew')?.classList.add('hidden');
+          document.getElementById('topBarPageTitle').textContent = hasCard ? 'Receipts' : 'Blueprints';
           updateTopBarIndicators();
-          selectMenuFeature('receipts');
+          selectMenuFeature(hasCard ? 'receipts' : CARDLESS_DEFAULT_FEATURE);
         } else {
           currentRole = 'crew';
           document.getElementById('topBarUserName').textContent = empRecord ? empRecord.full_name : 'Crew Member';
@@ -1194,9 +1241,10 @@
             roleEl.textContent = 'Crew Member';
             roleEl.className = 'text-[11px] font-semibold text-slate-400';
           }
-          document.getElementById('topBarPageTitle').textContent = 'Receipts';
+          if (!hasCard) document.getElementById('viewCrew')?.classList.add('hidden');
+          document.getElementById('topBarPageTitle').textContent = hasCard ? 'Receipts' : 'Blueprints';
           updateTopBarIndicators();
-          selectMenuFeature('receipts');
+          selectMenuFeature(hasCard ? 'receipts' : CARDLESS_DEFAULT_FEATURE);
         }
       }
     }
@@ -1666,6 +1714,8 @@
     window.addEventListener('offline', handleRealNetworkChange);
 
     function updateTopBarIndicators() {
+      installCardlessReceiptGuard();
+
       const k = getCleanApiKey();
       const keyConfigured = k.length > 10;
       const sbActive = Boolean(supabaseClient);
@@ -1710,10 +1760,15 @@
       const isAdmin = (effRole === 'admin');
       const isPm = (effRole === 'pm');
       const isSupv = (effRole === 'supervisor');
+      const hasCard = emp ? userHasAssignedCard(emp.id) : false;
+      const canUseReceipts = (isAdmin || hasCard);
       const isAssignedPmOnAnyJob = emp && (state.jobs || []).some(
         j => (j.pm_name || '').trim().toLowerCase() === (emp.full_name || '').trim().toLowerCase()
       );
       const canSeePmAndForms = (isAdmin || isPm || isSupv || isAssignedPmOnAnyJob);
+
+      const receiptsBtn = document.getElementById('menuFeatReceipts');
+      if (receiptsBtn) receiptsBtn.classList.toggle('hidden', !canUseReceipts);
 
       ['drawerAdminSection', 'drawerOptionsSection', 'menuFeatUserRoles'].forEach(id => {
         const el = document.getElementById(id);
@@ -1722,7 +1777,7 @@
 
       const myCardBtn = document.getElementById('menuFeatMyPersonalCard');
       if (myCardBtn) {
-        if (isAdmin && emp) {
+        if (isAdmin && emp && hasCard) {
           const card = state.cards.find(c => c.assigned_employee_id === emp.id);
           const lbl = document.getElementById('menuMyCardLabel');
           if (lbl) lbl.textContent = `My Personal Card${card ? ' (•••• ' + card.last_four + ')' : ''}`;
@@ -1747,6 +1802,21 @@
 
       const prBtn = document.getElementById('menuFeatPayroll');
       if (prBtn) prBtn.classList.toggle('hidden', !(isAdmin || isPm || isAssignedPmOnAnyJob));
+
+      // Guard auto-restored sessions so cardless users never land on #viewCrew
+      const viewCrewEl = document.getElementById('viewCrew');
+      const loginHidden = document.getElementById('loginScreen')?.classList.contains('hidden');
+      if (!canUseReceipts && loginHidden && state.employees.length > 0 && viewCrewEl && !viewCrewEl.classList.contains('hidden')) {
+        viewCrewEl.classList.add('hidden');
+        if (!redirectingCardlessUser && typeof window.selectMenuFeature === 'function') {
+          redirectingCardlessUser = true;
+          try {
+            window.selectMenuFeature(CARDLESS_DEFAULT_FEATURE);
+          } finally {
+            redirectingCardlessUser = false;
+          }
+        }
+      }
     }
 
     function renderAll() {
@@ -1923,6 +1993,10 @@
       ).join('') || `<p class="text-xs text-slate-500 py-2">No cost codes linked to ${selectedJobObj ? escCoreHtml(selectedJobObj.name) : 'this job'}.</p>`);
     }
 
+    // Install route guard after all downstream modules register selectMenuFeature
+    document.addEventListener('DOMContentLoaded', () => setTimeout(installCardlessReceiptGuard, 0));
+    window.addEventListener('load', installCardlessReceiptGuard);
+
     // Initialize Supabase synchronously for downstream modules, then boot data after receipt modules load
     initSupabaseClient();
     Promise.resolve().then(async () => {
@@ -1930,6 +2004,7 @@
       if (isOnline && typeof window.flushOfflineReceiptsQueue === 'function') {
         await window.flushOfflineReceiptsQueue(false);
       }
+      installCardlessReceiptGuard();
       populateLoginUserDropdown();
       renderAll();
     });
