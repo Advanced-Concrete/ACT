@@ -32,8 +32,18 @@
     }
 
     // =========================================================================
-    // 1. CURRENCY, REFUND & ROSTER CARD HELPERS
+    // 1. CURRENCY, REFUND, JOB SORTING & ROSTER CARD HELPERS
     // =========================================================================
+    function sortJobsAlphabetically(jobsList) {
+      return [...(jobsList || [])].sort((a, b) =>
+        String(a?.name || '').trim().localeCompare(
+          String(b?.name || '').trim(),
+          undefined,
+          { numeric: true, sensitivity: 'base' }
+        )
+      );
+    }
+
     function formatSignedCurrency(val) {
       if (val === null || val === undefined || isNaN(Number(val))) return '';
       const num = Number(val);
@@ -197,7 +207,6 @@
           db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
         } catch (e) {}
 
-        // Refresh background views cleanly without disturbing an open modal or active typing
         const activeTag = document.activeElement?.tagName;
         const isTyping = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
         if (typeof window.renderReceiptsAdminView === 'function') {
@@ -1057,7 +1066,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         const vScore = vendorSimilarityScore(payload.vendor, fields.vendor);
 
         if (pCard && fields.last4) {
-          if (pCard !== fields.last4) continue; // Different card spending same amount is NOT a duplicate
+          if (pCard !== fields.last4) continue;
           if (bothHaveDates || vScore >= 20) return { item: existing, fields };
         } else {
           if (bothHaveDates && vScore >= 20) return { item: existing, fields };
@@ -1172,7 +1181,6 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         let cardAutoFilled = false;
         let cardMismatchWarning = '';
 
-        // If user tapped a specific Missing Receipt row (single receipt), backfill missing OCR fields from statement
         if (targetStmt && splitItems.length === 1) {
           vendor = vendor || targetStmt.vendor || null;
           if (amount === null && targetStmt.amount !== null && targetStmt.amount !== undefined) amount = targetStmt.amount;
@@ -1180,7 +1188,6 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           if (!lastFour && targetStmt.last_four) lastFour = targetStmt.last_four;
         }
 
-        // Auto-default logged-in user's assigned card if OCR missed it (or read a bogus store #)
         if ((!lastFour || isStoreNumberFromVendor(lastFour, vendor)) && activeEmpCard?.last_four) {
           lastFour = activeEmpCard.last_four;
           cardAutoFilled = true;
@@ -1356,7 +1363,6 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         costCodeId = document.getElementById('crewCostCodeSelect')?.value || null;
       }
 
-      // Duplicate receipt catch before saving
       if (!forceOverrideDuplicate) {
         for (const r of stagedReceiptsList) {
           const dup = findPotentialDuplicateReceipt(r, targetedStatementId);
@@ -1371,7 +1377,6 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         ? state.statementLines.find(s => s.id === targetedStatementId && !s.receipt_image)
         : null;
 
-      // If multiple receipts were split while targeting one line, pick the best amount match for that line
       let targetReceiptIdx = -1;
       if (targetStmt) {
         if (stagedReceiptsList.length === 1) {
@@ -2185,10 +2190,11 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const currentAssignedJob = (!isCustomJob && item.job_id) ? findJobAnywhere(item.job_id) : null;
       const modalJobsPool = [...state.jobs];
       if (currentAssignedJob && !modalJobsPool.some(j => j.id === currentAssignedJob.id)) {
-        modalJobsPool.unshift(currentAssignedJob);
+        modalJobsPool.push(currentAssignedJob);
       }
+      const sortedModalJobs = sortJobsAlphabetically(modalJobsPool);
       const jobOptions = `<option value="">-- Select Job Name (Required) --</option>` +
-        modalJobsPool.map(j => `<option value="${j.id}" ${!isNotListed && item.job_id === j.id ? 'selected' : ''}>${escCoreHtml(j.name)}${j.active === false ? ' (Inactive)' : ''}</option>`).join('') +
+        sortedModalJobs.map(j => `<option value="${j.id}" ${!isNotListed && item.job_id === j.id ? 'selected' : ''}>${escCoreHtml(j.name)}${j.active === false ? ' (Inactive)' : ''}</option>`).join('') +
         `<option value="${window.NOT_LISTED_JOB_ID}" ${isNotListed ? 'selected' : ''}>Not Listed</option>`;
 
       const jobCostCodes = (!isNotListed && item.job_id) ? getCostCodesForJob(item.job_id) : [];
@@ -2962,7 +2968,6 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
         const touched = [];
         collectedParts.forEach((item, idx) => {
-          // Auto-skip exact duplicate receipts during bulk folder imports when amount + date + card + vendor all match an existing photo
           if (item.ocr.amount !== null && item.ocr.post_date && item.ocr.last_four) {
             const dup = findPotentialDuplicateReceipt(item.ocr);
             if (dup && vendorSimilarityScore(item.ocr.vendor, dup.fields.vendor) >= 20 && dup.fields.date === item.ocr.post_date) {
@@ -3110,7 +3115,6 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       if (nameEl) nameEl.textContent = emp ? emp.full_name : 'No Employee Selected';
       if (cardEl) cardEl.textContent = card ? `•••• ${card.last_four}` : '•••• ----';
 
-      // Tap-to-upload Missing Receipt Needed list
       const myMissing = card ? state.statementLines.filter(s => !s.receipt_image && s.last_four === card.last_four) : [];
       const alertEl = document.getElementById('crewMissingAlert');
       const textEl = document.getElementById('crewMissingText');
@@ -3136,7 +3140,6 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       let desiredJobId = crewJobEl ? crewJobEl.value : '';
       let desiredCcId = '';
 
-      // Auto-select active clocked-in job & cost code from Timekeeping if user hasn't manually chosen one
       if (!crewJobUserTouched && !desiredJobId && emp) {
         const activeClock = getActiveClockedInCoding(emp.id);
         if (activeClock && activeClock.jobId) {
@@ -3160,7 +3163,8 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       }
 
       if (crewJobEl) {
-        const jobOpts = state.jobs.map(j => `<option value="${j.id}" ${j.id === desiredJobId ? 'selected' : ''}>${escCoreHtml(j.name)}</option>`).join('');
+        const sortedCrewJobs = sortJobsAlphabetically(state.jobs);
+        const jobOpts = sortedCrewJobs.map(j => `<option value="${j.id}" ${j.id === desiredJobId ? 'selected' : ''}>${escCoreHtml(j.name)}</option>`).join('');
         crewJobEl.innerHTML =
           `<option value="">-- Select Job Name --</option>` +
           jobOpts +
