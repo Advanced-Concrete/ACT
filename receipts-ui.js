@@ -527,7 +527,10 @@
           linkedDirectly = true;
         } else {
           const item = integrateUploadedReceipt(payload);
-          if (item) createdOrUpdated.push(item);
+          if (item) {
+            item.employee_id = activeCrewEmployeeId;
+            createdOrUpdated.push(item);
+          }
         }
       }
 
@@ -1191,14 +1194,16 @@
       const nameEl = document.getElementById('crewHeaderName');
       const cardEl = document.getElementById('crewHeaderCard');
       if (nameEl) nameEl.textContent = emp ? emp.full_name : 'No Employee Selected';
-      if (cardEl) cardEl.textContent = card ? `•••• ${card.last_four}` : '•••• ----';
+      if (cardEl) cardEl.textContent = card ? `•••• ${card.last_four}` : 'No Card';
 
       const myMissing = [];
       const myUploaded = [];
       for (const s of state.statementLines) {
         if (!s.receipt_image) {
           if (card && s.last_four === card.last_four) myMissing.push(s);
-        } else if (!card || !s.last_four || s.last_four === card.last_four) {
+        } else if (card) {
+          if (!s.last_four || s.last_four === card.last_four) myUploaded.push(s);
+        } else if (emp && s.employee_id === emp.id) {
           myUploaded.push(s);
         }
       }
@@ -1313,7 +1318,7 @@
             </div>
           </div>
         `;
-      }).join('') || `<p class="text-xs text-slate-500 py-2">No receipts uploaded yet.</p>`;
+      }).join('') || `<p class="text-xs text-slate-500 py-2">${card ? 'No receipts uploaded yet.' : 'No company card assigned to this profile.'}</p>`;
     }
 
     window.renderReceiptsAdminView = function renderReceiptsAdminView() {
