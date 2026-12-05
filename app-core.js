@@ -2,7 +2,8 @@
 // ACT MASTER - APP CORE (app-core.js)
 // Shared core infrastructure: Gemini API client, Fullscreen Zoom viewer,
 // Supabase & IndexedDB storage, Auth/Navigation, Roster/Jobs/Cost Codes.
-// Receipt OCR & Statement Reconciliation live in receipts.js.
+// Receipt OCR, UI & Exports live in receipts-engine.js, receipts-ui.js,
+// and receipts-export.js.
 // =========================================================================
 
     // GEMINI API KEY (Managed by Admin via UI)
@@ -876,6 +877,16 @@
       return sign + '$' + Math.abs(val).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     }
 
+    function sortEmployeesAlphabetically(empList) {
+      return [...(empList || [])].sort((a, b) =>
+        String(a?.full_name || '').trim().localeCompare(
+          String(b?.full_name || '').trim(),
+          undefined,
+          { sensitivity: 'base' }
+        )
+      );
+    }
+
     window.findJobAnywhere = function findJobAnywhere(jobIdOrName) {
       if (!jobIdOrName) return null;
       if (window.isCustomEntryId(jobIdOrName)) {
@@ -1081,10 +1092,10 @@
     function populateLoginUserDropdown() {
       const sel = document.getElementById('loginUserSelect');
       if (!sel) return;
-      const activeEmployees = (state.employees || []).filter(e => e.active !== false);
+      const activeEmployees = sortEmployeesAlphabetically((state.employees || []).filter(e => e.active !== false));
 
       if (activeEmployees.length > 0) {
-        const crewOptions = activeEmployees.map(e => `<option value="${e.id}">${e.full_name}</option>`).join('');
+        const crewOptions = activeEmployees.map(e => `<option value="${e.id}">${escCoreHtml(e.full_name)}</option>`).join('');
         sel.innerHTML = `
           <option value="" disabled selected>-- Choose Your Name --</option>
           ${crewOptions}
@@ -1262,7 +1273,7 @@
     }
 
     // =========================================================================
-    // EMPLOYEE ROSTER MANAGEMENT
+    // EMPLOYEE ROSTER MANAGEMENT (CARD LAST 4 IS OPTIONAL)
     // =========================================================================
     function openEditEmployeeModal(empId) {
       const emp = state.employees.find(e => e.id === empId);
@@ -1296,8 +1307,8 @@
             </div>
             <div class="grid grid-cols-2 gap-3">
               <div>
-                <label class="block text-xs font-bold text-slate-300 mb-1">Card Last 4 Digits</label>
-                <input type="text" maxlength="4" id="editEmpCard_${emp.id}" value="${card ? card.last_four : ''}" placeholder="1234" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-emerald-400 font-mono font-bold" />
+                <label class="block text-xs font-bold text-slate-300 mb-1">Card Last 4 <span class="text-slate-400 font-normal">(Optional)</span></label>
+                <input type="text" maxlength="4" id="editEmpCard_${emp.id}" value="${card ? card.last_four : ''}" placeholder="No Card" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-emerald-400 font-mono font-bold" />
               </div>
               <div>
                 <label class="block text-xs font-bold text-slate-300 mb-1">4-Digit Login PIN</label>
@@ -1333,33 +1344,44 @@
 
       const newName = document.getElementById(`editEmpName_${empId}`).value.trim();
       const newSageId = document.getElementById(`editEmpSageId_${empId}`).value.trim() || null;
-      const newCard4 = document.getElementById(`editEmpCard_${empId}`).value.replace(/\D/g, '').slice(-4);
+      const rawCardDigits = document.getElementById(`editEmpCard_${empId}`).value.replace(/\D/g, '');
       const newPin = document.getElementById(`editEmpPin_${empId}`).value.replace(/\D/g, '').slice(0, 4);
 
       if (!newName) return showSimpleToast('Employee Name Required', true);
-      if (newCard4.length !== 4) return showSimpleToast('Enter 4-Digit Card Number', true);
+      if (rawCardDigits.length > 0 && rawCardDigits.length < 4) {
+        return showSimpleToast('Enter 4-Digit Card # or Leave Blank', true);
+      }
       if (newPin.length !== 4) return showSimpleToast('Enter 4-Digit Login PIN', true);
 
+      const newCard4 = rawCardDigits.length >= 4 ? rawCardDigits.slice(-4) : '';
       emp.full_name = newName;
       emp.sage_emp_id = newSageId;
       emp.pin = newPin;
 
       let card = state.cards.find(c => c.assigned_employee_id === emp.id);
       const oldLast4 = card ? card.last_four : null;
-      if (card) {
-        card.last_four = newCard4;
-      } else {
-        card = { id: 'card-' + Date.now(), last_four: newCard4, assigned_employee_id: emp.id };
-        state.cards.push(card);
-      }
 
-      if (oldLast4 && oldLast4 !== newCard4) {
-        state.statementLines.forEach(s => {
-          if (s.card_id === card.id || s.last_four === oldLast4) {
-            s.last_four = newCard4;
-            s.card_id = card.id;
-          }
-        });
+      if (!newCard4) {
+        if (card) {
+          state.cards = state.cards.filter(c => c.id !== card.id);
+          await deleteSupabaseRecord('cards', card.id);
+        }
+      } else {
+        if (card) {
+          card.last_four = newCard4;
+        } else {
+          card = { id: 'card-' + Date.now(), last_four: newCard4, assigned_employee_id: emp.id };
+          state.cards.push(card);
+        }
+
+        if (oldLast4 && oldLast4 !== newCard4) {
+          state.statementLines.forEach(s => {
+            if (s.card_id === card.id || s.last_four === oldLast4) {
+              s.last_four = newCard4;
+              s.card_id = card.id;
+            }
+          });
+        }
       }
 
       await saveState();
@@ -1382,14 +1404,21 @@
 
     async function addNewEmployeeCard() {
       const name = document.getElementById('newEmpName').value.trim();
-      const last4 = document.getElementById('newCardLastFour').value.replace(/\D/g, '').slice(-4);
+      const rawCardDigits = document.getElementById('newCardLastFour').value.replace(/\D/g, '');
       const pinRaw = document.getElementById('newEmpPin').value.replace(/\D/g, '').slice(0, 4);
       const pin = pinRaw.length === 4 ? pinRaw : '1234';
 
-      if (!name || last4.length !== 4) return showSimpleToast('Enter Name & 4-Digit Card #', true);
+      if (!name) return showSimpleToast('Enter Employee Name', true);
+      if (rawCardDigits.length > 0 && rawCardDigits.length < 4) {
+        return showSimpleToast('Enter 4-Digit Card # or Leave Blank', true);
+      }
+
+      const last4 = rawCardDigits.length >= 4 ? rawCardDigits.slice(-4) : '';
       const empId = 'emp-' + Date.now();
       state.employees.push({ id: empId, sage_emp_id: null, full_name: name, pin, active: true });
-      state.cards.push({ id: 'card-' + Date.now(), last_four: last4, assigned_employee_id: empId });
+      if (last4) {
+        state.cards.push({ id: 'card-' + Date.now(), last_four: last4, assigned_employee_id: empId });
+      }
       document.getElementById('newEmpName').value = '';
       document.getElementById('newCardLastFour').value = '';
       document.getElementById('newEmpPin').value = '';
@@ -1397,27 +1426,42 @@
       await saveState();
       populateLoginUserDropdown();
       renderAll();
-      showSimpleToast(`Added ${name} (PIN: ${pin})`, false);
+      showSimpleToast(`Added ${name} (${last4 ? 'Card •••• ' + last4 : 'No Card'}, PIN: ${pin})`, false);
     }
 
     async function bulkImportRoster() {
       const lines = document.getElementById('bulkPasteRoster').value.trim().split('\n');
-      let count = 0;
-      lines.forEach((line, idx) => {
-        const m = line.trim().match(/^(.+?)[,\s\-]+(\d{4})$/);
-        if (m) {
-          const empId = 'emp-' + Date.now() + '-' + idx;
-          state.employees.push({ id: empId, sage_emp_id: null, full_name: m[1].trim(), pin: '1234', active: true });
-          state.cards.push({ id: 'card-' + Date.now() + '-' + idx, last_four: m[2], assigned_employee_id: empId });
-          if (!activeCrewEmployeeId) activeCrewEmployeeId = empId;
-          count++;
+      let empCount = 0;
+      let cardCount = 0;
+
+      lines.forEach((rawLine, idx) => {
+        const line = rawLine.trim();
+        if (!line) return;
+        const m = line.match(/^(.+?)[,\s\-]+(\d{4})$/);
+        const empName = (m ? m[1] : line).replace(/[,\-\s]+$/, '').trim();
+        const last4 = m ? m[2] : '';
+        if (!empName) return;
+
+        const empId = 'emp-' + Date.now() + '-' + idx;
+        state.employees.push({ id: empId, sage_emp_id: null, full_name: empName, pin: '1234', active: true });
+        empCount++;
+        if (last4) {
+          state.cards.push({ id: 'card-' + Date.now() + '-' + idx, last_four: last4, assigned_employee_id: empId });
+          cardCount++;
         }
+        if (!activeCrewEmployeeId) activeCrewEmployeeId = empId;
       });
+
       document.getElementById('bulkPasteRoster').value = '';
       await saveState();
       populateLoginUserDropdown();
       renderAll();
-      showSimpleToast(`Imported ${count} Employees`, false);
+      showSimpleToast(
+        empCount > 0
+          ? `Imported ${empCount} Employee${empCount === 1 ? '' : 's'}${cardCount < empCount ? ` (${cardCount} with cards)` : ''}`
+          : 'No Valid Employee Names Found',
+        empCount === 0
+      );
     }
 
     async function deleteEmployeeCard(empId) {
@@ -1716,6 +1760,12 @@
         window.renderReceiptsAdminView();
       }
 
+      // Clarify optional card inputs in Employees & Cards UI without needing HTML edits
+      const cardInp = document.getElementById('newCardLastFour');
+      if (cardInp) cardInp.placeholder = 'Card # (Opt.)';
+      const bulkArea = document.getElementById('bulkPasteRoster');
+      if (bulkArea) bulkArea.placeholder = 'John Doe, 1234\nJane Smith (no card)';
+
       const activeEmpCount = state.employees.filter(e => e.active !== false).length;
       const inactiveCount = state.employees.length - activeEmpCount;
       const summaryBadge = document.getElementById('rosterSummaryBadge');
@@ -1725,7 +1775,8 @@
 
       const rosterBody = document.getElementById('rosterTableBody');
       if (rosterBody) {
-        rosterBody.innerHTML = state.employees.map(e => {
+        const sortedEmps = sortEmployeesAlphabetically(state.employees);
+        rosterBody.innerHTML = sortedEmps.map(e => {
           const card = state.cards.find(c => c.assigned_employee_id === e.id);
           const isActive = e.active !== false;
           return `<tr class="border-b border-slate-800 ${isActive ? '' : 'opacity-60 bg-slate-900/50'}">
@@ -1733,7 +1784,9 @@
               <div class="font-semibold text-white">${escCoreHtml(e.full_name)} ${e.sage_emp_id ? `<span class="text-[10px] font-mono text-indigo-300">(#${escCoreHtml(e.sage_emp_id)})</span>` : ''}</div>
               <span class="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold ${isActive ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'}">${isActive ? 'Active' : 'Inactive'}</span>
             </td>
-            <td class="py-2.5 px-1.5 font-mono font-bold text-emerald-300">•••• ${card ? card.last_four : '----'}</td>
+            <td class="py-2.5 px-1.5 font-mono font-bold ${card ? 'text-emerald-300' : 'text-slate-500'}">
+              ${card ? `•••• ${escCoreHtml(card.last_four)}` : `<span class="font-sans text-[11px] font-semibold">No Card</span>`}
+            </td>
             <td class="py-2.5 px-1.5 font-mono text-slate-300">${e.pin || '1234'}</td>
             <td class="py-2.5 px-2 text-right space-x-1">
               <button onclick="openEditEmployeeModal('${e.id}')" class="px-2.5 py-1 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-bold text-[11px]">Edit</button>
@@ -1870,7 +1923,7 @@
       ).join('') || `<p class="text-xs text-slate-500 py-2">No cost codes linked to ${selectedJobObj ? escCoreHtml(selectedJobObj.name) : 'this job'}.</p>`);
     }
 
-    // Initialize Supabase synchronously for downstream modules, then boot data after receipts.js loads
+    // Initialize Supabase synchronously for downstream modules, then boot data after receipt modules load
     initSupabaseClient();
     Promise.resolve().then(async () => {
       state = await loadStateFromDB();
