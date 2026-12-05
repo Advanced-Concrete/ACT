@@ -3739,16 +3739,25 @@
     if (tcBtn) tcBtn.classList.remove('hidden');
   }
 
-  function openTimekeepingView() {
+  
+  
+      
+    function openTimekeepingView(targetTab) {
     window.ACTBlueprints?.close?.();
     window.ACTCalendar?.close?.();
     window.ACTDocuments?.close?.();
     window.ACTCalc?.close?.();
 
+    if (targetTab && !E()?.state?.kioskLocked) {
+      const tabs = allowedTabs();
+      if (tabs.includes(targetTab)) ui.activeTab = targetTab;
+    }
+
     [
       'viewCrew',
       'viewAdmin',
       'viewPmPortal',
+      'viewBlueprints',
       'roleWorkspaceQuickBar',
       'fieldFormsWorkspace',
       'otherModulePlaceholderCard'
@@ -3797,13 +3806,13 @@
 
   function installHooks() {
     const prevSelect = window.selectMenuFeature;
-    window.selectMenuFeature = function (featureKey) {
+    window.selectMenuFeature = function (featureKey, targetTab) {
       if (E()?.state?.kioskLocked && featureKey !== 'timecards') {
         openTimekeepingView();
         return;
       }
       if (featureKey === 'timecards') {
-        openTimekeepingView();
+        openTimekeepingView(targetTab);
         return;
       }
       closeTimekeepingView();
@@ -3835,6 +3844,7 @@
           toast('Unlock Kiosk Mode with an Admin PIN first.', true);
           return;
         }
+        ui.activeTab = 'clock';
         closeTimekeepingView();
         return prevLogout.apply(this, arguments);
       };
@@ -3916,11 +3926,13 @@
         }
       });
     }
+    if (window._actPendingTimecardsTab) {
+      const pendingTab = window._actPendingTimecardsTab;
+      window._actPendingTimecardsTab = null;
+      openTimekeepingView(pendingTab);
+    }
   }
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', boot);
-  } else {
-    boot();
-  }
+  boot();
 })();
+
