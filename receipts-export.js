@@ -3,6 +3,7 @@
 // Sage 300 CRE CSV export, Searchable Adobe Reader Side-by-Side Audit PDF
 // (receipt image left + searchable reconciliation metadata right), and
 // One-Click Monthly Audit ZIP Binder (CSV + Tie-Out Summary + PDF + JPEGs).
+// Uses local vendored PDF-Lib & JSZip (`./vendor/`).
 // Depends on globals from app-core.js, receipts-engine.js & receipts-ui.js.
 // =========================================================================
 
@@ -21,10 +22,19 @@
         s.src = url;
         s.async = true;
         s.onload = () => {
-          if (window[globalName]) resolve(window[globalName]);
-          else reject(new Error(`${globalName} loaded but was not initialized.`));
+          if (window[globalName]) {
+            resolve(window[globalName]);
+          } else {
+            delete externalScriptPromises[globalName];
+            s.remove();
+            reject(new Error(`${globalName} loaded from ${url} but was not initialized.`));
+          }
         };
-        s.onerror = () => reject(new Error(`Could not load ${globalName} from CDN. Check internet connection.`));
+        s.onerror = () => {
+          delete externalScriptPromises[globalName];
+          s.remove();
+          reject(new Error(`Could not load local library ${globalName} (${url}). Refresh the app and try again.`));
+        };
         document.head.appendChild(s);
       });
 
@@ -32,11 +42,11 @@
     }
 
     function ensurePdfLibLoaded() {
-      return ensureExternalScript('PDFLib', 'https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js');
+      return ensureExternalScript('PDFLib', './vendor/pdf-lib.min.js');
     }
 
     function ensureJsZipLoaded() {
-      return ensureExternalScript('JSZip', 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js');
+      return ensureExternalScript('JSZip', './vendor/jszip.min.js');
     }
 
     // =========================================================================
@@ -212,7 +222,7 @@
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      setTimeout(() => URL.revokeObjectURL(url), 15000);
     }
 
     // =========================================================================
@@ -333,6 +343,18 @@
       return 'other';
     }
 
+    function safeReleaseExportCanvas(canvas) {
+      if (typeof releaseCanvas === 'function') {
+        releaseCanvas(canvas);
+        return;
+      }
+      if (!canvas) return;
+      try {
+        canvas.width = 0;
+        canvas.height = 0;
+      } catch (e) {}
+    }
+
     async function rasterizeImageUrlToJpegBytes(imgSrc) {
       return new Promise((resolve, reject) => {
         const img = new Image();
@@ -342,7 +364,7 @@
             const isTall = img.naturalHeight > img.naturalWidth * 2.1;
             const c = isTall ? scaleCanvasBounds(img, 1400, 4200) : scaleCanvasMax(img, 1600);
             c.toBlob(async blob => {
-              releaseCanvas(c);
+              safeReleaseExportCanvas(c);
               if (!blob) return reject(new Error('Canvas JPEG encode returned empty blob'));
               const buf = await blob.arrayBuffer();
               resolve({ bytes: new Uint8Array(buf), format: 'jpg' });
