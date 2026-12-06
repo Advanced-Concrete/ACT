@@ -1,7 +1,8 @@
 // =========================================================================
 // ACT MASTER - APP CORE (app-core.js)
 // Shared core infrastructure: Gemini API client, Fullscreen Zoom viewer,
-// Supabase & IndexedDB storage, Auth/Navigation, Roster/Jobs/Cost Codes.
+// Paginated Supabase & IndexedDB storage (zero 1,000-row truncation),
+// Auth/Navigation, Roster/Jobs/Cost Codes.
 // Receipt OCR, UI & Exports live in receipts-engine.js, receipts-ui.js,
 // and receipts-export.js.
 // =========================================================================
@@ -167,7 +168,7 @@
         }
 
         // STANDARD MODE (PDF Form Mapper & non-receipt helpers): prefers Hydrogen, falls back to Flash
-        let candidateModels = [STRICT_OCR_MODEL, 'gemini-3.8-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
+        let candidateModels = [STRICT_OCR_MODEL, 'gemini-3.8-flash', 'gemini-2.5-flash-lite'];
         try {
           const listResp = await fetch(
             `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`
@@ -429,7 +430,7 @@
     }
 
     // =========================================================================
-    // STORAGE ENGINE: HYBRID SUPABASE + INDEXEDDB
+    // STORAGE ENGINE: HYBRID SUPABASE + INDEXEDDB (PAGINATED / CHUNKED)
     // =========================================================================
     const DB_NAME = 'FieldOps_Canvas_DB_v1';
     const STORE_NAME = 'app_state';
@@ -538,6 +539,83 @@
       supabaseClient = null;
       return false;
     }
+
+    // Paginates past Supabase PostgREST's 1,000-row cap with deterministic tie-breaking & deduplication
+    window.fetchAllSupabaseRows = async function fetchAllSupabaseRows(table, options = {}) {
+      if (!supabaseClient) return { data: null, error: new Error('Supabase client not initialized') };
+
+      const pageSize = Math.max(100, Math.min(1000, Number(options.pageSize) || 1000));
+      const maxRows = Number(options.maxRows) || 50000;
+      const selectCols = options.select || '*';
+      const orders = Array.isArray(options.orders) ? options.orders : [];
+      const applyFilter = typeof options.filter === 'function' ? options.filter : null;
+
+      const collected = [];
+      const seenIds = new Set();
+      let from = 0;
+      let totalCount = null;
+      let pages = 0;
+      const maxPages = Math.ceil(maxRows / pageSize) + 5;
+
+      while (pages < maxPages && collected.length < maxRows) {
+        pages++;
+        let query = supabaseClient
+          .from(table)
+          .select(selectCols, pages === 1 ? { count: 'exact' } : undefined);
+
+        if (applyFilter) query = applyFilter(query);
+
+        let hasIdOrder = false;
+        for (const ord of orders) {
+          if (ord.column === 'id') hasIdOrder = true;
+          const ordOpts = { ascending: ord.ascending !== false };
+          if (typeof ord.nullsFirst === 'boolean') ordOpts.nullsFirst = ord.nullsFirst;
+          query = query.order(ord.column, ordOpts);
+        }
+        if (!hasIdOrder) {
+          query = query.order('id', { ascending: true });
+        }
+
+        const { data, error, count } = await query.range(from, from + pageSize - 1);
+        if (error) return { data: null, error };
+        if (pages === 1 && typeof count === 'number') totalCount = count;
+
+        const batch = Array.isArray(data) ? data : [];
+        if (batch.length === 0) break;
+
+        for (const row of batch) {
+          if (row && row.id !== undefined && row.id !== null) {
+            const key = String(row.id);
+            if (seenIds.has(key)) continue;
+            seenIds.add(key);
+          }
+          collected.push(row);
+        }
+
+        from += batch.length;
+        if (totalCount !== null) {
+          if (from >= totalCount) break;
+        } else if (batch.length < pageSize) {
+          break;
+        }
+      }
+
+      return { data: collected, error: null };
+    };
+
+    window.upsertSupabaseInChunks = async function upsertSupabaseInChunks(table, rows, chunkSize = 100) {
+      if (!supabaseClient || !isOnline || !Array.isArray(rows) || rows.length === 0) return { error: null };
+      const size = Math.max(10, Math.min(500, Number(chunkSize) || 100));
+      for (let i = 0; i < rows.length; i += size) {
+        const slice = rows.slice(i, i + size);
+        const { error } = await supabaseClient.from(table).upsert(slice);
+        if (error) {
+          console.warn(`[Supabase] Chunk upsert warning on ${table}:`, error);
+          return { error };
+        }
+      }
+      return { error: null };
+    };
 
     async function saveSupabaseCredentials() {
       const url = document.getElementById('sbUrlInput').value.trim();
@@ -684,11 +762,22 @@
           try { await supabaseClient.rpc('sync_sage_master_to_app'); } catch (e) {}
 
           const [empRes, cardRes, jobRes, ccRes, stmtRes, cfgRes] = await Promise.all([
-            supabaseClient.from('employees').select('*').order('full_name'),
-            supabaseClient.from('cards').select('*'),
-            supabaseClient.from('jobs').select('*').order('name').limit(5000),
-            supabaseClient.from('cost_codes').select('*').eq('active', true).order('name').limit(10000),
-            supabaseClient.from('statement_lines').select('*').order('post_date', { ascending: false }),
+            fetchAllSupabaseRows('employees', {
+              orders: [{ column: 'full_name', ascending: true }]
+            }),
+            fetchAllSupabaseRows('cards', {
+              orders: [{ column: 'id', ascending: true }]
+            }),
+            fetchAllSupabaseRows('jobs', {
+              orders: [{ column: 'name', ascending: true }]
+            }),
+            fetchAllSupabaseRows('cost_codes', {
+              filter: q => q.eq('active', true),
+              orders: [{ column: 'name', ascending: true }]
+            }),
+            fetchAllSupabaseRows('statement_lines', {
+              orders: [{ column: 'post_date', ascending: false, nullsFirst: false }]
+            }),
             supabaseClient.from('app_settings').select('ocr_api_key').eq('id', 'global').maybeSingle()
           ]);
 
@@ -772,15 +861,12 @@
 
       if (!supabaseClient || !isOnline) return;
 
+      // Note: statement_lines are persisted per-row / per-batch by receipts-engine.js & saveSingleStatementLine()
+      // so saveState() never overwrites concurrent edits or hits bulk payload limits.
       try {
-        for (const line of state.statementLines) {
-          if (line.receipt_image && /^data:image\/(jpeg|jpg|png|webp);base64,/i.test(line.receipt_image)) {
-            line.receipt_image = await ensureReceiptUploadedToStorage(line.id, line.receipt_image);
-          }
-        }
-
         await Promise.all([
-          state.employees.length ? supabaseClient.from('employees').upsert(
+          state.employees.length ? upsertSupabaseInChunks(
+            'employees',
             state.employees.map(e => ({
               id: e.id,
               sage_emp_id: e.sage_emp_id || null,
@@ -789,18 +875,22 @@
               role: resolveCoreEmployeeRole(e),
               email: e.email || null,
               active: e.active !== false
-            }))
+            })),
+            100
           ) : Promise.resolve(),
 
-          state.cards.length ? supabaseClient.from('cards').upsert(
+          state.cards.length ? upsertSupabaseInChunks(
+            'cards',
             state.cards.map(c => ({
               id: c.id,
               last_four: c.last_four,
               assigned_employee_id: c.assigned_employee_id
-            }))
+            })),
+            100
           ) : Promise.resolve(),
 
-          (state.jobs.length && state.jobs.length <= 100) ? supabaseClient.from('jobs').upsert(
+          (state.jobs.length && state.jobs.length <= 100) ? upsertSupabaseInChunks(
+            'jobs',
             state.jobs.map(j => ({
               id: j.id,
               sage_job_number: j.sage_job_number || null,
@@ -809,10 +899,12 @@
               pm_name: j.pm_name || null,
               pm_email: j.pm_email || null,
               active: j.active !== false
-            }))
+            })),
+            100
           ) : Promise.resolve(),
 
-          (state.costCodes.length && state.costCodes.length <= 250) ? supabaseClient.from('cost_codes').upsert(
+          (state.costCodes.length && state.costCodes.length <= 250) ? upsertSupabaseInChunks(
+            'cost_codes',
             state.costCodes.map(c => ({
               id: c.id,
               job_id: c.job_id || null,
@@ -820,11 +912,8 @@
               sage_cost_code: c.sage_cost_code || null,
               name: c.name,
               active: true
-            }))
-          ) : Promise.resolve(),
-
-          state.statementLines.length ? supabaseClient.from('statement_lines').upsert(
-            state.statementLines.map(mapStatementLineForSupabase)
+            })),
+            100
           ) : Promise.resolve()
         ]);
       } catch (err) {
@@ -949,11 +1038,10 @@
 
       if (matching.length === 0 && supabaseClient && isOnline && !job._fetchedCodesOnce) {
         job._fetchedCodesOnce = true;
-        supabaseClient
-          .from('cost_codes')
-          .select('*')
-          .or(`job_id.eq.${job.id}${job.sage_job_number ? `,sage_job_number.eq.${job.sage_job_number}` : ''}`)
-          .order('name')
+        fetchAllSupabaseRows('cost_codes', {
+          filter: q => q.or(`job_id.eq.${job.id}${job.sage_job_number ? `,sage_job_number.eq.${job.sage_job_number}` : ''}`),
+          orders: [{ column: 'name', ascending: true }]
+        })
           .then(({ data }) => {
             if (Array.isArray(data) && data.length) {
               const existingIds = new Set((state.costCodes || []).map(c => c.id));
@@ -991,6 +1079,8 @@
       const startIdx = hasHeader ? 1 : 0;
 
       let upserted = 0;
+      const touchedJobs = [];
+      const touchedCostCodes = [];
 
       if (type === 'jobs') {
         if (currentRole !== 'admin') {
@@ -1009,17 +1099,21 @@
           }
 
           const combinedName = jobDesc || jobNum;
-          const existing = state.jobs.find(j => (j.sage_job_number && j.sage_job_number === jobNum) || j.name.toLowerCase() === combinedName.toLowerCase());
+          let existing = state.jobs.find(j => (j.sage_job_number && j.sage_job_number === jobNum) || j.name.toLowerCase() === combinedName.toLowerCase());
           if (existing) {
             existing.name = combinedName;
             existing.sage_job_number = jobNum;
+            existing.active = true;
           } else {
-            state.jobs.push({
+            existing = {
               id: `job-sage-${jobNum.replace(/[^a-zA-Z0-9_-]/g, '') || (Date.now() + '-' + i)}`,
               sage_job_number: jobNum,
-              name: combinedName
-            });
+              name: combinedName,
+              active: true
+            };
+            state.jobs.push(existing);
           }
+          touchedJobs.push(existing);
           upserted++;
         }
       } else if (type === 'cost_codes') {
@@ -1030,17 +1124,20 @@
           const codeDesc = (cols[1] || '').trim();
           const combinedName = codeDesc && !codeNum.toLowerCase().includes(codeDesc.toLowerCase()) ? `${codeNum} ${codeDesc}` : codeNum;
 
-          const existing = state.costCodes.find(c => (c.sage_cost_code && c.sage_cost_code === codeNum) || c.name.toLowerCase() === combinedName.toLowerCase());
+          let existing = state.costCodes.find(c => (c.sage_cost_code && c.sage_cost_code === codeNum) || c.name.toLowerCase() === combinedName.toLowerCase());
           if (existing) {
             existing.name = combinedName;
             existing.sage_cost_code = codeNum;
           } else {
-            state.costCodes.push({
+            existing = {
               id: `cc-sage-${codeNum.replace(/[^a-zA-Z0-9_-]/g, '') || (Date.now() + '-' + i)}`,
               sage_cost_code: codeNum,
-              name: combinedName
-            });
+              name: combinedName,
+              active: true
+            };
+            state.costCodes.push(existing);
           }
+          touchedCostCodes.push(existing);
           upserted++;
         }
       } else if (type === 'employees') {
@@ -1081,6 +1178,37 @@
           }
           upserted++;
         }
+      }
+
+      if (touchedJobs.length > 0) {
+        await upsertSupabaseInChunks(
+          'jobs',
+          touchedJobs.map(j => ({
+            id: j.id,
+            sage_job_number: j.sage_job_number || null,
+            name: j.name,
+            pm_employee_id: j.pm_employee_id || null,
+            pm_name: j.pm_name || null,
+            pm_email: j.pm_email || null,
+            active: j.active !== false
+          })),
+          100
+        );
+      }
+
+      if (touchedCostCodes.length > 0) {
+        await upsertSupabaseInChunks(
+          'cost_codes',
+          touchedCostCodes.map(c => ({
+            id: c.id,
+            job_id: c.job_id || null,
+            sage_job_number: c.sage_job_number || null,
+            sage_cost_code: c.sage_cost_code || null,
+            name: c.name,
+            active: true
+          })),
+          100
+        );
       }
 
       await saveState();
@@ -1478,6 +1606,7 @@
 
       let card = state.cards.find(c => c.assigned_employee_id === emp.id);
       const oldLast4 = card ? card.last_four : null;
+      const touchedStmtLines = [];
 
       if (!newCard4) {
         if (card) {
@@ -1497,9 +1626,19 @@
             if (s.card_id === card.id || s.last_four === oldLast4) {
               s.last_four = newCard4;
               s.card_id = card.id;
+              if (s.reconciled_with_statement) s.ocr_last_four = newCard4;
+              touchedStmtLines.push(s);
             }
           });
         }
+      }
+
+      if (touchedStmtLines.length > 0) {
+        await upsertSupabaseInChunks(
+          'statement_lines',
+          touchedStmtLines.map(mapStatementLineForSupabase),
+          50
+        );
       }
 
       await saveState();
@@ -1633,11 +1772,10 @@
           await supabaseClient.from('jobs').update({ active: nextActive }).eq('id', jobId);
           await supabaseClient.from('cost_codes').update({ active: nextActive }).eq('job_id', jobId);
           if (nextActive) {
-            const { data: ccs } = await supabaseClient
-              .from('cost_codes')
-              .select('*')
-              .or(`job_id.eq.${job.id}${job.sage_job_number ? `,sage_job_number.eq.${job.sage_job_number}` : ''}`)
-              .order('name');
+            const { data: ccs } = await fetchAllSupabaseRows('cost_codes', {
+              filter: q => q.or(`job_id.eq.${job.id}${job.sage_job_number ? `,sage_job_number.eq.${job.sage_job_number}` : ''}`),
+              orders: [{ column: 'name', ascending: true }]
+            });
             if (Array.isArray(ccs) && ccs.length) {
               const existingIds = new Set((state.costCodes || []).map(c => c.id));
               ccs.forEach(c => {
