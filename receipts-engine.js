@@ -574,7 +574,8 @@
         throw new Error('PDF engine (pdf.js) failed to load. Refresh the page and try again.');
       }
       if (!window.pdfjsLib.GlobalWorkerOptions.workerSrc) {
-        window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.js'
+;
       }
 
       const rawBytes = new Uint8Array(await file.arrayBuffer());
