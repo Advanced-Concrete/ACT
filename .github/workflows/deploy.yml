@@ -1,4 +1,4 @@
-name: Deploy FieldOps with Secrets
+name: Build Tailwind & Deploy ACT
 
 on:
   push:
@@ -20,21 +20,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
-
-      - name: Inject GitHub Secrets into index.html safely
-        env:
-          SB_URL: ${{ secrets.SUPABASE_URL }}
-          SB_KEY: ${{ secrets.SUPABASE_KEY }}
-          FO_SEC: ${{ secrets.FIELDOPS_SECRET }}
-        run: |
-          node -e '
-            const fs = require("fs");
-            let html = fs.readFileSync("index.html", "utf8");
-            html = html.split("__SUPABASE_URL__").join(process.env.SB_URL || "");
-            html = html.split("__SUPABASE_KEY__").join(process.env.SB_KEY || "");
-            html = html.split("__FIELDOPS_SECRET__").join(process.env.FO_SEC || "");
-            fs.writeFileSync("index.html", html, "utf8");
-          '
 
       - name: Download Tailwind CSS v3.4.19 Standalone CLI
         run: |
