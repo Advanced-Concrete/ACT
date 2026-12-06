@@ -272,10 +272,10 @@
 
       receiptsLivePullInFlight = true;
       try {
-        const { data, error } = await supabaseClient
-          .from('statement_lines')
-          .select('*')
-          .order('post_date', { ascending: false });
+                const { data, error } = await window.fetchAllSupabaseRows('statement_lines', {
+          orders: [{ column: 'post_date', ascending: false, nullsFirst: false }]
+        });
+ { ascending: false });
 
         if (error || !Array.isArray(data)) return;
 
