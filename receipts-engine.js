@@ -3,7 +3,7 @@
 // Media processing (multi-tier HEIC, vertical PDF stitching), 4x batched
 // Gemini 4 Hydrogen OCR + splitter, signed refund/payment CSV importer w/
 // duplicate protection, roster-aware reconciliation, Storage orphan cleanup,
-// parallel uploads, and Broadcast + tab-focus live sync.
+// parallel uploads, and paginated Broadcast + tab-focus live sync.
 // Depends on globals from app-core.js.
 // =========================================================================
 
@@ -272,10 +272,14 @@
 
       receiptsLivePullInFlight = true;
       try {
-                const { data, error } = await window.fetchAllSupabaseRows('statement_lines', {
-          orders: [{ column: 'post_date', ascending: false, nullsFirst: false }]
-        });
- { ascending: false });
+        const { data, error } = typeof window.fetchAllSupabaseRows === 'function'
+          ? await window.fetchAllSupabaseRows('statement_lines', {
+              orders: [{ column: 'post_date', ascending: false, nullsFirst: false }]
+            })
+          : await supabaseClient
+              .from('statement_lines')
+              .select('*')
+              .order('post_date', { ascending: false });
 
         if (error || !Array.isArray(data)) return;
 
