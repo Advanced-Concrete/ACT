@@ -6,7 +6,8 @@
 // Logs (CRUD + permanent Supabase Storage photos + audit), Punch Verification
 // Photos (Clock In & End Break for self-clock Crew + Kiosk), hardwired "Not
 // Listed" manual Job & Cost Code support, Supervisor backdated crew punches,
-// offline IndexedDB outbox & Supabase Realtime.
+// paginated Supabase sync (zero 500/1000-row truncation), offline IndexedDB
+// outbox & Supabase Realtime.
 // - Zero payroll math, zero OT tiers, zero wage rates / dollar figures
 // - Exact punch-to-punch / minute-accurate hours with manual breaks only
 // - Crew members (even with self-clock) can NEVER backdate or edit timecards
@@ -1314,8 +1315,94 @@
   }
 
   // =========================================================================
-  // 8. SUPABASE MAPPERS, SYNC & REALTIME
+  // 8. SUPABASE MAPPERS, PAGINATED SYNC & REALTIME
   // =========================================================================
+  async function fetchAllTkRows(sb, table, options = {}) {
+    const pageSize = Math.max(100, Math.min(1000, Number(options.pageSize) || 1000));
+    const maxRows = Number(options.maxRows) || 50000;
+    const selectCols = options.select || '*';
+    const keyCol = options.keyCol || 'id';
+    const orders = Array.isArray(options.orders) ? options.orders : [];
+    const applyFilter = typeof options.filter === 'function' ? options.filter : null;
+
+    const buildQuery = (withCount) => {
+      let q = sb.from(table).select(selectCols, withCount ? { count: 'exact' } : undefined);
+      if (applyFilter) q = applyFilter(q);
+      let hasKeyOrder = false;
+      for (const ord of orders) {
+        if (ord.column === keyCol) hasKeyOrder = true;
+        const ordOpts = { ascending: ord.ascending !== false };
+        if (typeof ord.nullsFirst === 'boolean') ordOpts.nullsFirst = ord.nullsFirst;
+        q = q.order(ord.column, ordOpts);
+      }
+      if (!hasKeyOrder) q = q.order(keyCol, { ascending: true });
+      return q;
+    };
+
+    const firstRes = await buildQuery(true).range(0, pageSize - 1);
+    if (firstRes.error) return { data: null, error: firstRes.error };
+
+    const firstBatch = Array.isArray(firstRes.data) ? firstRes.data : [];
+    const totalCount = typeof firstRes.count === 'number' ? Math.min(firstRes.count, maxRows) : null;
+
+    const collected = [];
+    const seenKeys = new Set();
+    const appendBatch = (rows) => {
+      for (const row of rows) {
+        if (row && row[keyCol] !== undefined && row[keyCol] !== null) {
+          const k = String(row[keyCol]);
+          if (seenKeys.has(k)) continue;
+          seenKeys.add(k);
+        }
+        collected.push(row);
+      }
+    };
+
+    appendBatch(firstBatch);
+    if (firstBatch.length === 0) return { data: collected, error: null };
+    if (totalCount !== null && firstBatch.length >= totalCount) {
+      return { data: collected, error: null };
+    }
+
+    if (totalCount !== null) {
+      const step = Math.max(1, firstBatch.length);
+      const offsets = [];
+      for (let from = firstBatch.length; from < totalCount; from += step) {
+        offsets.push(from);
+      }
+      for (let i = 0; i < offsets.length; i += 4) {
+        const slice = offsets.slice(i, i + 4);
+        const pageResults = await Promise.all(
+          slice.map((from) =>
+            buildQuery(false).range(from, Math.min(from + step - 1, totalCount - 1))
+          )
+        );
+        for (const res of pageResults) {
+          if (res.error) return { data: null, error: res.error };
+          appendBatch(Array.isArray(res.data) ? res.data : []);
+        }
+      }
+      return { data: collected, error: null };
+    }
+
+    // Fallback sequential paging if count header is unavailable
+    let from = firstBatch.length;
+    let pages = 1;
+    const maxPages = Math.ceil(maxRows / pageSize) + 5;
+    while (pages < maxPages && collected.length < maxRows && firstBatch.length === pageSize) {
+      pages++;
+      const res = await buildQuery(false).range(from, from + pageSize - 1);
+      if (res.error) return { data: null, error: res.error };
+      const batch = Array.isArray(res.data) ? res.data : [];
+      if (batch.length === 0) break;
+      appendBatch(batch);
+      from += batch.length;
+      if (batch.length < pageSize) break;
+    }
+
+    return { data: collected, error: null };
+  }
+
   function toDbTimeEntry(te) {
     return {
       id: te.id,
@@ -1574,15 +1661,36 @@
       );
 
       const calls = [
-        sb.from('active_clocks').select('*'),
-        sb.from('time_entries').select('*').order('work_date', { ascending: false }).order('start_time', { ascending: false }).limit(500)
+        fetchAllTkRows(sb, 'active_clocks', {
+          keyCol: 'employee_id',
+          orders: [{ column: 'employee_id', ascending: true }]
+        }),
+        fetchAllTkRows(sb, 'time_entries', {
+          keyCol: 'id',
+          orders: [
+            { column: 'work_date', ascending: false, nullsFirst: false },
+            { column: 'start_time', ascending: false, nullsFirst: false }
+          ]
+        })
       ];
 
       if (includeAll) {
         calls.push(
-          sb.from('work_classifications').select('*').order('code'),
-          sb.from('daily_logs').select('*').order('log_date', { ascending: false }).order('created_at', { ascending: false }).limit(150),
-          sb.from('supervisor_crews').select('*'),
+          fetchAllTkRows(sb, 'work_classifications', {
+            keyCol: 'id',
+            orders: [{ column: 'code', ascending: true }]
+          }),
+          fetchAllTkRows(sb, 'daily_logs', {
+            keyCol: 'id',
+            orders: [
+              { column: 'log_date', ascending: false, nullsFirst: false },
+              { column: 'created_at', ascending: false, nullsFirst: false }
+            ]
+          }),
+          fetchAllTkRows(sb, 'supervisor_crews', {
+            keyCol: 'supervisor_id',
+            orders: [{ column: 'supervisor_id', ascending: true }]
+          }),
           sb.from('app_settings').select('ocr_api_key').eq('id', RULES_SETTINGS_ID).maybeSingle()
         );
       }
