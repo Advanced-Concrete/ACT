@@ -36,6 +36,14 @@ jobs:
             fs.writeFileSync("index.html", html, "utf8");
           '
 
+      - name: Download Tailwind CSS v3.4.19 Standalone CLI
+        run: |
+          curl -fsSL https://github.com/tailwindlabs/tailwindcss/releases/download/v3.4.19/tailwindcss-linux-x64 -o /tmp/tailwindcss
+          chmod +x /tmp/tailwindcss
+
+      - name: Compile minified Tailwind CSS
+        run: /tmp/tailwindcss -c ./tailwind.config.js -i ./tailwind.input.css -o ./tailwind.min.css --minify
+
       - name: Setup Pages
         uses: actions/configure-pages@v6
 
