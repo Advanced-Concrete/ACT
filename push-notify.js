@@ -513,27 +513,101 @@
   }
 
   // =========================================================================
-  // 4. ADMIN DATA LOADING & EDGE FUNCTION CALLS
+  // 4. PAGINATED ADMIN DATA LOADING & EDGE FUNCTION CALLS
   // =========================================================================
+  async function fetchPushTableRows(client, table, options = {}) {
+    if (
+      typeof window.fetchAllSupabaseRows === 'function' &&
+      typeof supabaseClient !== 'undefined' &&
+      client === supabaseClient
+    ) {
+      return window.fetchAllSupabaseRows(table, options);
+    }
+
+    const pageSize = Math.max(100, Math.min(1000, Number(options.pageSize) || 1000));
+    const maxRows = Number(options.maxRows) || 50000;
+    const selectCols = options.select || '*';
+    const orders = Array.isArray(options.orders) ? options.orders : [];
+    const applyFilter = typeof options.filter === 'function' ? options.filter : null;
+
+    const collected = [];
+    const seenIds = new Set();
+    let from = 0;
+    let totalCount = null;
+    let pages = 0;
+    const maxPages = Math.ceil(maxRows / pageSize) + 5;
+
+    while (pages < maxPages && collected.length < maxRows) {
+      pages++;
+      let query = client
+        .from(table)
+        .select(selectCols, pages === 1 ? { count: 'exact' } : undefined);
+
+      if (applyFilter) query = applyFilter(query);
+
+      let hasIdOrder = false;
+      for (const ord of orders) {
+        if (ord.column === 'id') hasIdOrder = true;
+        const ordOpts = { ascending: ord.ascending !== false };
+        if (typeof ord.nullsFirst === 'boolean') ordOpts.nullsFirst = ord.nullsFirst;
+        query = query.order(ord.column, ordOpts);
+      }
+      if (!hasIdOrder) query = query.order('id', { ascending: true });
+
+      const { data, error, count } = await query.range(from, from + pageSize - 1);
+      if (error) return { data: null, error };
+      if (pages === 1 && typeof count === 'number') totalCount = count;
+
+      const batch = Array.isArray(data) ? data : [];
+      if (batch.length === 0) break;
+
+      for (const row of batch) {
+        if (row && row.id !== undefined && row.id !== null) {
+          const key = String(row.id);
+          if (seenIds.has(key)) continue;
+          seenIds.add(key);
+        }
+        collected.push(row);
+      }
+
+      from += batch.length;
+      if (totalCount !== null) {
+        if (from >= totalCount) break;
+      } else if (batch.length < pageSize) {
+        break;
+      }
+    }
+
+    return { data: collected, error: null };
+  }
+
   async function loadAdminPushData() {
     const client = getSupabaseClient();
     if (!client) throw new Error('Supabase client not found.');
 
     const [empRes, cardRes, lineRes, subRes, setRes, logRes] = await Promise.all([
-      client
-        .from('employees')
-        .select('id, full_name, role, active')
-        .neq('active', false)
-        .order('full_name', { ascending: true }),
-      client.from('cards').select('id, last_four, assigned_employee_id'),
-      client
-        .from('statement_lines')
-        .select(
-          'id, post_date, card_id, last_four, vendor, amount, is_statement_row, reconciled_with_statement, receipt_image, discrepancy_dismissed, discrepancy_dismissed_by, discrepancy_dismissed_at, discrepancy_dismiss_note'
-        )
-        .eq('is_statement_row', true)
-        .order('post_date', { ascending: false }),
-      client.from('push_subscriptions').select('id, employee_id, device_label, updated_at'),
+      fetchPushTableRows(client, 'employees', {
+        select: 'id, full_name, role, active',
+        filter: (q) => q.neq('active', false),
+        orders: [{ column: 'full_name', ascending: true }]
+      }),
+      fetchPushTableRows(client, 'cards', {
+        select: 'id, last_four, assigned_employee_id',
+        orders: [{ column: 'id', ascending: true }]
+      }),
+      fetchPushTableRows(client, 'statement_lines', {
+        select:
+          'id, post_date, card_id, last_four, vendor, amount, is_statement_row, reconciled_with_statement, receipt_image, discrepancy_dismissed, discrepancy_dismissed_by, discrepancy_dismissed_at, discrepancy_dismiss_note',
+        filter: (q) =>
+          q
+            .eq('is_statement_row', true)
+            .or('reconciled_with_statement.is.null,reconciled_with_statement.eq.false'),
+        orders: [{ column: 'post_date', ascending: false, nullsFirst: false }]
+      }),
+      fetchPushTableRows(client, 'push_subscriptions', {
+        select: 'id, employee_id, device_label, updated_at',
+        orders: [{ column: 'id', ascending: true }]
+      }),
       client.from('push_settings').select('*').eq('id', 'default').maybeSingle(),
       client
         .from('push_notification_logs')
