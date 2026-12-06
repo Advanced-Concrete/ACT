@@ -1,8 +1,9 @@
 // =========================================================================
 // ACT MASTER - BLUEPRINTS MODULE (blueprints.js)
 // Zero-conflict drop-in PDF blueprint & cross-sheet callout viewer
+// - Uses local vendored PDF.js worker (`./vendor/pdf.worker.min.js`)
 // - All Dropbox calls route through Supabase Edge Function `dropbox-proxy`
-// - Shared callout overlays sync via `supabaseClient` (`blueprint_callout_links`)
+// - Shared callout overlays sync via paginated `supabaseClient` (`blueprint_callout_links`)
 // - First-open Auto-Scan runs for ALL roles (strictly once per page across all
 //   devices via `blueprint_scanned_pages`); manual Re-Scan & AI Model Settings
 //   are Admin-only and sync to all devices via `app_settings`
@@ -17,8 +18,7 @@
   'use strict';
 
   if (window.pdfjsLib && !window.pdfjsLib.GlobalWorkerOptions.workerSrc) {
-    window.pdfjsLib.GlobalWorkerOptions.workerSrc =
-      'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    window.pdfjsLib.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.js';
   }
 
   const LINKS_TABLE = 'blueprint_callout_links';
@@ -30,7 +30,7 @@
   const LOCAL_IMPORTS_VIRTUAL_PATH = '__local_imports__';
 
   // High-tier Gemini model fallback chain (used ONLY for blueprint callout scanning;
-  // ACT receipt OCR in app-core.js remains untouched on fast Flash models)
+  // ACT receipt OCR in app-core.js remains untouched)
   const BLUEPRINT_GEMINI_MODEL_CHAIN = [
     'gemini-4-neon',
     'gemini-4-carbon',
@@ -111,6 +111,14 @@
 
   function getBlueprintScanMode() {
     return SafeStorage.get('bp_admin_scan_mode', 'combined') || 'combined';
+  }
+
+  function releaseBpCanvas(canvas) {
+    if (!canvas) return;
+    try {
+      canvas.width = 0;
+      canvas.height = 0;
+    } catch {}
   }
 
   async function loadScannerSettingsFromSupabase() {
@@ -848,7 +856,7 @@
   };
 
   // -----------------------------------------------------------------------
-  // 6. SUPABASE CALLOUT LINKS & SCANNED-PAGE TRACKING
+  // 6. SUPABASE CALLOUT LINKS & SCANNED-PAGE TRACKING (PAGINATED)
   // -----------------------------------------------------------------------
   const CalloutRepo = {
     toDbRow(link) {
@@ -896,10 +904,11 @@
     async fetchAllLinks() {
       const sb = getSupabase();
       if (!sb || !isAppOnline()) return null;
-      const { data, error } = await sb
-        .from(LINKS_TABLE)
-        .select('*')
-        .order('updated_at', { ascending: false });
+      const { data, error } = typeof window.fetchAllSupabaseRows === 'function'
+        ? await window.fetchAllSupabaseRows(LINKS_TABLE, {
+            orders: [{ column: 'updated_at', ascending: false, nullsFirst: false }]
+          })
+        : await sb.from(LINKS_TABLE).select('*').order('updated_at', { ascending: false });
       if (error) throw error;
       return (data || []).map((r) => this.fromDbRow(r));
     },
@@ -907,10 +916,12 @@
     async fetchLinksForDoc(sourceDocId) {
       const sb = getSupabase();
       if (!sb || !isAppOnline()) return null;
-      const { data, error } = await sb
-        .from(LINKS_TABLE)
-        .select('*')
-        .eq('source_doc_id', sourceDocId);
+      const { data, error } = typeof window.fetchAllSupabaseRows === 'function'
+        ? await window.fetchAllSupabaseRows(LINKS_TABLE, {
+            filter: (q) => q.eq('source_doc_id', sourceDocId),
+            orders: [{ column: 'updated_at', ascending: false, nullsFirst: false }]
+          })
+        : await sb.from(LINKS_TABLE).select('*').eq('source_doc_id', sourceDocId);
       if (error) throw error;
       return (data || []).map((r) => this.fromDbRow(r));
     },
@@ -927,6 +938,11 @@
       const sb = getSupabase();
       if (!sb || !isAppOnline() || !Array.isArray(links) || links.length === 0) return false;
       const rows = links.map((l) => this.toDbRow(l));
+      if (typeof window.upsertSupabaseInChunks === 'function') {
+        const { error } = await window.upsertSupabaseInChunks(LINKS_TABLE, rows, 100);
+        if (error) throw error;
+        return true;
+      }
       const { error } = await sb.from(LINKS_TABLE).upsert(rows);
       if (error) throw error;
       return true;
@@ -1163,7 +1179,7 @@
     modal = document.createElement('div');
     modal.id = 'bpFolderOfflineModal';
     modal.className =
-      'hidden fixed inset-0 z-[72] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-3 text-slate-900';
+      'hidden fixed inset-0 z-[72] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-3 text-slate-900';
     modal.innerHTML = `
       <div class="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-md overflow-hidden flex flex-col">
         <div class="px-4 py-3 bg-slate-900 text-white flex items-center justify-between gap-2">
@@ -1948,6 +1964,7 @@ STRICT RULES:
       tileCanvas.height = sh;
       tileCanvas.getContext('2d', { alpha: false }).drawImage(fullCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
       const b64 = tileCanvas.toDataURL('image/jpeg', 0.86).split(',')[1];
+      releaseBpCanvas(tileCanvas);
 
       const res = await callGeminiForBlueprints([
         {
@@ -2023,13 +2040,17 @@ STRICT RULES:
       }
     };
 
-    if (!bpState.cachedBlueprintModel) {
-      await scanSingleTile(tiles[0]);
-      await Promise.all([scanSingleTile(tiles[1]), scanSingleTile(tiles[2])]);
-      await scanSingleTile(tiles[3]);
-    } else {
-      await Promise.all([scanSingleTile(tiles[0]), scanSingleTile(tiles[1])]);
-      await Promise.all([scanSingleTile(tiles[2]), scanSingleTile(tiles[3])]);
+    try {
+      if (!bpState.cachedBlueprintModel) {
+        await scanSingleTile(tiles[0]);
+        await Promise.all([scanSingleTile(tiles[1]), scanSingleTile(tiles[2])]);
+        await scanSingleTile(tiles[3]);
+      } else {
+        await Promise.all([scanSingleTile(tiles[0]), scanSingleTile(tiles[1])]);
+        await Promise.all([scanSingleTile(tiles[2]), scanSingleTile(tiles[3])]);
+      }
+    } finally {
+      releaseBpCanvas(fullCanvas);
     }
 
     if (succeededTiles === 0) {
@@ -2464,22 +2485,24 @@ STRICT RULES:
       offsetY: -topStage * effScale
     });
 
-    const task = page.render({ canvasContext: offscreen.getContext('2d', { alpha: false }), viewport: vp });
     try {
+      const task = page.render({ canvasContext: offscreen.getContext('2d', { alpha: false }), viewport: vp });
       await task.promise;
+      if (serial !== bpState.detailRenderSerial) return;
+
+      detailCanvas.width = outW;
+      detailCanvas.height = outH;
+      detailCanvas.style.left = `${leftStage}px`;
+      detailCanvas.style.top = `${topStage}px`;
+      detailCanvas.style.width = `${cropW}px`;
+      detailCanvas.style.height = `${cropH}px`;
+      detailCanvas.getContext('2d').drawImage(offscreen, 0, 0);
+      detailCanvas.classList.remove('hidden');
     } catch {
       return;
+    } finally {
+      releaseBpCanvas(offscreen);
     }
-    if (serial !== bpState.detailRenderSerial) return;
-
-    detailCanvas.width = outW;
-    detailCanvas.height = outH;
-    detailCanvas.style.left = `${leftStage}px`;
-    detailCanvas.style.top = `${topStage}px`;
-    detailCanvas.style.width = `${cropW}px`;
-    detailCanvas.style.height = `${cropH}px`;
-    detailCanvas.getContext('2d').drawImage(offscreen, 0, 0);
-    detailCanvas.classList.remove('hidden');
   }
 
   function fitViewport(mode = 'page') {
@@ -2869,7 +2892,7 @@ STRICT RULES:
       const offlineCount = isFolder ? getOfflineDocsInFolder(pin.path).length : bpState.offlineSets.has(pin.docId) ? 1 : 0;
       const chip = document.createElement('div');
       chip.className =
-        'inline-flex items-center rounded-lg bg-white border border-amber-300 shadow-2xs overflow-hidden max-w-full';
+        'inline-flex items-center rounded-lg bg-white border border-amber-300 shadow-sm overflow-hidden max-w-full';
       chip.innerHTML = `
         <button type="button" data-open-pin="1"
           class="px-2.5 py-1.5 text-xs font-bold text-slate-900 hover:bg-amber-100/60 flex items-center gap-1.5 min-w-0 transition">
@@ -2877,7 +2900,7 @@ STRICT RULES:
           <span class="truncate max-w-[180px]">${escapeHtml(pin.name)}</span>
           ${
             offlineCount > 0
-              ? `<span class="text-[9px] font-mono px-1 py-0.2 rounded bg-emerald-100 text-emerald-800 shrink-0">${isFolder ? `${offlineCount} off` : '✓'}</span>`
+              ? `<span class="text-[9px] font-mono px-1 py-0.5 rounded bg-emerald-100 text-emerald-800 shrink-0">${isFolder ? `${offlineCount} off` : '✓'}</span>`
               : ''
           }
         </button>
@@ -2959,7 +2982,7 @@ STRICT RULES:
           ${pinned ? '★ Pinned' : '☆ Pin Set'}
         </button>
         <button id="bpCurFolderOfflineBtn" type="button" ${!isAppOnline() ? 'disabled' : ''}
-          class="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white border border-emerald-700 shadow-2xs transition">
+          class="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white border border-emerald-700 shadow-sm transition">
           ⬇ Download Folder Offline
         </button>
       </div>
@@ -3250,7 +3273,7 @@ STRICT RULES:
     });
   }
 
-  function sortOfflineItems(list, isFolderList = false) {
+  function sortOfflineItems(list) {
     const mode = bpState.offlineSortBy || 'name_asc';
     return [...list].sort((a, b) => {
       if (mode === 'name_desc') {
@@ -3349,7 +3372,6 @@ STRICT RULES:
       }
     });
 
-    // If currentPath is valid root but has nothing yet, fall back cleanly
     if (curLower !== rootLower && childFoldersMap.size === 0 && directFiles.length === 0) {
       return { folders: [], files: [], isEmptySubfolder: true };
     }
@@ -3371,7 +3393,6 @@ STRICT RULES:
     const hasDropbox = allDocs.some((d) => getOfflineDocFolderPath(d) !== LOCAL_IMPORTS_VIRTUAL_PATH);
     const hasLocal = allDocs.some((d) => getOfflineDocFolderPath(d) === LOCAL_IMPORTS_VIRTUAL_PATH);
 
-    // Initialize default offline path cleanly
     if (!bpState.offlineBrowserPath) {
       if (hasDropbox && !hasLocal) {
         bpState.offlineBrowserPath = root;
@@ -3484,7 +3505,6 @@ STRICT RULES:
       const q = (bpState.offlineSearchQuery || '').trim().toLowerCase();
 
       if (q) {
-        // Global offline search across all cached PDFs & folder paths
         const matches = sortOfflineItems(
           allDocs.filter(
             (d) =>
@@ -3501,8 +3521,8 @@ STRICT RULES:
       }
 
       const view = buildOfflineViewForPath(bpState.offlineBrowserPath || '');
-      const folders = sortOfflineItems(view.folders, true);
-      const files = sortOfflineItems(view.files, false);
+      const folders = sortOfflineItems(view.folders);
+      const files = sortOfflineItems(view.files);
 
       if (folders.length === 0 && files.length === 0) {
         listWrap.innerHTML = `<div class="p-6 text-center text-xs text-slate-500">No offline PDFs saved in this folder yet.</div>`;
@@ -3941,8 +3961,8 @@ STRICT RULES:
         offPill.classList.remove('hidden');
         offPill.textContent = isOff ? 'ON' : 'OFF';
         offPill.className = isOff
-          ? 'text-[10px] font-mono uppercase px-1.5 py-0.2 rounded bg-emerald-500/25 text-emerald-300 border border-emerald-500/50'
-          : 'text-[10px] font-mono uppercase px-1.5 py-0.2 rounded bg-slate-700 text-slate-300 border border-slate-600';
+          ? 'text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-emerald-500/25 text-emerald-300 border border-emerald-500/50'
+          : 'text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-slate-700 text-slate-300 border border-slate-600';
       }
     }
 
@@ -4061,7 +4081,14 @@ STRICT RULES:
     );
   }
 
-  function copyTextToClipboard(text, successMsg) {
+  async function copyTextToClipboard(text, successMsg) {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        notify(successMsg, 'success');
+        return;
+      }
+    } catch {}
     try {
       const ta = document.createElement('textarea');
       ta.value = text;
