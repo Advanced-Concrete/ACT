@@ -12,7 +12,8 @@
     const STRICT_OCR_MODEL = 'gemini-4-hydrogen';
 
     if (window.pdfjsLib) {
-      window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.js'
+;
     }
 
     // Hardwired "Not Listed" manual Job & Cost Code helpers (shared across modules)
