@@ -1263,5 +1263,13 @@
   <script src="timekeeping-engine.js?v=9"></script>
   <script src="timekeeping-ui.js?v=9"></script>
   <script src="ui-shell.js?v=2"></script>
+  <script>
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {});
+      });
+    }
+  </script>
+
 </body>
 </html>
