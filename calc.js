@@ -141,9 +141,9 @@
 
     // Concrete tab form state (paired ft / in inputs for fast 10-key mobile entry)
     concreteSub: 'slab', // 'slab' | 'pier' | 'rebar'
-    slabForm: { label: '', lenFt: '40', lenIn: '', widFt: '30', widIn: '', thick: '6', qty: '1' },
-    pierForm: { label: '', diam: '24', depthFt: '8', depthIn: '', qty: '4' },
-    rebarForm: { lenFt: '40', lenIn: '', widFt: '30', widIn: '', oc: '16', bar: '#4', mats: '1', lap: '24', thick: '6' },
+    slabForm: { label: '', lenFt: '', lenIn: '', widFt: '', widIn: '', thick: '', qty: '1' },
+    pierForm: { label: '', diam: '', depthFt: '', depthIn: '', qty: '4' },
+    rebarForm: { lenFt: '', lenIn: '', widFt: '', widIn: '', oc: '16', bar: '#4', mats: '1', lap: '24', thick: '' },
 
     otherObserver: null
   };
@@ -1852,12 +1852,12 @@
         <label class="block text-[11px] font-bold text-slate-400 mb-1">${label}</label>
         <div class="grid grid-cols-2 gap-1.5">
           <div class="relative">
-            <input id="${ftId}" type="text" inputmode="decimal" placeholder="0" value="${esc(ftVal)}"
+            <input id="${ftId}" type="text" inputmode="decimal" value="${esc(ftVal)}"
               class="w-full h-9 pl-2.5 pr-7 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
             <span class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400">ft</span>
           </div>
           <div class="relative">
-            <input id="${inId}" type="text" inputmode="decimal" placeholder="0" value="${esc(inVal)}"
+            <input id="${inId}" type="text" inputmode="decimal" value="${esc(inVal)}"
               class="w-full h-9 pl-2.5 pr-7 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
             <span class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400">in</span>
           </div>
@@ -2022,10 +2022,10 @@
           ${renderFtInField('Width / Height', 'ccSlabWidFt', sf.widFt, 'ccSlabWidIn', sf.widIn)}
 
           <div>
-            <div class="flex items-center justify-between mb-1">
+            <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 mb-1">
               <label class="text-[11px] font-bold text-slate-400">Thickness / Depth (inches)</label>
               <div class="flex items-center gap-1">
-                ${['4', '5', '6', '8', '12', '24']
+                ${['4', '5', '6', '8', '12', '18', '24']
                   .map(
                     (t) => `<button type="button" data-quick-thick="${t}" class="px-1.5 py-0.5 rounded text-[10px] font-bold border">${t}"</button>`
                   )
@@ -2033,7 +2033,7 @@
               </div>
             </div>
             <div class="relative">
-              <input id="ccSlabThick" type="text" inputmode="decimal" placeholder="0" value="${esc(sf.thick)}"
+              <input id="ccSlabThick" type="text" inputmode="decimal" value="${esc(sf.thick)}"
                 class="w-full h-9 pl-2.5 pr-7 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
               <span class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400">in</span>
             </div>
@@ -2072,7 +2072,7 @@
               </div>
             </div>
             <div class="relative">
-              <input id="ccPierDiam" type="text" inputmode="decimal" placeholder="0" value="${esc(pf.diam)}"
+              <input id="ccPierDiam" type="text" inputmode="decimal" value="${esc(pf.diam)}"
                 class="w-full h-9 pl-2.5 pr-7 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
               <span class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400">in</span>
             </div>
