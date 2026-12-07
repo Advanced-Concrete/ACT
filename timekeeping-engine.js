@@ -6,8 +6,8 @@
 // Logs (CRUD + permanent Supabase Storage photos + audit), Punch Verification
 // Photos (Clock In & End Break for self-clock Crew + Kiosk), hardwired "Not
 // Listed" manual Job & Cost Code support, Supervisor backdated crew punches,
-// paginated Supabase sync (zero 500/1000-row truncation), offline IndexedDB
-// outbox & Supabase Realtime.
+// 39 shared Sage standard cost codes, RPC-backed employee/job metadata saves,
+// paginated Supabase sync, offline IndexedDB outbox & Supabase Realtime.
 // - Zero payroll math, zero OT tiers, zero wage rates / dollar figures
 // - Exact punch-to-punch / minute-accurate hours with manual breaks only
 // - Crew members (even with self-clock) can NEVER backdate or edit timecards
@@ -184,13 +184,30 @@
     return canEditDailyLog(log, emp);
   }
 
+  // All jobs share the 39 active standard Sage 300 CRE cost codes
   function getCostCodesForJob(jobId) {
     if (!jobId || jobId === NOT_LISTED_JOB_ID || isCustomEntryId(jobId)) return [];
     if (typeof window.getCostCodesForJob === 'function') {
       return window.getCostCodesForJob(jobId) || [];
     }
+    if (typeof window.getStandardCostCodes === 'function') {
+      return window.getStandardCostCodes() || [];
+    }
     const st = getCoreState();
-    return (st.costCodes || []).filter((c) => c.job_id === jobId);
+    return (st.costCodes || []).filter((c) => c && c.active !== false);
+  }
+
+  function formatCostCodeLabel(cc) {
+    if (!cc) return '';
+    if (typeof window.formatCostCodeLabel === 'function') {
+      return window.formatCostCodeLabel(cc);
+    }
+    const code = String(cc.sage_cost_code || '').trim();
+    const name = String(cc.name || '').trim();
+    if (!code) return name;
+    if (!name) return code;
+    if (name.toLowerCase().startsWith(code.toLowerCase())) return name;
+    return `${code} — ${name}`;
   }
 
   function findCostCode(costCodeId) {
@@ -799,7 +816,7 @@
 
   function hoursToPtoWindow(hours) {
     const clampedMin = Math.min(24 * 60 - 1, Math.max(1, Math.round((Number(hours) || 0) * 60)));
-    const startMin = clampedMin <= 16 * 60 ? 8 * 60 : 0; // 08:00 start whenever it fits in same day
+    const startMin = clampedMin <= 16 * 60 ? 8 * 60 : 0;
     const endMin = startMin + clampedMin;
     return {
       startTime: `${pad2(Math.floor(startMin / 60))}:${pad2(startMin % 60)}`,
@@ -1160,6 +1177,10 @@
   }
 
   async function applyAnniversaryPtoGrants(refDate = new Date()) {
+    // Only run anniversary grants when an authenticated Admin/PM/Supervisor session is active
+    const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+    if (!token || !canManageCrewTime()) return 0;
+
     const curYear = refDate.getFullYear();
     const today = new Date(curYear, refDate.getMonth(), refDate.getDate());
     const updatedEmps = [];
@@ -1278,7 +1299,7 @@
     };
 
     entries.forEach((te) => {
-      if (te.status === 'Requested') return; // Pending PTO requests don't count in official summary until approved
+      if (te.status === 'Requested') return;
       const hrs = calcEntryHours(te);
       addLine(te.employeeId, te.jobId, te.workClassId, te.costCodeId, te.payId, hrs, te.date, te.status, te.signedByEmp, te.id);
     });
@@ -1385,7 +1406,6 @@
       return { data: collected, error: null };
     }
 
-    // Fallback sequential paging if count header is unavailable
     let from = firstBatch.length;
     let pages = 1;
     const maxPages = Math.ceil(maxRows / pageSize) + 5;
@@ -1582,9 +1602,19 @@
               updated_at: new Date().toISOString()
             }, { onConflict: 'supervisor_id' }));
           } else if (op.type === 'UPDATE_EMPLOYEE') {
-            ({ error: err } = await sb.from('employees').update(op.patch).eq('id', op.empId));
+            if (typeof window.actUpdateEmployee === 'function') {
+              const res = await window.actUpdateEmployee(op.empId, op.patch);
+              if (!res.ok) err = new Error(res.error || 'Employee update RPC failed');
+            } else {
+              ({ error: err } = await sb.from('employees').update(op.patch).eq('id', op.empId));
+            }
           } else if (op.type === 'UPDATE_JOB') {
-            ({ error: err } = await sb.from('jobs').update(op.patch).eq('id', op.jobId));
+            if (typeof window.actUpdateJob === 'function') {
+              const res = await window.actUpdateJob(op.jobId, op.patch);
+              if (!res.ok) err = new Error(res.error || 'Job update RPC failed');
+            } else {
+              ({ error: err } = await sb.from('jobs').update(op.patch).eq('id', op.jobId));
+            }
           } else if (op.type === 'UPSERT_WORK_CLASS') {
             ({ error: err } = await sb.from('work_classifications').upsert({
               id: op.wc.id,
@@ -2610,18 +2640,17 @@
     return emp.can_self_clock;
   }
 
-  async function saveEmployeePto(empId, { ptoBal, hireDate, ptoOverride }) {
+  // Note: hire_date is synced from Sage 300 CRE; only app-owned pto_bal & pto_override are updated here
+  async function saveEmployeePto(empId, { ptoBal, ptoOverride }) {
     const emp = findEmployee(empId);
     if (!emp || emp.id === 'ADMIN') return false;
     emp.pto_bal = Math.max(0, +(Number(ptoBal) || 0).toFixed(2));
-    emp.hire_date = hireDate || null;
     emp.pto_override = ptoOverride || null;
     queueOutboxOp({
       type: 'UPDATE_EMPLOYEE',
       empId,
       patch: {
         pto_bal: emp.pto_bal,
-        hire_date: emp.hire_date,
         pto_override: emp.pto_override
       }
     });
@@ -2905,6 +2934,7 @@
     init,
     syncFromSupabase,
     flushOutbox,
+    applyAnniversaryPtoGrants,
     subscribe(fn) {
       listeners.add(fn);
       return () => listeners.delete(fn);
@@ -2926,6 +2956,7 @@
     canEditDailyLog,
     canDeleteDailyLog,
     getCostCodesForJob,
+    formatCostCodeLabel,
     findCostCode,
 
     // Math, PTO Planning & Validation
