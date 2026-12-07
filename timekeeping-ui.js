@@ -3,11 +3,12 @@
 // Role-scoped Time Clock (live-only + required verification photos on Clock In
 // & End Break for self-clock Crew + Request PTO), Supervisor Crew (live +
 // backdated "Clock In At", "Clock Out At", "Switch At", "Start Break At",
-// "End Break At") + 80+ Roster Drawer, Kiosk Mode, Weekly Timecards (w/ Admin
-// Verification Photo review + Pending PTO Request approvals + Multi-Day PTO
-// 8h/day / 40h/wk cap planner), Combined PTO Roster, Daily Field Log (Camera/
-// Gallery Photos + Edit/Delete w/ 2-step Double Confirmation), hardwired
-// "Not Listed" manual Job & Cost Code inputs, & Admin Setup.
+// "End Break At") + 80+ Roster Drawer, Kiosk Mode (server-verified SSN-last-4
+// PINs via act_verify_kiosk_pin), Weekly Timecards (w/ Admin Verification
+// Photo review + Pending PTO Request approvals + Multi-Day PTO 8h/day /
+// 40h/wk cap planner), Combined PTO Roster, Daily Field Log (Camera/Gallery
+// Photos + Edit/Delete w/ 2-step Double Confirmation), hardwired "Not Listed"
+// manual Job & Cost Code inputs, 39 shared Sage standard cost codes, & Setup.
 // - Hours-only (zero payroll, zero OT, zero wage rates / dollar amounts)
 // - Dark-first ACT styling (Outdoor Light Mode works automatically)
 // - Inline wireframe SVGs (100% offline, zero external icon/chart CDNs)
@@ -68,7 +69,9 @@
     // PTO, Field Log, Kiosk & Setup
     ptoSearch: '',
     logJobFilter: 'ALL',
+    kioskPendingEmpId: '',
     kioskPin: '',
+    kioskVerifying: false,
     kioskEmpId: null,
     setupJobSearch: '',
     setupEmpSearch: '',
@@ -102,6 +105,23 @@
     if (E()?.makeCustomEntryId) return E().makeCustomEntryId(text);
     const clean = String(text || '').trim();
     return clean ? `CUSTOM::${clean}` : '';
+  }
+
+  function formatCcLabel(cc) {
+    if (!cc) return '';
+    if (E()?.formatCostCodeLabel) return E().formatCostCodeLabel(cc);
+    if (typeof window.formatCostCodeLabel === 'function') return window.formatCostCodeLabel(cc);
+    return cc.name || '';
+  }
+
+  function sortByName(list) {
+    return [...(list || [])].sort((a, b) =>
+      String(a?.full_name || '').trim().localeCompare(
+        String(b?.full_name || '').trim(),
+        undefined,
+        { sensitivity: 'base' }
+      )
+    );
   }
 
   function esc(str) {
@@ -310,7 +330,7 @@
     if (!document.getElementById('tkRosterDrawer')) {
       const bd = document.createElement('div');
       bd.id = 'tkRosterBackdrop';
-      bd.className = 'hidden fixed inset-0 z-[82] bg-slate-950/75 backdrop-blur-xs';
+      bd.className = 'hidden fixed inset-0 z-[82] bg-slate-950/75 backdrop-blur-sm';
       bd.onclick = closeRosterDrawer;
       document.body.appendChild(bd);
 
@@ -828,12 +848,7 @@
 
     const rowsHtml = plan.days.map((d) => {
       const wd = formatWeekdayShort(d.date);
-      let detail = '';
-      if (d.existingDayTotal > 0) {
-        detail = `Already logged: ${d.existingDayTotal.toFixed(2)}h`;
-      } else {
-        detail = 'No hours logged';
-      }
+      let detail = d.existingDayTotal > 0 ? `Already logged: ${d.existingDayTotal.toFixed(2)}h` : 'No hours logged';
       if (d.cappedByWeek) {
         detail += ` • Capped at 40h/wk`;
       } else if (d.plannedHours <= 0 && d.existingDayTotal >= 8) {
@@ -908,7 +923,7 @@
   function renderRosterList() {
     const listEl = document.getElementById('tkRosterList');
     if (!listEl) return;
-    const allActive = E().getEmployees(true);
+    const allActive = sortByName(E().getEmployees(true));
     const q = (ui.rosterSearch || '').trim().toLowerCase();
 
     document.querySelectorAll('.tk-rf-btn').forEach((b) => {
@@ -988,7 +1003,7 @@
           </div>
           <select id="${prefix}Job" data-tk-hier-job="${prefix}"
             class="w-full h-10 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white focus:outline-none focus:border-sky-500">
-            ${jobs.map((j) => `<option value="${esc(j.id)}" ${!isNotListed && j.id === activeJobId ? 'selected' : ''}>${esc(j.sage_job_number ? `${j.sage_job_number} — ${j.name}` : j.name)}${j.is_prevailing_wage ? ' [PW]' : ''}</option>`).join('')}
+            ${jobs.map((j) => `<option value="${esc(j.id)}" ${!isNotListed && j.id === activeJobId ? 'selected' : ''}>${esc(j.name)}${j.is_prevailing_wage ? ' [PW]' : ''}</option>`).join('')}
             <option value="${esc(nlId)}" ${isNotListed ? 'selected' : ''}>Not Listed</option>
           </select>
           ${isNotListed ? `
@@ -1024,8 +1039,8 @@
             <select id="${prefix}CostCode"
               class="w-full h-10 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white focus:outline-none focus:border-sky-500">
               ${costCodes.length
-                ? costCodes.map((c) => `<option value="${esc(c.id)}" ${c.id === activeCcId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')
-                : `<option value="">No cost codes for job</option>`}
+                ? costCodes.map((c) => `<option value="${esc(c.id)}" ${c.id === activeCcId ? 'selected' : ''}>${esc(formatCcLabel(c))}</option>`).join('')
+                : `<option value="">No cost codes synced yet</option>`}
             </select>
           `}
         </div>
@@ -1239,7 +1254,7 @@
             ${!r.isCrew ? `
               <div class="text-xs text-slate-300">
                 ${wc ? `<span class="text-amber-300 font-bold">${esc(wc.code)}</span> • ` : ''}
-                <span class="text-sky-300 font-semibold">${esc(cc ? cc.name : '')}</span>
+                <span class="text-sky-300 font-semibold">${esc(cc ? formatCcLabel(cc) : '')}</span>
               </div>
             ` : ''}
           </div>
@@ -1334,7 +1349,7 @@
 
   /* ---------- TAB 2: SUPERVISOR CREW (LIVE + BACKDATED "AT..." ACTIONS) ---------- */
   function viewCrew() {
-    const allActive = E().getEmployees(true);
+    const allActive = sortByName(E().getEmployees(true));
     const myCrewIds = E().getSupervisorCrewIds();
     const crewEmps = allActive.filter((emp) => myCrewIds.includes(emp.id));
     const mode = ui.crewMode;
@@ -1600,7 +1615,7 @@
           <div class="flex flex-wrap items-center gap-2">
             <select id="tkTcEmp" class="h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white">
               <option value="ALL">All Employees</option>
-              ${E().getEmployees(false).map((emp) => `<option value="${esc(emp.id)}" ${ui.tcFilterEmp === emp.id ? 'selected' : ''}>${esc(emp.full_name)}</option>`).join('')}
+              ${sortByName(E().getEmployees(false)).map((emp) => `<option value="${esc(emp.id)}" ${ui.tcFilterEmp === emp.id ? 'selected' : ''}>${esc(emp.full_name)}</option>`).join('')}
             </select>
             <select id="tkTcJob" class="h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white max-w-[210px]">
               <option value="ALL">All Jobs</option>
@@ -1663,7 +1678,7 @@
                           ${te.payId !== 'PTO' ? `
                             <div class="col-span-2 sm:col-span-4">
                               <span class="text-slate-500 block">Job / Work Class / Cost Code</span>
-                              <span class="text-slate-200 font-semibold">${esc(job ? job.name : te.jobId)}${job?.isCustom ? ' (Manual)' : ''}${wc ? ` → <span class="text-amber-300">${esc(wc.code)}</span>` : ''}${cc ? ` → <span class="text-sky-300">${esc(cc.name)}</span>` : ''}</span>
+                              <span class="text-slate-200 font-semibold">${esc(job ? job.name : te.jobId)}${job?.isCustom ? ' (Manual)' : ''}${wc ? ` → <span class="text-amber-300">${esc(wc.code)}</span>` : ''}${cc ? ` → <span class="text-sky-300">${esc(formatCcLabel(cc))}</span>` : ''}</span>
                             </div>
                           ` : ''}
                           ${te.notes ? `<div class="col-span-2 sm:col-span-4"><span class="text-slate-500 block">Notes</span><span class="text-slate-300">${esc(te.notes)}</span></div>` : ''}
@@ -1750,7 +1765,7 @@
     const el = document.getElementById('tkPtoList');
     if (!el) return;
     const q = (ui.ptoSearch || '').trim().toLowerCase();
-    const list = E().getEmployees(true).filter((emp) =>
+    const list = sortByName(E().getEmployees(true)).filter((emp) =>
       !q || `${emp.full_name} ${emp.sage_emp_id || ''}`.toLowerCase().includes(q)
     );
 
@@ -1767,7 +1782,7 @@
                   ${info.isCustom ? `<span class="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[10px] font-bold">Custom</span>` : ''}
                 </div>
                 <div class="text-[11px] text-slate-400 mt-0.5">
-                  Hire: ${esc(emp.hire_date || 'Not set')} (${info.yearsOfService} yrs) • Rate: ${info.activeRate}/hr • Next +${info.policy.annualGrantHours}h: ${esc(info.nextAnniversary || '—')}
+                  Hire: ${esc(emp.hire_date || 'Synced from Sage')} (${info.yearsOfService} yrs) • Rate: ${info.activeRate}/hr • Next +${info.policy.annualGrantHours}h: ${esc(info.nextAnniversary || '—')}
                 </div>
               </div>
               <div class="flex items-center gap-3 shrink-0">
@@ -1863,12 +1878,17 @@
     `;
   }
 
-  /* ---------- TAB 6: KIOSK MODE ---------- */
+  /* ---------- TAB 6: KIOSK MODE (SERVER-VERIFIED SSN-LAST-4 PIN) ---------- */
   function viewKiosk() {
     const locked = Boolean(E().state.kioskLocked);
     const photoReq = Boolean(E().state.rules.kioskRequirePhoto);
     const r = roleInfo();
     const emp = ui.kioskEmpId ? E().findEmployee(ui.kioskEmpId) : null;
+    const activeEmps = sortByName(E().getEmployees(true));
+
+    if (ui.kioskPendingEmpId && !activeEmps.some((e) => e.id === ui.kioskPendingEmpId)) {
+      ui.kioskPendingEmpId = '';
+    }
 
     const topBar = locked ? `
       <div class="max-w-md mx-auto rounded-2xl bg-slate-900 border border-sky-500/50 px-4 py-3 flex items-center justify-between">
@@ -1900,9 +1920,19 @@
         ${topBar}
         <div class="max-w-sm mx-auto rounded-3xl bg-slate-900 border border-slate-800 p-5 space-y-4">
           <div class="text-center">
-            <h3 class="text-base font-extrabold text-white">Enter 4-Digit PIN</h3>
-            <p class="text-[11px] text-slate-400 mt-0.5">Use your ACT login PIN to punch in or out</p>
+            <h3 class="text-base font-extrabold text-white">Kiosk Sign-In</h3>
+            <p class="text-[11px] text-slate-400 mt-0.5">Select your name and enter your 4-digit Kiosk PIN (last 4 of SSN)</p>
           </div>
+
+          <div>
+            <label for="tkKioskEmpSelect" class="block text-[11px] font-bold text-slate-300 mb-1">Employee Name</label>
+            <select id="tkKioskEmpSelect" ${ui.kioskVerifying ? 'disabled' : ''}
+              class="w-full h-11 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white focus:outline-none focus:border-sky-500">
+              <option value="">— Select Your Name —</option>
+              ${activeEmps.map((e) => `<option value="${esc(e.id)}" ${ui.kioskPendingEmpId === e.id ? 'selected' : ''}>${esc(e.full_name)}</option>`).join('')}
+            </select>
+          </div>
+
           <div class="flex justify-center gap-3">
             ${[0, 1, 2, 3].map((i) => `
               <div class="w-11 h-12 rounded-xl border-2 flex items-center justify-center text-xl font-extrabold ${
@@ -1912,10 +1942,15 @@
               </div>
             `).join('')}
           </div>
+
+          ${ui.kioskVerifying ? `
+            <div class="text-center text-xs font-bold text-sky-300 animate-pulse">Verifying PIN...</div>
+          ` : ''}
+
           <div class="grid grid-cols-3 gap-2">
             ${['1', '2', '3', '4', '5', '6', '7', '8', '9', 'Clear', '0', 'Go'].map((k) => `
-              <button type="button" data-tk-act="kiosk-key" data-key="${k}"
-                class="h-12 rounded-xl font-extrabold transition ${
+              <button type="button" data-tk-act="kiosk-key" data-key="${k}" ${ui.kioskVerifying ? 'disabled' : ''}
+                class="h-12 rounded-xl font-extrabold transition disabled:opacity-50 ${
                   k === 'Go'
                     ? 'bg-emerald-600 hover:bg-emerald-500 text-white text-sm'
                     : k === 'Clear'
@@ -2085,7 +2120,6 @@
           <div class="py-2.5 flex items-center justify-between gap-2 text-xs">
             <div class="min-w-0">
               <span class="font-bold text-white truncate block">${esc(j.name)}</span>
-              ${j.sage_job_number ? `<span class="text-[10px] font-mono text-slate-400">#${esc(j.sage_job_number)}</span>` : ''}
             </div>
             <button type="button" data-tk-act="toggle-job-pw" data-id="${esc(j.id)}"
               class="h-8 px-3 rounded-lg text-[11px] font-extrabold border shrink-0 transition ${
@@ -2103,7 +2137,7 @@
     const el = document.getElementById('tkSetupEmpsList');
     if (!el) return;
     const q = (ui.setupEmpSearch || '').trim().toLowerCase();
-    const crewOnly = E().getEmployees(true).filter((emp) => {
+    const crewOnly = sortByName(E().getEmployees(true)).filter((emp) => {
       if (E().getEmployeeRole(emp) !== 'crew') return false;
       if (q && !`${emp.full_name} ${emp.sage_emp_id || ''}`.toLowerCase().includes(q)) return false;
       return true;
@@ -2628,7 +2662,7 @@
   function openManualOrEditModal(existing = null, defaultPayId = 'REG') {
     if (!roleInfo().isLead) return;
     const isEdit = Boolean(existing);
-    const emps = E().getEmployees(true);
+    const emps = sortByName(E().getEmployees(true));
     const empId = isEdit ? existing.employeeId : (E().getActiveEmployee()?.id || emps[0]?.id || '');
     const today = getLocalDateStr();
     const curPay = isEdit ? (existing.payId === 'PTO' ? 'PTO' : 'REG') : (defaultPayId === 'PTO' ? 'PTO' : 'REG');
@@ -3005,8 +3039,10 @@
             <input id="tkEpBal" type="text" inputmode="decimal" value="${info.baseBalance}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-bold" />
           </div>
           <div>
-            <label class="block text-[11px] font-bold text-slate-300 mb-1">Hire Date</label>
-            <input id="tkEpHire" type="date" value="${esc(emp.hire_date || '')}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white" />
+            <label class="block text-[11px] font-bold text-slate-400 mb-1">Hire Date (Synced from Sage)</label>
+            <div class="h-9 px-2.5 rounded-xl bg-slate-950/60 border border-slate-800 text-slate-300 font-mono flex items-center">
+              ${esc(emp.hire_date || 'Not synced yet')}
+            </div>
           </div>
         </div>
         <label class="flex items-center gap-2 p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 cursor-pointer">
@@ -3033,7 +3069,6 @@
       const isCust = document.getElementById('tkEpCustom').checked;
       await E().saveEmployeePto(emp.id, {
         ptoBal: parseFloat(document.getElementById('tkEpBal').value) || 0,
-        hireDate: document.getElementById('tkEpHire').value || null,
         ptoOverride: isCust ? {
           annualGrantHours: Math.max(0, parseFloat(document.getElementById('tkEpGrant').value) || 0),
           tier1MaxYears: Math.max(1, parseInt(document.getElementById('tkEpYears').value, 10) || 5),
@@ -3113,6 +3148,7 @@
     else if (id === 'tkTcStatus') { ui.tcFilterStatus = e.target.value; renderBody(); }
     else if (id === 'tkLogJobFilter') { ui.logJobFilter = e.target.value; renderBody(); }
     else if (id === 'tkWcScope') { ui.wcScopeJobId = e.target.value; renderBody(); }
+    else if (id === 'tkKioskEmpSelect') { ui.kioskPendingEmpId = e.target.value; ui.kioskPin = ''; renderBody(); }
     else if (id === 'tkCrewAtDate') { ui.crewAtDate = e.target.value; }
     else if (id === 'tkCrewAtTime') { ui.crewAtTime = e.target.value; }
     else if (id === 'tkCrewWorkClass' || id === 'tkCrewCostCode') { captureCrewFormDrafts(); }
@@ -3540,7 +3576,7 @@
       return;
     }
 
-    // Kiosk actions
+    // Kiosk actions (Server-Verified SSN-Last-4 PINs)
     if (act === 'toggle-kiosk-photo' && r.isAdmin) {
       await E().saveTimeRules({ kioskRequirePhoto: !E().state.rules.kioskRequirePhoto });
       renderBody();
@@ -3549,10 +3585,11 @@
     if (act === 'lock-kiosk' && r.isLead) {
       confirmModal({
         title: 'Lock Into Kiosk Mode',
-        message: 'Hides app navigation and locks this screen to Kiosk Mode until an Admin enters their 4-digit PIN.',
+        message: 'Hides app navigation and locks this screen to Kiosk Mode until an Admin enters their 4-digit Kiosk PIN (last 4 of SSN).',
         confirmLabel: 'Lock Kiosk',
         onConfirm: async () => {
           ui.kioskEmpId = null;
+          ui.kioskPendingEmpId = '';
           ui.kioskPin = '';
           await E().setKioskLocked(true);
           positionView();
@@ -3563,10 +3600,26 @@
       return;
     }
     if (act === 'open-kiosk-exit') {
+      const admins = sortByName(E().getEmployees(true).filter((emp) => E().getEmployeeRole(emp) === 'admin'));
+      if (admins.length === 0) {
+        toast('No active Administrator profile found.', true);
+        return;
+      }
       openModal({
-        title: 'Admin PIN Required',
+        title: 'Admin Kiosk PIN Required',
         bodyHtml: `
-          <p class="text-xs text-slate-400">Enter an Administrator 4-digit PIN to exit Kiosk Mode.</p>
+          <p class="text-xs text-slate-400">Select an Administrator and enter their 4-digit Kiosk PIN (last 4 of SSN) to unlock Kiosk Mode.</p>
+          ${admins.length > 1 ? `
+            <div>
+              <label for="tkExitAdmin" class="block text-[11px] font-bold text-slate-300 mb-1">Administrator</label>
+              <select id="tkExitAdmin" class="w-full h-10 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white">
+                ${admins.map((a) => `<option value="${esc(a.id)}">${esc(a.full_name)}</option>`).join('')}
+              </select>
+            </div>
+          ` : `
+            <input id="tkExitAdmin" type="hidden" value="${esc(admins[0].id)}" />
+            <div class="text-xs font-bold text-white">Admin: ${esc(admins[0].full_name)}</div>
+          `}
           <input id="tkExitPin" type="password" inputmode="numeric" maxlength="4" placeholder="••••"
             class="w-full h-11 rounded-xl bg-slate-950 border border-slate-700 text-center text-lg font-mono font-extrabold tracking-[0.5em] text-amber-300" />
         `,
@@ -3576,15 +3629,25 @@
         `
       });
       document.getElementById('tkExitCancel').onclick = closeModal;
-      document.getElementById('tkExitOk').onclick = async () => {
+      const unlockBtn = document.getElementById('tkExitOk');
+      unlockBtn.onclick = async () => {
+        const adminId = document.getElementById('tkExitAdmin')?.value || admins[0].id;
         const pin = (document.getElementById('tkExitPin')?.value || '').trim();
-        const admins = E().getEmployees(true).filter((emp) => E().getEmployeeRole(emp) === 'admin');
-        const ok = admins.length
-          ? admins.some((a) => String(a.pin || '1234') === pin)
-          : pin === '1234';
-        if (!ok) return toast('Invalid Admin PIN.', true);
+        if (!/^\d{4}$/.test(pin)) return toast('Enter a 4-digit Admin Kiosk PIN.', true);
+        if (typeof window.actVerifyKioskPin !== 'function') {
+          return toast('PIN verification service unavailable.', true);
+        }
+
+        unlockBtn.disabled = true;
+        unlockBtn.textContent = 'Checking...';
+        const res = await window.actVerifyKioskPin(adminId, pin);
+        unlockBtn.disabled = false;
+        unlockBtn.textContent = 'Unlock';
+
+        if (!res.ok) return toast(res.error || 'Invalid Admin Kiosk PIN.', true);
         await E().setKioskLocked(false);
         ui.kioskEmpId = null;
+        ui.kioskPendingEmpId = '';
         ui.kioskPin = '';
         positionView();
         closeModal();
@@ -3594,24 +3657,53 @@
       return;
     }
     if (act === 'kiosk-key') {
+      if (ui.kioskVerifying) return;
       const k = btn.getAttribute('data-key');
-      if (k === 'Clear') ui.kioskPin = '';
-      else if (k === 'Go') {
-        const match = E().getEmployees(true).find((emp) => String(emp.pin || '1234') === ui.kioskPin);
-        if (!match) {
-          toast('Invalid PIN.', true);
+      if (k === 'Clear') {
+        ui.kioskPin = '';
+        renderBody();
+        return;
+      }
+      if (k === 'Go') {
+        if (!ui.kioskPendingEmpId) {
+          toast('Select your name first.', true);
+          return;
+        }
+        if (ui.kioskPin.length !== 4) {
+          toast('Enter your 4-digit Kiosk PIN (last 4 of SSN).', true);
+          return;
+        }
+        if (typeof window.actVerifyKioskPin !== 'function') {
+          toast('Kiosk PIN service unavailable.', true);
+          return;
+        }
+        ui.kioskVerifying = true;
+        renderBody();
+        const res = await window.actVerifyKioskPin(ui.kioskPendingEmpId, ui.kioskPin);
+        ui.kioskVerifying = false;
+        if (!res.ok) {
+          toast(res.error || 'Invalid Kiosk PIN.', true);
           ui.kioskPin = '';
         } else {
-          ui.kioskEmpId = match.id;
+          ui.kioskEmpId = ui.kioskPendingEmpId;
           ui.kioskPin = '';
         }
-      } else if (ui.kioskPin.length < 4) {
-        ui.kioskPin += k;
+        renderBody();
+        return;
       }
+      if (ui.kioskPin.length < 4) {
+        ui.kioskPin += k;
+        renderBody();
+      }
+      return;
+    }
+    if (act === 'kiosk-logout') {
+      ui.kioskEmpId = null;
+      ui.kioskPendingEmpId = '';
+      ui.kioskPin = '';
       renderBody();
       return;
     }
-    if (act === 'kiosk-logout') { ui.kioskEmpId = null; ui.kioskPin = ''; renderBody(); return; }
     if (act === 'kiosk-clock-in') {
       const kioskEmpId = ui.kioskEmpId;
       const payload = readHierarchy('tkKiosk');
@@ -3629,6 +3721,8 @@
             if (!res.ok) return toast(res.error, true);
             toast('Kiosk clock-in recorded.', false);
             ui.kioskEmpId = null;
+            ui.kioskPendingEmpId = '';
+            ui.kioskPin = '';
             renderBody();
           }
         });
@@ -3639,6 +3733,8 @@
       if (!res.ok) return toast(res.error, true);
       toast('Kiosk clock-in recorded.', false);
       ui.kioskEmpId = null;
+      ui.kioskPendingEmpId = '';
+      ui.kioskPin = '';
       renderBody();
       return;
     }
@@ -3651,6 +3747,8 @@
       });
       toast('Kiosk clock-out saved.', false);
       ui.kioskEmpId = null;
+      ui.kioskPendingEmpId = '';
+      ui.kioskPin = '';
       renderBody();
       if (kEmp && E().getEmployeeRole(kEmp) === 'supervisor') {
         openDailyLogModal({ defaultJobId: kJobId, authorObj: kEmp, title: `${kEmp.full_name} — Daily Field Log` });
@@ -3739,10 +3837,7 @@
     if (tcBtn) tcBtn.classList.remove('hidden');
   }
 
-  
-  
-      
-    function openTimekeepingView(targetTab) {
+  function openTimekeepingView(targetTab) {
     window.ACTBlueprints?.close?.();
     window.ACTCalendar?.close?.();
     window.ACTDocuments?.close?.();
@@ -3845,6 +3940,9 @@
           return;
         }
         ui.activeTab = 'clock';
+        ui.kioskEmpId = null;
+        ui.kioskPendingEmpId = '';
+        ui.kioskPin = '';
         closeTimekeepingView();
         return prevLogout.apply(this, arguments);
       };
@@ -3920,9 +4018,11 @@
             'tkCrewCustomJob',
             'tkCrewCustomCostCode',
             'tkKioskCustomJob',
-            'tkKioskCustomCostCode'
+            'tkKioskCustomCostCode',
+            'tkKioskEmpSelect'
           ].includes(activeId);
-          if (!typingInInput) renderBody();
+          const busyOnKioskPin = ui.activeTab === 'kiosk' && (ui.kioskPin.length > 0 || ui.kioskVerifying);
+          if (!typingInInput && !busyOnKioskPin) renderBody();
         }
       });
     }
@@ -3935,4 +4035,3 @@
 
   boot();
 })();
-
