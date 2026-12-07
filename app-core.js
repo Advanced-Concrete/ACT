@@ -2,7 +2,8 @@
 // ACT MASTER - APP CORE (app-core.js)
 // Shared core infrastructure: Gemini API client, Fullscreen Zoom viewer,
 // Paginated Supabase & IndexedDB storage (zero 1,000-row truncation),
-// Auth/Navigation, Roster/Jobs/Cost Codes.
+// Server-Verified Username/Password Auth, Shared Standard Sage Cost Codes,
+// and RPC-Backed Employee/Job Metadata Management.
 // Receipt OCR, UI & Exports live in receipts-engine.js, receipts-ui.js,
 // and receipts-export.js.
 // =========================================================================
@@ -11,10 +12,42 @@
     const GEMINI_API_KEY = "";
     const STRICT_OCR_MODEL = 'gemini-4-hydrogen';
 
+    // Explicit safe column list for `employees` (NEVER queries pin, pin_hash, password_hash, ssn_last4)
+    window.SAFE_EMPLOYEE_COLUMNS = [
+      'id',
+      'sage_emp_id',
+      'full_name',
+      'sage_name',
+      'username',
+      'role',
+      'active',
+      'email',
+      'can_self_clock',
+      'default_work_class_id',
+      'hire_date',
+      'rehire_date',
+      'termination_date',
+      'last_check_date',
+      'pto_bal',
+      'pto_override',
+      'last_anniversary_grant_year',
+      'must_change_password',
+      'updated_at',
+      'sage_synced_at'
+    ].join(', ');
+
     if (window.pdfjsLib) {
-      window.pdfjsLib.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.js'
-;
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.js';
     }
+
+    // Active server session token (in-memory; persisted via session-persist.js when "Keep me signed in" is checked)
+    let activeSessionToken = null;
+    window.getActSessionToken = function getActSessionToken() {
+      return activeSessionToken;
+    };
+    window.setActSessionToken = function setActSessionToken(token) {
+      activeSessionToken = (typeof token === 'string' && token.trim()) ? token.trim() : null;
+    };
 
     // Hardwired "Not Listed" manual Job & Cost Code helpers (shared across modules)
     window.NOT_LISTED_JOB_ID = '__NOT_LISTED__';
@@ -438,6 +471,9 @@
 
     function resolveCoreEmployeeRole(emp) {
       if (!emp) return 'crew';
+      const r = (emp.role || '').toLowerCase().trim();
+      if (r === 'admin' || r === 'pm' || r === 'supervisor') return r;
+
       try {
         const raw = localStorage.getItem('fieldops_roles_pm_meta');
         if (raw) {
@@ -449,13 +485,30 @@
         }
       } catch (e) {}
 
-      const r = (emp.role || '').toLowerCase().trim();
-      if (r === 'admin' || r === 'pm' || r === 'supervisor') return r;
       return 'crew';
     }
 
     function getDefaultRosterState() {
-      return { jobs: [], allJobs: [], costCodes: [], employees: [], cards: [], statementLines: [], offlineQueue: [], ocrApiKey: '' };
+      return {
+        jobs: [],
+        allJobs: [],
+        costCodes: [],
+        employees: [],
+        cards: [],
+        statementLines: [],
+        offlineQueue: [],
+        ocrApiKey: '',
+        sageSyncStatus: null
+      };
+    }
+
+    function stripSensitiveEmployeeFields(emp) {
+      if (!emp || typeof emp !== 'object') return emp;
+      delete emp.pin;
+      delete emp.pin_hash;
+      delete emp.password_hash;
+      delete emp.ssn_last4;
+      return emp;
     }
 
     function ensurePreloadedRoster(loadedState) {
@@ -464,7 +517,7 @@
       if (!Array.isArray(loadedState.cards)) loadedState.cards = [];
 
       loadedState.employees.forEach(e => {
-        if (!e.pin) e.pin = '1234';
+        stripSensitiveEmployeeFields(e);
         if (typeof e.active !== 'boolean') e.active = true;
         e.role = resolveCoreEmployeeRole(e);
       });
@@ -484,6 +537,9 @@
       if (typeof loadedState.ocrApiKey !== 'string') {
         loadedState.ocrApiKey = localStorage.getItem('fieldops_canvas_key') || '';
       }
+      if (!('sageSyncStatus' in loadedState)) {
+        loadedState.sageSyncStatus = null;
+      }
       return loadedState;
     }
 
@@ -497,6 +553,7 @@
     let toastTimer = null;
     let pendingSingleLineSaveTimer = null;
     let pendingSingleLineItem = null;
+    let loginInFlight = false;
 
     function openDatabase() {
       return new Promise((resolve, reject) => {
@@ -508,6 +565,13 @@
         req.onsuccess = e => resolve(e.target.result);
         req.onerror = e => reject(e.target.error);
       });
+    }
+
+    async function persistStateToIndexedDb() {
+      try {
+        const db = await openDatabase();
+        db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
+      } catch (e) {}
     }
 
     function initSupabaseClient() {
@@ -618,6 +682,93 @@
       return { error: null };
     };
 
+    // =========================================================================
+    // SERVER-SIDE RPC HELPERS (Safe after Phase 3 Table Lockdown)
+    // =========================================================================
+    window.actUpdateEmployee = async function actUpdateEmployee(employeeId, patch) {
+      if (!supabaseClient || !isOnline) {
+        return { ok: false, error: 'Internet connection required to update employee records.' };
+      }
+      const token = window.getActSessionToken();
+      if (!token) {
+        return { ok: false, error: 'Session expired. Please sign in again.' };
+      }
+      try {
+        const { data, error } = await supabaseClient.rpc('act_app_update_employee', {
+          p_session_token: token,
+          p_employee_id: employeeId,
+          p_patch: patch || {}
+        });
+        if (error) return { ok: false, error: error.message || 'Could not update employee.' };
+        if (!data || data.ok !== true) {
+          return { ok: false, error: data?.error || 'Update denied.' };
+        }
+        if (data.employee && data.employee.id) {
+          const clean = stripSensitiveEmployeeFields({ ...data.employee });
+          clean.role = resolveCoreEmployeeRole(clean);
+          const idx = state.employees.findIndex(e => e.id === clean.id);
+          if (idx >= 0) state.employees[idx] = { ...state.employees[idx], ...clean };
+          else state.employees.push(clean);
+          await persistStateToIndexedDb();
+        }
+        return { ok: true, employee: data.employee };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'Network error updating employee.' };
+      }
+    };
+
+    window.actUpdateJob = async function actUpdateJob(jobId, patch) {
+      if (!supabaseClient || !isOnline) {
+        return { ok: false, error: 'Internet connection required to update job metadata.' };
+      }
+      const token = window.getActSessionToken();
+      if (!token) {
+        return { ok: false, error: 'Session expired. Please sign in again.' };
+      }
+      try {
+        const { data, error } = await supabaseClient.rpc('act_app_update_job', {
+          p_session_token: token,
+          p_job_id: jobId,
+          p_patch: patch || {}
+        });
+        if (error) return { ok: false, error: error.message || 'Could not update job.' };
+        if (!data || data.ok !== true) {
+          return { ok: false, error: data?.error || 'Update denied.' };
+        }
+        if (data.job && data.job.id) {
+          const updatedJob = { ...data.job, active: data.job.active !== false };
+          const allIdx = (state.allJobs || []).findIndex(j => j.id === updatedJob.id);
+          if (allIdx >= 0) state.allJobs[allIdx] = { ...state.allJobs[allIdx], ...updatedJob };
+          else state.allJobs.push(updatedJob);
+          state.jobs = state.allJobs.filter(j => j.active !== false);
+          await persistStateToIndexedDb();
+        }
+        return { ok: true, job: data.job };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'Network error updating job.' };
+      }
+    };
+
+    window.actVerifyKioskPin = async function actVerifyKioskPin(employeeId, pin) {
+      if (!supabaseClient || !isOnline) {
+        return { ok: false, offline: true, error: 'Internet connection required for Kiosk PIN check.' };
+      }
+      const cleanPin = String(pin || '').trim();
+      if (!/^\d{4}$/.test(cleanPin)) {
+        return { ok: false, error: 'Enter your 4-digit Kiosk PIN (last 4 of SSN).' };
+      }
+      try {
+        const { data, error } = await supabaseClient.rpc('act_verify_kiosk_pin', {
+          p_employee_id: employeeId,
+          p_pin: cleanPin
+        });
+        if (error) return { ok: false, error: error.message || 'Kiosk PIN verification failed.' };
+        return { ok: data === true };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'Network error verifying Kiosk PIN.' };
+      }
+    };
+
     async function saveSupabaseCredentials() {
       const url = document.getElementById('sbUrlInput').value.trim();
       const key = document.getElementById('sbKeyInput').value.trim();
@@ -629,7 +780,6 @@
 
       if (initSupabaseClient()) {
         if (diag) diag.innerHTML = `<p class="text-indigo-300 animate-pulse">Connecting & syncing tables with Supabase...</p>`;
-        await saveState();
         const ok = await pullFromSupabase(true);
         if (diag) {
           diag.innerHTML = ok
@@ -692,10 +842,7 @@
 
     async function saveSingleStatementLine(item) {
       if (!item) return;
-      try {
-        const db = await openDatabase();
-        db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
-      } catch (e) {}
+      await persistStateToIndexedDb();
 
       if (!supabaseClient || !isOnline) return;
 
@@ -760,10 +907,9 @@
 
       if (initSupabaseClient() && isOnline) {
         try {
-          try { await supabaseClient.rpc('sync_sage_master_to_app'); } catch (e) {}
-
-          const [empRes, cardRes, jobRes, ccRes, stmtRes, cfgRes] = await Promise.all([
+          const [empRes, cardRes, jobRes, ccRes, stmtRes, cfgRes, syncRes] = await Promise.all([
             fetchAllSupabaseRows('employees', {
+              select: window.SAFE_EMPLOYEE_COLUMNS,
               orders: [{ column: 'full_name', ascending: true }]
             }),
             fetchAllSupabaseRows('cards', {
@@ -773,18 +919,22 @@
               orders: [{ column: 'name', ascending: true }]
             }),
             fetchAllSupabaseRows('cost_codes', {
-              filter: q => q.eq('active', true),
-              orders: [{ column: 'name', ascending: true }]
+              orders: [{ column: 'sage_cost_code', ascending: true, nullsFirst: false }, { column: 'name', ascending: true }]
             }),
             fetchAllSupabaseRows('statement_lines', {
               orders: [{ column: 'post_date', ascending: false, nullsFirst: false }]
             }),
-            supabaseClient.from('app_settings').select('ocr_api_key').eq('id', 'global').maybeSingle()
+            supabaseClient.from('app_settings').select('ocr_api_key').eq('id', 'global').maybeSingle(),
+            supabaseClient.from('sync_status').select('id, last_run_at, ok, message').eq('id', 'sage').maybeSingle()
           ]);
 
-          if (!empRes.error && empRes.data?.length) localState.employees = empRes.data;
-          if (!cardRes.error && cardRes.data?.length) localState.cards = cardRes.data;
-          if (!jobRes.error && jobRes.data) {
+          if (!empRes.error && Array.isArray(empRes.data)) {
+            localState.employees = empRes.data.map(stripSensitiveEmployeeFields);
+          }
+          if (!cardRes.error && Array.isArray(cardRes.data)) {
+            localState.cards = cardRes.data;
+          }
+          if (!jobRes.error && Array.isArray(jobRes.data)) {
             localState.allJobs = jobRes.data.map(j => ({ ...j, active: j.active !== false }));
             localState.jobs = localState.allJobs.filter(j => j.active !== false);
             try {
@@ -801,8 +951,10 @@
               localStorage.setItem('fieldops_roles_pm_meta', JSON.stringify(meta));
             } catch (e) {}
           }
-          if (!ccRes.error && ccRes.data) localState.costCodes = ccRes.data;
-          if (!stmtRes.error && stmtRes.data) {
+          if (!ccRes.error && Array.isArray(ccRes.data)) {
+            localState.costCodes = ccRes.data;
+          }
+          if (!stmtRes.error && Array.isArray(stmtRes.data)) {
             localState.statementLines = stmtRes.data.map(row => ({
               ...row,
               amount: row.amount !== null && row.amount !== undefined ? Number(row.amount) : null,
@@ -812,6 +964,9 @@
           if (!cfgRes.error && cfgRes.data?.ocr_api_key) {
             localState.ocrApiKey = cfgRes.data.ocr_api_key;
             try { localStorage.setItem('fieldops_canvas_key', cfgRes.data.ocr_api_key); } catch (e) {}
+          }
+          if (!syncRes.error && syncRes.data) {
+            localState.sageSyncStatus = syncRes.data;
           }
         } catch (err) {
           console.warn('Supabase pull fallback to IndexedDB:', err);
@@ -831,11 +986,7 @@
         return false;
       }
       state = await loadStateFromDB();
-      try {
-        const db = await openDatabase();
-        db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
-      } catch (e) {}
-      populateLoginUserDropdown();
+      await persistStateToIndexedDb();
       renderAll();
       if (showToast) showSimpleToast('Synced with Supabase Cloud', false);
       return true;
@@ -855,32 +1006,18 @@
       });
       state.jobs = state.allJobs.filter(j => j.active !== false);
       updateTopBarIndicators();
-      try {
-        const db = await openDatabase();
-        db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
-      } catch (e) {}
+      await persistStateToIndexedDb();
 
       if (!supabaseClient || !isOnline) return;
 
-      // Note: statement_lines are persisted per-row / per-batch by receipts-engine.js & saveSingleStatementLine()
-      // so saveState() never overwrites concurrent edits or hits bulk payload limits.
+      // Note:
+      // - `employees`, `jobs`, `cost_codes`, and `sync_status` are synced from Sage 300 CRE
+      //   (app-owned fields update through actUpdateEmployee / actUpdateJob RPCs).
+      // - `statement_lines` are persisted per-row / per-batch by receipts-engine.js.
+      // - `cards` remain app-managed and sync here.
       try {
-        await Promise.all([
-          state.employees.length ? upsertSupabaseInChunks(
-            'employees',
-            state.employees.map(e => ({
-              id: e.id,
-              sage_emp_id: e.sage_emp_id || null,
-              full_name: e.full_name,
-              pin: e.pin || '1234',
-              role: resolveCoreEmployeeRole(e),
-              email: e.email || null,
-              active: e.active !== false
-            })),
-            100
-          ) : Promise.resolve(),
-
-          state.cards.length ? upsertSupabaseInChunks(
+        if (state.cards.length) {
+          await upsertSupabaseInChunks(
             'cards',
             state.cards.map(c => ({
               id: c.id,
@@ -888,42 +1025,15 @@
               assigned_employee_id: c.assigned_employee_id
             })),
             100
-          ) : Promise.resolve(),
-
-          (state.jobs.length && state.jobs.length <= 100) ? upsertSupabaseInChunks(
-            'jobs',
-            state.jobs.map(j => ({
-              id: j.id,
-              sage_job_number: j.sage_job_number || null,
-              name: j.name,
-              pm_employee_id: j.pm_employee_id || null,
-              pm_name: j.pm_name || null,
-              pm_email: j.pm_email || null,
-              active: j.active !== false
-            })),
-            100
-          ) : Promise.resolve(),
-
-          (state.costCodes.length && state.costCodes.length <= 250) ? upsertSupabaseInChunks(
-            'cost_codes',
-            state.costCodes.map(c => ({
-              id: c.id,
-              job_id: c.job_id || null,
-              sage_job_number: c.sage_job_number || null,
-              sage_cost_code: c.sage_cost_code || null,
-              name: c.name,
-              active: true
-            })),
-            100
-          ) : Promise.resolve()
-        ]);
+          );
+        }
       } catch (err) {
-        console.warn('Supabase background sync warning:', err);
+        console.warn('Supabase cards background sync warning:', err);
       }
     }
 
     // =========================================================================
-    // SHARED CSV, DATE, CURRENCY & JOB / COST CODE HELPERS
+    // SHARED CSV, DATE, CURRENCY & JOB / STANDARD COST CODE HELPERS
     // =========================================================================
     function splitCsvRow(line, delimiter = ',') {
       const result = [];
@@ -965,6 +1075,18 @@
       const val = Number(num || 0);
       const sign = val < 0 ? '-' : '';
       return sign + '$' + Math.abs(val).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+
+    function formatSyncTimestamp(isoStr) {
+      if (!isoStr) return 'Not synced yet';
+      const d = new Date(isoStr);
+      if (isNaN(d.getTime())) return 'Unknown';
+      return d.toLocaleString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit'
+      });
     }
 
     function sortEmployeesAlphabetically(empList) {
@@ -1020,205 +1142,35 @@
       return (state.costCodes || []).find(c => c.id === ccId) || null;
     };
 
-    window.getCostCodesForJob = function getCostCodesForJob(jobIdOrName) {
-      if (!jobIdOrName || jobIdOrName === 'ALL' || jobIdOrName === window.NOT_LISTED_JOB_ID || window.isCustomEntryId(jobIdOrName)) {
-        return [];
-      }
-      const job = findJobAnywhere(jobIdOrName);
-      if (!job || job.isCustom) return [];
-      const jobIdLower = String(job.id || '').trim().toLowerCase();
-      const sageJobLower = job.sage_job_number ? String(job.sage_job_number).trim().toLowerCase() : '';
-
-      const matching = (state.costCodes || []).filter(c => {
-        const cJobId = String(c.job_id || '').trim().toLowerCase();
-        const cSageJob = String(c.sage_job_number || '').trim().toLowerCase();
-        if (cJobId && cJobId === jobIdLower) return true;
-        if (sageJobLower && cSageJob && cSageJob === sageJobLower) return true;
-        return false;
-      });
-
-      if (matching.length === 0 && supabaseClient && isOnline && !job._fetchedCodesOnce) {
-        job._fetchedCodesOnce = true;
-        fetchAllSupabaseRows('cost_codes', {
-          filter: q => q.or(`job_id.eq.${job.id}${job.sage_job_number ? `,sage_job_number.eq.${job.sage_job_number}` : ''}`),
-          orders: [{ column: 'name', ascending: true }]
-        })
-          .then(({ data }) => {
-            if (Array.isArray(data) && data.length) {
-              const existingIds = new Set((state.costCodes || []).map(c => c.id));
-              data.forEach(c => {
-                if (!existingIds.has(c.id)) state.costCodes.push(c);
-              });
-              if (typeof updateCrewCostCodeDropdown === 'function') updateCrewCostCodeDropdown();
-              renderAdminView();
-            }
-          })
-          .catch(() => {});
-      }
-
-      return matching;
+    window.formatCostCodeLabel = function formatCostCodeLabel(cc) {
+      if (!cc) return '';
+      const code = String(cc.sage_cost_code || '').trim();
+      const name = String(cc.name || '').trim();
+      if (!code) return name;
+      if (!name) return code;
+      if (name.toLowerCase().startsWith(code.toLowerCase())) return name;
+      return `${code} — ${name}`;
     };
 
-    // =========================================================================
-    // SAGE ACCOUNTING CSV IMPORTER (JOBS, COST CODES, EMPLOYEES)
-    // =========================================================================
-    async function handleSageCsvImport(event, type) {
-      const file = event.target.files?.[0];
-      event.target.value = '';
-      if (!file) return;
+    window.getStandardCostCodes = function getStandardCostCodes() {
+      const activeCodes = (state.costCodes || []).filter(c => c && c.active !== false);
+      return [...activeCodes].sort((a, b) => {
+        const ca = String(a.sage_cost_code || a.name || '');
+        const cb = String(b.sage_cost_code || b.name || '');
+        return ca.localeCompare(cb, undefined, { numeric: true, sensitivity: 'base' });
+      });
+    };
 
-      const rawText = await file.text();
-      const lines = rawText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
-        .split('\n').map(l => l.trim()).filter(Boolean);
-      if (!lines.length) return;
-
-      const delimiter = lines[0].includes('\t') ? '\t' : (lines[0].split(';').length > lines[0].split(',').length ? ';' : ',');
-      const rows = lines.map(l => splitCsvRow(l, delimiter));
-
-      const firstRowLower = rows[0].map(c => c.toLowerCase()).join(' ');
-      const hasHeader = /job|code|phase|description|name|employee|status|id|number/.test(firstRowLower);
-      const startIdx = hasHeader ? 1 : 0;
-
-      let upserted = 0;
-      const touchedJobs = [];
-      const touchedCostCodes = [];
-
-      if (type === 'jobs') {
-        if (currentRole !== 'admin') {
-          showSimpleToast('Access Denied: Only Admins can import or create jobs.', true);
-          return;
-        }
-        for (let i = startIdx; i < rows.length; i++) {
-          const cols = rows[i];
-          if (!cols.length || !cols[0]) continue;
-          const jobNum = cols[0].trim();
-          const jobDesc = (cols[1] || '').trim();
-          const statusCol = (cols[2] || '').toLowerCase();
-
-          if (statusCol && (statusCol.includes('closed') || statusCol.includes('inactive') || statusCol.includes('archive') || statusCol === '5' || statusCol === '6')) {
-            continue;
-          }
-
-          const combinedName = jobDesc || jobNum;
-          let existing = state.jobs.find(j => (j.sage_job_number && j.sage_job_number === jobNum) || j.name.toLowerCase() === combinedName.toLowerCase());
-          if (existing) {
-            existing.name = combinedName;
-            existing.sage_job_number = jobNum;
-            existing.active = true;
-          } else {
-            existing = {
-              id: `job-sage-${jobNum.replace(/[^a-zA-Z0-9_-]/g, '') || (Date.now() + '-' + i)}`,
-              sage_job_number: jobNum,
-              name: combinedName,
-              active: true
-            };
-            state.jobs.push(existing);
-          }
-          touchedJobs.push(existing);
-          upserted++;
-        }
-      } else if (type === 'cost_codes') {
-        for (let i = startIdx; i < rows.length; i++) {
-          const cols = rows[i];
-          if (!cols.length || !cols[0]) continue;
-          const codeNum = cols[0].trim();
-          const codeDesc = (cols[1] || '').trim();
-          const combinedName = codeDesc && !codeNum.toLowerCase().includes(codeDesc.toLowerCase()) ? `${codeNum} ${codeDesc}` : codeNum;
-
-          let existing = state.costCodes.find(c => (c.sage_cost_code && c.sage_cost_code === codeNum) || c.name.toLowerCase() === combinedName.toLowerCase());
-          if (existing) {
-            existing.name = combinedName;
-            existing.sage_cost_code = codeNum;
-          } else {
-            existing = {
-              id: `cc-sage-${codeNum.replace(/[^a-zA-Z0-9_-]/g, '') || (Date.now() + '-' + i)}`,
-              sage_cost_code: codeNum,
-              name: combinedName,
-              active: true
-            };
-            state.costCodes.push(existing);
-          }
-          touchedCostCodes.push(existing);
-          upserted++;
-        }
-      } else if (type === 'employees') {
-        for (let i = startIdx; i < rows.length; i++) {
-          const cols = rows[i];
-          if (!cols.length) continue;
-          const hasIdFirst = /^[A-Za-z0-9_-]{1,10}$/.test(cols[0]) && /\d/.test(cols[0]) && cols[1] && /[a-zA-Z]{2,}/.test(cols[1]);
-          const sageId = hasIdFirst ? cols[0].trim() : null;
-          const fullName = (hasIdFirst ? cols[1] : cols[0] || '').trim();
-          const rawCardDigits = (hasIdFirst ? (cols[2] || '') : (cols[1] || '')).replace(/\D/g, '');
-          const possibleCard = rawCardDigits.length >= 4
-            ? rawCardDigits.slice(-4)
-            : (rawCardDigits.length >= 1 ? rawCardDigits.padStart(4, '0') : '');
-          if (!fullName) continue;
-
-          let emp = state.employees.find(e =>
-            (sageId && e.sage_emp_id === sageId) || e.full_name.toLowerCase() === fullName.toLowerCase()
-          );
-
-          if (emp) {
-            emp.full_name = fullName;
-            if (sageId) emp.sage_emp_id = sageId;
-          } else {
-            emp = {
-              id: sageId ? `emp-sage-${sageId.replace(/[^a-zA-Z0-9_-]/g, '')}` : `emp-${Date.now()}-${i}`,
-              sage_emp_id: sageId,
-              full_name: fullName,
-              pin: '1234',
-              active: true
-            };
-            state.employees.push(emp);
-          }
-
-          if (possibleCard && possibleCard.length === 4) {
-            let card = state.cards.find(c => c.assigned_employee_id === emp.id);
-            if (card) card.last_four = possibleCard;
-            else state.cards.push({ id: `card-${Date.now()}-${i}`, last_four: possibleCard, assigned_employee_id: emp.id });
-          }
-          upserted++;
-        }
+    // All jobs share the 39 standard Sage 300 CRE cost codes
+    window.getCostCodesForJob = function getCostCodesForJob(jobIdOrName) {
+      if (jobIdOrName === 'ALL' || jobIdOrName === window.NOT_LISTED_JOB_ID || window.isCustomEntryId(jobIdOrName)) {
+        return [];
       }
-
-      if (touchedJobs.length > 0) {
-        await upsertSupabaseInChunks(
-          'jobs',
-          touchedJobs.map(j => ({
-            id: j.id,
-            sage_job_number: j.sage_job_number || null,
-            name: j.name,
-            pm_employee_id: j.pm_employee_id || null,
-            pm_name: j.pm_name || null,
-            pm_email: j.pm_email || null,
-            active: j.active !== false
-          })),
-          100
-        );
-      }
-
-      if (touchedCostCodes.length > 0) {
-        await upsertSupabaseInChunks(
-          'cost_codes',
-          touchedCostCodes.map(c => ({
-            id: c.id,
-            job_id: c.job_id || null,
-            sage_job_number: c.sage_job_number || null,
-            sage_cost_code: c.sage_cost_code || null,
-            name: c.name,
-            active: true
-          })),
-          100
-        );
-      }
-
-      await saveState();
-      populateLoginUserDropdown();
-      renderAll();
-      const statusText = document.getElementById('sageImportStatusText');
-      if (statusText) statusText.textContent = `✓ Synced ${upserted} Sage ${type.replace('_', ' ')} record(s).`;
-      showSimpleToast(`Synced ${upserted} Sage ${type.replace('_', ' ')}`, false);
-    }
+      if (!jobIdOrName) return [];
+      const job = findJobAnywhere(jobIdOrName);
+      if (!job || job.isCustom) return [];
+      return window.getStandardCostCodes();
+    };
 
     // =========================================================================
     // SIDE MENU ACCESS CONTROL, LABEL SYNC & TIME CARDS LANDING ROUTER
@@ -1311,151 +1263,305 @@
     }
 
     // =========================================================================
-    // LOGIN & DEDICATED PAGE NAVIGATION
+    // AUTHENTICATION (USERNAME + PASSWORD) & CHANGE PASSWORD
     // =========================================================================
-    function populateLoginUserDropdown() {
-      const sel = document.getElementById('loginUserSelect');
-      if (!sel) return;
-      const activeEmployees = sortEmployeesAlphabetically((state.employees || []).filter(e => e.active !== false));
+    // Kept as a no-op stub so any legacy module hooks never fail
+    function populateLoginUserDropdown() {}
 
-      if (activeEmployees.length > 0) {
-        const crewOptions = activeEmployees.map(e => `<option value="${e.id}">${escCoreHtml(e.full_name)}</option>`).join('');
-        sel.innerHTML = `
-          <option value="" disabled selected>-- Choose Your Name --</option>
-          ${crewOptions}
-        `;
+    function setLoginFormError(msg) {
+      const errEl = document.getElementById('loginErrorMsg');
+      if (!errEl) return;
+      if (!msg) {
+        errEl.classList.add('hidden');
+        errEl.textContent = '';
       } else {
-        sel.innerHTML = `
-          <option value="" disabled selected>-- Roster Unavailable --</option>
-          <option value="ADMIN">Administrator (Offline Fallback)</option>
-        `;
+        errEl.textContent = msg;
+        errEl.classList.remove('hidden');
       }
     }
 
-    function handleLoginSubmit(event) {
-      event.preventDefault();
+    function toggleLoginPasswordVisibility() {
+      const inp = document.getElementById('loginPasswordInput');
+      const btn = document.getElementById('btnToggleLoginPwdVis');
+      if (!inp || !btn) return;
+      inp.type = inp.type === 'password' ? 'text' : 'password';
+      btn.textContent = inp.type === 'password' ? 'Show' : 'Hide';
+    }
+
+    window.completeAuthenticatedLogin = async function completeAuthenticatedLogin(empRecord, sessionToken, options = {}) {
+      if (!empRecord || !empRecord.id) return false;
       installReceiptsAccessGuard();
 
-      const selectedUser = document.getElementById('loginUserSelect').value;
-      const pinInput = document.getElementById('loginPinInput').value.trim();
-      const errEl = document.getElementById('loginErrorMsg');
+      const cleanEmp = stripSensitiveEmployeeFields({ ...empRecord });
+      cleanEmp.role = resolveCoreEmployeeRole(cleanEmp);
 
-      if (!selectedUser) return;
+      // Ensure active user exists in local state.employees even on a fresh device
+      const idx = state.employees.findIndex(e => e.id === cleanEmp.id);
+      if (idx >= 0) {
+        state.employees[idx] = { ...state.employees[idx], ...cleanEmp };
+      } else {
+        state.employees.push(cleanEmp);
+      }
 
-      let expectedPin = '1234';
-      let empRecord = null;
-      if (selectedUser !== 'ADMIN') {
-        empRecord = state.employees.find(e => e.id === selectedUser);
-        if (!empRecord || empRecord.active === false) {
-          errEl.textContent = 'This user profile is inactive. Please contact an administrator.';
-          errEl.classList.remove('hidden');
-          return;
+      window.setActSessionToken(sessionToken);
+      activeCrewEmployeeId = cleanEmp.id;
+
+      const effRole = resolveCoreEmployeeRole(cleanEmp);
+      const hasCard = employeeHasAssignedCard(cleanEmp.id);
+      const roleEl = document.getElementById('drawerUserRole');
+      const loginScreen = document.getElementById('loginScreen');
+      const pwdInp = document.getElementById('loginPasswordInput');
+
+      setLoginFormError('');
+      if (pwdInp) pwdInp.value = '';
+      if (loginScreen) loginScreen.classList.add('hidden');
+
+      if (!options.isRestore) {
+        window.ACTSession?.markManualLogin?.();
+        if (options.shouldKeep) {
+          window.ACTSession?.save?.(sessionToken, cleanEmp);
+        } else {
+          window.ACTSession?.clear?.();
         }
-        expectedPin = empRecord.pin || '1234';
       }
 
-      if (pinInput !== expectedPin) {
-        errEl.textContent = 'Invalid PIN. Please check your 4-digit PIN.';
-        errEl.classList.remove('hidden');
-        return;
-      }
-
-      errEl.classList.add('hidden');
-      document.getElementById('loginPinInput').value = '';
-      document.getElementById('loginScreen').classList.add('hidden');
-
-      if (selectedUser === 'ADMIN') {
+      if (effRole === 'admin') {
         currentRole = 'admin';
-        activeCrewEmployeeId = null;
-        document.getElementById('topBarUserName').textContent = 'Administrator';
-        document.getElementById('drawerUserName').textContent = 'Administrator';
-        const roleEl = document.getElementById('drawerUserRole');
+        document.getElementById('topBarUserName').textContent = `Admin: ${cleanEmp.full_name}`;
+        document.getElementById('drawerUserName').textContent = cleanEmp.full_name;
         if (roleEl) {
-          roleEl.textContent = 'Admin Portal';
+          roleEl.textContent = 'Administrator';
           roleEl.className = 'text-[11px] font-semibold text-emerald-400';
         }
         updateTopBarIndicators();
         openAdminPage('reconcile');
-      } else {
-        activeCrewEmployeeId = selectedUser;
-        const effRole = resolveCoreEmployeeRole(empRecord);
-        const hasCard = employeeHasAssignedCard(empRecord.id);
-        const roleEl = document.getElementById('drawerUserRole');
-
-        if (effRole === 'admin') {
-          currentRole = 'admin';
-          document.getElementById('topBarUserName').textContent = `Admin: ${empRecord.full_name}`;
-          document.getElementById('drawerUserName').textContent = empRecord.full_name;
-          if (roleEl) {
-            roleEl.textContent = 'Administrator';
-            roleEl.className = 'text-[11px] font-semibold text-emerald-400';
-          }
-          updateTopBarIndicators();
-          openAdminPage('reconcile');
-        } else if (effRole === 'pm') {
-          currentRole = 'pm';
-          document.getElementById('topBarUserName').textContent = `PM: ${empRecord.full_name}`;
-          document.getElementById('drawerUserName').textContent = empRecord.full_name;
-          if (roleEl) {
-            roleEl.textContent = 'Project Manager';
-            roleEl.className = 'text-[11px] font-semibold text-indigo-400';
-          }
-          updateTopBarIndicators();
-          selectMenuFeature('pm_portal');
-        } else if (effRole === 'supervisor') {
-          currentRole = 'supervisor';
-          document.getElementById('topBarUserName').textContent = `Supervisor: ${empRecord.full_name}`;
-          document.getElementById('drawerUserName').textContent = empRecord.full_name;
-          if (roleEl) {
-            roleEl.textContent = 'Supervisor';
-            roleEl.className = 'text-[11px] font-semibold text-amber-400';
-          }
-          updateTopBarIndicators();
-          if (hasCard) {
-            document.getElementById('topBarPageTitle').textContent = 'Receipts';
-            selectMenuFeature('receipts');
-          } else {
-            openTimeCardsLandingPage('timecards');
-            setTimeout(() => {
-              const tkView = document.getElementById('viewTimekeeping');
-              if (currentRole !== 'admin' && !employeeHasAssignedCard(activeCrewEmployeeId) && (!tkView || tkView.classList.contains('hidden'))) {
-                openTimeCardsLandingPage('timecards');
-              }
-            }, 150);
-          }
+      } else if (effRole === 'pm') {
+        currentRole = 'pm';
+        document.getElementById('topBarUserName').textContent = `PM: ${cleanEmp.full_name}`;
+        document.getElementById('drawerUserName').textContent = cleanEmp.full_name;
+        if (roleEl) {
+          roleEl.textContent = 'Project Manager';
+          roleEl.className = 'text-[11px] font-semibold text-indigo-400';
+        }
+        updateTopBarIndicators();
+        selectMenuFeature('pm_portal');
+      } else if (effRole === 'supervisor') {
+        currentRole = 'supervisor';
+        document.getElementById('topBarUserName').textContent = `Supervisor: ${cleanEmp.full_name}`;
+        document.getElementById('drawerUserName').textContent = cleanEmp.full_name;
+        if (roleEl) {
+          roleEl.textContent = 'Supervisor';
+          roleEl.className = 'text-[11px] font-semibold text-amber-400';
+        }
+        updateTopBarIndicators();
+        if (hasCard) {
+          document.getElementById('topBarPageTitle').textContent = 'Receipts';
+          selectMenuFeature('receipts');
         } else {
-          currentRole = 'crew';
-          document.getElementById('topBarUserName').textContent = empRecord ? empRecord.full_name : 'Crew Member';
-          document.getElementById('drawerUserName').textContent = empRecord ? empRecord.full_name : 'Crew Member';
-          if (roleEl) {
-            roleEl.textContent = 'Crew Member';
-            roleEl.className = 'text-[11px] font-semibold text-slate-400';
-          }
-          updateTopBarIndicators();
-          if (hasCard) {
-            document.getElementById('topBarPageTitle').textContent = 'Receipts';
-            selectMenuFeature('receipts');
-          } else {
-            openTimeCardsLandingPage('timecards');
-            setTimeout(() => {
-              const tkView = document.getElementById('viewTimekeeping');
-              if (currentRole !== 'admin' && !employeeHasAssignedCard(activeCrewEmployeeId) && (!tkView || tkView.classList.contains('hidden'))) {
-                openTimeCardsLandingPage('timecards');
-              }
-            }, 150);
-          }
+          openTimeCardsLandingPage('timecards');
+          setTimeout(() => {
+            const tkView = document.getElementById('viewTimekeeping');
+            if (currentRole !== 'admin' && !employeeHasAssignedCard(activeCrewEmployeeId) && (!tkView || tkView.classList.contains('hidden'))) {
+              openTimeCardsLandingPage('timecards');
+            }
+          }, 150);
+        }
+      } else {
+        currentRole = 'crew';
+        document.getElementById('topBarUserName').textContent = cleanEmp.full_name || 'Crew Member';
+        document.getElementById('drawerUserName').textContent = cleanEmp.full_name || 'Crew Member';
+        if (roleEl) {
+          roleEl.textContent = 'Crew Member';
+          roleEl.className = 'text-[11px] font-semibold text-slate-400';
+        }
+        updateTopBarIndicators();
+        if (hasCard) {
+          document.getElementById('topBarPageTitle').textContent = 'Receipts';
+          selectMenuFeature('receipts');
+        } else {
+          openTimeCardsLandingPage('timecards');
+          setTimeout(() => {
+            const tkView = document.getElementById('viewTimekeeping');
+            if (currentRole !== 'admin' && !employeeHasAssignedCard(activeCrewEmployeeId) && (!tkView || tkView.classList.contains('hidden'))) {
+              openTimeCardsLandingPage('timecards');
+            }
+          }, 150);
+        }
+      }
+
+      if (cleanEmp.must_change_password === true && !options.offlineFallback) {
+        setTimeout(() => openChangePasswordModal(true), 250);
+      }
+
+      return true;
+    };
+
+    async function handleLoginSubmit(event) {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      if (loginInFlight) return;
+
+      const userInp = document.getElementById('loginUsernameInput');
+      const pwdInp = document.getElementById('loginPasswordInput');
+      const submitBtn = document.getElementById('loginSubmitBtn');
+      const keepBox = document.getElementById('loginKeepSignedIn');
+
+      const username = (userInp?.value || '').trim();
+      const password = pwdInp?.value || '';
+      const shouldKeep = keepBox ? Boolean(keepBox.checked) : true;
+
+      if (!username || !password) {
+        setLoginFormError('Enter your username and password.');
+        return;
+      }
+
+      if (!initSupabaseClient() || !isOnline) {
+        setLoginFormError('Internet connection required to sign in.');
+        return;
+      }
+
+      loginInFlight = true;
+      setLoginFormError('');
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Signing In...';
+      }
+
+      try {
+        const { data, error } = await supabaseClient.rpc('act_login', {
+          p_username: username,
+          p_password: password
+        });
+
+        if (error) {
+          setLoginFormError(error.message || 'Sign-in failed. Please try again.');
+          return;
+        }
+        if (!data || data.ok !== true || !data.employee || !data.session_token) {
+          setLoginFormError(data?.error || 'Invalid username or password.');
+          return;
+        }
+
+        if (userInp) userInp.value = '';
+        await window.completeAuthenticatedLogin(data.employee, data.session_token, {
+          shouldKeep,
+          isRestore: false
+        });
+      } catch (err) {
+        setLoginFormError(err?.message || 'Unable to reach server. Check your connection.');
+      } finally {
+        loginInFlight = false;
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = 'Sign In';
         }
       }
     }
 
     function logoutUser() {
+      const token = window.getActSessionToken();
+      window.setActSessionToken(null);
+      window.ACTSession?.markManualLogout?.();
+
+      if (token && supabaseClient && isOnline) {
+        supabaseClient.rpc('act_logout', { p_session_token: token }).catch(() => {});
+      }
+
+      activeCrewEmployeeId = null;
+      currentRole = 'crew';
+
       closeModal();
       closeFullscreenZoom();
-      populateLoginUserDropdown();
-      document.getElementById('loginPinInput').value = '';
-      document.getElementById('loginErrorMsg').classList.add('hidden');
-      document.getElementById('loginScreen').classList.remove('hidden');
+      const userInp = document.getElementById('loginUsernameInput');
+      const pwdInp = document.getElementById('loginPasswordInput');
+      if (userInp) userInp.value = '';
+      if (pwdInp) pwdInp.value = '';
+      setLoginFormError('');
+      document.getElementById('loginScreen')?.classList.remove('hidden');
       if (typeof resetCrewFormInputs === 'function') resetCrewFormInputs();
+    }
+
+    function openChangePasswordModal(isRequired = false) {
+      closeSideMenu();
+      const emp = activeCrewEmployeeId ? state.employees.find(e => e.id === activeCrewEmployeeId) : null;
+      document.getElementById('modalTitle').textContent = isRequired ? 'Set Your New Password' : 'Change Password';
+      document.getElementById('modalBody').innerHTML = `
+        <form onsubmit="submitChangePassword(event)" class="space-y-3.5">
+          <div class="p-3 rounded-xl bg-slate-950/80 border border-slate-800 text-[11px] text-slate-300">
+            Signed in as <strong class="text-white">${escCoreHtml(emp?.full_name || 'Current User')}</strong>${emp?.username ? ` (<span class="font-mono text-emerald-300">${escCoreHtml(emp.username)}</span>)` : ''}.
+            ${isRequired ? '<div class="text-amber-300 font-semibold mt-1">Please choose a personal password (at least 6 characters).</div>' : ''}
+          </div>
+          <div>
+            <label class="block text-xs font-bold text-slate-300 mb-1">Current Password</label>
+            <input type="password" id="changePwdCurrent" autocomplete="current-password" required
+              class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
+          </div>
+          <div>
+            <label class="block text-xs font-bold text-slate-300 mb-1">New Password (min 6 characters)</label>
+            <input type="password" id="changePwdNew" autocomplete="new-password" minlength="6" required
+              class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
+          </div>
+          <div>
+            <label class="block text-xs font-bold text-slate-300 mb-1">Confirm New Password</label>
+            <input type="password" id="changePwdConfirm" autocomplete="new-password" minlength="6" required
+              class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
+          </div>
+          <div id="changePwdErr" class="hidden p-2.5 rounded-xl bg-red-950 border border-red-500/60 text-red-200 text-xs font-semibold"></div>
+          <button type="submit" id="btnSubmitChangePwd" class="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition">
+            Update Password
+          </button>
+        </form>
+      `;
+      document.getElementById('appModal').classList.remove('hidden');
+    }
+
+    async function submitChangePassword(event) {
+      event.preventDefault();
+      const curPwd = document.getElementById('changePwdCurrent')?.value || '';
+      const newPwd = document.getElementById('changePwdNew')?.value || '';
+      const confPwd = document.getElementById('changePwdConfirm')?.value || '';
+      const errEl = document.getElementById('changePwdErr');
+      const btn = document.getElementById('btnSubmitChangePwd');
+
+      const showErr = (msg) => {
+        if (!errEl) return;
+        errEl.textContent = msg;
+        errEl.classList.toggle('hidden', !msg);
+      };
+
+      showErr('');
+      if (newPwd.length < 6) return showErr('New password must be at least 6 characters.');
+      if (newPwd !== confPwd) return showErr('New passwords do not match.');
+      if (!supabaseClient || !isOnline) return showErr('Internet connection required to change password.');
+
+      const token = window.getActSessionToken();
+      if (!token) return showErr('Session expired. Please sign in again.');
+
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Updating...';
+      }
+
+      try {
+        const { data, error } = await supabaseClient.rpc('act_change_password', {
+          p_session_token: token,
+          p_current_password: curPwd,
+          p_new_password: newPwd
+        });
+        if (error) return showErr(error.message || 'Could not update password.');
+        if (!data || data.ok !== true) return showErr(data?.error || 'Could not update password.');
+
+        const emp = state.employees.find(e => e.id === activeCrewEmployeeId);
+        if (emp) emp.must_change_password = false;
+        closeModal();
+        showSimpleToast('Password Updated Successfully', false);
+      } catch (err) {
+        showErr(err?.message || 'Network error updating password.');
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = 'Update Password';
+        }
+      }
     }
 
     function openSideMenu() {
@@ -1520,9 +1626,10 @@
     }
 
     // =========================================================================
-    // EMPLOYEE ROSTER MANAGEMENT (CARD LAST 4 IS OPTIONAL)
+    // EMPLOYEE ROSTER MANAGEMENT (SAGE-SYNCED PROFILES + APP CARDS/NAMES/PASSWORDS)
     // =========================================================================
     function openEditEmployeeModal(empId) {
+      if (currentRole !== 'admin') return;
       const emp = state.employees.find(e => e.id === empId);
       if (!emp) return;
       const card = state.cards.find(c => c.assigned_employee_id === emp.id);
@@ -1531,54 +1638,55 @@
       document.getElementById('modalTitle').textContent = `Edit Employee — ${emp.full_name}`;
       document.getElementById('modalBody').innerHTML = `
         <div class="space-y-4">
-          <div class="p-3 rounded-xl ${isActive ? 'bg-emerald-950/50 border border-emerald-500/40' : 'bg-amber-950/50 border border-amber-500/40'} flex items-center justify-between">
-            <div>
-              <span class="text-xs font-bold ${isActive ? 'text-emerald-300' : 'text-amber-300'}">${isActive ? 'Active Profile (Login Enabled)' : 'Inactive Profile (Login Disabled)'}</span>
-              <p class="text-[11px] text-slate-400">Inactive users cannot sign in, but their historical receipts and card data remain intact.</p>
+          <div class="p-3 rounded-xl ${isActive ? 'bg-emerald-950/50 border border-emerald-500/40' : 'bg-amber-950/50 border border-amber-500/40'} space-y-1">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-bold ${isActive ? 'text-emerald-300' : 'text-amber-300'}">${isActive ? 'Active in Sage 300 CRE' : 'Inactive / Terminated in Sage'}</span>
+              ${emp.username ? `<span class="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-900 text-sky-300 border border-slate-700">${escCoreHtml(emp.username)}</span>` : `<span class="text-[10px] font-mono text-slate-400">No username yet</span>`}
             </div>
-            <button onclick="toggleEmployeeActiveStatus('${emp.id}')" class="px-3 py-1.5 rounded-lg font-bold text-xs ${isActive ? 'bg-amber-600 hover:bg-amber-500 text-white' : 'bg-emerald-600 hover:bg-emerald-500 text-white'} shrink-0">
-              ${isActive ? 'Set Inactive' : 'Set Active'}
-            </button>
+            <p class="text-[11px] text-slate-400">
+              Sage Legal Name: <strong class="text-slate-200">${escCoreHtml(emp.sage_name || emp.full_name)}</strong> • Kiosk PIN auto-synced from SSN last 4.
+            </p>
           </div>
 
           <div class="space-y-3">
             <div class="grid grid-cols-3 gap-2">
               <div class="col-span-2">
-                <label class="block text-xs font-bold text-slate-300 mb-1">Employee Full Name</label>
+                <label class="block text-xs font-bold text-slate-300 mb-1">Display Name <span class="text-slate-400 font-normal">(Nickname safe)</span></label>
                 <input type="text" id="editEmpName_${emp.id}" value="${escCoreHtml(emp.full_name)}" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-semibold" />
               </div>
               <div>
                 <label class="block text-xs font-bold text-slate-300 mb-1">Sage Emp ID</label>
-                <input type="text" id="editEmpSageId_${emp.id}" value="${escCoreHtml(emp.sage_emp_id || '')}" placeholder="Optional" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-indigo-300 font-mono" />
+                <input type="text" id="editEmpSageId_${emp.id}" value="${escCoreHtml(emp.sage_emp_id || '')}" placeholder="e.g. 214" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-indigo-300 font-mono" />
               </div>
             </div>
+
             <div class="grid grid-cols-2 gap-3">
               <div>
                 <label class="block text-xs font-bold text-slate-300 mb-1">Card Last 4 <span class="text-slate-400 font-normal">(Optional)</span></label>
-                <input type="text" maxlength="4" id="editEmpCard_${emp.id}" value="${card ? card.last_four : ''}" placeholder="No Card" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-emerald-400 font-mono font-bold" />
+                <input type="text" maxlength="4" id="editEmpCard_${emp.id}" value="${card ? escCoreHtml(card.last_four) : ''}" placeholder="No Card" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-emerald-400 font-mono font-bold" />
               </div>
               <div>
-                <label class="block text-xs font-bold text-slate-300 mb-1">4-Digit Login PIN</label>
-                <input type="text" maxlength="4" id="editEmpPin_${emp.id}" value="${emp.pin || '1234'}" placeholder="1234" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-amber-300 font-mono font-bold" />
+                <label class="block text-xs font-bold text-slate-300 mb-1">Email <span class="text-slate-400 font-normal">(Optional)</span></label>
+                <input type="email" id="editEmpEmail_${emp.id}" value="${escCoreHtml(emp.email || '')}" placeholder="name@advconcrete.com" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white" />
               </div>
             </div>
           </div>
 
           <button onclick="saveEditedEmployee('${emp.id}')" class="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition">
-            Save Changes
+            Save Profile &amp; Card Changes
           </button>
 
-          <div class="pt-3 border-t border-slate-800 space-y-2">
-            <div id="empDeleteConfirm_${emp.id}" class="hidden p-3 rounded-xl bg-red-950 border border-red-500 space-y-2">
-              <p class="text-xs font-bold text-red-200">Permanently delete ${escCoreHtml(emp.full_name)}? (Tip: Use "Set Inactive" above if you want to keep their history.)</p>
-              <div class="flex gap-2">
-                <button onclick="deleteEmployeeCard('${emp.id}')" class="flex-1 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white font-bold text-xs">Confirm Permanent Delete</button>
-                <button onclick="document.getElementById('empDeleteConfirm_${emp.id}').classList.add('hidden')" class="flex-1 py-2 rounded-lg bg-slate-800 text-slate-300 font-bold text-xs">Cancel</button>
-              </div>
+          <div class="pt-3 border-t border-slate-800 space-y-2.5">
+            <div class="text-xs font-bold text-amber-300">Reset Login Password (Admin Tool)</div>
+            <p class="text-[11px] text-slate-400">Set a new login password for this employee if they forgot theirs. Never affects their Kiosk PIN.</p>
+            <div class="flex gap-2">
+              <input type="password" id="adminResetPwdInput_${emp.id}" minlength="6" placeholder="New password (min 6 chars)"
+                class="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-500" />
+              <button type="button" onclick="adminResetEmployeePassword('${emp.id}')"
+                class="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-slate-950 font-bold text-xs shrink-0 transition">
+                Reset Password
+              </button>
             </div>
-            <button onclick="document.getElementById('empDeleteConfirm_${emp.id}').classList.remove('hidden')" class="w-full py-2 rounded-xl bg-red-950/50 hover:bg-red-900/60 text-red-300 border border-red-500/30 font-bold text-xs">
-              Permanently Delete Employee...
-            </button>
           </div>
         </div>
       `;
@@ -1586,25 +1694,30 @@
     }
 
     async function saveEditedEmployee(empId) {
+      if (currentRole !== 'admin') return;
       const emp = state.employees.find(e => e.id === empId);
       if (!emp) return;
 
       const newName = document.getElementById(`editEmpName_${empId}`).value.trim();
       const newSageId = document.getElementById(`editEmpSageId_${empId}`).value.trim() || null;
+      const newEmail = document.getElementById(`editEmpEmail_${empId}`).value.trim() || null;
       const rawCardDigits = document.getElementById(`editEmpCard_${empId}`).value.replace(/\D/g, '');
-      const newPin = document.getElementById(`editEmpPin_${empId}`).value.replace(/\D/g, '').slice(0, 4);
 
-      if (!newName) return showSimpleToast('Employee Name Required', true);
+      if (!newName) return showSimpleToast('Employee Display Name Required', true);
       if (rawCardDigits.length > 0 && rawCardDigits.length < 4) {
         return showSimpleToast('Enter 4-Digit Card # or Leave Blank', true);
       }
-      if (newPin.length !== 4) return showSimpleToast('Enter 4-Digit Login PIN', true);
+
+      const empRes = await window.actUpdateEmployee(empId, {
+        full_name: newName,
+        sage_emp_id: newSageId,
+        email: newEmail
+      });
+      if (!empRes.ok) {
+        return showSimpleToast(empRes.error || 'Could not save employee profile', true);
+      }
 
       const newCard4 = rawCardDigits.length >= 4 ? rawCardDigits.slice(-4) : '';
-      emp.full_name = newName;
-      emp.sage_emp_id = newSageId;
-      emp.pin = newPin;
-
       let card = state.cards.find(c => c.assigned_employee_id === emp.id);
       const oldLast4 = card ? card.last_four : null;
       const touchedStmtLines = [];
@@ -1643,111 +1756,50 @@
       }
 
       await saveState();
-      populateLoginUserDropdown();
       closeModal();
       renderAll();
-      showSimpleToast('Employee Profile Updated', false);
+      showSimpleToast('Employee Profile & Card Updated', false);
     }
 
-    async function toggleEmployeeActiveStatus(empId) {
-      const emp = state.employees.find(e => e.id === empId);
-      if (!emp) return;
-      emp.active = emp.active === false ? true : false;
-      await saveState();
-      populateLoginUserDropdown();
-      renderAll();
-      openEditEmployeeModal(empId);
-      showSimpleToast(`${emp.full_name} is now ${emp.active ? 'Active' : 'Inactive'}`, !emp.active);
-    }
-
-    async function addNewEmployeeCard() {
-      const name = document.getElementById('newEmpName').value.trim();
-      const rawCardDigits = document.getElementById('newCardLastFour').value.replace(/\D/g, '');
-      const pinRaw = document.getElementById('newEmpPin').value.replace(/\D/g, '').slice(0, 4);
-      const pin = pinRaw.length === 4 ? pinRaw : '1234';
-
-      if (!name) return showSimpleToast('Enter Employee Name', true);
-      if (rawCardDigits.length > 0 && rawCardDigits.length < 4) {
-        return showSimpleToast('Enter 4-Digit Card # or Leave Blank', true);
+    async function adminResetEmployeePassword(empId) {
+      if (currentRole !== 'admin') return;
+      const inp = document.getElementById(`adminResetPwdInput_${empId}`);
+      const newPwd = (inp?.value || '').trim();
+      if (newPwd.length < 6) {
+        return showSimpleToast('Password must be at least 6 characters', true);
       }
-
-      const last4 = rawCardDigits.length >= 4 ? rawCardDigits.slice(-4) : '';
-      const empId = 'emp-' + Date.now();
-      state.employees.push({ id: empId, sage_emp_id: null, full_name: name, pin, active: true });
-      if (last4) {
-        state.cards.push({ id: 'card-' + Date.now(), last_four: last4, assigned_employee_id: empId });
+      if (!supabaseClient || !isOnline) {
+        return showSimpleToast('Must be online to reset passwords', true);
       }
-      document.getElementById('newEmpName').value = '';
-      document.getElementById('newCardLastFour').value = '';
-      document.getElementById('newEmpPin').value = '';
-      if (!activeCrewEmployeeId) activeCrewEmployeeId = empId;
-      await saveState();
-      populateLoginUserDropdown();
-      renderAll();
-      showSimpleToast(`Added ${name} (${last4 ? 'Card •••• ' + last4 : 'No Card'}, PIN: ${pin})`, false);
-    }
+      const token = window.getActSessionToken();
+      if (!token) return showSimpleToast('Session expired. Sign in again.', true);
 
-    async function bulkImportRoster() {
-      const lines = document.getElementById('bulkPasteRoster').value.trim().split('\n');
-      let empCount = 0;
-      let cardCount = 0;
-
-      lines.forEach((rawLine, idx) => {
-        const line = rawLine.trim();
-        if (!line) return;
-        const m = line.match(/^(.+?)[,\s\-]+(\d{4})$/);
-        const empName = (m ? m[1] : line).replace(/[,\-\s]+$/, '').trim();
-        const last4 = m ? m[2] : '';
-        if (!empName) return;
-
-        const empId = 'emp-' + Date.now() + '-' + idx;
-        state.employees.push({ id: empId, sage_emp_id: null, full_name: empName, pin: '1234', active: true });
-        empCount++;
-        if (last4) {
-          state.cards.push({ id: 'card-' + Date.now() + '-' + idx, last_four: last4, assigned_employee_id: empId });
-          cardCount++;
+      try {
+        const { data, error } = await supabaseClient.rpc('act_admin_reset_password', {
+          p_session_token: token,
+          p_target_employee_id: empId,
+          p_new_password: newPwd
+        });
+        if (error || !data?.ok) {
+          return showSimpleToast(data?.error || error?.message || 'Password reset failed', true);
         }
-        if (!activeCrewEmployeeId) activeCrewEmployeeId = empId;
-      });
-
-      document.getElementById('bulkPasteRoster').value = '';
-      await saveState();
-      populateLoginUserDropdown();
-      renderAll();
-      showSimpleToast(
-        empCount > 0
-          ? `Imported ${empCount} Employee${empCount === 1 ? '' : 's'}${cardCount < empCount ? ` (${cardCount} with cards)` : ''}`
-          : 'No Valid Employee Names Found',
-        empCount === 0
-      );
-    }
-
-    async function deleteEmployeeCard(empId) {
-      const cardsToDelete = state.cards.filter(c => c.assigned_employee_id === empId);
-      state.employees = state.employees.filter(e => e.id !== empId);
-      state.cards = state.cards.filter(c => c.assigned_employee_id !== empId);
-      for (const c of cardsToDelete) {
-        await deleteSupabaseRecord('cards', c.id);
+        if (inp) inp.value = '';
+        showSimpleToast('Employee Password Reset', false);
+      } catch (err) {
+        showSimpleToast(err?.message || 'Network error resetting password', true);
       }
-      await deleteSupabaseRecord('employees', empId);
-      if (activeCrewEmployeeId === empId) activeCrewEmployeeId = state.employees[0]?.id || null;
-      await saveState();
-      populateLoginUserDropdown();
-      closeModal();
-      renderAll();
-      showSimpleToast('Employee Removed', true);
     }
 
     // =========================================================================
-    // ADMIN JOBS & COST CODES MANAGEMENT
+    // ADMIN JOBS & STANDARD COST CODES (READ-ONLY SAGE MIRROR)
     // =========================================================================
     let adminJobStatusFilter = 'active';
     let adminJobSearchQuery = '';
-    let adminSelectedCostCodeJobId = '';
+    let adminEmpSearchQuery = '';
 
     window.setAdminJobStatusFilter = function setAdminJobStatusFilter(filterKey) {
       adminJobStatusFilter = filterKey;
-      renderAdminView();
+      renderAdminJobsListOnly();
     };
 
     window.handleAdminJobSearchInput = function handleAdminJobSearchInput(val) {
@@ -1755,50 +1807,9 @@
       renderAdminJobsListOnly();
     };
 
-    window.toggleJobActiveStatus = async function toggleJobActiveStatus(jobId) {
-      if (currentRole !== 'admin') {
-        showSimpleToast('Access Denied: Only Admins can modify jobs.', true);
-        return;
-      }
-      if (!Array.isArray(state.allJobs)) state.allJobs = [...(state.jobs || [])];
-      const job = state.allJobs.find(j => j.id === jobId);
-      if (!job) return;
-
-      const nextActive = job.active === false ? true : false;
-      job.active = nextActive;
-      state.jobs = state.allJobs.filter(j => j.active !== false);
-
-      if (supabaseClient && isOnline) {
-        try {
-          await supabaseClient.from('jobs').update({ active: nextActive }).eq('id', jobId);
-          await supabaseClient.from('cost_codes').update({ active: nextActive }).eq('job_id', jobId);
-          if (nextActive) {
-            const { data: ccs } = await fetchAllSupabaseRows('cost_codes', {
-              filter: q => q.or(`job_id.eq.${job.id}${job.sage_job_number ? `,sage_job_number.eq.${job.sage_job_number}` : ''}`),
-              orders: [{ column: 'name', ascending: true }]
-            });
-            if (Array.isArray(ccs) && ccs.length) {
-              const existingIds = new Set((state.costCodes || []).map(c => c.id));
-              ccs.forEach(c => {
-                c.active = true;
-                if (!existingIds.has(c.id)) state.costCodes.push(c);
-              });
-            }
-          } else {
-            state.costCodes = (state.costCodes || []).filter(c => c.job_id !== jobId && (!job.sage_job_number || c.sage_job_number !== job.sage_job_number));
-          }
-        } catch (e) {}
-      }
-
-      if (nextActive) {
-        adminSelectedCostCodeJobId = job.id;
-      } else if (adminSelectedCostCodeJobId === job.id) {
-        adminSelectedCostCodeJobId = state.jobs[0]?.id || '';
-      }
-
-      await saveState();
-      renderAll();
-      showSimpleToast(`"${job.name}" is now ${nextActive ? 'Active' : 'Inactive'}`, !nextActive);
+    window.handleAdminEmpSearchInput = function handleAdminEmpSearchInput(val) {
+      adminEmpSearchQuery = (val || '').trim();
+      renderAdminRosterTableOnly();
     };
 
     function getFilteredAdminJobs() {
@@ -1809,84 +1820,14 @@
         if (adminJobStatusFilter === 'active' && !isAct) return false;
         if (adminJobStatusFilter === 'inactive' && isAct) return false;
         if (q) {
-          const hay = `${j.name || ''} ${j.sage_job_number || ''} ${j.pm_name || ''}`.toLowerCase();
+          const hay = `${j.name || ''} ${j.sage_job_number || ''} ${j.pm_name || ''} ${j.sage_status || ''}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
       });
     }
 
-    async function addJobName() {
-      if (currentRole !== 'admin') {
-        showSimpleToast('Access Denied: Only Administrators can create jobs.', true);
-        return;
-      }
-      const v = document.getElementById('newJobNameInput').value.trim();
-      if (!v) return;
-      const numMatch = v.match(/^([0-9]{2,4}[\-][0-9A-Za-z]+)\s+(.+)$/);
-      const newJob = {
-        id: 'job-' + Date.now(),
-        sage_job_number: numMatch ? numMatch[1] : null,
-        name: numMatch ? numMatch[2].trim() : v,
-        active: true
-      };
-      if (!Array.isArray(state.allJobs)) state.allJobs = [...(state.jobs || [])];
-      state.allJobs.unshift(newJob);
-      state.jobs = state.allJobs.filter(j => j.active !== false);
-      adminSelectedCostCodeJobId = newJob.id;
-      document.getElementById('newJobNameInput').value = '';
-      if (supabaseClient && isOnline) {
-        try { await supabaseClient.from('jobs').upsert(newJob); } catch (e) {}
-      }
-      await saveState();
-      renderAll();
-    }
-
-    async function removeJobName(id) {
-      if (currentRole !== 'admin') {
-        showSimpleToast('Access Denied: Only Administrators can remove jobs.', true);
-        return;
-      }
-      if (Array.isArray(state.allJobs)) {
-        state.allJobs = state.allJobs.filter(j => j.id !== id);
-      }
-      state.jobs = (state.jobs || []).filter(j => j.id !== id);
-      state.costCodes = (state.costCodes || []).filter(c => c.job_id !== id);
-      await deleteSupabaseRecord('jobs', id);
-      await saveState();
-      renderAll();
-    }
-
-    async function addCostCode() {
-      const v = document.getElementById('newCostCodeInput').value.trim();
-      if (!v) return;
-      const codeMatch = v.match(/^([0-9A-Za-z.\-]+)\s+(.+)$/);
-      const jobObj = findJobAnywhere(adminSelectedCostCodeJobId);
-      const newCc = {
-        id: 'cc-' + Date.now(),
-        job_id: jobObj ? jobObj.id : null,
-        sage_job_number: jobObj ? (jobObj.sage_job_number || null) : null,
-        sage_cost_code: codeMatch ? codeMatch[1] : null,
-        name: v,
-        active: true
-      };
-      state.costCodes.push(newCc);
-      document.getElementById('newCostCodeInput').value = '';
-      if (supabaseClient && isOnline) {
-        try { await supabaseClient.from('cost_codes').upsert(newCc); } catch (e) {}
-      }
-      await saveState();
-      renderAll();
-    }
-
-    async function removeCostCode(id) {
-      state.costCodes = state.costCodes.filter(c => c.id !== id);
-      await deleteSupabaseRecord('cost_codes', id);
-      await saveState();
-      renderAll();
-    }
-
-    // Automatically filter #logHrCc in Log Project Hours modal whenever #logHrJob changes
+    // Populate #logHrCc in Log Project Hours modal whenever #logHrJob changes
     document.addEventListener('change', e => {
       if (e.target && e.target.id === 'logHrJob') {
         const ccSel = document.getElementById('logHrCc');
@@ -1894,8 +1835,11 @@
         const jobCodes = getCostCodesForJob(e.target.value);
         ccSel.innerHTML = jobCodes.length
           ? `<option value="">-- Cost Code (${jobCodes.length}) --</option>` +
-            jobCodes.map(c => `<option value="${c.name.replace(/"/g, '&quot;')}">${escCoreHtml(c.name)}</option>`).join('')
-          : `<option value="">-- No Cost Codes for Job --</option>`;
+            jobCodes.map(c => {
+              const lbl = formatCostCodeLabel(c);
+              return `<option value="${escCoreHtml(lbl)}">${escCoreHtml(lbl)}</option>`;
+            }).join('')
+          : `<option value="">-- Select a Job First --</option>`;
       }
     });
 
@@ -1922,10 +1866,30 @@
     window.addEventListener('online', handleRealNetworkChange);
     window.addEventListener('offline', handleRealNetworkChange);
 
+    function updateSageSyncStatusBadges() {
+      const sync = state.sageSyncStatus;
+      const el = document.getElementById('sageSyncStatusText');
+      if (!el) return;
+      if (!sync || !sync.last_run_at) {
+        el.textContent = 'Waiting for first automatic Sage 300 CRE sync...';
+        el.className = 'text-xs text-amber-300 font-semibold';
+        return;
+      }
+      const when = formatSyncTimestamp(sync.last_run_at);
+      if (sync.ok === false) {
+        el.textContent = `Last Sage sync failed (${when}): ${sync.message || 'Check office PC sync'}`;
+        el.className = 'text-xs text-red-300 font-semibold';
+      } else {
+        el.textContent = `✓ Sage 300 CRE synced ${when}${sync.message ? ` — ${sync.message}` : ''}`;
+        el.className = 'text-xs text-emerald-300 font-semibold';
+      }
+    }
+
     function updateTopBarIndicators() {
       installReceiptsAccessGuard();
       initSideMenuObserver();
       syncSideMenuLabels();
+      updateSageSyncStatusBadges();
 
       const k = getCleanApiKey();
       const keyConfigured = k.length > 10;
@@ -1982,7 +1946,6 @@
         if (el) el.classList.toggle('hidden', !isAdmin);
       });
 
-      // Hide "Receipts & Reconciler" completely for non-admin users who have no assigned card
       const shouldHideReceipts = !(isAdmin || hasCard);
       getReceiptsMenuButtons().forEach(btn => {
         if (btn.classList.contains('hidden') !== shouldHideReceipts) {
@@ -1990,7 +1953,6 @@
         }
       });
 
-      // Hide "My Personal Card" for admins who do not have a card assigned
       const myCardBtn = document.getElementById('menuFeatMyPersonalCard');
       if (myCardBtn) {
         if (isAdmin && emp && hasCard) {
@@ -2019,7 +1981,6 @@
       const prBtn = document.getElementById('menuFeatPayroll');
       if (prBtn) prBtn.classList.toggle('hidden', !(isAdmin || isPm || isAssignedPmOnAnyJob));
 
-      // If a cardless non-admin is ever stranded on #viewCrew, redirect straight to Time Cards viewing tab
       const loginHidden = document.getElementById('loginScreen')?.classList.contains('hidden');
       const crewVisible = !document.getElementById('viewCrew')?.classList.contains('hidden');
       if (loginHidden && crewVisible && !isAdmin && !hasCard) {
@@ -2033,15 +1994,44 @@
       renderAdminView();
     }
 
+    function renderAdminRosterTableOnly() {
+      const rosterBody = document.getElementById('rosterTableBody');
+      if (!rosterBody) return;
+
+      const q = (adminEmpSearchQuery || '').toLowerCase();
+      const sortedEmps = sortEmployeesAlphabetically(state.employees).filter(e => {
+        if (!q) return true;
+        const card = state.cards.find(c => c.assigned_employee_id === e.id);
+        const hay = `${e.full_name || ''} ${e.sage_name || ''} ${e.username || ''} ${e.sage_emp_id || ''} ${card?.last_four || ''}`.toLowerCase();
+        return hay.includes(q);
+      });
+
+      rosterBody.innerHTML = sortedEmps.map(e => {
+        const card = state.cards.find(c => c.assigned_employee_id === e.id);
+        const isActive = e.active !== false;
+        return `<tr class="border-b border-slate-800 ${isActive ? '' : 'opacity-60 bg-slate-900/50'}">
+          <td class="py-2.5 px-2">
+            <div class="font-semibold text-white">${escCoreHtml(e.full_name)} ${e.sage_emp_id ? `<span class="text-[10px] font-mono text-indigo-300">(#${escCoreHtml(e.sage_emp_id)})</span>` : ''}</div>
+            <div class="flex flex-wrap items-center gap-1 mt-0.5">
+              <span class="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold ${isActive ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'}">${isActive ? 'Active' : 'Inactive'}</span>
+              ${e.username ? `<span class="inline-block px-1.5 py-0.5 rounded text-[10px] font-mono bg-slate-900 text-sky-300 border border-slate-700">${escCoreHtml(e.username)}</span>` : ''}
+            </div>
+          </td>
+          <td class="py-2.5 px-1.5 font-mono font-bold ${card ? 'text-emerald-300' : 'text-slate-500'}">
+            ${card ? `•••• ${escCoreHtml(card.last_four)}` : `<span class="font-sans text-[11px] font-semibold">No Card</span>`}
+          </td>
+          <td class="py-2.5 px-1.5 text-[11px] text-slate-400 font-mono">SSN 4</td>
+          <td class="py-2.5 px-2 text-right">
+            <button onclick="openEditEmployeeModal('${e.id}')" class="px-2.5 py-1 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-bold text-[11px]">Edit</button>
+          </td>
+        </tr>`;
+      }).join('') || `<tr><td colspan="4" class="py-3 text-center text-slate-500">No matching employees found.</td></tr>`;
+    }
+
     function renderAdminView() {
       if (typeof window.renderReceiptsAdminView === 'function') {
         window.renderReceiptsAdminView();
       }
-
-      const cardInp = document.getElementById('newCardLastFour');
-      if (cardInp) cardInp.placeholder = 'Card # (Opt.)';
-      const bulkArea = document.getElementById('bulkPasteRoster');
-      if (bulkArea) bulkArea.placeholder = 'John Doe, 1234\nJane Smith (no card)';
 
       const activeEmpCount = state.employees.filter(e => e.active !== false).length;
       const inactiveCount = state.employees.length - activeEmpCount;
@@ -2050,35 +2040,7 @@
         summaryBadge.textContent = `${activeEmpCount} Active${inactiveCount > 0 ? ` • ${inactiveCount} Inactive` : ''}`;
       }
 
-      const rosterBody = document.getElementById('rosterTableBody');
-      if (rosterBody) {
-        const sortedEmps = sortEmployeesAlphabetically(state.employees);
-        rosterBody.innerHTML = sortedEmps.map(e => {
-          const card = state.cards.find(c => c.assigned_employee_id === e.id);
-          const isActive = e.active !== false;
-          return `<tr class="border-b border-slate-800 ${isActive ? '' : 'opacity-60 bg-slate-900/50'}">
-            <td class="py-2.5 px-2">
-              <div class="font-semibold text-white">${escCoreHtml(e.full_name)} ${e.sage_emp_id ? `<span class="text-[10px] font-mono text-indigo-300">(#${escCoreHtml(e.sage_emp_id)})</span>` : ''}</div>
-              <span class="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold ${isActive ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'}">${isActive ? 'Active' : 'Inactive'}</span>
-            </td>
-            <td class="py-2.5 px-1.5 font-mono font-bold ${card ? 'text-emerald-300' : 'text-slate-500'}">
-              ${card ? `•••• ${escCoreHtml(card.last_four)}` : `<span class="font-sans text-[11px] font-semibold">No Card</span>`}
-            </td>
-            <td class="py-2.5 px-1.5 font-mono text-slate-300">${e.pin || '1234'}</td>
-            <td class="py-2.5 px-2 text-right space-x-1">
-              <button onclick="openEditEmployeeModal('${e.id}')" class="px-2.5 py-1 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-bold text-[11px]">Edit</button>
-              <button onclick="toggleEmployeeActiveStatus('${e.id}')" class="px-2 py-1 rounded-lg ${isActive ? 'bg-amber-950/70 text-amber-300 border border-amber-500/30' : 'bg-emerald-950/70 text-emerald-300 border border-emerald-500/30'} font-bold text-[11px]">
-                ${isActive ? 'Deactivate' : 'Activate'}
-              </button>
-            </td>
-          </tr>`;
-        }).join('') || `<tr><td colspan="4" class="py-3 text-center text-slate-500">No employees loaded yet.</td></tr>`;
-      }
-
-      if (!adminSelectedCostCodeJobId && state.jobs.length) {
-        adminSelectedCostCodeJobId = state.jobs[0].id;
-      }
-
+      renderAdminRosterTableOnly();
       ensureAdminJobsToolbarExists();
       renderAdminJobsListOnly();
       renderAdminCostCodesListOnly();
@@ -2100,7 +2062,7 @@
           <input
             type="text"
             id="adminJobsSearchInput"
-            placeholder="Search jobs by description, Sage #, or PM..."
+            placeholder="Search jobs by name or PM..."
             oninput="handleAdminJobSearchInput(this.value)"
             class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
           />
@@ -2129,7 +2091,7 @@
             Active (${activeCount})
           </button>
           <button type="button" onclick="setAdminJobStatusFilter('inactive')" class="${pillClass('inactive', 'bg-amber-600 text-slate-950')}">
-            Inactive (${inactiveCount})
+            Closed / Inactive (${inactiveCount})
           </button>
           <button type="button" onclick="setAdminJobStatusFilter('all')" class="${pillClass('all', 'bg-indigo-600 text-white')}">
             All (${allPool.length})
@@ -2141,63 +2103,35 @@
 
       jobsListEl.innerHTML = filteredJobs.map(j => {
         const isActive = j.active !== false;
-        const ccCount = isActive ? getCostCodesForJob(j.id).length : 0;
+        const statusLabel = j.sage_status || (isActive ? 'Active' : 'Closed');
         return `
-          <div onclick="adminSelectedCostCodeJobId='${j.id}'; renderAdminView();" class="cursor-pointer flex justify-between items-center gap-2 bg-slate-900 hover:bg-slate-800/90 border ${adminSelectedCostCodeJobId === j.id ? 'border-emerald-500/50' : 'border-slate-800'} ${isActive ? '' : 'opacity-65'} px-3 py-2 rounded-xl text-xs transition">
+          <div class="flex justify-between items-center gap-2 bg-slate-900 border border-slate-800 ${isActive ? '' : 'opacity-65'} px-3 py-2 rounded-xl text-xs">
             <div class="flex flex-wrap items-center gap-1.5 min-w-0">
               <span class="text-white font-semibold truncate">${escCoreHtml(j.name)}</span>
-              ${j.sage_job_number ? `<span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300">#${escCoreHtml(j.sage_job_number)}</span>` : ''}
               ${j.pm_name ? `<span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">PM: ${escCoreHtml(j.pm_name)}</span>` : ''}
-              <span class="px-1.5 py-0.5 rounded text-[10px] font-bold ${isActive ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'}">${isActive ? 'Active' : 'Inactive'}</span>
-              ${isActive ? `<span class="text-[10px] font-mono text-slate-400">(${ccCount} codes)</span>` : ''}
             </div>
-            <div class="flex items-center gap-1.5 shrink-0">
-              ${currentRole === 'admin' ? `
-                <button type="button" onclick="event.stopPropagation(); toggleJobActiveStatus('${j.id}')" class="px-2.5 py-1 rounded-lg ${isActive ? 'bg-amber-950/70 hover:bg-amber-900 text-amber-300 border border-amber-500/30' : 'bg-emerald-950/70 hover:bg-emerald-900 text-emerald-300 border border-emerald-500/30'} font-bold text-[11px]">
-                  ${isActive ? 'Deactivate' : 'Activate'}
-                </button>
-                <button type="button" onclick="event.stopPropagation(); removeJobName('${j.id}')" class="text-red-400 hover:text-red-300 font-bold px-1.5">✕</button>
-              ` : ''}
-            </div>
+            <span class="px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${isActive ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'}">${escCoreHtml(statusLabel)}</span>
           </div>
         `;
       }).join('') || `<p class="text-xs text-slate-500 py-3 text-center">No ${adminJobStatusFilter !== 'all' ? adminJobStatusFilter : ''} jobs match your search.</p>`;
-
-      const createJobFormContainer = document.getElementById('adminCreateJobFormContainer');
-      if (createJobFormContainer) {
-        createJobFormContainer.style.display = (currentRole === 'admin') ? 'block' : 'none';
-      }
     }
 
     function renderAdminCostCodesListOnly() {
       const ccListEl = document.getElementById('adminCostCodesList');
       if (!ccListEl) return;
 
-      const selectedJobObj = findJobAnywhere(adminSelectedCostCodeJobId);
-      const adminFilteredCodes = adminSelectedCostCodeJobId ? getCostCodesForJob(adminSelectedCostCodeJobId) : [];
-
-      const dropdownPool = [...state.jobs];
-      if (selectedJobObj && !selectedJobObj.isCustom && !dropdownPool.some(j => j.id === selectedJobObj.id)) {
-        dropdownPool.unshift(selectedJobObj);
+      const stdCodes = window.getStandardCostCodes();
+      const countBadge = document.getElementById('adminCostCodesCountBadge');
+      if (countBadge) {
+        countBadge.textContent = `${stdCodes.length} Standard Code${stdCodes.length === 1 ? '' : 's'} (Shared Across All Jobs)`;
       }
 
-      const jobFilterHeader = dropdownPool.length
-        ? `<div class="mb-2">
-             <label class="block text-[10px] font-bold uppercase text-emerald-400 mb-1">Viewing Cost Codes For Job:</label>
-             <select onchange="adminSelectedCostCodeJobId=this.value; renderAdminCostCodesListOnly();" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-2 text-xs text-white font-semibold">
-               ${dropdownPool.map(j => `<option value="${j.id}" ${j.id === adminSelectedCostCodeJobId ? 'selected' : ''}>${escCoreHtml(j.name)}${j.active === false ? ' (Inactive)' : ''} (${getCostCodesForJob(j.id).length} codes)</option>`).join('')}
-             </select>
-           </div>`
-        : '';
-
-      ccListEl.innerHTML = jobFilterHeader + (adminFilteredCodes.map(c =>
-        `<div class="flex justify-between items-center bg-slate-900 px-3 py-2 rounded-xl text-xs">
-          <div>
-            <span class="text-white font-medium">${escCoreHtml(c.name)}</span>
-          </div>
-          ${currentRole === 'admin' ? `<button onclick="removeCostCode('${c.id}')" class="text-red-400 font-bold px-2">✕</button>` : ''}
-        </div>`
-      ).join('') || `<p class="text-xs text-slate-500 py-2">No cost codes linked to ${selectedJobObj ? escCoreHtml(selectedJobObj.name) : 'this job'}.</p>`);
+      ccListEl.innerHTML = stdCodes.map(c => `
+        <div class="flex justify-between items-center bg-slate-900 border border-slate-800 px-3 py-2 rounded-xl text-xs">
+          <span class="text-white font-medium">${escCoreHtml(formatCostCodeLabel(c))}</span>
+          <span class="text-[10px] font-mono text-emerald-400">Active</span>
+        </div>
+      `).join('') || `<p class="text-xs text-slate-500 py-2 text-center">No standard Sage cost codes synced yet.</p>`;
     }
 
     // Initialize Supabase synchronously for downstream modules, then boot data after receipt modules load
@@ -2214,7 +2148,7 @@
       syncSideMenuLabels();
     }
 
-    Promise.resolve().then(async () => {
+    window._actBootReadyPromise = Promise.resolve().then(async () => {
       state = await loadStateFromDB();
       if (isOnline && typeof window.flushOfflineReceiptsQueue === 'function') {
         await window.flushOfflineReceiptsQueue(false);
@@ -2222,6 +2156,6 @@
       installReceiptsAccessGuard();
       initSideMenuObserver();
       syncSideMenuLabels();
-      populateLoginUserDropdown();
       renderAll();
+      return state;
     });
