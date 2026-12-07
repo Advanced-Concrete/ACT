@@ -772,10 +772,10 @@
       window.location.href = `https://www.dropbox.com/oauth2/authorize?${params.toString()}`;
     },
 
-    async exchangeAdminCode(code, pin, useRedirectUri = false) {
+   async exchangeAdminCode(code, useRedirectUri = false) {
       if (!isAdminUser()) throw new Error('Only Administrators can connect Dropbox.');
       const cleanCode = String(code || '').trim();
-      const cleanPin = String(pin || '').trim();
+      const sessionToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : '';
       const clientId = (
         document.getElementById('bpAdminClientIdInput')?.value ||
         SafeStorage.get('bp_dbx_client_id_draft', '') ||
@@ -783,9 +783,9 @@
       ).trim();
       const verifier = SafeStorage.get('bp_dbx_pkce_verifier', '');
 
+      if (!sessionToken) throw new Error('Active Admin session required. Please sign in again.');
       if (!clientId) throw new Error('Enter your Dropbox App Key (Client ID).');
       if (!cleanCode) throw new Error('Paste the authorization code from Dropbox.');
-      if (!cleanPin) throw new Error('Enter your 4-digit Admin PIN to authorize.');
       if (!verifier) throw new Error('Missing PKCE session. Click "Step 1: Open Dropbox & Get Code" again.');
 
       const res = await invokeDropboxProxy({
@@ -794,10 +794,7 @@
         code: cleanCode,
         codeVerifier: verifier,
         redirectUri: useRedirectUri ? this.getRedirectUri() : '',
-        adminAuth: {
-          employeeId: getAdminEmployeeId(),
-          pin: cleanPin
-        }
+        sessionToken
       });
 
       SafeStorage.remove('bp_dbx_pkce_verifier');
@@ -812,17 +809,14 @@
       return true;
     },
 
-    async disconnectAdmin(pin) {
+    async disconnectAdmin() {
       if (!isAdminUser()) throw new Error('Only Administrators can disconnect Dropbox.');
-      const cleanPin = String(pin || '').trim();
-      if (!cleanPin) throw new Error('Enter your 4-digit Admin PIN to confirm disconnect.');
+      const sessionToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : '';
+      if (!sessionToken) throw new Error('Active Admin session required. Please sign in again.');
 
       await invokeDropboxProxy({
         action: 'disconnect',
-        adminAuth: {
-          employeeId: getAdminEmployeeId(),
-          pin: cleanPin
-        }
+        sessionToken
       });
       bpState.dropboxConnected = false;
       bpState.dbxEntries = [];
@@ -4351,7 +4345,7 @@ STRICT RULES:
       );
     });
 
-    // Admin Dropbox Setup Page Events
+    // Admin Dropbox Setup Page Events (Session-verified — no Admin PIN input)
     const showAdminErr = (msg) => {
       const el = document.getElementById('bpAdminErrorBanner');
       if (!el) return;
@@ -4376,14 +4370,11 @@ STRICT RULES:
     document.getElementById('bpAdminCompleteDirectBtn')?.addEventListener('click', async () => {
       showAdminErr('');
       const code = document.getElementById('bpAdminDirectCodeInput')?.value || '';
-      const pin = document.getElementById('bpAdminVerifyPinInput')?.value || '';
       const usedRedirect = Boolean(bpState.pendingRedirectCode && code.trim() === bpState.pendingRedirectCode.trim());
       try {
-        await DropboxProxy.exchangeAdminCode(code, pin, usedRedirect);
+        await DropboxProxy.exchangeAdminCode(code, usedRedirect);
         const codeInp = document.getElementById('bpAdminDirectCodeInput');
-        const pinInp = document.getElementById('bpAdminVerifyPinInput');
         if (codeInp) codeInp.value = '';
-        if (pinInp) pinInp.value = '';
         notify('Dropbox connected & saved securely on server!', 'success');
       } catch (err) {
         showAdminErr(err.message);
@@ -4405,11 +4396,9 @@ STRICT RULES:
 
     document.getElementById('bpAdminDisconnectBtn')?.addEventListener('click', async () => {
       showAdminErr('');
-      const pin = document.getElementById('bpAdminVerifyPinInput')?.value || '';
+      if (!confirm('Disconnect Dropbox for all ACT users?')) return;
       try {
-        await DropboxProxy.disconnectAdmin(pin);
-        const pinInp = document.getElementById('bpAdminVerifyPinInput');
-        if (pinInp) pinInp.value = '';
+        await DropboxProxy.disconnectAdmin();
         notify('Dropbox disconnected on server.', 'info');
       } catch (err) {
         showAdminErr(err.message);
