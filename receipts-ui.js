@@ -2,7 +2,8 @@
 // ACT MASTER - RECEIPTS UI & MODALS (receipts-ui.js)
 // Crew "My Card" screen, Tap-to-Upload missing charges, active Time Clock
 // job bridge, Duplicate Receipt warning modal, single-pass Admin Reconciler
-// feed/KPIs, and Receipt Inspection / Coding / Statement Assignment modal.
+// feed/KPIs, shared 39 standard Sage cost codes, and Receipt Inspection /
+// Coding / Statement Assignment modal.
 // Depends on globals from app-core.js and receipts-engine.js.
 // =========================================================================
 
@@ -22,6 +23,28 @@
     // =========================================================================
     // 1. FAST LOOKUP MAPS & SHARED BADGE / STYLE HELPERS
     // =========================================================================
+    function formatReceiptCcLabel(cc) {
+      if (!cc) return '';
+      if (cc.isCustom) return cc.name || '';
+      if (typeof window.formatCostCodeLabel === 'function') {
+        return window.formatCostCodeLabel(cc);
+      }
+      const code = String(cc.sage_cost_code || '').trim();
+      const name = String(cc.name || '').trim();
+      if (!code) return name;
+      if (!name) return code;
+      if (name.toLowerCase().startsWith(code.toLowerCase())) return name;
+      return `${code} — ${name}`;
+    }
+
+    function sortReceiptCostCodes(list) {
+      return [...(list || [])].sort((a, b) => {
+        const ca = String(a?.sage_cost_code || a?.name || '');
+        const cb = String(b?.sage_cost_code || b?.name || '');
+        return ca.localeCompare(cb, undefined, { numeric: true, sensitivity: 'base' });
+      });
+    }
+
     function buildReceiptsLookupMaps() {
       const cardByLast4 = new Map();
       (state.cards || []).forEach(c => {
@@ -654,10 +677,10 @@
         sortedModalJobs.map(j => `<option value="${j.id}" ${!isNotListed && item.job_id === j.id ? 'selected' : ''}>${escCoreHtml(j.name)}${j.active === false ? ' (Inactive)' : ''}</option>`).join('') +
         `<option value="${window.NOT_LISTED_JOB_ID}" ${isNotListed ? 'selected' : ''}>Not Listed</option>`;
 
-      const jobCostCodes = (!isNotListed && item.job_id) ? sortCostCodesNumerically(getCostCodesForJob(item.job_id)) : [];
+      const jobCostCodes = (!isNotListed && item.job_id) ? sortReceiptCostCodes(getCostCodesForJob(item.job_id)) : [];
       const ccOptions = (!isNotListed && item.job_id)
-        ? (`<option value="">-- Select Cost Code (${jobCostCodes.length} for this Job) --</option>` +
-           jobCostCodes.map(c => `<option value="${c.id}" ${item.cost_code_id === c.id ? 'selected' : ''}>${escCoreHtml(c.name)}</option>`).join(''))
+        ? (`<option value="">-- Select Cost Code (${jobCostCodes.length} available) --</option>` +
+           jobCostCodes.map(c => `<option value="${c.id}" ${item.cost_code_id === c.id ? 'selected' : ''}>${escCoreHtml(formatReceiptCcLabel(c))}</option>`).join(''))
         : `<option value="">-- Select a Job Name First --</option>`;
 
       const openStatements = state.statementLines
@@ -1170,11 +1193,11 @@
         return;
       }
 
-      const jobCodes = sortCostCodesNumerically(getCostCodesForJob(selectedJobId));
+      const jobCodes = sortReceiptCostCodes(getCostCodesForJob(selectedJobId));
       crewCcEl.innerHTML = jobCodes.length
         ? `<option value="">-- Select Cost Code (${jobCodes.length} available) --</option>` +
-          jobCodes.map(c => `<option value="${c.id}" ${c.id === prevCcId ? 'selected' : ''}>${escCoreHtml(c.name)}</option>`).join('')
-        : `<option value="">-- No Cost Codes Found for This Job --</option>`;
+          jobCodes.map(c => `<option value="${c.id}" ${c.id === prevCcId ? 'selected' : ''}>${escCoreHtml(formatReceiptCcLabel(c))}</option>`).join('')
+        : `<option value="">-- No Standard Cost Codes Synced Yet --</option>`;
     }
 
     function renderCrewView() {
@@ -1222,7 +1245,7 @@
                 <strong>${formatSignedCurrency(m.amount || 0)}</strong>${Number(m.amount) < 0 ? ' (Refund)' : ''} • ${escCoreHtml(m.post_date || 'No Date')}
               </div>
             </div>
-            <span class="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold text-[11px] shrink-0 shadow-xs">
+            <span class="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold text-[11px] shrink-0 shadow-sm">
               📷 Upload
             </span>
           </button>
@@ -1401,7 +1424,7 @@
                 <div class="text-[11px] text-slate-400 flex flex-wrap items-center gap-1.5">
                   ${fields.date ? `<span>${fields.date}</span>` : redFieldBadge('Date')}
                   ${job ? `<span class="text-emerald-300 font-semibold">• ${escCoreHtml(job.name)}${job.isCustom ? ' (Manual)' : ''}</span>` : redFieldBadge('Job Name')}
-                  ${cc ? `<span class="text-indigo-300 font-semibold">• ${escCoreHtml(cc.name)}</span>` : redFieldBadge('Cost Code')}
+                  ${cc ? `<span class="text-indigo-300 font-semibold">• ${escCoreHtml(formatReceiptCcLabel(cc))}</span>` : redFieldBadge('Cost Code')}
                 </div>
               </div>
             </div>
