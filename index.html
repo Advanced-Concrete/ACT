@@ -43,33 +43,52 @@
         </div>
         <div>
           <h1 class="text-lg font-extrabold text-white tracking-tight">ACT</h1>
-          <p class="text-xs text-slate-400">Select your name and enter your 4-digit PIN</p>
+          <p class="text-xs text-slate-400">Sign in with your username and password</p>
         </div>
       </div>
 
       <form onsubmit="handleLoginSubmit(event)" class="space-y-4">
         <div>
-          <label class="block text-xs font-bold text-slate-300 mb-1.5">Select User</label>
-          <select id="loginUserSelect" required class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-3 text-xs font-semibold text-white focus:outline-none focus:border-emerald-500"></select>
+          <label for="loginUsernameInput" class="block text-xs font-bold text-slate-300 mb-1.5">Username</label>
+          <input
+            type="text"
+            id="loginUsernameInput"
+            autocomplete="username"
+            autocapitalize="none"
+            autocorrect="off"
+            spellcheck="false"
+            placeholder="e.g. JD214"
+            required
+            class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-3 text-sm font-mono font-semibold text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+          />
         </div>
 
         <div>
           <div class="flex items-center justify-between mb-1.5">
-            <label class="text-xs font-bold text-slate-300">Login PIN</label>
+            <label for="loginPasswordInput" class="text-xs font-bold text-slate-300">Password</label>
           </div>
-          <input
-            type="password"
-            id="loginPinInput"
-            inputmode="numeric"
-            maxlength="4"
-            placeholder="••••"
-            required
-            class="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-center text-lg tracking-[0.5em] font-mono font-bold text-emerald-400 focus:outline-none focus:border-emerald-500"
-          />
+          <div class="flex gap-2">
+            <input
+              type="password"
+              id="loginPasswordInput"
+              autocomplete="current-password"
+              placeholder="Enter password"
+              required
+              class="flex-1 min-w-0 bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-3 text-sm font-semibold text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+            />
+            <button
+              type="button"
+              id="btnToggleLoginPwdVis"
+              onclick="toggleLoginPasswordVisibility()"
+              class="px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-xs font-semibold shrink-0 transition"
+            >
+              Show
+            </button>
+          </div>
         </div>
 
         <div id="loginErrorMsg" class="hidden p-2.5 rounded-xl bg-red-950/90 border border-red-500/60 text-red-200 text-xs font-semibold text-center">
-          Invalid PIN. Please check your 4-digit PIN.
+          Invalid username or password.
         </div>
 
         <label class="flex items-center justify-between gap-2 px-1 py-0.5 cursor-pointer select-none">
@@ -79,7 +98,7 @@
           </span>
         </label>
 
-        <button type="submit" class="w-full py-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white font-bold text-xs shadow-lg shadow-emerald-600/20 transition cursor-pointer">
+        <button id="loginSubmitBtn" type="submit" class="w-full py-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] disabled:opacity-60 text-white font-bold text-xs shadow-lg shadow-emerald-600/20 transition cursor-pointer">
           Sign In
         </button>
       </form>
@@ -92,7 +111,7 @@
   </section>
 
   <!-- TOP-LEFT SLIDE-OUT MENU DRAWER -->
-  <div id="sideMenuBackdrop" onclick="closeSideMenu()" class="fixed inset-0 z-50 hidden bg-black/70 backdrop-blur-xs transition-opacity"></div>
+  <div id="sideMenuBackdrop" onclick="closeSideMenu()" class="fixed inset-0 z-50 hidden bg-black/70 backdrop-blur-sm transition-opacity"></div>
   <aside id="sideMenuDrawer" class="fixed top-0 left-0 bottom-0 z-50 w-72 max-w-[85vw] bg-slate-900 border-r border-slate-800 shadow-2xl transform -translate-x-full transition-transform duration-200 ease-out flex flex-col justify-between">
     <div class="p-4 space-y-5 overflow-y-auto custom-scroll">
       <!-- Drawer Header -->
@@ -216,6 +235,9 @@
 
     <!-- Drawer Footer -->
     <div class="p-4 border-t border-slate-800 space-y-2">
+      <button onclick="openChangePasswordModal(false)" class="w-full py-2 px-3 rounded-xl bg-slate-950 hover:bg-slate-800 text-slate-300 hover:text-white border border-slate-700 font-semibold text-xs transition">
+        Change Password
+      </button>
       <button onclick="closeSideMenu(); logoutUser();" class="w-full py-2.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 font-bold text-xs transition">
         Switch User / Log Out
       </button>
@@ -226,7 +248,7 @@
   <header class="sticky top-0 z-40 bg-slate-900/95 backdrop-blur border-b border-slate-800 px-3 py-2.5">
     <div class="max-w-5xl mx-auto flex items-center justify-between gap-2">
       <div class="flex items-center gap-2.5 min-w-0">
-        <button onclick="openSideMenu()" aria-label="Open Menu" class="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 shadow-xs active:scale-95 transition flex items-center gap-1.5 shrink-0">
+        <button onclick="openSideMenu()" aria-label="Open Menu" class="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 shadow-sm active:scale-95 transition flex items-center gap-1.5 shrink-0">
           <svg class="w-5 h-5 text-emerald-400" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h16" />
           </svg>
@@ -551,45 +573,42 @@
         <div id="reconcileFeedContainer" class="space-y-2.5"></div>
       </div>
 
-      <!-- PAGE 2: EMPLOYEES & CARDS -->
+      <!-- PAGE 2: EMPLOYEES & CARDS (SAGE-SYNCED ROSTER) -->
       <div id="adminPage_employees" class="hidden max-w-xl mx-auto space-y-4">
         <div class="bg-slate-800 border border-slate-700 rounded-2xl p-5 space-y-4">
           <div class="flex items-start justify-between gap-2">
             <div>
               <h2 class="text-base font-bold text-white">Employees, Cards &amp; Access</h2>
-              <p class="text-xs text-slate-400 mt-0.5">Manage crew members, edit 4-digit card numbers, login PINs, or Sage Employee IDs, or toggle profiles to Inactive.</p>
+              <p class="text-xs text-slate-400 mt-0.5">
+                Synced automatically from Sage 300 CRE every 15 minutes. Tap <strong>Edit</strong> to customize display names, assign 4-digit credit cards, or reset a login password.
+              </p>
             </div>
-            <button type="button" onclick="document.getElementById('sageEmployeesCsvInput').click()" class="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-[11px] shrink-0 shadow transition">
-              Import Sage Employees CSV
+            <button type="button" onclick="pullFromSupabase(true)" class="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-700 text-emerald-400 border border-emerald-500/30 font-bold text-[11px] shrink-0 transition">
+              ↻ Refresh
             </button>
           </div>
 
-          <div class="grid grid-cols-4 gap-2">
-            <input type="text" id="newEmpName" placeholder="Employee Name" class="col-span-2 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white" />
-            <input type="text" maxlength="4" id="newCardLastFour" placeholder="Card Last 4" class="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-mono" />
-            <input type="text" maxlength="4" id="newEmpPin" placeholder="PIN (1234)" class="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-mono" />
-          </div>
-          <button onclick="addNewEmployeeCard()" class="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition">+ Add Employee Card</button>
+          <input
+            type="text"
+            id="adminEmpSearchInput"
+            placeholder="Search by name, username, Sage ID, or card #..."
+            oninput="handleAdminEmpSearchInput(this.value)"
+            class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500"
+          />
 
-          <div class="border-t border-slate-700 pt-4 space-y-2">
-            <label class="block text-xs font-bold text-slate-300">Bulk Paste Roster (<code class="text-emerald-300">Name, 1234</code>)</label>
-            <textarea id="bulkPasteRoster" rows="3" placeholder="Employee Name, 1234" class="w-full bg-slate-900 border border-slate-700 rounded-xl p-2.5 text-xs text-white font-mono"></textarea>
-            <button onclick="bulkImportRoster()" class="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow transition">Import Pasted List</button>
-          </div>
-
-          <div class="border-t border-slate-700 pt-4 space-y-2">
+          <div class="space-y-2">
             <div class="flex items-center justify-between">
               <span class="text-xs font-bold text-slate-300">Employee Roster</span>
               <span id="rosterSummaryBadge" class="text-[11px] text-slate-400 font-semibold"></span>
             </div>
-            <div class="max-h-96 overflow-y-auto custom-scroll">
+            <div class="max-h-[28rem] overflow-y-auto custom-scroll">
               <table class="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr class="border-b border-slate-700 text-slate-400 uppercase text-[10px]">
-                    <th class="py-2 px-2">Employee &amp; Status</th>
+                    <th class="py-2 px-2">Employee &amp; Username</th>
                     <th class="py-2 px-1.5">Card #</th>
-                    <th class="py-2 px-1.5">PIN</th>
-                    <th class="py-2 px-2 text-right">Actions</th>
+                    <th class="py-2 px-1.5">Kiosk PIN</th>
+                    <th class="py-2 px-2 text-right">Action</th>
                   </tr>
                 </thead>
                 <tbody id="rosterTableBody" class="divide-y divide-slate-700/60"></tbody>
@@ -599,55 +618,32 @@
         </div>
       </div>
 
-      <!-- PAGE 3: JOBS & COST CODES -->
+      <!-- PAGE 3: JOBS & STANDARD COST CODES (SAGE-SYNCED) -->
       <div id="adminPage_jobs" class="hidden max-w-xl mx-auto space-y-4">
         <div class="bg-slate-800 border border-slate-700 rounded-2xl p-5 space-y-5">
           <div class="flex items-center justify-between gap-2">
             <div>
-              <h2 class="text-base font-bold text-white">Jobs &amp; Cost Codes</h2>
-              <p class="text-xs text-slate-400 mt-0.5">Configure active job names and cost codes or sync directly from Sage CSV reports.</p>
+              <h2 class="text-base font-bold text-white">Jobs &amp; Standard Cost Codes</h2>
+              <p class="text-xs text-slate-400 mt-0.5">
+                Synced automatically from Sage 300 CRE every 15 minutes. All jobs share the standard cost code list; Sage job numbers stay hidden in the UI and export automatically to CSV.
+              </p>
             </div>
             <button onclick="openAdminPage('supabase_sage')" class="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-700 text-emerald-400 border border-emerald-500/30 font-bold text-[11px] shrink-0">
-              ☁ Cloud &amp; Sage Setup
+              ☁ Sync Status
             </button>
           </div>
 
-          <div class="p-3.5 rounded-xl bg-slate-900/90 border border-slate-700 space-y-2.5">
-            <div class="flex items-center justify-between">
-              <span class="text-xs font-bold text-indigo-300">Sage Accounting CSV Quick-Sync</span>
-              <span class="text-[10px] text-slate-400">Auto-maps Sage numbers &amp; descriptions</span>
-            </div>
-            <div class="grid grid-cols-3 gap-2">
-              <button type="button" onclick="document.getElementById('sageJobsCsvInput').click()" class="py-2 px-2 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-bold text-[11px] transition">
-                + Sage Jobs CSV
-              </button>
-              <button type="button" onclick="document.getElementById('sageCostCodesCsvInput').click()" class="py-2 px-2 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-bold text-[11px] transition">
-                + Cost Codes CSV
-              </button>
-              <button type="button" onclick="document.getElementById('sageEmployeesCsvInput').click()" class="py-2 px-2 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-bold text-[11px] transition">
-                + Employees CSV
-              </button>
-            </div>
-          </div>
-
           <div class="space-y-2.5">
-            <h3 class="text-xs font-bold uppercase tracking-wider text-slate-300">Job Names</h3>
-            <div id="adminCreateJobFormContainer">
-              <div class="flex gap-2">
-                <input type="text" id="newJobNameInput" placeholder="e.g. 26-104 Advancement Center" class="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white" />
-                <button onclick="addJobName()" class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs">+ Add</button>
-              </div>
-            </div>
-            <div id="adminJobsList" class="space-y-1.5 max-h-52 overflow-y-auto custom-scroll pt-1"></div>
+            <h3 class="text-xs font-bold uppercase tracking-wider text-slate-300">Jobs</h3>
+            <div id="adminJobsList" class="space-y-1.5 max-h-80 overflow-y-auto custom-scroll pt-1"></div>
           </div>
 
           <div class="border-t border-slate-700 pt-4 space-y-2.5">
-            <h3 class="text-xs font-bold uppercase tracking-wider text-slate-300">Cost Codes</h3>
-            <div class="flex gap-2">
-              <input type="text" id="newCostCodeInput" placeholder="e.g. 03-3000 Concrete" class="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white" />
-              <button onclick="addCostCode()" class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs">+ Add</button>
+            <div class="flex items-center justify-between gap-2">
+              <h3 class="text-xs font-bold uppercase tracking-wider text-slate-300">Standard Cost Codes</h3>
+              <span id="adminCostCodesCountBadge" class="text-[11px] font-mono text-emerald-400"></span>
             </div>
-            <div id="adminCostCodesList" class="space-y-1.5 max-h-52 overflow-y-auto custom-scroll pt-1"></div>
+            <div id="adminCostCodesList" class="space-y-1.5 max-h-64 overflow-y-auto custom-scroll pt-1"></div>
           </div>
         </div>
       </div>
@@ -688,7 +684,7 @@
         </div>
       </div>
 
-      <!-- PAGE 6: SUPABASE & SAGE MASTER SYNC -->
+      <!-- PAGE 6: SUPABASE & SAGE 300 CRE AUTOMATIC SYNC -->
       <div id="adminPage_supabase_sage" class="hidden max-w-xl mx-auto space-y-4">
         <div class="bg-slate-800 border border-slate-700 rounded-2xl p-5 space-y-5">
           <div class="flex items-center justify-between">
@@ -705,9 +701,9 @@
               <input type="text" id="sbUrlInput" placeholder="https://xyzcompany.supabase.co" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-emerald-500" />
             </div>
             <div>
-              <label class="block text-xs font-semibold text-slate-300 mb-1">Supabase Anon / Public Key</label>
+              <label class="block text-xs font-semibold text-slate-300 mb-1">Supabase Publishable Key</label>
               <div class="flex gap-2">
-                <input type="password" id="sbKeyInput" placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..." class="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-emerald-500" />
+                <input type="password" id="sbKeyInput" placeholder="sb_publishable_..." class="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-emerald-500" />
                 <button type="button" onclick="toggleSbKeyVisibility()" id="btnToggleSbKeyVis" class="px-3 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-700 text-slate-300 border border-slate-700 text-xs font-semibold">Show</button>
               </div>
             </div>
@@ -723,31 +719,20 @@
             <div id="sbDiagnosticResult" class="text-xs"></div>
           </div>
 
-          <div class="border-t border-slate-700 pt-5 space-y-3">
-            <div>
-              <h3 class="text-sm font-bold text-emerald-400">Sage Accounting CSV Data Extractor</h3>
-              <p class="text-xs text-slate-400 mt-0.5">Upload exported CSV reports from Sage 100 Contractor or Sage 300 CRE. Records are matched by Sage ID/Number so existing links, PINs, and card numbers stay intact.</p>
+          <div class="border-t border-slate-700 pt-5 space-y-2.5">
+            <div class="flex items-center justify-between gap-2">
+              <h3 class="text-sm font-bold text-emerald-400">Sage 300 CRE Automated Office Sync</h3>
+              <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-900 text-slate-300 border border-slate-700">Every 15 min</span>
             </div>
-
-            <input type="file" id="sageJobsCsvInput" accept=".csv,.txt" class="hidden" onchange="handleSageCsvImport(event, 'jobs')" />
-            <input type="file" id="sageCostCodesCsvInput" accept=".csv,.txt" class="hidden" onchange="handleSageCsvImport(event, 'cost_codes')" />
-            <input type="file" id="sageEmployeesCsvInput" accept=".csv,.txt" class="hidden" onchange="handleSageCsvImport(event, 'employees')" />
-
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              <button type="button" onclick="document.getElementById('sageJobsCsvInput').click()" class="p-3 rounded-xl bg-slate-900 hover:bg-slate-700 border border-slate-700 text-left space-y-1 transition">
-                <div class="text-xs font-bold text-white">1. Import Jobs CSV</div>
-                <div class="text-[10px] text-slate-400">Cols: Job #, Job Name, Status</div>
-              </button>
-              <button type="button" onclick="document.getElementById('sageCostCodesCsvInput').click()" class="p-3 rounded-xl bg-slate-900 hover:bg-slate-700 border border-slate-700 text-left space-y-1 transition">
-                <div class="text-xs font-bold text-white">2. Import Cost Codes</div>
-                <div class="text-[10px] text-slate-400">Cols: Cost Code #, Description</div>
-              </button>
-              <button type="button" onclick="document.getElementById('sageEmployeesCsvInput').click()" class="p-3 rounded-xl bg-slate-900 hover:bg-slate-700 border border-slate-700 text-left space-y-1 transition">
-                <div class="text-xs font-bold text-white">3. Import Employees</div>
-                <div class="text-[10px] text-slate-400">Cols: Emp ID, Name, Card Last 4</div>
+            <p class="text-xs text-slate-400">
+              Employees, active/closed jobs, and the 39 standard cost codes push automatically from the office PC into Supabase. Display nicknames, card assignments, and custom roles stay preserved across syncs.
+            </p>
+            <div class="p-3 rounded-xl bg-slate-900 border border-slate-700 flex items-center justify-between gap-2">
+              <div id="sageSyncStatusText" class="text-xs text-amber-300 font-semibold">Checking Sage sync status...</div>
+              <button type="button" onclick="pullFromSupabase(true)" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-bold shrink-0">
+                Refresh
               </button>
             </div>
-            <div id="sageImportStatusText" class="text-xs text-emerald-400 font-semibold"></div>
           </div>
         </div>
       </div>
@@ -982,7 +967,7 @@
       <div class="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 lg:flex-initial">
         <button id="bpActiveSheetPillBtn" type="button" title="Open Dropbox Browser to Switch Drawing"
           class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800/95 hover:bg-slate-700 border border-slate-700 text-left min-w-0 flex-1 lg:max-w-sm transition">
-          <span id="bpActiveSetSourceTag" class="text-[10px] font-mono uppercase px-1.5 py-0.2 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 shrink-0">PDF</span>
+          <span id="bpActiveSetSourceTag" class="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 shrink-0">PDF</span>
           <span id="bpActiveSheetPillText" class="text-xs font-mono font-bold text-amber-300 truncate">Select Blueprint...</span>
           <svg class="w-3.5 h-3.5 text-slate-400 shrink-0 ml-auto" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
             <polyline points="6 9 12 15 18 9"></polyline>
@@ -1043,11 +1028,11 @@
             <line x1="12" y1="15" x2="12" y2="3"></line>
           </svg>
           <span id="bpSaveOfflineLabel">Available Offline</span>
-          <span id="bpOfflineBadgePill" class="hidden text-[10px] font-mono uppercase px-1.5 py-0.2 rounded bg-slate-700 text-slate-300 border border-slate-600">OFF</span>
+          <span id="bpOfflineBadgePill" class="hidden text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-slate-700 text-slate-300 border border-slate-600">OFF</span>
         </button>
 
         <button id="bpOpenDropboxModalBtn" type="button" title="Browse Dropbox Blueprints &amp; Offline Library"
-          class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-sky-600 hover:bg-sky-500 text-white shadow-xs transition shrink-0">
+          class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-sky-600 hover:bg-sky-500 text-white shadow-sm transition shrink-0">
           <span id="bpStatusDot" class="w-2 h-2 rounded-full bg-amber-300 shrink-0"></span>
           <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"></path>
@@ -1101,7 +1086,7 @@
   </section>
 
   <!-- BLUEPRINTS MODAL 1: CREATE / EDIT CALLOUT LINK (ADMIN / PM / SUPERVISOR) -->
-  <div id="bpCalloutModal" class="hidden fixed inset-0 z-[65] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-4 text-slate-900">
+  <div id="bpCalloutModal" class="hidden fixed inset-0 z-[65] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4 text-slate-900">
     <div class="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-2xl overflow-hidden flex flex-col max-h-[92vh]">
       <div class="px-4 py-3 bg-slate-900 text-white flex items-center justify-between shrink-0">
         <div class="min-w-0">
@@ -1130,7 +1115,7 @@
 
           <div id="bpSmartMatchBanner" class="hidden px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-900 text-[11px] flex items-center justify-between gap-2">
             <span id="bpSmartMatchBannerText" class="font-semibold truncate">Auto-matched target</span>
-            <span class="font-mono text-[10px] uppercase px-1.5 py-0.2 rounded bg-emerald-200 text-emerald-950 font-bold shrink-0">Matched</span>
+            <span class="font-mono text-[10px] uppercase px-1.5 py-0.5 rounded bg-emerald-200 text-emerald-950 font-bold shrink-0">Matched</span>
           </div>
 
           <div class="flex-1 flex flex-col min-h-0">
@@ -1187,14 +1172,14 @@
         <button id="bpDeleteCalloutBtn" type="button" class="hidden px-3 py-1.5 rounded-xl text-xs font-bold bg-rose-100 hover:bg-rose-200 text-rose-800 border border-rose-300 transition">Delete Link</button>
         <div class="flex items-center gap-2 ml-auto">
           <button id="bpCancelCalloutModalBtn" type="button" class="px-3 py-1.5 rounded-xl text-xs font-semibold text-slate-700 hover:bg-slate-200 transition">Cancel</button>
-          <button id="bpSaveCalloutModalBtn" type="button" class="px-4 py-1.5 rounded-xl text-xs font-bold bg-sky-600 hover:bg-sky-500 text-white shadow-xs transition">Save Callout Link</button>
+          <button id="bpSaveCalloutModalBtn" type="button" class="px-4 py-1.5 rounded-xl text-xs font-bold bg-sky-600 hover:bg-sky-500 text-white shadow-sm transition">Save Callout Link</button>
         </div>
       </div>
     </div>
   </div>
 
   <!-- BLUEPRINTS MODAL 2: DROPBOX BROWSER & OFFLINE LIBRARY -->
-  <div id="bpDropboxModal" class="hidden fixed inset-0 z-[65] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-4 text-slate-900">
+  <div id="bpDropboxModal" class="hidden fixed inset-0 z-[65] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4 text-slate-900">
     <div class="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-3xl overflow-hidden flex flex-col max-h-[92vh]">
       <div class="px-4 py-3 bg-slate-900 text-white flex items-center justify-between gap-2 shrink-0">
         <div class="flex items-center gap-2 min-w-0">
@@ -1242,20 +1227,17 @@
   </div>
 
   <!-- ACT Application Modules (Loaded in dependency order) -->
+  <span id="kpiTotalCards" class="hidden"></span>
   <script src="error-logger.js?v=1"></script>
-    <span id="kpiTotalCards" class="hidden"></span>
-      <script src="app-core.js?v=22"></script>
+  <script src="app-core.js?v=23"></script>
   <script src="receipts-engine.js?v=4"></script>
   <script src="receipts-ui.js?v=2"></script>
   <script src="receipts-export.js?v=2"></script>
-
-
-
   <script src="pdf-forms.js?v=7"></script>
   <script src="pm-hub-roles.js?v=8"></script>
   <script src="blueprints.js?v=14"></script>
   <script src="blueprint-measure.js?v=8"></script>
-  <script src="session-persist.js?v=2"></script>
+  <script src="session-persist.js?v=3"></script>
   <script src="push-notify.js?v=4"></script>
   <script src="calendar.js?v=4"></script>
   <script src="documents.js?v=3"></script>
