@@ -1,28 +1,34 @@
 // =========================================================================
-// ACT MASTER - PERSISTENT LOGIN MODULE (session-persist.js)
+// ACT MASTER - PERSISTENT SESSION MODULE (session-persist.js)
 // Keeps users signed in across closed tabs, Home Screen PWA launches, and
-// device restarts for 90 days (sliding window) without storing plaintext PINs.
+// device restarts using server-issued opaque session tokens (30-day TTL).
 // - Dual-layer storage: localStorage + IndexedDB backup + Storage Persistence API
-// - Cold-start safe: waits for Supabase sync before revoking newly added users
-// - Automatically signs out if an Admin deactivates the user or changes their PIN
-// - Immediately clears both storage layers when "Switch User / Log Out" is tapped
+// - Never stores passwords, PINs, or password hashes in browser storage
+// - Validates token server-side via `act_validate_session` when online
+// - Supports seamless offline jobsite boot + background revalidation when online
+// - Revokes token server-side via `act_logout` on manual Sign Out
 // =========================================================================
 (function () {
   'use strict';
 
-  const SESSION_STORAGE_KEY = 'fieldops_saved_session';
-  const SESSION_IDB_NAME = 'ACT_PersistentSession_v1';
+  const LEGACY_STORAGE_KEY = 'fieldops_saved_session';
+  const SESSION_STORAGE_KEY = 'fieldops_saved_session_v2';
+  const SESSION_IDB_NAME = 'ACT_PersistentSession_v2';
   const SESSION_IDB_STORE = 'session';
   const SESSION_IDB_KEY = 'active';
-  const SESSION_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90-day sliding window
+  const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30-day window (matches server app_sessions)
 
-  let autoLoginCompleted = false;
-  let autoLoginRunning = false;
-  let isAutoRestoring = false;
+  let autoRestoreCompleted = false;
+  let autoRestoreRunning = false;
   let loggedOutManually = false;
+  let needsOnlineRevalidation = false;
   let restoreFallbackTimer = null;
 
-  // Ask iOS/Android/Chrome to protect this Home Screen app's storage from OS eviction
+  // Remove legacy v1 PIN-hash session key if present
+  try {
+    window.localStorage.removeItem(LEGACY_STORAGE_KEY);
+  } catch {}
+
   function requestPersistentStorage() {
     try {
       if (navigator.storage && typeof navigator.storage.persist === 'function') {
@@ -31,7 +37,6 @@
     } catch {}
   }
 
-  // Dedicated tiny IndexedDB mirror so login survives OS cache/localStorage sweeps
   function openSessionIdb() {
     return new Promise((resolve, reject) => {
       if (typeof indexedDB === 'undefined') {
@@ -88,8 +93,23 @@
     } catch {}
   }
 
-  function validateSessionRecord(parsed) {
-    if (!parsed || !parsed.userId || !parsed.pinHash) return null;
+  function sanitizeCachedEmployee(emp) {
+    if (!emp || typeof emp !== 'object' || !emp.id) return null;
+    const clean = { ...emp };
+    delete clean.pin;
+    delete clean.pin_hash;
+    delete clean.password_hash;
+    delete clean.ssn_last4;
+    return clean;
+  }
+
+  function validateRecordShape(parsed) {
+    if (!parsed || typeof parsed.sessionToken !== 'string' || !parsed.sessionToken.trim()) {
+      return null;
+    }
+    if (!parsed.employee || !parsed.employee.id) {
+      return null;
+    }
     if (parsed.expiresAt && Date.now() > Number(parsed.expiresAt)) {
       clearSavedSession();
       return null;
@@ -101,7 +121,7 @@
     try {
       const raw = window.localStorage.getItem(SESSION_STORAGE_KEY);
       if (!raw) return null;
-      return validateSessionRecord(JSON.parse(raw));
+      return validateRecordShape(JSON.parse(raw));
     } catch {
       return null;
     }
@@ -111,8 +131,7 @@
     const fromLs = readSavedSessionSync();
     if (fromLs) return fromLs;
 
-    // Fallback: recover from IndexedDB if OS evicted localStorage after restart
-    const fromIdb = validateSessionRecord(await idbReadSession());
+    const fromIdb = validateRecordShape(await idbReadSession());
     if (fromIdb) {
       try {
         window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(fromIdb));
@@ -122,52 +141,31 @@
     return null;
   }
 
-  function clearSavedSession() {
-    try {
-      window.localStorage.removeItem(SESSION_STORAGE_KEY);
-    } catch {}
-    idbDeleteSession().catch(() => {});
-  }
-
-  // Computes a one-way fingerprint of userId + PIN so plaintext PINs are never saved
-  async function hashUserPin(userId, pin) {
-    const input = `act-session-v1:${String(userId)}:${String(pin || '1234')}`;
-    try {
-      if (window.crypto && window.crypto.subtle) {
-        const bytes = new TextEncoder().encode(input);
-        const digest = await window.crypto.subtle.digest('SHA-256', bytes);
-        return Array.from(new Uint8Array(digest))
-          .map((b) => b.toString(16).padStart(2, '0'))
-          .join('');
-      }
-    } catch {}
-
-    // Deterministic fallback for non-HTTPS local testing
-    let h1 = 0x811c9dc5;
-    let h2 = 0x01000193;
-    for (let i = 0; i < input.length; i++) {
-      const ch = input.charCodeAt(i);
-      h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
-      h2 = Math.imul(h2 ^ ch, 0x85ebca6b) >>> 0;
-    }
-    return `fnv_${h1.toString(16)}_${h2.toString(16)}`;
-  }
-
-  async function saveUserSession(userId, pin) {
-    if (!userId) return;
+  async function saveSession(sessionToken, employee) {
+    const cleanEmp = sanitizeCachedEmployee(employee);
+    if (!sessionToken || !cleanEmp) return;
     try {
       requestPersistentStorage();
-      const pinHash = await hashUserPin(userId, pin);
       const record = {
-        userId: String(userId),
-        pinHash,
-        expiresAt: Date.now() + SESSION_TTL_MS
+        sessionToken: String(sessionToken),
+        employee: cleanEmp,
+        expiresAt: Date.now() + SESSION_TTL_MS,
+        savedAt: new Date().toISOString()
       };
       try {
         window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(record));
       } catch {}
       await idbWriteSession(record);
     } catch {}
+  }
+
+  function clearSavedSession() {
+    needsOnlineRevalidation = false;
+    try {
+      window.localStorage.removeItem(SESSION_STORAGE_KEY);
+      window.localStorage.removeItem(LEGACY_STORAGE_KEY);
+    } catch {}
+    idbDeleteSession().catch(() => {});
   }
 
   function setRestoringUi(showSpinner) {
@@ -179,166 +177,176 @@
     if (restoringEl) restoringEl.classList.toggle('hidden', !showSpinner);
   }
 
-  async function tryAutoLogin() {
-    if (autoLoginCompleted || autoLoginRunning || loggedOutManually) return;
+  function waitWithTimeout(promise, ms) {
+    if (!promise || typeof promise.then !== 'function') return Promise.resolve();
+    return Promise.race([
+      promise.catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, ms))
+    ]);
+  }
+
+  async function validateTokenWithServer(sessionToken) {
+    const sb = typeof supabaseClient !== 'undefined' ? supabaseClient : null;
+    if (!sb || navigator.onLine === false) {
+      return { status: 'offline' };
+    }
+    try {
+      const { data, error } = await sb.rpc('act_validate_session', {
+        p_session_token: sessionToken
+      });
+      if (error) {
+        return { status: 'network_error', error };
+      }
+      if (data && data.ok === true && data.employee && data.employee.id) {
+        return { status: 'valid', employee: sanitizeCachedEmployee(data.employee) };
+      }
+      return { status: 'invalid' };
+    } catch (err) {
+      return { status: 'network_error', error: err };
+    }
+  }
+
+  async function tryAutoRestore() {
+    if (autoRestoreCompleted || autoRestoreRunning || loggedOutManually) return;
 
     const loginScreen = document.getElementById('loginScreen');
-    const userSelect = document.getElementById('loginUserSelect');
-    const pinInput = document.getElementById('loginPinInput');
-    if (!loginScreen || !userSelect || !pinInput) return;
-
-    // Already signed in
+    if (!loginScreen) return;
     if (loginScreen.classList.contains('hidden')) {
-      autoLoginCompleted = true;
+      autoRestoreCompleted = true;
       return;
     }
 
-    // Wait until app-core.js has populated the employee dropdown
-    if (userSelect.options.length <= 1) return;
-
-    autoLoginRunning = true;
+    autoRestoreRunning = true;
 
     try {
       const saved = await readSavedSessionAsync();
       if (!saved) {
-        autoLoginCompleted = true;
+        autoRestoreCompleted = true;
         setRestoringUi(false);
         return;
       }
 
-      let expectedPin = '1234';
-      if (saved.userId !== 'ADMIN') {
-        const employees = typeof state !== 'undefined' && Array.isArray(state.employees)
-          ? state.employees
-          : [];
-        const emp = employees.find((e) => e.id === saved.userId);
+      setRestoringUi(true);
 
-        // Cold-start safety: if employee isn't in local cache yet, wait for Supabase sync
-        // instead of clearing the saved session prematurely
-        if (!emp) {
-          setRestoringUi(false);
-          return;
-        }
+      // Run initial app data boot and server session check concurrently for fast startup
+      const [validation] = await Promise.all([
+        validateTokenWithServer(saved.sessionToken),
+        waitWithTimeout(window._actBootReadyPromise, 6000)
+      ]);
 
-        // Auto-revoke immediately if employee was marked inactive
-        if (emp.active === false) {
-          autoLoginCompleted = true;
+      if (loggedOutManually) {
+        autoRestoreCompleted = true;
+        setRestoringUi(false);
+        return;
+      }
+
+      if (validation.status === 'invalid') {
+        autoRestoreCompleted = true;
+        clearSavedSession();
+        setRestoringUi(false);
+        return;
+      }
+
+      let activeEmployee = null;
+      let offlineFallback = false;
+
+      if (validation.status === 'valid') {
+        activeEmployee = validation.employee;
+        needsOnlineRevalidation = false;
+      } else {
+        // Offline or transient network hiccup — allow cached active user to open jobsite tools
+        if (saved.employee.active === false) {
+          autoRestoreCompleted = true;
           clearSavedSession();
           setRestoringUi(false);
           return;
         }
-        expectedPin = emp.pin || '1234';
+        activeEmployee = saved.employee;
+        offlineFallback = true;
+        needsOnlineRevalidation = true;
       }
 
-      // Auto-revoke if an Admin changed this user's PIN since last login
-      const currentHash = await hashUserPin(saved.userId, expectedPin);
-      if (currentHash !== saved.pinHash) {
-        autoLoginCompleted = true;
-        clearSavedSession();
-        setRestoringUi(false);
-        return;
-      }
-
-      // Confirm the option exists in the login dropdown
-      const optionExists = Array.from(userSelect.options).some((opt) => opt.value === saved.userId);
-      if (!optionExists) {
-        setRestoringUi(false);
-        return;
-      }
-
-      // Trigger ACT's native login flow so roles, PM Hub, and Blueprints initialize identically
       clearTimeout(restoreFallbackTimer);
-      isAutoRestoring = true;
-      userSelect.value = saved.userId;
-      pinInput.value = expectedPin;
-      if (typeof window.handleLoginSubmit === 'function') {
-        window.handleLoginSubmit({ preventDefault: function () {} });
-      }
-      pinInput.value = '';
-      isAutoRestoring = false;
-
-      if (loginScreen.classList.contains('hidden')) {
-        autoLoginCompleted = true;
-        // Slide expiration forward another 90 days across both localStorage & IndexedDB
-        saveUserSession(saved.userId, expectedPin).catch(() => {});
+      if (typeof window.completeAuthenticatedLogin === 'function') {
+        await window.completeAuthenticatedLogin(activeEmployee, saved.sessionToken, {
+          shouldKeep: true,
+          isRestore: true,
+          offlineFallback
+        });
+        autoRestoreCompleted = true;
+        if (!offlineFallback) {
+          saveSession(saved.sessionToken, activeEmployee).catch(() => {});
+        }
       } else {
-        autoLoginCompleted = true;
-        clearSavedSession();
+        setRestoringUi(false);
       }
     } catch (err) {
-      console.warn('ACT auto-login restore skipped:', err);
-      isAutoRestoring = false;
+      console.warn('ACT session restore skipped:', err);
+      setRestoringUi(false);
     } finally {
-      autoLoginRunning = false;
+      autoRestoreRunning = false;
+      clearTimeout(restoreFallbackTimer);
       setRestoringUi(false);
     }
   }
 
-  function installSessionHooks() {
-    requestPersistentStorage();
+  async function revalidateSessionOnReconnect() {
+    if (!needsOnlineRevalidation || loggedOutManually) return;
+    const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+    if (!token) return;
 
-    // 1. Hide login form behind a brief spinner if a saved session is waiting to restore
-    if (readSavedSessionSync()) {
-      setRestoringUi(true);
-      restoreFallbackTimer = setTimeout(() => {
-        setRestoringUi(false);
-      }, 6000);
+    const validation = await validateTokenWithServer(token);
+    if (validation.status === 'valid') {
+      needsOnlineRevalidation = false;
+      saveSession(token, validation.employee).catch(() => {});
+    } else if (validation.status === 'invalid') {
+      needsOnlineRevalidation = false;
+      clearSavedSession();
+      if (typeof window.logoutUser === 'function') {
+        window.logoutUser();
+      }
+      if (typeof showSimpleToast === 'function') {
+        showSimpleToast('Session expired or account deactivated. Please sign in again.', true);
+      }
     }
-
-    // 2. Wrap handleLoginSubmit to persist verified logins when checked
-    const prevLoginSubmit = window.handleLoginSubmit;
-    if (typeof prevLoginSubmit === 'function') {
-      window.handleLoginSubmit = function (event) {
-        const selectedUser = document.getElementById('loginUserSelect')?.value || '';
-        const enteredPin = (document.getElementById('loginPinInput')?.value || '').trim();
-        const keepBox = document.getElementById('loginKeepSignedIn');
-        const shouldKeep = keepBox ? Boolean(keepBox.checked) : true;
-
-        const result = prevLoginSubmit.apply(this, arguments);
-
-        if (!isAutoRestoring) {
-          const loginScreen = document.getElementById('loginScreen');
-          const loginSucceeded = Boolean(loginScreen && loginScreen.classList.contains('hidden'));
-          if (loginSucceeded && selectedUser) {
-            loggedOutManually = false;
-            autoLoginCompleted = true;
-            if (shouldKeep) {
-              saveUserSession(selectedUser, enteredPin).catch(() => {});
-            } else {
-              clearSavedSession();
-            }
-          }
-        }
-        return result;
-      };
-    }
-
-    // 3. Wrap logoutUser so "Switch User / Log Out" always clears both storage layers
-    const prevLogout = window.logoutUser;
-    if (typeof prevLogout === 'function') {
-      window.logoutUser = function () {
-        loggedOutManually = true;
-        autoLoginCompleted = true;
-        clearTimeout(restoreFallbackTimer);
-        clearSavedSession();
-        setRestoringUi(false);
-        return prevLogout.apply(this, arguments);
-      };
-    }
-
-    // 4. Wrap populateLoginUserDropdown so auto-login retries cleanly after cold-start Supabase sync
-    const prevPopulateDropdown = window.populateLoginUserDropdown;
-    if (typeof prevPopulateDropdown === 'function') {
-      window.populateLoginUserDropdown = function () {
-        const res = prevPopulateDropdown.apply(this, arguments);
-        tryAutoLogin();
-        return res;
-      };
-    }
-
-    // Fallback check in case app-core.js already finished populating before this script loaded
-    tryAutoLogin();
   }
 
-  installSessionHooks();
+  window.ACTSession = {
+    save: saveSession,
+    clear: clearSavedSession,
+    readSync: readSavedSessionSync,
+    readAsync: readSavedSessionAsync,
+    tryAutoRestore,
+    markManualLogout: () => {
+      loggedOutManually = true;
+      autoRestoreCompleted = true;
+      clearTimeout(restoreFallbackTimer);
+      clearSavedSession();
+      setRestoringUi(false);
+    },
+    markManualLogin: () => {
+      loggedOutManually = false;
+      autoRestoreCompleted = true;
+      needsOnlineRevalidation = false;
+    }
+  };
+
+  requestPersistentStorage();
+
+  if (readSavedSessionSync()) {
+    setRestoringUi(true);
+    restoreFallbackTimer = setTimeout(() => {
+      setRestoringUi(false);
+    }, 7000);
+  }
+
+  window.addEventListener('online', () => {
+    revalidateSessionOnReconnect().catch(() => {});
+  });
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => tryAutoRestore());
+  } else {
+    tryAutoRestore();
+  }
 })();
