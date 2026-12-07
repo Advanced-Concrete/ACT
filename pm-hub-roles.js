@@ -1,6 +1,9 @@
 // =========================================================================
-    // 4-TIER USER HIERARCHY (ADMIN / PM / SUPERVISOR / CREW) & PM PROJECT HUB
-    // =========================================================================
+// 4-TIER USER HIERARCHY (ADMIN / PM / SUPERVISOR / CREW) & PM PROJECT HUB
+// - Safe explicit `employees` columns (Phase 3 RLS/column-grant compatible)
+// - Paginated Supabase pulls via `fetchAllSupabaseRows`
+// - Role & Job PM updates routed through `actUpdateEmployee` / `actUpdateJob`
+// =========================================================================
     let jobTimeEntries = [];
     let activePmPortalTab = 'docs';
     let adminViewingPersonalCard = false;
@@ -27,6 +30,15 @@
       'gary salyers':  { role: 'supervisor', email: '' },
       'grant gilbert': { role: 'supervisor', email: '' }
     };
+
+    function escPmHtml(str) {
+      if (typeof escCoreHtml === 'function') return escCoreHtml(str);
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
 
     function invalidateRolesSyncCache() {
       _rolesCacheRaw = null;
@@ -65,7 +77,6 @@
           _rolesCacheMeta = meta;
         }
 
-        // Auto-heal stale 'crew' entries from the SQL DEFAULT 'crew' column migration
         if (!meta.v3_fixed) {
           meta.empRoles = meta.empRoles || {};
           Object.entries(APPOINTED_ROLE_DEFAULTS).forEach(([lowerName, cfg]) => {
@@ -90,10 +101,13 @@
         if (meta.empRoles && empsRef) {
           empsRef.forEach(e => {
             const lowerName = (e.full_name || '').trim().toLowerCase();
+            const dbRole = (e.role || '').toLowerCase().trim();
             const saved = meta.empRoles[e.id] || meta.empRoles[e.full_name];
-            if (saved && saved.role && (saved.role !== 'crew' || saved.explicitly_saved)) {
+            if (dbRole === 'admin' || dbRole === 'pm' || dbRole === 'supervisor') {
+              if (saved?.email && !e.email) e.email = saved.email;
+            } else if (saved && saved.role && (saved.role !== 'crew' || saved.explicitly_saved)) {
               e.role = saved.role;
-              if (saved.email) e.email = saved.email;
+              if (saved.email && !e.email) e.email = saved.email;
             } else if (APPOINTED_ROLE_DEFAULTS[lowerName]) {
               e.role = APPOINTED_ROLE_DEFAULTS[lowerName].role;
               if (APPOINTED_ROLE_DEFAULTS[lowerName].email && !e.email) {
@@ -107,9 +121,9 @@
           jobsRef.forEach(j => {
             const saved = meta.jobPms[j.id] || meta.jobPms[j.name];
             if (saved) {
-              if (saved.pm_name) j.pm_name = saved.pm_name;
-              if (saved.pm_email) j.pm_email = saved.pm_email;
-              if (saved.pm_employee_id) j.pm_employee_id = saved.pm_employee_id;
+              if (!j.pm_name && saved.pm_name) j.pm_name = saved.pm_name;
+              if (!j.pm_email && saved.pm_email) j.pm_email = saved.pm_email;
+              if (!j.pm_employee_id && saved.pm_employee_id) j.pm_employee_id = saved.pm_employee_id;
             }
           });
         }
@@ -156,8 +170,11 @@
         rec.project_name
       ].filter(v => v !== undefined && v !== null && String(v).trim() !== '').map(v => String(v).trim());
 
-      const jobs = state.jobs || [];
+      const jobs = (Array.isArray(state.allJobs) && state.allJobs.length) ? state.allJobs : (state.jobs || []);
       for (const candidate of rawCandidates) {
+        if (typeof window.isCustomEntryId === 'function' && window.isCustomEntryId(candidate)) {
+          return { jobId: candidate, jobName: window.getCustomEntryText(candidate) };
+        }
         const lower = candidate.toLowerCase();
         const byId = jobs.find(j => String(j.id || '').toLowerCase() === lower);
         if (byId) return { jobId: byId.id, jobName: (byId.name || '').trim() };
@@ -175,7 +192,6 @@
       };
     }
 
-    // Remove static Payroll menu item & upgrade PM Hub into a compact 3-column utility layout
     function stripPayrollUiFromPmHub() {
       const prMenuBtn = document.getElementById('menuFeatPayroll');
       if (prMenuBtn) {
@@ -200,8 +216,8 @@
           <div class="bg-slate-900 border border-slate-800 rounded-xl p-3 space-y-2.5">
             <div class="flex items-center justify-between gap-2">
               <div class="min-w-0">
-                <div id="pmHubEyebrow" class="text-[10px] font-bold uppercase tracking-wider text-sky-400 truncate">${prevEye}</div>
-                <h1 id="pmHubMainHeading" class="text-base font-extrabold text-white truncate leading-tight">${prevHeading}</h1>
+                <div id="pmHubEyebrow" class="text-[10px] font-bold uppercase tracking-wider text-sky-400 truncate">${escPmHtml(prevEye)}</div>
+                <h1 id="pmHubMainHeading" class="text-base font-extrabold text-white truncate leading-tight">${escPmHtml(prevHeading)}</h1>
               </div>
 
               <div id="pmAdminManageWrap" class="relative shrink-0 hidden">
@@ -211,17 +227,13 @@
                 </button>
                 <div id="pmAdminManageMenu"
                   class="hidden absolute right-0 mt-1.5 w-52 rounded-xl bg-slate-900 border border-slate-700 shadow-2xl p-1.5 space-y-1 z-40">
-                  <button type="button" onclick="closePmManageMenu(); openNewJobWithPmModal();"
-                    class="w-full px-2.5 py-2 rounded-lg hover:bg-slate-800 text-left text-xs font-bold text-emerald-300 flex items-center gap-2">
-                    <span>＋</span><span>New Job & Assign PM</span>
-                  </button>
                   <button type="button" onclick="closePmManageMenu(); openAssignPmToExistingJobsModal();"
                     class="w-full px-2.5 py-2 rounded-lg hover:bg-slate-800 text-left text-xs font-semibold text-slate-200 flex items-center gap-2">
                     <span>✎</span><span>Edit Job PMs / Emails</span>
                   </button>
                   <button type="button" onclick="closePmManageMenu(); openUserRolesManagerModal();"
                     class="w-full px-2.5 py-2 rounded-lg hover:bg-slate-800 text-left text-xs font-semibold text-slate-200 flex items-center gap-2">
-                    <span>👥</span><span>User Levels & Roles</span>
+                    <span>👥</span><span>User Levels &amp; Roles</span>
                   </button>
                 </div>
               </div>
@@ -312,10 +324,27 @@
 
       if (supabaseClient && isOnline) {
         try {
+          const safeCols = window.SAFE_EMPLOYEE_COLUMNS || 'id, sage_emp_id, full_name, sage_name, username, role, active, email, can_self_clock, default_work_class_id, hire_date, pto_bal, pto_override, last_anniversary_grant_year';
+          const fetchRows = typeof window.fetchAllSupabaseRows === 'function' ? window.fetchAllSupabaseRows : null;
+
           const [jobsRes, empRes, timeRes, metaRes] = await Promise.all([
-            supabaseClient.from('jobs').select('*').eq('active', true).order('name').limit(5000),
-            supabaseClient.from('employees').select('*').order('full_name'),
-            supabaseClient.from('job_time_entries').select('*').order('work_date', { ascending: false }),
+            fetchRows
+              ? fetchRows('jobs', {
+                  filter: q => q.eq('active', true),
+                  orders: [{ column: 'name', ascending: true }]
+                })
+              : supabaseClient.from('jobs').select('*').eq('active', true).order('name'),
+            fetchRows
+              ? fetchRows('employees', {
+                  select: safeCols,
+                  orders: [{ column: 'full_name', ascending: true }]
+                })
+              : supabaseClient.from('employees').select(safeCols).order('full_name'),
+            fetchRows
+              ? fetchRows('job_time_entries', {
+                  orders: [{ column: 'work_date', ascending: false, nullsFirst: false }]
+                })
+              : supabaseClient.from('job_time_entries').select('*').order('work_date', { ascending: false }),
             supabaseClient.from('app_settings').select('ocr_api_key').eq('id', 'roles_pm_meta').maybeSingle()
           ]);
 
@@ -325,7 +354,7 @@
               invalidateRolesSyncCache();
             } catch (e) {}
           }
-          if (!jobsRes.error && jobsRes.data?.length) {
+          if (!jobsRes.error && Array.isArray(jobsRes.data)) {
             state.jobs = jobsRes.data;
             if (!Array.isArray(state.allJobs) || state.allJobs.length === 0) {
               state.allJobs = jobsRes.data.map(j => ({ ...j, active: j.active !== false }));
@@ -339,10 +368,10 @@
               });
             }
           }
-          if (!empRes.error && empRes.data?.length) {
+          if (!empRes.error && Array.isArray(empRes.data)) {
             state.employees = empRes.data;
           }
-          if (!timeRes.error && timeRes.data) {
+          if (!timeRes.error && Array.isArray(timeRes.data)) {
             jobTimeEntries = timeRes.data;
             try { localStorage.setItem('fieldops_job_time_entries', JSON.stringify(jobTimeEntries)); } catch (e) {}
           }
@@ -391,7 +420,6 @@
       if (!receiptsBtn || !receiptsBtn.parentNode) return;
       const mainFeaturesContainer = receiptsBtn.parentNode;
 
-      // Move Field Forms & Time Cards out of #drawerAdminFutureFeatures into the main FEATURES list
       ['menuFeatForms', 'menuFeatTimecards'].forEach(id => {
         const btn = document.getElementById(id);
         if (btn && btn.parentNode !== mainFeaturesContainer) {
@@ -443,7 +471,7 @@
         roleBtn.innerHTML = `
           <span class="flex items-center gap-2.5">
             <svg class="w-4 h-4 text-amber-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z"/></svg>
-            User Levels & Roles
+            User Levels &amp; Roles
           </span>
           <span class="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px] font-mono">Admin</span>
         `;
@@ -501,7 +529,6 @@
 
       syncPmHubAdminControls();
 
-      // Ensure the Side Menu's upper scrollable container & FEATURES list are never hidden
       const drawer = document.getElementById('sideMenuDrawer');
       if (drawer) {
         Array.from(drawer.children).forEach(child => child.classList.remove('hidden'));
@@ -549,12 +576,11 @@
 
       const myCardBtn = document.getElementById('menuFeatMyPersonalCard');
       if (myCardBtn) {
-        if (isAdmin && emp) {
-          const empCards = (state.cards || []).filter(c => (c.assigned_employee_id || c.employee_id) === emp.id);
-          const cNum = empCards.length ? (empCards[0].last_four || empCards[0].last4 || '') : '';
-          const last4 = cNum ? ` (•••• ${cNum})` : '';
+        const empCards = emp ? (state.cards || []).filter(c => (c.assigned_employee_id || c.employee_id) === emp.id) : [];
+        const cNum = empCards.length ? String(empCards[0].last_four || empCards[0].last4 || '').trim() : '';
+        if (isAdmin && emp && cNum) {
           const lbl = document.getElementById('menuMyCardLabel');
-          if (lbl) lbl.textContent = `My Personal Card${last4}`;
+          if (lbl) lbl.textContent = `My Personal Card (•••• ${cNum})`;
           myCardBtn.classList.remove('hidden');
         } else {
           myCardBtn.classList.add('hidden');
@@ -572,7 +598,7 @@
       if (futureWrap) futureWrap.classList.toggle('hidden', !(isAdmin || isPmOrSupv));
 
       const tcBtn = document.getElementById('menuFeatTimecards');
-      if (tcBtn) tcBtn.classList.toggle('hidden', !(isAdmin || isPmOrSupv));
+      if (tcBtn) tcBtn.classList.remove('hidden');
 
       const roleMenuBtn = document.getElementById('menuFeatUserRoles');
       if (roleMenuBtn) roleMenuBtn.classList.toggle('hidden', !isAdmin);
@@ -591,21 +617,22 @@
       if (quickBar) {
         if (!isLoggedOut && !isAdmin && isPmOrSupv && emp) {
           const empCards = (state.cards || []).filter(c => (c.assigned_employee_id || c.employee_id) === emp.id);
-          const cNum = empCards.length ? (empCards[0].last_four || empCards[0].last4 || '') : '';
-          const cardSuffix = cNum ? ` •••• ${cNum}` : '';
+          const cNum = empCards.length ? String(empCards[0].last_four || empCards[0].last4 || '').trim() : '';
           quickBar.classList.remove('hidden');
           quickBar.innerHTML = `
             <div class="flex items-center gap-2 min-w-0">
               <span class="px-2 py-0.5 rounded border text-[10px] font-extrabold shrink-0 ${roleInfo.badgeClass}">${roleInfo.short}</span>
-              <span class="text-xs font-bold text-white truncate">${emp.full_name}</span>
+              <span class="text-xs font-bold text-white truncate">${escPmHtml(emp.full_name)}</span>
             </div>
             <div class="flex items-center gap-1.5">
               <button type="button" onclick="selectMenuFeature('pm_portal')" class="h-8 px-2.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-extrabold text-xs">
                 PM Hub
               </button>
-              <button type="button" onclick="openMyPersonalCardView()" class="h-8 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 font-bold text-xs">
-                My Card${cardSuffix}
-              </button>
+              ${cNum ? `
+                <button type="button" onclick="openMyPersonalCardView()" class="h-8 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 font-bold text-xs">
+                  My Card •••• ${escPmHtml(cNum)}
+                </button>
+              ` : ''}
               <button type="button" onclick="selectMenuFeature('forms')" class="h-8 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-bold text-xs">
                 Forms
               </button>
@@ -730,9 +757,6 @@
       document.getElementById('viewPmPortal')?.classList.add('hidden');
       if (_baseOpenAdminPage) _baseOpenAdminPage(pageKey);
       refreshRoleUiVisibility();
-      if (pageKey === 'jobs') {
-        setTimeout(checkUnassignedJobsForPmPrompt, 200);
-      }
     };
 
     (function initRolesAndPmModuleImmediately() {
@@ -743,7 +767,6 @@
       refreshRoleUiVisibility();
       setTimeout(async () => {
         await loadPmPortalData();
-        hookNewJobInputsForPmPrompt();
         ensureCleanPmPortalLayout();
         stripPayrollUiFromPmHub();
         refreshRoleUiVisibility();
@@ -751,7 +774,7 @@
     })();
 
     // =========================================================================
-    // 4. ADMIN USER LEVELS & ROLES MODAL (SEARCHABLE + PINNED FOOTER + COMPACT)
+    // 4. ADMIN USER LEVELS & ROLES MODAL (RPC-BACKED, SEARCHABLE, PINNED FOOTER)
     // =========================================================================
     window.filterUserRolesModalList = function(query) {
       const q = String(query || '').trim().toLowerCase();
@@ -800,13 +823,13 @@
             ${emps.map(e => {
               const role = getEmployeeRole(e);
               const showEmail = role === 'pm' || role === 'admin' || Boolean((e.email || '').trim());
-              const searchKey = `${(e.full_name || '').toLowerCase()} ${role}`;
+              const searchKey = `${(e.full_name || '').toLowerCase()} ${(e.username || '').toLowerCase()} ${role}`;
               return `
-                <div data-role-row="1" data-search-text="${searchKey.replace(/"/g, '&quot;')}"
+                <div data-role-row="1" data-search-text="${escPmHtml(searchKey)}"
                   class="p-2 rounded-lg bg-slate-950 border border-slate-800 space-y-1.5">
                   <div class="flex items-center justify-between gap-2">
                     <div class="font-bold text-white truncate min-w-0 flex-1">
-                      ${e.full_name}
+                      ${escPmHtml(e.full_name)}
                       ${e.active === false ? `<span class="text-[10px] text-red-400 ml-1">(Inactive)</span>` : ''}
                     </div>
                     <select id="roleSelect_${e.id}" onchange="onRoleSelectChange('${e.id}', this.value)"
@@ -818,7 +841,7 @@
                     </select>
                   </div>
                   <div id="roleEmailWrap_${e.id}" class="${showEmail ? '' : 'hidden'}">
-                    <input type="email" id="roleEmail_${e.id}" value="${(e.email || '').replace(/"/g, '&quot;')}"
+                    <input type="email" id="roleEmail_${e.id}" value="${escPmHtml(e.email || '')}"
                       placeholder="Email for PDF / PM routing"
                       class="w-full h-8 bg-slate-900 border border-slate-700 rounded-md px-2.5 text-white font-mono text-[11px] focus:outline-none focus:border-sky-500" />
                   </div>
@@ -832,7 +855,7 @@
 
           <!-- Pinned Footer (Never Clips) -->
           <div class="shrink-0 flex gap-2 pt-2.5 border-t border-slate-800">
-            <button onclick="saveAllUserRoles()" class="flex-1 h-10 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold shadow">
+            <button id="btnSaveAllUserRoles" onclick="saveAllUserRoles()" class="flex-1 h-10 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold shadow">
               Save All Levels
             </button>
             <button onclick="closeModal()" class="px-4 h-10 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold border border-slate-700">
@@ -845,36 +868,73 @@
     };
 
     window.saveAllUserRoles = async function() {
+      if (getActiveUserEffectiveRole() !== 'admin') {
+        return showSimpleToast('Only Administrators can change user levels', true);
+      }
+      const saveBtn = document.getElementById('btnSaveAllUserRoles');
+      if (saveBtn) {
+        saveBtn.disabled = true;
+        saveBtn.textContent = 'Saving...';
+      }
+
+      const changedEmps = [];
+      const changedJobEmails = [];
+
       (state.employees || []).forEach(e => {
         const rSel = document.getElementById(`roleSelect_${e.id}`);
         const emInp = document.getElementById(`roleEmail_${e.id}`);
-        if (rSel) e.role = rSel.value;
-        if (emInp) e.email = emInp.value.trim() || null;
+        const prevRole = getEmployeeRole(e);
+        const prevEmail = (e.email || '').trim();
+        const nextRole = rSel ? rSel.value : prevRole;
+        const nextEmail = emInp ? emInp.value.trim() : prevEmail;
+
+        if (nextRole !== prevRole || nextEmail !== prevEmail) {
+          e.role = nextRole;
+          e.email = nextEmail || null;
+          changedEmps.push({ id: e.id, patch: { role: nextRole, email: nextEmail || null } });
+        }
 
         if (e.email) {
           (state.jobs || []).forEach(j => {
             if ((j.pm_name || '').trim().toLowerCase() === (e.full_name || '').trim().toLowerCase() && !j.pm_email) {
               j.pm_email = e.email;
+              changedJobEmails.push({ id: j.id, patch: { pm_email: e.email } });
             }
           });
         }
       });
 
-      await persistRolesAndPmMeta();
-      if (supabaseClient && isOnline) {
-        try { await supabaseClient.from('employees').upsert(state.employees); } catch (e) {}
+      let rpcErrors = 0;
+      if (typeof window.actUpdateEmployee === 'function' && changedEmps.length > 0) {
+        for (let i = 0; i < changedEmps.length; i += 4) {
+          const slice = changedEmps.slice(i, i + 4);
+          const results = await Promise.all(slice.map(c => window.actUpdateEmployee(c.id, c.patch)));
+          results.forEach(res => { if (!res?.ok) rpcErrors += 1; });
+        }
       }
+
+      if (typeof window.actUpdateJob === 'function' && changedJobEmails.length > 0) {
+        for (let i = 0; i < changedJobEmails.length; i += 4) {
+          const slice = changedJobEmails.slice(i, i + 4);
+          await Promise.all(slice.map(c => window.actUpdateJob(c.id, c.patch)));
+        }
+      }
+
+      await persistRolesAndPmMeta();
       await saveState();
       refreshRoleUiVisibility();
       closeModal();
       if (!document.getElementById('viewPmPortal')?.classList.contains('hidden')) {
         initPmPortalView();
       }
-      showSimpleToast('User Levels & Roles Updated!', false);
+      showSimpleToast(
+        rpcErrors > 0 ? `Saved with ${rpcErrors} server sync warning(s)` : 'User Levels & Roles Updated!',
+        rpcErrors > 0
+      );
     };
 
     // =========================================================================
-    // 5. JOB CREATION & PM ASSIGNMENT (STRICTLY ADMINS ONLY)
+    // 5. JOB PM ASSIGNMENT (RPC-BACKED, SEARCHABLE, STRICTLY ADMINS ONLY)
     // =========================================================================
     function getAppointedPmList() {
       const allEmps = state.employees || [];
@@ -885,197 +945,65 @@
       return pmsAndAdmins.length ? pmsAndAdmins : allEmps;
     }
 
-    function hookNewJobInputsForPmPrompt() {
-      document.querySelectorAll('button').forEach(btn => {
-        const oc = btn.getAttribute('onclick') || '';
-        if (oc.includes('addJob') || oc.includes('createJob')) {
-          btn.setAttribute('onclick', 'interceptAddJobWithPmPrompt()');
-        }
+    window.filterJobPmModalList = function(query) {
+      const q = String(query || '').trim().toLowerCase();
+      const rows = document.querySelectorAll('#jobPmModalListContainer [data-job-pm-row]');
+      let visibleCount = 0;
+      rows.forEach(row => {
+        const hay = row.getAttribute('data-search-text') || '';
+        const match = !q || hay.includes(q);
+        row.classList.toggle('hidden', !match);
+        if (match) visibleCount += 1;
       });
-    }
-
-    function interceptAddJobWithPmPrompt() {
-      if (getActiveUserEffectiveRole() !== 'admin') {
-        return showSimpleToast('Only Administrators can create jobs.', true);
-      }
-      const nameInp = document.getElementById('newJobNameInput') || document.getElementById('newJobInput') || document.getElementById('jobNameInput');
-      const prefilledJobName = nameInp ? nameInp.value.trim() : '';
-      openNewJobWithPmModal(prefilledJobName);
-    }
-
-    window.autoFillModalPmEmail = function(selectedName) {
-      const nameInp = document.getElementById('modalNewJobPmName');
-      const emailInp = document.getElementById('modalNewJobPmEmail');
-      if (nameInp && selectedName) nameInp.value = selectedName;
-
-      const emp = (state.employees || []).find(e => (e.full_name || '').toLowerCase() === (selectedName || '').toLowerCase());
-      if (emp && emp.email && emailInp) {
-        emailInp.value = emp.email;
-        return;
-      }
-      const existingJobWithPm = (state.jobs || []).find(
-        j => (j.pm_name || '').toLowerCase() === (selectedName || '').toLowerCase() && j.pm_email
-      );
-      if (existingJobWithPm && emailInp) {
-        emailInp.value = existingJobWithPm.pm_email;
-      }
+      const emptyEl = document.getElementById('jobPmModalEmptySearch');
+      if (emptyEl) emptyEl.classList.toggle('hidden', visibleCount > 0);
     };
 
-    window.openNewJobWithPmModal = function openNewJobWithPmModal(prefilledJobName = '') {
+    window.openAssignPmToExistingJobsModal = function openAssignPmToExistingJobsModal() {
       if (getActiveUserEffectiveRole() !== 'admin') {
-        return showSimpleToast('Only Administrators can create jobs.', true);
+        return showSimpleToast('Only Administrators can edit job PMs.', true);
       }
+      const jobs = [...(state.jobs || [])]
+        .filter(j => j.active !== false)
+        .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
       const pmCandidates = getAppointedPmList();
-      const otherEmps = (state.employees || []).filter(e => !pmCandidates.includes(e));
-
-      const empOptions =
-        `<option value="">-- Select Project Manager --</option>` +
-        `<optgroup label="Appointed Project Managers & Admins">` +
-        pmCandidates.map(e => `<option value="${e.full_name.replace(/"/g, '&quot;')}">${e.full_name} (${USER_ROLE_LABELS[getEmployeeRole(e)].label})</option>`).join('') +
-        `</optgroup>` +
-        (otherEmps.length ? `<optgroup label="Other Roster Users">` + otherEmps.map(e => `<option value="${e.full_name.replace(/"/g, '&quot;')}">${e.full_name}</option>`).join('') + `</optgroup>` : '');
-
-      document.getElementById('modalTitle').textContent = 'Add Job & Assign PM';
-      document.getElementById('modalBody').innerHTML = `
-        <div class="space-y-3 text-xs">
-          <div>
-            <label class="block font-bold text-slate-300 mb-1">Job Description / Name <span class="text-emerald-400">*</span></label>
-            <input type="text" id="modalNewJobName" value="${prefilledJobName.replace(/"/g, '&quot;')}" placeholder="e.g. Bingham Elementary" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white font-semibold" />
-          </div>
-
-          <div class="p-3 rounded-lg bg-slate-950 border border-slate-800 space-y-2.5">
-            <div class="flex items-center justify-between">
-              <span class="text-[11px] font-bold uppercase tracking-wider text-sky-400">Project Manager (Required)</span>
-              <button type="button" onclick="openUserRolesManagerModal()" class="text-[11px] text-slate-300 underline">Manage Roles</button>
-            </div>
-            <div>
-              <label class="block text-slate-400 mb-1">Select Project Manager</label>
-              <select onchange="autoFillModalPmEmail(this.value)" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white">
-                ${empOptions}
-              </select>
-            </div>
-            <div>
-              <label class="block font-bold text-slate-300 mb-1">PM Name <span class="text-emerald-400">*</span></label>
-              <input type="text" id="modalNewJobPmName" placeholder="e.g. Eddie Varner" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white font-semibold" />
-            </div>
-            <div>
-              <label class="block font-bold text-slate-300 mb-1">PM Email (Default for PDF Forms) <span class="text-emerald-400">*</span></label>
-              <input type="email" id="modalNewJobPmEmail" placeholder="eddie@advconcrete.com" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white font-mono" />
-            </div>
-          </div>
-
-          <div class="flex gap-2 pt-1">
-            <button onclick="saveNewJobWithPm()" class="flex-1 h-10 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold shadow">
-              Save Job & Assign PM
-            </button>
-            <button onclick="closeModal()" class="px-4 h-10 rounded-lg bg-slate-800 text-slate-300 font-bold border border-slate-700">
-              Cancel
-            </button>
-          </div>
-        </div>
-      `;
-      document.getElementById('appModal').classList.remove('hidden');
-    }
-
-    async function saveNewJobWithPm() {
-      if (getActiveUserEffectiveRole() !== 'admin') {
-        return showSimpleToast('Only Administrators can create jobs.', true);
-      }
-      const rawName = document.getElementById('modalNewJobName')?.value.trim();
-      const pmName = document.getElementById('modalNewJobPmName')?.value.trim();
-      const pmEmail = document.getElementById('modalNewJobPmEmail')?.value.trim();
-
-      if (!rawName) return showSimpleToast('Enter a Job Name', true);
-      if (!pmName) return showSimpleToast('Enter a Project Manager Name', true);
-      if (!pmEmail) return showSimpleToast('Enter the Project Manager Email', true);
-
-      const numMatch = rawName.match(/^([0-9]{2,4}[\-][0-9A-Za-z]+)\s+(.+)$/);
-      const sageJobNumber = numMatch ? numMatch[1].trim() : null;
-      const cleanJobName = numMatch ? numMatch[2].trim() : rawName;
-
-      const matchedEmp = (state.employees || []).find(e => (e.full_name || '').toLowerCase() === pmName.toLowerCase());
-      if (matchedEmp) {
-        if (!matchedEmp.email) matchedEmp.email = pmEmail;
-        if (getEmployeeRole(matchedEmp) === 'crew') matchedEmp.role = 'pm';
-      }
-
-      const newJob = {
-        id: 'job_' + Date.now(),
-        sage_job_number: sageJobNumber,
-        name: cleanJobName,
-        active: true,
-        pm_employee_id: matchedEmp ? matchedEmp.id : null,
-        pm_name: pmName,
-        pm_email: pmEmail
-      };
-
-      if (!Array.isArray(state.allJobs)) state.allJobs = [...(state.jobs || [])];
-      state.allJobs.push(newJob);
-      state.jobs.push(newJob);
-      state.jobs.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-
-      const oldInp = document.getElementById('newJobNameInput') || document.getElementById('newJobInput') || document.getElementById('jobNameInput');
-      if (oldInp) oldInp.value = '';
-
-      await persistRolesAndPmMeta();
-      if (supabaseClient && isOnline) {
-        try { await supabaseClient.from('jobs').upsert(newJob); } catch (e) {}
-      }
-      await saveState();
-      closeModal();
-      renderAll();
-      if (!document.getElementById('viewPmPortal')?.classList.contains('hidden')) {
-        initPmPortalView();
-      }
-      showSimpleToast(`Job "${cleanJobName}" Saved (PM: ${pmName})`, false);
-    }
-
-    function checkUnassignedJobsForPmPrompt() {
-      const unassigned = (state.jobs || []).filter(j => j.active !== false && (!j.pm_name || !j.pm_email));
-      if (unassigned.length > 0 && getActiveUserEffectiveRole() === 'admin') {
-        openAssignPmToExistingJobsModal(true);
-      }
-    }
-
-    window.openAssignPmToExistingJobsModal = function openAssignPmToExistingJobsModal(onlyUnassignedNotice = false) {
-      if (getActiveUserEffectiveRole() !== 'admin') {
-        return showSimpleToast('Only Administrators can edit jobs.', true);
-      }
-      const jobs = (state.jobs || []).filter(j => j.active !== false);
-      const pmCandidates = getAppointedPmList();
-      const empDatalist = `<datalist id="pmRosterList">${pmCandidates.map(e => `<option value="${e.full_name}">`).join('')}</datalist>`;
+      const empDatalist = `<datalist id="pmRosterList">${pmCandidates.map(e => `<option value="${escPmHtml(e.full_name)}">`).join('')}</datalist>`;
 
       document.getElementById('modalTitle').textContent = 'Edit Job PMs & Emails';
       document.getElementById('modalBody').innerHTML = `
         <div class="flex flex-col max-h-[72dvh] text-xs">
           ${empDatalist}
-          <div class="shrink-0 pb-2.5 border-b border-slate-800">
-            ${onlyUnassignedNotice ? `
-              <div class="p-2.5 rounded-lg bg-amber-500/15 border border-amber-500/50 text-amber-200">
-                <strong>Unassigned Jobs:</strong> Assign a PM and Email below so PDF forms and job spend route automatically.
-              </div>
-            ` : `
-              <p class="text-slate-400">Assign a Project Manager and Email to each job for automatic PDF routing and spend tracking.</p>
-            `}
+          <div class="shrink-0 pb-2.5 space-y-2 border-b border-slate-800">
+            <input type="search" id="jobPmModalSearchInput" oninput="filterJobPmModalList(this.value)"
+              placeholder="Search ${jobs.length} active jobs..."
+              class="w-full h-9 px-3 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-500" />
+            <p class="text-[11px] text-slate-400">Assign a Project Manager and Email to each job for automatic PDF routing and spend tracking.</p>
           </div>
 
-          <div class="flex-1 min-h-0 overflow-y-auto custom-scroll py-2 space-y-2 pr-0.5">
-            ${jobs.map(j => `
-              <div class="p-2.5 rounded-lg bg-slate-950 border ${(!j.pm_name || !j.pm_email) ? 'border-amber-500/60' : 'border-slate-800'} space-y-2">
-                <div class="font-bold text-white flex items-center justify-between gap-2">
-                  <span class="truncate">${j.name}</span>
-                  ${(!j.pm_name || !j.pm_email) ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 shrink-0">Needs PM</span>` : `<span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 shrink-0">✓ Assigned</span>`}
+          <div id="jobPmModalListContainer" class="flex-1 min-h-0 overflow-y-auto custom-scroll py-2 space-y-2 pr-0.5">
+            ${jobs.map(j => {
+              const searchKey = `${(j.name || '').toLowerCase()} ${(j.pm_name || '').toLowerCase()}`;
+              return `
+                <div data-job-pm-row="1" data-search-text="${escPmHtml(searchKey)}"
+                  class="p-2.5 rounded-lg bg-slate-950 border ${(!j.pm_name || !j.pm_email) ? 'border-amber-500/60' : 'border-slate-800'} space-y-2">
+                  <div class="font-bold text-white flex items-center justify-between gap-2">
+                    <span class="truncate">${escPmHtml(j.name)}</span>
+                    ${(!j.pm_name || !j.pm_email) ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 shrink-0">Needs PM</span>` : `<span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 shrink-0">✓ Assigned</span>`}
+                  </div>
+                  <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    <input type="text" list="pmRosterList" id="editJobPmName_${j.id}" value="${escPmHtml(j.pm_name || '')}" placeholder="PM Full Name" class="h-8 bg-slate-900 border border-slate-700 rounded-md px-2.5 text-white font-semibold" />
+                    <input type="email" id="editJobPmEmail_${j.id}" value="${escPmHtml(j.pm_email || '')}" placeholder="PM Email Address" class="h-8 bg-slate-900 border border-slate-700 rounded-md px-2.5 text-white font-mono text-[11px]" />
+                  </div>
                 </div>
-                <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                  <input type="text" list="pmRosterList" id="editJobPmName_${j.id}" value="${(j.pm_name || '').replace(/"/g, '&quot;')}" placeholder="PM Full Name" class="h-8 bg-slate-900 border border-slate-700 rounded-md px-2.5 text-white font-semibold" />
-                  <input type="email" id="editJobPmEmail_${j.id}" value="${(j.pm_email || '').replace(/"/g, '&quot;')}" placeholder="PM Email Address" class="h-8 bg-slate-900 border border-slate-700 rounded-md px-2.5 text-white font-mono text-[11px]" />
-                </div>
-              </div>
-            `).join('')}
+              `;
+            }).join('')}
+            <div id="jobPmModalEmptySearch" class="hidden py-6 text-center text-slate-500 text-xs">
+              No matching active jobs found.
+            </div>
           </div>
 
           <div class="shrink-0 flex gap-2 pt-2.5 border-t border-slate-800">
-            <button onclick="saveAllJobPmAssignments()" class="flex-1 h-10 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold shadow">
+            <button id="btnSaveAllJobPms" onclick="saveAllJobPmAssignments()" class="flex-1 h-10 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold shadow">
               Save Assignments
             </button>
             <button onclick="closeModal()" class="px-4 h-10 rounded-lg bg-slate-800 text-slate-300 font-bold border border-slate-700">
@@ -1085,27 +1013,40 @@
         </div>
       `;
       document.getElementById('appModal').classList.remove('hidden');
-    }
+    };
 
-    async function saveAllJobPmAssignments() {
+    window.saveAllJobPmAssignments = async function saveAllJobPmAssignments() {
       if (getActiveUserEffectiveRole() !== 'admin') {
-        return showSimpleToast('Only Administrators can edit jobs.', true);
+        return showSimpleToast('Only Administrators can edit job PMs.', true);
       }
-      const updatedJobs = [];
+      const saveBtn = document.getElementById('btnSaveAllJobPms');
+      if (saveBtn) {
+        saveBtn.disabled = true;
+        saveBtn.textContent = 'Saving...';
+      }
+
+      const changedJobs = [];
+      const changedEmpsMap = new Map();
+
       (state.jobs || []).forEach(j => {
         const nameEl = document.getElementById(`editJobPmName_${j.id}`);
         const emailEl = document.getElementById(`editJobPmEmail_${j.id}`);
-        if (nameEl && emailEl) {
-          const pmName = nameEl.value.trim();
-          const pmEmail = emailEl.value.trim();
-          const matchedEmp = (state.employees || []).find(e => (e.full_name || '').toLowerCase() === pmName.toLowerCase());
-          if (matchedEmp) {
-            if (pmEmail && !matchedEmp.email) matchedEmp.email = pmEmail;
-            if (getEmployeeRole(matchedEmp) === 'crew') matchedEmp.role = 'pm';
-          }
+        if (!nameEl || !emailEl) return;
+
+        const pmName = nameEl.value.trim();
+        const pmEmail = emailEl.value.trim();
+        const prevName = (j.pm_name || '').trim();
+        const prevEmail = (j.pm_email || '').trim();
+
+        const matchedEmp = pmName
+          ? (state.employees || []).find(e => (e.full_name || '').toLowerCase() === pmName.toLowerCase())
+          : null;
+        const nextEmpId = matchedEmp ? matchedEmp.id : (pmName ? (j.pm_employee_id || null) : null);
+
+        if (pmName !== prevName || pmEmail !== prevEmail || nextEmpId !== (j.pm_employee_id || null)) {
           j.pm_name = pmName || null;
           j.pm_email = pmEmail || null;
-          j.pm_employee_id = matchedEmp ? matchedEmp.id : (j.pm_employee_id || null);
+          j.pm_employee_id = nextEmpId;
 
           const allMatch = Array.isArray(state.allJobs) ? state.allJobs.find(aj => aj.id === j.id) : null;
           if (allMatch) {
@@ -1113,21 +1054,60 @@
             allMatch.pm_email = j.pm_email;
             allMatch.pm_employee_id = j.pm_employee_id;
           }
-          updatedJobs.push(j);
+          changedJobs.push({
+            id: j.id,
+            patch: {
+              pm_name: j.pm_name,
+              pm_email: j.pm_email,
+              pm_employee_id: j.pm_employee_id
+            }
+          });
+        }
+
+        if (matchedEmp) {
+          const empPatch = {};
+          if (pmEmail && !matchedEmp.email) {
+            matchedEmp.email = pmEmail;
+            empPatch.email = pmEmail;
+          }
+          if (getEmployeeRole(matchedEmp) === 'crew') {
+            matchedEmp.role = 'pm';
+            empPatch.role = 'pm';
+          }
+          if (Object.keys(empPatch).length > 0) {
+            changedEmpsMap.set(matchedEmp.id, { ...(changedEmpsMap.get(matchedEmp.id) || {}), ...empPatch });
+          }
         }
       });
 
-      await persistRolesAndPmMeta();
-      if (supabaseClient && isOnline && updatedJobs.length) {
-        try { await supabaseClient.from('jobs').upsert(updatedJobs); } catch (e) {}
+      let rpcErrors = 0;
+      if (typeof window.actUpdateJob === 'function' && changedJobs.length > 0) {
+        for (let i = 0; i < changedJobs.length; i += 4) {
+          const slice = changedJobs.slice(i, i + 4);
+          const results = await Promise.all(slice.map(c => window.actUpdateJob(c.id, c.patch)));
+          results.forEach(res => { if (!res?.ok) rpcErrors += 1; });
+        }
       }
+
+      if (typeof window.actUpdateEmployee === 'function' && changedEmpsMap.size > 0) {
+        const empEntries = Array.from(changedEmpsMap.entries());
+        for (let i = 0; i < empEntries.length; i += 4) {
+          const slice = empEntries.slice(i, i + 4);
+          await Promise.all(slice.map(([id, patch]) => window.actUpdateEmployee(id, patch)));
+        }
+      }
+
+      await persistRolesAndPmMeta();
       await saveState();
       closeModal();
       if (!document.getElementById('viewPmPortal')?.classList.contains('hidden')) {
         initPmPortalView();
       }
-      showSimpleToast('Project Manager Assignments Saved!', false);
-    }
+      showSimpleToast(
+        rpcErrors > 0 ? `Saved with ${rpcErrors} server sync warning(s)` : 'Project Manager Assignments Saved!',
+        rpcErrors > 0
+      );
+    };
 
     // =========================================================================
     // 6. AUTO-FILL PM EMAIL WHEN JOB IS SELECTED ON ANY PDF FORM
@@ -1159,7 +1139,7 @@
           const assignBtn = getActiveUserEffectiveRole() === 'admin'
             ? ` <button type="button" onclick="openAssignPmToExistingJobsModal()" class="underline ml-1">Assign PM</button>`
             : '';
-          badgeEl.innerHTML = `⚠ No PM email assigned to "${matchedJob.name}" yet.${assignBtn}`;
+          badgeEl.innerHTML = `⚠ No PM email assigned to "${escPmHtml(matchedJob.name)}" yet.${assignBtn}`;
         }
       } else if (badgeEl) {
         badgeEl.textContent = '';
@@ -1196,7 +1176,9 @@
       ensureCleanPmPortalLayout();
       stripPayrollUiFromPmHub();
       await loadPmPortalData();
-      await loadFormTemplatesFromSupabase();
+      if (typeof loadFormTemplatesFromSupabase === 'function') {
+        await loadFormTemplatesFromSupabase();
+      }
 
       const pmSelect = document.getElementById('pmPortalSelectedPm');
       if (!pmSelect) return;
@@ -1217,7 +1199,7 @@
 
       if (effRole === 'pm' && loggedInEmp) {
         const myName = loggedInEmp.full_name.trim();
-        pmSelect.innerHTML = `<option value="${myName.replace(/"/g, '&quot;')}">${myName}</option>`;
+        pmSelect.innerHTML = `<option value="${escPmHtml(myName)}">${escPmHtml(myName)}</option>`;
         pmSelect.value = myName;
         pmSelect.disabled = true;
       } else {
@@ -1225,7 +1207,7 @@
         const previousVal = pmSelect.value || pmSelect.dataset.prevVal || 'ALL';
         pmSelect.innerHTML =
           `<option value="ALL">All PMs (${(state.jobs || []).length})</option>` +
-          pmNames.map(name => `<option value="${name.replace(/"/g, '&quot;')}">${name}</option>`).join('');
+          pmNames.map(name => `<option value="${escPmHtml(name)}">${escPmHtml(name)}</option>`).join('');
         if (previousVal && (previousVal === 'ALL' || pmNames.includes(previousVal))) {
           pmSelect.value = previousVal;
         } else {
@@ -1234,7 +1216,7 @@
       }
 
       handlePmPortalFilterChange();
-    }
+    };
 
     function handlePmPortalFilterChange() {
       const selectedPm = document.getElementById('pmPortalSelectedPm')?.value || 'ALL';
@@ -1249,7 +1231,7 @@
 
       jobSelect.innerHTML =
         `<option value="ALL">All Jobs (${matchingJobs.length})</option>` +
-        matchingJobs.map(j => `<option value="${j.name.replace(/"/g, '&quot;')}">${j.name}</option>`).join('');
+        matchingJobs.map(j => `<option value="${escPmHtml(j.name)}">${escPmHtml(j.name)}</option>`).join('');
 
       if (prevJob && (prevJob === 'ALL' || matchingJobs.some(j => j.name === prevJob))) {
         jobSelect.value = prevJob;
@@ -1272,7 +1254,7 @@
         }
       });
       renderPmPortalContent();
-    }
+    };
 
     function renderPmPortalContent() {
       ensureCleanPmPortalLayout();
@@ -1306,7 +1288,7 @@
         return false;
       };
 
-      const docs = (formSubmissions || []).filter(s => {
+      const docs = (typeof formSubmissions !== 'undefined' && Array.isArray(formSubmissions) ? formSubmissions : []).filter(s => {
         if (recordBelongsToFilter(s)) return true;
         if (s.answers && typeof s.answers === 'object') {
           return Object.values(s.answers).some(
@@ -1348,15 +1330,15 @@
                 return `
                   <div class="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div class="min-w-0 flex-1">
-                      <div class="font-bold text-white truncate">${d.template_title || 'Completed PDF'}</div>
+                      <div class="font-bold text-white truncate">${escPmHtml(d.template_title || 'Completed PDF')}</div>
                       <div class="text-[11px] text-slate-400">
-                        <span class="text-emerald-300 font-semibold">${jInfo.jobName || d.job_name || 'Assigned'}</span> •
-                        ${d.submitted_by || 'Crew'} •
+                        <span class="text-emerald-300 font-semibold">${escPmHtml(jInfo.jobName || d.job_name || 'Assigned')}</span> •
+                        ${escPmHtml(d.submitted_by || 'Crew')} •
                         ${d.created_at ? new Date(d.created_at).toLocaleDateString() : ''}
-                        ${d.recipient_email ? ` • ${d.recipient_email}` : ''}
+                        ${d.recipient_email ? ` • ${escPmHtml(d.recipient_email)}` : ''}
                       </div>
                     </div>
-                    ${d.filled_pdf_url ? `<a href="${d.filled_pdf_url}" target="_blank" rel="noopener" class="h-8 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-bold text-xs inline-flex items-center shrink-0">View PDF</a>` : ''}
+                    ${d.filled_pdf_url ? `<a href="${escPmHtml(d.filled_pdf_url)}" target="_blank" rel="noopener" class="h-8 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-bold text-xs inline-flex items-center shrink-0">View PDF</a>` : ''}
                   </div>
                 `;
               }).join('') || `<p class="text-xs text-slate-500 py-6 text-center">No completed PDF documents for this filter.</p>`}
@@ -1370,15 +1352,20 @@
         body.innerHTML = `
           <div class="space-y-2.5">
             <div class="flex items-center justify-between gap-2 pb-2 border-b border-slate-800">
-              <h2 class="text-xs font-bold uppercase tracking-wider text-slate-300">Receipts & Charges (${receipts.length})</h2>
+              <h2 class="text-xs font-bold uppercase tracking-wider text-slate-300">Receipts &amp; Charges (${receipts.length})</h2>
               <span class="text-xs font-mono font-bold text-emerald-400">$${totalReceiptSpend.toFixed(2)}</span>
             </div>
             <div class="divide-y divide-slate-800">
               ${receipts.map(r => {
                 const amt = r.amount !== null && r.amount !== undefined && r.amount !== '' ? Number(r.amount) : Number(r.ocr_amount || 0);
                 const jInfo = resolveRecordJobInfo(r);
-                const ccObj = (state.costCodes || []).find(c => String(c.id) === String(r.cost_code_id));
-                const ccLabel = (ccObj ? ccObj.name : '') || r.cost_code || r.costCode || r.assigned_cost_code || 'Unassigned';
+                const ccObj = typeof window.findCostCodeAnywhere === 'function'
+                  ? window.findCostCodeAnywhere(r.cost_code_id)
+                  : (state.costCodes || []).find(c => String(c.id) === String(r.cost_code_id));
+                const formattedCc = ccObj
+                  ? (typeof window.formatCostCodeLabel === 'function' ? window.formatCostCodeLabel(ccObj) : ccObj.name)
+                  : '';
+                const ccLabel = formattedCc || r.cost_code || r.costCode || r.assigned_cost_code || 'Unassigned';
                 const vendorLabel = r.ocr_vendor || r.vendor || r.merchant || r.ocr_merchant || 'Vendor Receipt';
                 const card4 = r.ocr_last_four || r.last_four || r.card_last4 || '----';
                 const dateLabel = r.ocr_post_date || r.post_date || r.ocr_date || '';
@@ -1386,12 +1373,12 @@
                   <div class="py-2.5 flex items-center justify-between gap-2 text-xs">
                     <div class="min-w-0 flex-1">
                       <div class="flex items-center justify-between gap-2">
-                        <span class="font-bold text-white truncate">${vendorLabel}</span>
+                        <span class="font-bold text-white truncate">${escPmHtml(vendorLabel)}</span>
                         <span class="text-emerald-400 font-mono font-bold shrink-0">$${(isNaN(amt) ? 0 : amt).toFixed(2)}</span>
                       </div>
                       <div class="text-[11px] text-slate-400 truncate mt-0.5">
-                        <span class="text-sky-300 font-semibold">${jInfo.jobName || '--'}</span> •
-                        <span class="font-mono">${ccLabel}</span> • •••• ${card4}${dateLabel ? ` • ${dateLabel}` : ''}
+                        <span class="text-sky-300 font-semibold">${escPmHtml(jInfo.jobName || '--')}</span> •
+                        <span class="font-mono">${escPmHtml(ccLabel)}</span> • •••• ${escPmHtml(card4)}${dateLabel ? ` • ${escPmHtml(dateLabel)}` : ''}
                       </div>
                     </div>
                     ${r.receipt_image ? `<button onclick="viewReceiptModal('${r.id}')" class="h-8 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 font-bold text-xs shrink-0">View</button>` : `<span class="text-[10px] text-slate-500 shrink-0">No img</span>`}
@@ -1416,12 +1403,12 @@
                 <div class="py-2.5 flex items-center justify-between gap-2 text-xs">
                   <div class="min-w-0 flex-1">
                     <div class="font-bold text-white truncate">
-                      ${t.employee_name} <span class="text-sky-400 font-mono ml-1">${Number(t.hours).toFixed(2)} hrs</span>
+                      ${escPmHtml(t.employee_name)} <span class="text-sky-400 font-mono ml-1">${Number(t.hours).toFixed(2)} hrs</span>
                     </div>
                     <div class="text-[11px] text-slate-400 truncate mt-0.5">
-                      <span class="text-emerald-300 font-semibold">${t.job_name}</span> •
-                      <span class="font-mono">${t.cost_code || 'General'}</span> •
-                      ${t.work_date || ''}${t.notes ? ` • "${t.notes}"` : ''}
+                      <span class="text-emerald-300 font-semibold">${escPmHtml(t.job_name)}</span> •
+                      <span class="font-mono">${escPmHtml(t.cost_code || 'General')}</span> •
+                      ${escPmHtml(t.work_date || '')}${t.notes ? ` • "${escPmHtml(t.notes)}"` : ''}
                     </div>
                   </div>
                   <div class="flex items-center gap-1.5 shrink-0">
