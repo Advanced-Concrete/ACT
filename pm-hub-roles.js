@@ -424,17 +424,17 @@
         }
       }
 
-      // Auto-route Project Managers to their PM Project Hub when they first log in
+      // Auto-route Project Managers to their PM Project Hub when they first log in (unless custom landing saved)
       const sessionKey = isLoggedOut ? null : `${effRole}_${activeCrewEmployeeId || 'root'}`;
       if (sessionKey && sessionKey !== lastLoggedInUserSessionKey) {
         lastLoggedInUserSessionKey = sessionKey;
-        if (!isAdmin && (effRole === 'pm' || isAssignedPmOnAnyJob)) {
+        const hasCustomLanding = Boolean(window.ACTNavPrefs?.hasCustomLanding?.());
+        if (!hasCustomLanding && !isAdmin && (effRole === 'pm' || isAssignedPmOnAnyJob)) {
           setTimeout(() => selectMenuFeature('pm_portal'), 50);
         }
       } else if (!sessionKey) {
         lastLoggedInUserSessionKey = null;
       }
-    }
 
     const _baseLoadStateFromDB = window.loadStateFromDB;
     if (typeof _baseLoadStateFromDB === 'function') {
