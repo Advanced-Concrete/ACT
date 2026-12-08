@@ -72,6 +72,12 @@
         .replace(/"/g, '&quot;');
     }
 
+    function escCoreJsArg(str) {
+      return String(str ?? '')
+        .replace(/\\/g, '\\\\')
+        .replace(/'/g, "\\'");
+    }
+
     // Automatically attach x-fieldops-code to every Supabase client created by any module
     if (window.supabase && typeof window.supabase.createClient === 'function' && !window.supabase._wrappedWithShopCode) {
       const _origCreateClient = window.supabase.createClient.bind(window.supabase);
@@ -2058,7 +2064,7 @@
     }
 
     // =========================================================================
-    // ADMIN EMPLOYEES, JOBS & STANDARD COST CODES (SAGE MIRROR FILTERS)
+    // ADMIN EMPLOYEES, JOBS & STANDARD COST CODES (SAGE MIRROR + OVERRIDES)
     // =========================================================================
     let adminJobStatusFilter = 'active';
     let adminJobSearchQuery = '';
@@ -2073,6 +2079,44 @@
     window.handleAdminJobSearchInput = function handleAdminJobSearchInput(val) {
       adminJobSearchQuery = (val || '').trim();
       renderAdminJobsListOnly();
+    };
+
+    window.toggleAdminJobActiveStatus = async function toggleAdminJobActiveStatus(jobId) {
+      if (currentRole !== 'admin') {
+        return showSimpleToast('Only Administrators can change job status.', true);
+      }
+      const allPool = Array.isArray(state.allJobs) && state.allJobs.length ? state.allJobs : (state.jobs || []);
+      const job = allPool.find(j => j.id === jobId);
+      if (!job) return;
+
+      const nextActive = job.active === false;
+      if (!nextActive) {
+        const ok = confirm(
+          `Mark "${job.name}" inactive?\n\nIt will be hidden from active job pickers while keeping all past receipts, forms, and time entries intact. Sage sync will not re-open it unless you set it active again.`
+        );
+        if (!ok) return;
+      }
+
+      const btn = document.getElementById(`btnToggleJobActive_${jobId}`);
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = nextActive ? 'Activating...' : 'Updating...';
+      }
+
+      const res = await window.actUpdateJob(jobId, { active: nextActive });
+      if (!res.ok) {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = nextActive ? 'Set Active' : 'Set Inactive';
+        }
+        return showSimpleToast(res.error || 'Could not update job status', true);
+      }
+
+      renderAll();
+      showSimpleToast(
+        nextActive ? `"${job.name}" set Active` : `"${job.name}" marked Inactive`,
+        !nextActive
+      );
     };
 
     window.setAdminEmpStatusFilter = function setAdminEmpStatusFilter(filterKey) {
@@ -2403,6 +2447,7 @@
       const jobsListEl = document.getElementById('adminJobsList');
       if (!jobsListEl) return;
 
+      const isAdmin = currentRole === 'admin';
       const allPool = Array.isArray(state.allJobs) && state.allJobs.length ? state.allJobs : (state.jobs || []);
       const activeCount = allPool.filter(j => j.active !== false).length;
       const inactiveCount = allPool.length - activeCount;
@@ -2431,15 +2476,34 @@
 
       jobsListEl.innerHTML = filteredJobs.map(j => {
         const isActive = j.active !== false;
-        const statusLabel = j.sage_status || (isActive ? 'Active' : 'Closed');
+        const hasOverride = j.app_status_override === 'active' || j.app_status_override === 'inactive';
+        const statusLabel = j.app_status_override === 'inactive'
+          ? 'Inactive'
+          : (j.app_status_override === 'active'
+            ? 'Active'
+            : (j.sage_status || (isActive ? 'Active' : 'Closed')));
         const pmLabel = (j.pm_name || j.project_manager || '').trim();
+        const safeJobIdAttr = escCoreHtml(j.id);
+        const safeJobIdJs = escCoreJsArg(j.id);
         return `
-          <div class="flex justify-between items-center gap-2 bg-slate-900 border border-slate-800 ${isActive ? '' : 'opacity-65'} px-3 py-2 rounded-xl text-xs">
-            <div class="flex flex-wrap items-center gap-1.5 min-w-0">
-              <span class="text-white font-semibold truncate">${escCoreHtml(j.name)}</span>
-              ${pmLabel ? `<span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">PM: ${escCoreHtml(pmLabel)}</span>` : ''}
+          <div class="flex justify-between items-center gap-2 bg-slate-900 border border-slate-800 ${isActive ? '' : 'opacity-70'} px-3 py-2 rounded-xl text-xs">
+            <div class="min-w-0 flex-1 space-y-1">
+              <div class="text-white font-semibold truncate">${escCoreHtml(j.name)}</div>
+              <div class="flex flex-wrap items-center gap-1">
+                <span class="px-1.5 py-0.5 rounded text-[10px] font-bold ${isActive ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'}">${escCoreHtml(statusLabel)}</span>
+                ${hasOverride ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-800 text-slate-300 border border-slate-700">Manual</span>` : ''}
+                ${pmLabel ? `<span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">PM: ${escCoreHtml(pmLabel)}</span>` : ''}
+              </div>
             </div>
-            <span class="px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${isActive ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'}">${escCoreHtml(statusLabel)}</span>
+            ${isAdmin ? `
+              <button
+                type="button"
+                id="btnToggleJobActive_${safeJobIdAttr}"
+                onclick="toggleAdminJobActiveStatus('${safeJobIdJs}')"
+                class="px-2.5 py-1.5 rounded-lg font-bold text-[11px] shrink-0 transition disabled:opacity-50 ${isActive ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40' : 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40'}">
+                ${isActive ? 'Set Inactive' : 'Set Active'}
+              </button>
+            ` : ''}
           </div>
         `;
       }).join('') || `<p class="text-xs text-slate-500 py-3 text-center">No ${adminJobStatusFilter !== 'all' ? adminJobStatusFilter : ''} jobs match your search.</p>`;
