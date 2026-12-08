@@ -367,8 +367,11 @@
       crew:       { label: 'Crew',       cls: 'bg-slate-800 text-slate-300 border border-slate-700' }
     };
 
-    const CC_RECEIPTS_ADMIN_PAGES = ['reconcile', 'statement_csv', 'batch_receipts', 'export_csv'];
+   const CC_RECEIPTS_ADMIN_PAGES = ['batch_receipts', 'statement_csv', 'reconcile', 'export_csv'];
     let adminCcReceiptsMenuOpen = false;
+
+    const CLOUD_TOOLS_ADMIN_PAGES = ['supabase_sage', 'dropbox_setup', 'ocr_key'];
+    let adminCloudToolsMenuOpen = false;
 
     function resolveCoreEmployeeRole(emp) {
       if (!emp) return 'crew';
@@ -1056,31 +1059,66 @@
     };
 
     // =========================================================================
-    // SIDE MENU ACCESS CONTROL & CREDIT CARD RECEIPTS DROPDOWN
+    // SIDE MENU ACCESS CONTROL & ADMIN DROPDOWNS
     // =========================================================================
+    function updateAdminCloudToolsDropdownUi() {
+      const toggleBtn = document.getElementById('adminCloudToolsToggleBtn');
+      const submenu = document.getElementById('adminCloudToolsSubmenu');
+      const chevron = document.getElementById('adminCloudToolsChevron');
+      if (!toggleBtn || !submenu) return;
+
+      submenu.classList.toggle('hidden', !adminCloudToolsMenuOpen);
+      toggleBtn.setAttribute('aria-expanded', adminCloudToolsMenuOpen ? 'true' : 'false');
+      if (chevron) {
+        chevron.style.transform = adminCloudToolsMenuOpen ? 'rotate(180deg)' : 'rotate(0deg)';
+      }
+
+      const adminVisible = !document.getElementById('viewAdmin')?.classList.contains('hidden');
+      const isCloudPageVisible = CLOUD_TOOLS_ADMIN_PAGES.some(k => {
+        const el = document.getElementById(`adminPage_${k}`);
+        return Boolean(el && !el.classList.contains('hidden'));
+      });
+      const isCloudPageActive = currentRole === 'admin' && adminVisible && isCloudPageVisible;
+
+      toggleBtn.className = isCloudPageActive
+        ? 'w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-bold text-left bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 transition'
+        : 'w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition';
+    }
+
     function updateAdminCcReceiptsDropdownUi() {
       const toggleBtn = document.getElementById('adminCcReceiptsToggleBtn');
       const submenu = document.getElementById('adminCcReceiptsSubmenu');
       const chevron = document.getElementById('adminCcReceiptsChevron');
-      if (!toggleBtn || !submenu) return;
+      if (toggleBtn && submenu) {
+        submenu.classList.toggle('hidden', !adminCcReceiptsMenuOpen);
+        toggleBtn.setAttribute('aria-expanded', adminCcReceiptsMenuOpen ? 'true' : 'false');
+        if (chevron) {
+          chevron.style.transform = adminCcReceiptsMenuOpen ? 'rotate(180deg)' : 'rotate(0deg)';
+        }
 
-      submenu.classList.toggle('hidden', !adminCcReceiptsMenuOpen);
-      toggleBtn.setAttribute('aria-expanded', adminCcReceiptsMenuOpen ? 'true' : 'false');
-      if (chevron) {
-        chevron.style.transform = adminCcReceiptsMenuOpen ? 'rotate(180deg)' : 'rotate(0deg)';
+        const adminVisible = !document.getElementById('viewAdmin')?.classList.contains('hidden');
+        const isCcPageVisible = CC_RECEIPTS_ADMIN_PAGES.some(k => {
+          const el = document.getElementById(`adminPage_${k}`);
+          return Boolean(el && !el.classList.contains('hidden'));
+        });
+        const isCcPageActive = currentRole === 'admin' && adminVisible && isCcPageVisible;
+
+        toggleBtn.className = isCcPageActive
+          ? 'w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-bold text-left bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 transition'
+          : 'w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition';
       }
 
-      const adminVisible = !document.getElementById('viewAdmin')?.classList.contains('hidden');
-      const isCcPageActive = currentRole === 'admin' && adminVisible && CC_RECEIPTS_ADMIN_PAGES.includes(currentAdminPage);
-
-      toggleBtn.className = isCcPageActive
-        ? 'w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-bold text-left bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 transition'
-        : 'w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition';
+      updateAdminCloudToolsDropdownUi();
     }
 
     window.toggleAdminCcReceiptsMenu = function toggleAdminCcReceiptsMenu(forceState) {
       adminCcReceiptsMenuOpen = typeof forceState === 'boolean' ? forceState : !adminCcReceiptsMenuOpen;
       updateAdminCcReceiptsDropdownUi();
+    };
+
+    window.toggleAdminCloudToolsMenu = function toggleAdminCloudToolsMenu(forceState) {
+      adminCloudToolsMenuOpen = typeof forceState === 'boolean' ? forceState : !adminCloudToolsMenuOpen;
+      updateAdminCloudToolsDropdownUi();
     };
 
     function syncSideMenuLabels() {
