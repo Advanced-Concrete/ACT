@@ -158,7 +158,7 @@
     wrap.id = 'actThemeToggleRow';
     wrap.className = 'pb-2.5 mb-2 border-b border-slate-800';
     wrap.innerHTML = `
-      <div class="text-[10px] font-bold uppercase tracking-wider text-slate-400 px-1 mb-1.5">
+      <div class="text-[10px] font-bold uppercase tracking-wider text-slate-400 px-3 mb-1.5">
         Display Mode
       </div>
       <div class="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-950 border border-slate-800">
@@ -494,18 +494,21 @@
     pop.innerHTML = `
       <div class="p-3 border-b border-slate-800 space-y-1.5">
         <div class="flex items-center justify-between gap-2">
-          <span class="text-sm font-extrabold text-white truncate">${esc(info.displayName)}</span>
+          <span class="flex items-center gap-2 min-w-0">
+            <span class="w-2 h-2 rounded-full ${online ? 'bg-emerald-400' : 'bg-amber-400'} shrink-0"></span>
+            <span class="text-sm font-extrabold text-white truncate">${esc(info.displayName)}</span>
+          </span>
           <span class="px-1.5 py-0.5 rounded border text-[10px] font-bold shrink-0 ${info.meta.badge}">
             ${esc(info.meta.short)}
           </span>
         </div>
-        <div class="flex items-center justify-between gap-2 text-[11px] text-slate-400">
-          <span class="flex items-center gap-1.5">
-            <span class="w-2 h-2 rounded-full ${online ? 'bg-emerald-400' : 'bg-amber-400'}"></span>
-            <span>${online ? 'Supabase Connected' : 'Offline Mode'}</span>
-          </span>
-          ${info.cardLast4 ? `<span class="font-mono text-emerald-400 font-bold">•••• ${esc(info.cardLast4)}</span>` : ''}
-        </div>
+        ${
+          info.cardLast4
+            ? `<div class="flex items-center justify-end text-[11px]">
+                <span class="font-mono text-emerald-400 font-bold">•••• ${esc(info.cardLast4)}</span>
+              </div>`
+            : ''
+        }
       </div>
 
       <div class="p-2 space-y-1">
