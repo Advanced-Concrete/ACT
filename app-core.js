@@ -1,6 +1,7 @@
 // =========================================================================
 // ACT MASTER - APP CORE (app-core.js)
-// Shared core infrastructure: Gemini API client, Fullscreen Zoom viewer,
+// Shared core infrastructure: Server-Proxied Gemini OCR/AI Client
+// (`gemini-proxy` Edge Function), Fullscreen Zoom viewer,
 // Paginated Supabase & IndexedDB storage (zero 1,000-row truncation),
 // Server-Verified Username/Password Auth, Shared Standard Sage Cost Codes,
 // and RPC-Backed Employee Profile / User Level / Card / Job Management.
@@ -8,9 +9,9 @@
 // and receipts-export.js.
 // =========================================================================
 
-    // GEMINI API KEY (Managed by Admin via UI)
-    const GEMINI_API_KEY = "";
     const STRICT_OCR_MODEL = 'gemini-4-hydrogen';
+    const FIELDOPS_SHOP_CODE = '@dvc0ncr3te!';
+    const GEMINI_PROXY_SENTINEL = '__SERVER_GEMINI_PROXY__';
 
     // Explicit safe column list for `employees` (NEVER queries pin, pin_hash, password_hash, ssn_last4)
     window.SAFE_EMPLOYEE_COLUMNS = [
@@ -93,7 +94,7 @@
             ...(options.global || {}),
             headers: {
               ...((options.global && options.global.headers) || {}),
-              'x-fieldops-code': '@dvc0ncr3te!'
+              'x-fieldops-code': FIELDOPS_SHOP_CODE
             }
           }
         });
@@ -101,161 +102,89 @@
       window.supabase._wrappedWithShopCode = true;
     }
 
+    // Scrub any legacy client-side Gemini API key cached in localStorage on previous builds
     try {
-      const cachedKey = localStorage.getItem('fieldops_canvas_key');
-      if (cachedKey && cachedKey.startsWith('AQAb8')) {
-        localStorage.removeItem('fieldops_canvas_key');
-      }
+      localStorage.removeItem('fieldops_canvas_key');
     } catch (e) {}
 
+    // Compatibility shim: returns a non-secret sentinel when the server proxy is configured
+    // so downstream receipt/PDF modules never block waiting for a client-side key.
     function getCleanApiKey() {
-      const stored = (typeof state !== 'undefined' && state && state.ocrApiKey) || localStorage.getItem('fieldops_canvas_key');
-      const source = ((stored && stored.trim()) ? stored : GEMINI_API_KEY || '').trim();
-      if (!source) return '';
-      const aizaMatch = source.match(/AIza[0-9A-Za-z_\-]{35}/);
-      if (aizaMatch) return aizaMatch[0];
-      const aqMatch = source.match(/AQ\.[0-9A-Za-z._\-]+/);
-      if (aqMatch) return aqMatch[0];
-      return source.replace(/[^a-zA-Z0-9._\-]/g, '');
+      return (_sbActiveUrl && _sbActiveKey) ? GEMINI_PROXY_SENTINEL : '';
     }
 
-    let cachedWorkingModel = null;
-    let cachedHydrogenModel = null;
-
-    async function postGeminiModelRequest(modelName, cleanPayload, key, timeoutMs = 20000) {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(key)}`;
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-      try {
-        const resp = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(cleanPayload),
-          signal: controller.signal
-        });
-        clearTimeout(timer);
-
-        const data = await resp.json().catch(() => ({}));
-        if (resp.ok && data?.candidates?.length) {
-          return { ok: true, status: resp.status, data, model: modelName };
-        }
-        return {
-          ok: false,
-          status: resp.status,
-          errorReason: `${modelName}: ${data?.error?.message || 'HTTP ' + resp.status}`
-        };
-      } catch (fetchErr) {
-        clearTimeout(timer);
-        const msg = fetchErr.name === 'AbortError' ? `Timed out (${Math.round(timeoutMs / 1000)}s)` : (fetchErr.message || 'Network error');
-        return { ok: false, status: 0, errorReason: `${modelName}: ${msg}` };
-      }
+    function getGeminiProxyUrl() {
+      if (!_sbActiveUrl) return '';
+      return `${_sbActiveUrl.replace(/\/+$/, '')}/functions/v1/gemini-proxy`;
     }
 
     async function callGeminiWithFallback(payload, options = {}) {
       try {
-        const key = getCleanApiKey();
-        if (!key) {
-          return { ok: false, errorReason: 'No API Key configured. Please paste and save your Gemini API Key.' };
+        if (!isOnline) {
+          return { ok: false, errorReason: 'Internet connection required for AI scanning.' };
+        }
+        if (!initSupabaseClient() || !_sbActiveUrl || !_sbActiveKey) {
+          return { ok: false, errorReason: 'Server connection is not configured.' };
+        }
+
+        const sessionToken = window.getActSessionToken();
+        if (!sessionToken) {
+          return { ok: false, errorReason: 'Session expired. Please sign in again.' };
         }
 
         const strictHydrogen = Boolean(options && options.strictHydrogen);
-
-        const cleanPayload = { ...payload };
-        if (cleanPayload.generationConfig) {
+        const cleanPayload = { ...(payload || {}) };
+        if (cleanPayload.generationConfig && typeof cleanPayload.generationConfig === 'object') {
           cleanPayload.generationConfig = { ...cleanPayload.generationConfig };
           delete cleanPayload.generationConfig.thinkingConfig;
         }
 
-        // STRICT MODE: Receipt OCR runs exclusively on Gemini 4 Hydrogen (zero fallback to Flash)
-        if (strictHydrogen) {
-          const primaryModel = cachedHydrogenModel || STRICT_OCR_MODEL;
-          const firstTry = await postGeminiModelRequest(primaryModel, cleanPayload, key, 20000);
-          if (firstTry.ok) {
-            cachedHydrogenModel = primaryModel;
-            return { ok: true, data: firstTry.data, model: primaryModel };
-          }
+        const proxyUrl = getGeminiProxyUrl();
+        const timeoutMs = strictHydrogen ? 30000 : 45000;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-          if (firstTry.status === 404) {
-            try {
-              const listResp = await fetch(
-                `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`
-              );
-              if (listResp.ok) {
-                const listData = await listResp.json();
-                const hydrogenModels = (listData.models || [])
-                  .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
-                  .map(m => m.name.replace(/^models\//, ''))
-                  .filter(name => /hydrogen/i.test(name) && name !== primaryModel)
-                  .sort((a, b) => ((/gemini-4/i.test(a) ? 0 : 1) - (/gemini-4/i.test(b) ? 0 : 1)));
-
-                const errors = [firstTry.errorReason];
-                for (const altHydrogen of hydrogenModels) {
-                  const res = await postGeminiModelRequest(altHydrogen, cleanPayload, key, 20000);
-                  if (res.ok) {
-                    cachedHydrogenModel = altHydrogen;
-                    return { ok: true, data: res.data, model: altHydrogen };
-                  }
-                  errors.push(res.errorReason);
-                }
-
-                if (hydrogenModels.length === 0) {
-                  return {
-                    ok: false,
-                    errorReason: `Gemini 4 Hydrogen (${STRICT_OCR_MODEL}) is not available on this API key.`
-                  };
-                }
-                return { ok: false, errorReason: errors.join(' | ') };
-              }
-            } catch (e) {}
-          }
-
-          return { ok: false, errorReason: firstTry.errorReason };
-        }
-
-        // STANDARD MODE (PDF Form Mapper & non-receipt helpers): prefers Hydrogen, falls back to Flash
-        let candidateModels = [STRICT_OCR_MODEL, 'gemini-3.8-flash', 'gemini-2.5-flash-lite'];
         try {
-          const listResp = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`
-          );
-          if (listResp.ok) {
-            const listData = await listResp.json();
-            const liveFastModels = (listData.models || [])
-              .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
-              .map(m => m.name.replace(/^models\//, ''))
-              .filter(name => (/hydrogen/i.test(name) || /flash/i.test(name)) && !/^gemini-2\.5-flash$/i.test(name));
+          const resp = await fetch(proxyUrl, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'apikey': _sbActiveKey,
+              'x-fieldops-code': FIELDOPS_SHOP_CODE,
+              'x-act-session': sessionToken
+            },
+            body: JSON.stringify({
+              payload: cleanPayload,
+              strictHydrogen,
+              sessionToken
+            }),
+            signal: controller.signal
+          });
+          clearTimeout(timer);
 
-            if (liveFastModels.length > 0) {
-              candidateModels = [...new Set([STRICT_OCR_MODEL, ...liveFastModels])];
-            }
-          } else {
-            const errData = await listResp.json().catch(() => ({}));
+          const data = await resp.json().catch(() => ({}));
+          if (resp.ok && data && data.ok === true && data.data) {
             return {
-              ok: false,
-              errorReason: errData?.error?.message || `API Key rejected (HTTP ${listResp.status})`
+              ok: true,
+              data: data.data,
+              model: data.model || STRICT_OCR_MODEL
             };
           }
-        } catch (e) {}
 
-        if (cachedWorkingModel && candidateModels.includes(cachedWorkingModel)) {
-          candidateModels = [
-            cachedWorkingModel,
-            ...candidateModels.filter(m => m !== cachedWorkingModel)
-          ];
+          const errMsg =
+            data?.errorReason ||
+            data?.error ||
+            data?.message ||
+            `AI proxy request failed (HTTP ${resp.status})`;
+
+          return { ok: false, errorReason: errMsg };
+        } catch (fetchErr) {
+          clearTimeout(timer);
+          const msg = fetchErr.name === 'AbortError'
+            ? `AI scan timed out (${Math.round(timeoutMs / 1000)}s)`
+            : (fetchErr.message || 'Network error reaching AI proxy');
+          return { ok: false, errorReason: msg };
         }
-
-        const errors = [];
-        for (const modelName of candidateModels) {
-          const res = await postGeminiModelRequest(modelName, cleanPayload, key, 15000);
-          if (res.ok) {
-            cachedWorkingModel = modelName;
-            return { ok: true, data: res.data, model: modelName };
-          }
-          errors.push(res.errorReason);
-        }
-
-        return { ok: false, errorReason: errors.join(' | ') };
       } catch (fatalErr) {
         return { ok: false, errorReason: `JS Error: ${fatalErr.message}` };
       }
@@ -375,31 +304,65 @@
     })();
 
     // =========================================================================
-    // OCR API KEY ADMIN SETUP
+    // SERVER-MANAGED OCR PROXY STATUS & DIAGNOSTIC (ADMIN PAGE)
     // =========================================================================
     function renderOcrKeyPage() {
-      const current = getCleanApiKey();
+      const proxyReady = Boolean(initSupabaseClient() && _sbActiveUrl);
       const statusEl = document.getElementById('pageKeyStatusText');
       if (statusEl) {
-        if (current) {
-          statusEl.textContent = `${current.slice(0, 6)}...${current.slice(-4)} (${current.length} chars — Saved)`;
+        if (proxyReady) {
+          statusEl.textContent = 'Server-Managed Proxy Active (gemini-proxy)';
           statusEl.className = 'text-emerald-300 font-mono font-bold';
         } else {
-          statusEl.textContent = 'Not Configured';
+          statusEl.textContent = 'Supabase Connection Required';
           statusEl.className = 'text-amber-300 font-mono font-bold';
         }
       }
+
       const inputEl = document.getElementById('canvasKeyInput');
-      if (inputEl) inputEl.value = current;
+      if (inputEl) {
+        inputEl.value = '';
+        inputEl.disabled = true;
+        inputEl.placeholder = 'Managed securely in Supabase Edge Function Secrets';
+        const inputWrap = inputEl.closest('.flex') || inputEl.parentElement;
+        if (inputWrap) inputWrap.classList.add('hidden');
+      }
+
+      const ocrPage = document.getElementById('adminPage_ocr_key');
+      if (ocrPage) {
+        ocrPage.querySelectorAll('button').forEach(btn => {
+          const oc = btn.getAttribute('onclick') || '';
+          if (oc.includes('saveCanvasKey') || oc.includes('clearSavedApiKey') || oc.includes('toggleApiKeyVisibility')) {
+            btn.classList.add('hidden');
+          }
+        });
+
+        if (!document.getElementById('ocrProxyNoticeBox')) {
+          const notice = document.createElement('div');
+          notice.id = 'ocrProxyNoticeBox';
+          notice.className = 'p-3 rounded-xl bg-slate-950/80 border border-slate-800 text-xs text-slate-300 space-y-1.5';
+          notice.innerHTML = `
+            <div class="font-bold text-emerald-300">API Key Protected on Server</div>
+            <p class="text-[11px] text-slate-400">
+              Receipt OCR and PDF form mapping route through the <span class="font-mono text-sky-300">gemini-proxy</span> Supabase Edge Function.
+              No Google API key is stored in the browser or on crew devices.
+            </p>
+            <p class="text-[11px] text-slate-400">
+              To rotate keys or change AI models, update <span class="font-mono text-slate-200">GEMINI_API_KEY</span> or
+              <span class="font-mono text-slate-200">GEMINI_STRICT_MODEL</span> in <strong>Supabase Dashboard → Edge Functions → Secrets</strong>.
+            </p>
+          `;
+          const diagEl = document.getElementById('keyDiagnosticResult');
+          if (diagEl && diagEl.parentNode) {
+            diagEl.parentNode.insertBefore(notice, diagEl);
+          } else {
+            ocrPage.appendChild(notice);
+          }
+        }
+      }
     }
 
-    function toggleApiKeyVisibility() {
-      const inputEl = document.getElementById('canvasKeyInput');
-      const btnEl = document.getElementById('btnToggleKeyVis');
-      if (!inputEl || !btnEl) return;
-      inputEl.type = inputEl.type === 'password' ? 'text' : 'password';
-      btnEl.textContent = inputEl.type === 'password' ? 'Show' : 'Hide';
-    }
+    function toggleApiKeyVisibility() {}
 
     function toggleSbKeyVisibility() {
       const inputEl = document.getElementById('sbKeyInput');
@@ -410,68 +373,29 @@
     }
 
     async function saveCanvasKey() {
-      const val = document.getElementById('canvasKeyInput').value.trim();
-      state.ocrApiKey = val;
-      cachedWorkingModel = null;
-      cachedHydrogenModel = null;
-      try { localStorage.setItem('fieldops_canvas_key', val); } catch (e) {}
-
-      if (supabaseClient && isOnline) {
-        try {
-          await supabaseClient.from('app_settings').upsert({
-            id: 'global',
-            ocr_api_key: val,
-            updated_at: new Date().toISOString()
-          });
-        } catch (e) {}
-      }
-
-      await saveState();
-      updateTopBarIndicators();
+      try { localStorage.removeItem('fieldops_canvas_key'); } catch (e) {}
+      state.ocrApiKey = '';
       renderOcrKeyPage();
-      if (!val) {
-        const out = document.getElementById('keyDiagnosticResult');
-        if (out) out.innerHTML = `<div class="p-3 rounded-xl bg-amber-950 border border-amber-500 text-amber-200 font-semibold">API key cleared. Please enter a valid Gemini API key for OCR scanning.</div>`;
-        return;
-      }
-      testActiveKeyConnection();
+      await testActiveKeyConnection();
     }
 
     async function clearSavedApiKey() {
       state.ocrApiKey = '';
-      cachedWorkingModel = null;
-      cachedHydrogenModel = null;
       try { localStorage.removeItem('fieldops_canvas_key'); } catch (e) {}
-
-      if (supabaseClient && isOnline) {
-        try {
-          await supabaseClient.from('app_settings').upsert({
-            id: 'global',
-            ocr_api_key: '',
-            updated_at: new Date().toISOString()
-          });
-        } catch (e) {}
-      }
-
-      const inputEl = document.getElementById('canvasKeyInput');
-      if (inputEl) inputEl.value = '';
-      await saveState();
-      updateTopBarIndicators();
+      await persistStateToIndexedDb();
       renderOcrKeyPage();
-      const out = document.getElementById('keyDiagnosticResult');
-      if (out) out.innerHTML = `<div class="p-3 rounded-xl bg-slate-900 border border-slate-700 text-slate-300">Saved API key removed from cloud & device.</div>`;
-      showSimpleToast('OCR API Key Removed', true);
+      showSimpleToast('Local Key Cache Cleared', false);
     }
 
     async function testActiveKeyConnection() {
       const out = document.getElementById('keyDiagnosticResult');
       if (!out) return;
-      out.innerHTML = `<p class="text-indigo-300 animate-pulse">Verifying Gemini 4 Hydrogen OCR connection...</p>`;
+      out.innerHTML = `<p class="text-indigo-300 animate-pulse">Testing server-side gemini-proxy OCR connection...</p>`;
       const res = await callGeminiWithFallback({
         contents: [{ role: 'user', parts: [{ text: 'Return JSON: {"ok":true}' }] }]
       }, { strictHydrogen: true });
       out.innerHTML = res.ok
-        ? `<div class="p-3 rounded-xl bg-emerald-950 border border-emerald-500 text-emerald-200 font-semibold">✓ OCR API Key Verified & Ready! (Model: ${escCoreHtml(res.model || STRICT_OCR_MODEL)})</div>`
+        ? `<div class="p-3 rounded-xl bg-emerald-950 border border-emerald-500 text-emerald-200 font-semibold">✓ Server OCR Proxy Verified & Ready! (Model: ${escCoreHtml(res.model || STRICT_OCR_MODEL)})</div>`
         : `<div class="p-3 rounded-xl bg-red-950 border border-red-500 text-red-200">Error: ${escCoreHtml(res.errorReason)}</div>`;
     }
 
@@ -570,9 +494,8 @@
       if (!Array.isArray(loadedState.costCodes)) loadedState.costCodes = [];
       if (!Array.isArray(loadedState.statementLines)) loadedState.statementLines = [];
       if (!Array.isArray(loadedState.offlineQueue)) loadedState.offlineQueue = [];
-      if (typeof loadedState.ocrApiKey !== 'string') {
-        loadedState.ocrApiKey = localStorage.getItem('fieldops_canvas_key') || '';
-      }
+      // Never retain legacy client-side API keys in IndexedDB state
+      loadedState.ocrApiKey = '';
       if (!('sageSyncStatus' in loadedState)) {
         loadedState.sageSyncStatus = null;
       }
@@ -607,6 +530,7 @@
 
     async function persistStateToIndexedDb() {
       try {
+        state.ocrApiKey = '';
         const db = await openDatabase();
         db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
       } catch (e) {}
@@ -633,7 +557,7 @@
           supabaseClient = window.supabase.createClient(url, key, {
             global: {
               headers: {
-                'x-fieldops-code': '@dvc0ncr3te!'
+                'x-fieldops-code': FIELDOPS_SHOP_CODE
               }
             }
           });
@@ -961,7 +885,7 @@
 
       if (initSupabaseClient() && isOnline) {
         try {
-          const [empRes, cardRes, jobRes, ccRes, stmtRes, cfgRes, syncRes] = await Promise.all([
+          const [empRes, cardRes, jobRes, ccRes, stmtRes, syncRes] = await Promise.all([
             fetchAllSupabaseRows('employees', {
               select: window.SAFE_EMPLOYEE_COLUMNS,
               orders: [{ column: 'full_name', ascending: true }]
@@ -978,7 +902,6 @@
             fetchAllSupabaseRows('statement_lines', {
               orders: [{ column: 'post_date', ascending: false, nullsFirst: false }]
             }),
-            supabaseClient.from('app_settings').select('ocr_api_key').eq('id', 'global').maybeSingle(),
             supabaseClient.from('sync_status').select('id, last_run_at, ok, message').eq('id', 'sage').maybeSingle()
           ]);
 
@@ -1015,10 +938,6 @@
               amount: row.amount !== null && row.amount !== undefined ? Number(row.amount) : null,
               ocr_amount: row.ocr_amount !== null && row.ocr_amount !== undefined ? Number(row.ocr_amount) : null
             }));
-          }
-          if (!cfgRes.error && cfgRes.data?.ocr_api_key) {
-            localState.ocrApiKey = cfgRes.data.ocr_api_key;
-            try { localStorage.setItem('fieldops_canvas_key', cfgRes.data.ocr_api_key); } catch (e) {}
           }
           if (!syncRes.error && syncRes.data) {
             localState.sageSyncStatus = syncRes.data;
@@ -1781,7 +1700,7 @@
         statement_csv: 'Upload Statement CSV',
         batch_receipts: 'Batch Upload Receipts',
         supabase_sage: 'Supabase & Sage Sync',
-        ocr_key: 'OCR API Key Setup',
+        ocr_key: 'OCR Proxy Status',
         export_csv: 'Export Sage / CSV'
       };
 
@@ -2229,14 +2148,12 @@
       syncSideMenuLabels();
       updateSageSyncStatusBadges();
 
-      const k = getCleanApiKey();
-      const keyConfigured = k.length > 10;
       const sbActive = Boolean(supabaseClient);
 
       const drawerKey = document.getElementById('drawerKeyStatus');
       if (drawerKey) {
-        drawerKey.textContent = keyConfigured ? 'Active' : 'Set Key';
-        drawerKey.className = keyConfigured ? 'text-[10px] text-emerald-400 font-mono font-bold' : 'text-[10px] text-amber-400 font-mono font-bold';
+        drawerKey.textContent = sbActive ? 'Proxy' : 'Offline';
+        drawerKey.className = sbActive ? 'text-[10px] text-emerald-400 font-mono font-bold' : 'text-[10px] text-amber-400 font-mono font-bold';
       }
 
       const drawerSb = document.getElementById('drawerSbStatus');
