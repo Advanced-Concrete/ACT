@@ -21,6 +21,7 @@
       'username',
       'role',
       'active',
+      'app_status_override',
       'email',
       'can_self_clock',
       'default_work_class_id',
@@ -1641,7 +1642,7 @@
     }
 
     // =========================================================================
-    // EMPLOYEE ROSTER MANAGEMENT (SAGE-SYNCED PROFILES + APP CARDS/NAMES/PASSWORDS)
+    // EMPLOYEE ROSTER MANAGEMENT (SAGE-SYNCED PROFILES + APP CARDS/NAMES/STATUS)
     // =========================================================================
     function openEditEmployeeModal(empId) {
       if (currentRole !== 'admin') return;
@@ -1649,18 +1650,34 @@
       if (!emp) return;
       const card = state.cards.find(c => c.assigned_employee_id === emp.id);
       const isActive = emp.active !== false;
+      const isSelf = activeCrewEmployeeId && emp.id === activeCrewEmployeeId;
 
       document.getElementById('modalTitle').textContent = `Edit Employee — ${emp.full_name}`;
       document.getElementById('modalBody').innerHTML = `
         <div class="space-y-4">
-          <div class="p-3 rounded-xl ${isActive ? 'bg-emerald-950/50 border border-emerald-500/40' : 'bg-amber-950/50 border border-amber-500/40'} space-y-1">
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-xs font-bold ${isActive ? 'text-emerald-300' : 'text-amber-300'}">${isActive ? 'Active in Sage 300 CRE' : 'Inactive / Terminated in Sage'}</span>
-              ${emp.username ? `<span class="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-900 text-sky-300 border border-slate-700">${escCoreHtml(emp.username)}</span>` : `<span class="text-[10px] font-mono text-slate-400">No username yet</span>`}
+          <div class="p-3 rounded-xl ${isActive ? 'bg-emerald-950/50 border border-emerald-500/40' : 'bg-amber-950/50 border border-amber-500/40'} space-y-2">
+            <div class="flex items-start justify-between gap-2">
+              <div class="min-w-0 space-y-0.5">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="text-xs font-bold ${isActive ? 'text-emerald-300' : 'text-amber-300'}">${isActive ? 'Active (Login Enabled)' : 'Inactive (Login Disabled)'}</span>
+                  ${emp.username ? `<span class="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-900 text-sky-300 border border-slate-700">${escCoreHtml(emp.username)}</span>` : ''}
+                  ${emp.app_status_override ? `<span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-900 text-slate-300 border border-slate-700">Manual Override</span>` : ''}
+                </div>
+                <p class="text-[11px] text-slate-400">
+                  Sage Legal Name: <strong class="text-slate-200">${escCoreHtml(emp.sage_name || emp.full_name)}</strong>${emp.termination_date ? ` • Terminated: <strong class="text-amber-300 font-mono">${escCoreHtml(String(emp.termination_date).slice(0, 10))}</strong>` : ''}
+                </p>
+                <p class="text-[11px] text-slate-400">
+                  Marking inactive revokes their login immediately without deleting any receipts, cards, or time history.
+                </p>
+              </div>
+              <button
+                type="button"
+                id="btnToggleEmpActive_${emp.id}"
+                ${isSelf ? 'disabled title="You cannot deactivate your own signed-in account"' : `onclick="toggleEmployeeActiveStatus('${emp.id}')"`}
+                class="px-3 py-1.5 rounded-lg font-bold text-xs shrink-0 transition disabled:opacity-40 disabled:cursor-not-allowed ${isActive ? 'bg-amber-600 hover:bg-amber-500 text-white' : 'bg-emerald-600 hover:bg-emerald-500 text-white'}">
+                ${isSelf ? 'Current User' : (isActive ? 'Set Inactive' : 'Set Active')}
+              </button>
             </div>
-            <p class="text-[11px] text-slate-400">
-              Sage Legal Name: <strong class="text-slate-200">${escCoreHtml(emp.sage_name || emp.full_name)}</strong> • Kiosk PIN auto-synced from SSN last 4.
-            </p>
           </div>
 
           <div class="space-y-3">
@@ -1706,6 +1723,44 @@
         </div>
       `;
       document.getElementById('appModal').classList.remove('hidden');
+    }
+
+    async function toggleEmployeeActiveStatus(empId) {
+      if (currentRole !== 'admin') return;
+      const emp = state.employees.find(e => e.id === empId);
+      if (!emp) return;
+
+      const nextActive = emp.active === false;
+      if (!nextActive) {
+        const ok = confirm(
+          `Mark ${emp.full_name} inactive?\n\nTheir login will be deactivated immediately on all devices. No receipts, cards, or time entries will be deleted.`
+        );
+        if (!ok) return;
+      }
+
+      const btn = document.getElementById(`btnToggleEmpActive_${empId}`);
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = nextActive ? 'Activating...' : 'Deactivating...';
+      }
+
+      const res = await window.actUpdateEmployee(empId, { active: nextActive });
+      if (!res.ok) {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = nextActive ? 'Set Active' : 'Set Inactive';
+        }
+        return showSimpleToast(res.error || 'Could not update employee status', true);
+      }
+
+      renderAll();
+      openEditEmployeeModal(empId);
+      showSimpleToast(
+        nextActive
+          ? `${emp.full_name} is now Active`
+          : `${emp.full_name} marked Inactive & signed out`,
+        !nextActive
+      );
     }
 
     async function saveEditedEmployee(empId) {
