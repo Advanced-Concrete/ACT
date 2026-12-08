@@ -477,6 +477,9 @@
       crew:       { label: 'Crew',       cls: 'bg-slate-800 text-slate-300 border border-slate-700' }
     };
 
+    const CC_RECEIPTS_ADMIN_PAGES = ['reconcile', 'statement_csv', 'batch_receipts', 'export_csv'];
+    let adminCcReceiptsMenuOpen = false;
+
     function resolveCoreEmployeeRole(emp) {
       if (!emp) return 'crew';
       const r = (emp.role || '').toLowerCase().trim();
@@ -1215,8 +1218,87 @@
     };
 
     // =========================================================================
-    // SIDE MENU ACCESS CONTROL, LABEL SYNC & TIME CARDS LANDING ROUTER
+    // SIDE MENU ACCESS CONTROL, CREDIT CARD RECEIPTS DROPDOWN & ROUTING
     // =========================================================================
+    function updateAdminCcReceiptsDropdownUi() {
+      const toggleBtn = document.getElementById('adminCcReceiptsToggleBtn');
+      const submenu = document.getElementById('adminCcReceiptsSubmenu');
+      const chevron = document.getElementById('adminCcReceiptsChevron');
+      if (!toggleBtn || !submenu) return;
+
+      submenu.classList.toggle('hidden', !adminCcReceiptsMenuOpen);
+      toggleBtn.setAttribute('aria-expanded', adminCcReceiptsMenuOpen ? 'true' : 'false');
+      if (chevron) {
+        chevron.style.transform = adminCcReceiptsMenuOpen ? 'rotate(180deg)' : 'rotate(0deg)';
+      }
+
+      const adminVisible = !document.getElementById('viewAdmin')?.classList.contains('hidden');
+      const isCcPageActive = currentRole === 'admin' && adminVisible && CC_RECEIPTS_ADMIN_PAGES.includes(currentAdminPage);
+
+      toggleBtn.className = isCcPageActive
+        ? 'w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 transition'
+        : 'w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-300 hover:bg-slate-800 hover:text-white transition';
+    }
+
+    window.toggleAdminCcReceiptsMenu = function toggleAdminCcReceiptsMenu(forceState) {
+      adminCcReceiptsMenuOpen = typeof forceState === 'boolean' ? forceState : !adminCcReceiptsMenuOpen;
+      updateAdminCcReceiptsDropdownUi();
+    };
+
+    function ensureAdminCreditCardReceiptsDropdown() {
+      const existingGroup = document.getElementById('adminCcReceiptsGroup');
+      if (existingGroup) {
+        updateAdminCcReceiptsDropdownUi();
+        return;
+      }
+
+      const btnIds = [
+        'navAdmin_reconcile',
+        'navAdmin_statement_csv',
+        'navAdmin_batch_receipts',
+        'navAdmin_export_csv'
+      ];
+      const buttons = btnIds.map(id => document.getElementById(id)).filter(Boolean);
+      if (!buttons.length) return;
+
+      const anchorBtn = buttons[0];
+      const parent = anchorBtn.parentNode;
+      if (!parent) return;
+
+      const group = document.createElement('div');
+      group.id = 'adminCcReceiptsGroup';
+      group.className = 'space-y-1';
+
+      const toggleBtn = document.createElement('button');
+      toggleBtn.id = 'adminCcReceiptsToggleBtn';
+      toggleBtn.type = 'button';
+      toggleBtn.setAttribute('onclick', 'toggleAdminCcReceiptsMenu()');
+      toggleBtn.setAttribute('aria-expanded', 'false');
+      toggleBtn.innerHTML = `
+        <span class="flex items-center gap-2.5 min-w-0">
+          <svg class="w-4 h-4 text-emerald-400 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z"/>
+          </svg>
+          <span class="truncate">Credit Card Receipts</span>
+        </span>
+        <svg id="adminCcReceiptsChevron" class="w-3.5 h-3.5 shrink-0 opacity-75 transition-transform duration-200" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"/>
+        </svg>
+      `;
+
+      const submenu = document.createElement('div');
+      submenu.id = 'adminCcReceiptsSubmenu';
+      submenu.className = 'hidden pl-3 ml-2.5 border-l border-slate-700/70 space-y-1';
+
+      group.appendChild(toggleBtn);
+      group.appendChild(submenu);
+
+      parent.insertBefore(group, anchorBtn);
+      buttons.forEach(btn => submenu.appendChild(btn));
+
+      updateAdminCcReceiptsDropdownUi();
+    }
+
     function syncSideMenuLabels() {
       const drawer = document.getElementById('sideMenuDrawer');
       if (!drawer) return;
@@ -1237,7 +1319,7 @@
 
       if (drawer) {
         drawer.querySelectorAll('button, a').forEach(el => {
-          if (el.id === 'menuFeatMyPersonalCard') return;
+          if (el.id === 'menuFeatMyPersonalCard' || el.id === 'adminCcReceiptsToggleBtn') return;
           const oc = el.getAttribute('onclick') || '';
           const txt = (el.textContent || '').trim();
           if (
@@ -1294,7 +1376,7 @@
         syncSideMenuLabels();
         const isAdmin = currentRole === 'admin';
         const hasCard = employeeHasAssignedCard(activeCrewEmployeeId);
-        // Admins use ADMIN PAGES -> Statement Reconciler + My Personal Card; hide redundant top button
+        // Admins use ADMIN PAGES -> Credit Card Receipts + My Personal Card; hide redundant top button
         const shouldHideReceipts = isAdmin || !hasCard;
         getReceiptsMenuButtons().forEach(btn => {
           if (btn.classList.contains('hidden') !== shouldHideReceipts) {
@@ -1612,7 +1694,9 @@
     }
 
     function openSideMenu() {
+      ensureAdminCreditCardReceiptsDropdown();
       updateTopBarIndicators();
+      updateAdminCcReceiptsDropdownUi();
       document.getElementById('sideMenuBackdrop').classList.remove('hidden');
       document.getElementById('sideMenuDrawer').classList.remove('-translate-x-full');
     }
@@ -1626,6 +1710,7 @@
       if (currentRole !== 'admin') return;
       pageKey = pageKey || currentAdminPage || 'reconcile';
       currentAdminPage = pageKey;
+      ensureAdminCreditCardReceiptsDropdown();
       updateTopBarIndicators();
 
       document.getElementById('viewOtherModule').classList.add('hidden');
@@ -1658,6 +1743,7 @@
         }
       });
 
+      updateAdminCcReceiptsDropdownUi();
       if (pageKey === 'ocr_key') renderOcrKeyPage();
       if (pageKey === 'supabase_sage') initSupabaseClient();
       closeSideMenu();
@@ -2042,6 +2128,7 @@
     function updateTopBarIndicators() {
       installReceiptsAccessGuard();
       initSideMenuObserver();
+      ensureAdminCreditCardReceiptsDropdown();
       syncSideMenuLabels();
       updateSageSyncStatusBadges();
 
@@ -2104,7 +2191,7 @@
       const oldRoleBtn = document.getElementById('menuFeatUserRoles');
       if (oldRoleBtn) oldRoleBtn.classList.add('hidden');
 
-      // Admins use ADMIN PAGES -> Statement Reconciler + My Personal Card; hide redundant top button
+      // Admins use ADMIN PAGES -> Credit Card Receipts + My Personal Card; hide redundant top button
       const shouldHideReceipts = isAdmin || !hasCard;
       getReceiptsMenuButtons().forEach(btn => {
         if (btn.classList.contains('hidden') !== shouldHideReceipts) {
@@ -2139,6 +2226,8 @@
 
       const prBtn = document.getElementById('menuFeatPayroll');
       if (prBtn) prBtn.classList.toggle('hidden', !(isAdmin || isPm || isAssignedPmOnAnyJob));
+
+      updateAdminCcReceiptsDropdownUi();
 
       const loginHidden = document.getElementById('loginScreen')?.classList.contains('hidden');
       const crewVisible = !document.getElementById('viewCrew')?.classList.contains('hidden');
@@ -2334,11 +2423,13 @@
       document.addEventListener('DOMContentLoaded', () => {
         installReceiptsAccessGuard();
         initSideMenuObserver();
+        ensureAdminCreditCardReceiptsDropdown();
         syncSideMenuLabels();
       });
     } else {
       installReceiptsAccessGuard();
       initSideMenuObserver();
+      ensureAdminCreditCardReceiptsDropdown();
       syncSideMenuLabels();
     }
 
@@ -2349,6 +2440,7 @@
       }
       installReceiptsAccessGuard();
       initSideMenuObserver();
+      ensureAdminCreditCardReceiptsDropdown();
       syncSideMenuLabels();
       renderAll();
       return state;
