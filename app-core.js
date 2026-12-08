@@ -3,7 +3,7 @@
 // Shared core infrastructure: Gemini API client, Fullscreen Zoom viewer,
 // Paginated Supabase & IndexedDB storage (zero 1,000-row truncation),
 // Server-Verified Username/Password Auth, Shared Standard Sage Cost Codes,
-// and RPC-Backed Employee/Job Metadata Management.
+// and RPC-Backed Employee Profile / User Level / Card / Job Management.
 // Receipt OCR, UI & Exports live in receipts-engine.js, receipts-ui.js,
 // and receipts-export.js.
 // =========================================================================
@@ -470,6 +470,13 @@
     const DB_NAME = 'FieldOps_Canvas_DB_v1';
     const STORE_NAME = 'app_state';
 
+    const CORE_ROLE_BADGES = {
+      admin:      { label: 'Admin',      cls: 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' },
+      pm:         { label: 'PM',         cls: 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/40' },
+      supervisor: { label: 'Supervisor', cls: 'bg-amber-500/20 text-amber-300 border border-amber-500/40' },
+      crew:       { label: 'Crew',       cls: 'bg-slate-800 text-slate-300 border border-slate-700' }
+    };
+
     function resolveCoreEmployeeRole(emp) {
       if (!emp) return 'crew';
       const r = (emp.role || '').toLowerCase().trim();
@@ -487,6 +494,20 @@
       } catch (e) {}
 
       return 'crew';
+    }
+
+    function syncLocalRoleMetaForEmployee(emp, explicitRole) {
+      if (!emp || !emp.id) return;
+      try {
+        const raw = localStorage.getItem('fieldops_roles_pm_meta');
+        const meta = raw ? JSON.parse(raw) : { v3_fixed: true, empRoles: {}, jobPms: {} };
+        meta.empRoles = meta.empRoles || {};
+        const roleVal = String(explicitRole || emp.role || 'crew').toLowerCase().trim();
+        const entry = { role: roleVal, email: emp.email || '', explicitly_saved: true };
+        meta.empRoles[emp.id] = entry;
+        if (emp.full_name) meta.empRoles[emp.full_name] = entry;
+        localStorage.setItem('fieldops_roles_pm_meta', JSON.stringify(meta));
+      } catch (e) {}
     }
 
     function getDefaultRosterState() {
@@ -718,7 +739,13 @@
         }
         if (data.employee && data.employee.id) {
           const clean = stripSensitiveEmployeeFields({ ...data.employee });
-          clean.role = resolveCoreEmployeeRole(clean);
+          const hasExplicitRole = patch && Object.prototype.hasOwnProperty.call(patch, 'role');
+          if (hasExplicitRole) {
+            clean.role = String(clean.role || patch.role || 'crew').toLowerCase().trim();
+            syncLocalRoleMetaForEmployee(clean, clean.role);
+          } else {
+            clean.role = resolveCoreEmployeeRole(clean);
+          }
           const idx = state.employees.findIndex(e => e.id === clean.id);
           if (idx >= 0) state.employees[idx] = { ...state.employees[idx], ...clean };
           else state.employees.push(clean);
@@ -1274,6 +1301,10 @@
             btn.classList.toggle('hidden', shouldHideReceipts);
           }
         });
+        const oldRoleBtn = document.getElementById('menuFeatUserRoles');
+        if (oldRoleBtn && !oldRoleBtn.classList.contains('hidden')) {
+          oldRoleBtn.classList.add('hidden');
+        }
       });
       obs.observe(drawer, { childList: true, subtree: true, characterData: true });
     }
@@ -1642,7 +1673,7 @@
     }
 
     // =========================================================================
-    // EMPLOYEE ROSTER MANAGEMENT (SAGE-SYNCED PROFILES + APP CARDS/NAMES/STATUS)
+    // EMPLOYEE ROSTER MANAGEMENT (PROFILE, USER LEVEL, CARD, STATUS & PASSWORD)
     // =========================================================================
     function openEditEmployeeModal(empId) {
       if (currentRole !== 'admin') return;
@@ -1651,6 +1682,7 @@
       const card = state.cards.find(c => c.assigned_employee_id === emp.id);
       const isActive = emp.active !== false;
       const isSelf = activeCrewEmployeeId && emp.id === activeCrewEmployeeId;
+      const currentEmpRole = resolveCoreEmployeeRole(emp);
 
       document.getElementById('modalTitle').textContent = `Edit Employee — ${emp.full_name}`;
       document.getElementById('modalBody').innerHTML = `
@@ -1694,18 +1726,29 @@
 
             <div class="grid grid-cols-2 gap-3">
               <div>
+                <label class="block text-xs font-bold text-slate-300 mb-1">User Level ${isSelf ? '<span class="text-slate-400 font-normal">(Locked)</span>' : ''}</label>
+                <select id="editEmpRole_${emp.id}" ${isSelf ? 'disabled title="You cannot change your own Admin level"' : ''}
+                  class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-semibold disabled:opacity-60 disabled:cursor-not-allowed focus:outline-none focus:border-emerald-500">
+                  <option value="crew" ${currentEmpRole === 'crew' ? 'selected' : ''}>Crew</option>
+                  <option value="supervisor" ${currentEmpRole === 'supervisor' ? 'selected' : ''}>Supervisor</option>
+                  <option value="pm" ${currentEmpRole === 'pm' ? 'selected' : ''}>Project Manager</option>
+                  <option value="admin" ${currentEmpRole === 'admin' ? 'selected' : ''}>Admin</option>
+                </select>
+              </div>
+              <div>
                 <label class="block text-xs font-bold text-slate-300 mb-1">Card Last 4 <span class="text-slate-400 font-normal">(Optional)</span></label>
                 <input type="text" maxlength="4" id="editEmpCard_${emp.id}" value="${card ? escCoreHtml(card.last_four) : ''}" placeholder="No Card" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-emerald-400 font-mono font-bold" />
               </div>
-              <div>
-                <label class="block text-xs font-bold text-slate-300 mb-1">Email <span class="text-slate-400 font-normal">(Optional)</span></label>
-                <input type="email" id="editEmpEmail_${emp.id}" value="${escCoreHtml(emp.email || '')}" placeholder="name@advconcrete.com" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white" />
-              </div>
+            </div>
+
+            <div>
+              <label class="block text-xs font-bold text-slate-300 mb-1">Email <span class="text-slate-400 font-normal">(PM / Admin PDF routing)</span></label>
+              <input type="email" id="editEmpEmail_${emp.id}" value="${escCoreHtml(emp.email || '')}" placeholder="name@advconcrete.com" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white" />
             </div>
           </div>
 
           <button onclick="saveEditedEmployee('${emp.id}')" class="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition">
-            Save Profile &amp; Card Changes
+            Save Profile, Level &amp; Card Changes
           </button>
 
           <div class="pt-3 border-t border-slate-800 space-y-2.5">
@@ -1768,9 +1811,12 @@
       const emp = state.employees.find(e => e.id === empId);
       if (!emp) return;
 
+      const isSelf = activeCrewEmployeeId && emp.id === activeCrewEmployeeId;
       const newName = document.getElementById(`editEmpName_${empId}`).value.trim();
       const newSageId = document.getElementById(`editEmpSageId_${empId}`).value.trim() || null;
       const newEmail = document.getElementById(`editEmpEmail_${empId}`).value.trim() || null;
+      const roleEl = document.getElementById(`editEmpRole_${empId}`);
+      const newRole = isSelf ? resolveCoreEmployeeRole(emp) : (roleEl ? roleEl.value : resolveCoreEmployeeRole(emp));
       const rawCardDigits = document.getElementById(`editEmpCard_${empId}`).value.replace(/\D/g, '');
 
       if (!newName) return showSimpleToast('Employee Display Name Required', true);
@@ -1781,10 +1827,27 @@
       const empRes = await window.actUpdateEmployee(empId, {
         full_name: newName,
         sage_emp_id: newSageId,
-        email: newEmail
+        email: newEmail,
+        role: newRole
       });
       if (!empRes.ok) {
         return showSimpleToast(empRes.error || 'Could not save employee profile', true);
+      }
+
+      // If email was set and this employee is a PM on jobs missing pm_email, propagate it
+      if (newEmail) {
+        const lowerFull = newName.toLowerCase();
+        const lowerSage = String(emp.sage_name || '').trim().toLowerCase();
+        const jobsToEmail = (state.jobs || []).filter(j => {
+          if (j.pm_email) return false;
+          if (j.pm_employee_id && String(j.pm_employee_id) === String(emp.id)) return true;
+          const jobPm = String(j.pm_name || j.project_manager || '').trim().toLowerCase();
+          return jobPm && (jobPm === lowerFull || (lowerSage && jobPm === lowerSage));
+        });
+        for (const j of jobsToEmail) {
+          j.pm_email = newEmail;
+          await window.actUpdateJob(j.id, { pm_email: newEmail });
+        }
       }
 
       const newCard4 = rawCardDigits.length >= 4 ? rawCardDigits.slice(-4) : '';
@@ -1825,10 +1888,13 @@
         );
       }
 
+      if (typeof window.persistRolesAndPmMeta === 'function') {
+        await window.persistRolesAndPmMeta();
+      }
       await saveState();
       closeModal();
       renderAll();
-      showSimpleToast('Employee Profile & Card Updated', false);
+      showSimpleToast('Employee Profile, Level & Card Updated', false);
     }
 
     async function adminResetEmployeePassword(empId) {
@@ -1891,6 +1957,7 @@
     function ensureAdminEmpFilterToolbarExists() {
       const searchInp = document.getElementById('adminEmpSearchInput');
       if (!searchInp || !searchInp.parentNode) return;
+      searchInp.placeholder = 'Search by name, username, role, Sage ID, or card #...';
       if (!document.getElementById('adminEmpFilterPills')) {
         const pills = document.createElement('div');
         pills.id = 'adminEmpFilterPills';
@@ -2028,10 +2095,14 @@
       );
       const canSeePmAndForms = (isAdmin || isPm || isSupv || isAssignedPmOnAnyJob);
 
-      ['drawerAdminSection', 'drawerOptionsSection', 'menuFeatUserRoles'].forEach(id => {
+      ['drawerAdminSection', 'drawerOptionsSection'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.classList.toggle('hidden', !isAdmin);
       });
+
+      // User Levels are merged into Employees & Cards; always hide legacy standalone menu button
+      const oldRoleBtn = document.getElementById('menuFeatUserRoles');
+      if (oldRoleBtn) oldRoleBtn.classList.add('hidden');
 
       // Admins use ADMIN PAGES -> Statement Reconciler + My Personal Card; hide redundant top button
       const shouldHideReceipts = isAdmin || !hasCard;
@@ -2119,18 +2190,23 @@
         if (adminEmpStatusFilter === 'inactive' && isAct) return false;
         if (!q) return true;
         const card = state.cards.find(c => c.assigned_employee_id === e.id);
-        const hay = `${e.full_name || ''} ${e.sage_name || ''} ${e.username || ''} ${e.sage_emp_id || ''} ${card?.last_four || ''}`.toLowerCase();
+        const roleKey = resolveCoreEmployeeRole(e);
+        const roleBadge = CORE_ROLE_BADGES[roleKey] || CORE_ROLE_BADGES.crew;
+        const hay = `${e.full_name || ''} ${e.sage_name || ''} ${e.username || ''} ${e.sage_emp_id || ''} ${roleKey} ${roleBadge.label} ${card?.last_four || ''}`.toLowerCase();
         return hay.includes(q);
       });
 
       rosterBody.innerHTML = sortedEmps.map(e => {
         const card = state.cards.find(c => c.assigned_employee_id === e.id);
         const isActive = e.active !== false;
+        const roleKey = resolveCoreEmployeeRole(e);
+        const roleBadge = CORE_ROLE_BADGES[roleKey] || CORE_ROLE_BADGES.crew;
         return `<tr class="border-b border-slate-800 ${isActive ? '' : 'opacity-60 bg-slate-900/50'}">
           <td class="py-2.5 px-2">
             <div class="font-semibold text-white">${escCoreHtml(e.full_name)} ${e.sage_emp_id ? `<span class="text-[10px] font-mono text-indigo-300">(#${escCoreHtml(e.sage_emp_id)})</span>` : ''}</div>
             <div class="flex flex-wrap items-center gap-1 mt-0.5">
               <span class="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold ${isActive ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'}">${isActive ? 'Active' : 'Inactive'}</span>
+              <span class="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold ${roleBadge.cls}">${roleBadge.label}</span>
               ${e.username ? `<span class="inline-block px-1.5 py-0.5 rounded text-[10px] font-mono bg-slate-900 text-sky-300 border border-slate-700">${escCoreHtml(e.username)}</span>` : ''}
             </div>
           </td>
