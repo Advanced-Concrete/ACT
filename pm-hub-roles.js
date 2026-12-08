@@ -1,36 +1,21 @@
 // =========================================================================
 // 4-TIER USER HIERARCHY (ADMIN / PM / SUPERVISOR / CREW) & PM PROJECT HUB
+// - Single source of truth: public.employees & public.jobs (zero local role hacks)
 // - Safe explicit `employees` columns (Phase 3 RLS/column-grant compatible)
 // - Paginated Supabase pulls via `fetchAllSupabaseRows`
-// - Job PM updates routed through `actUpdateJob`
+// - Job PM updates routed through `actUpdateJob` & `actUpdateEmployee` RPCs
 // - Reads canonical `pm_name` with fallback to Sage `project_manager`
-// - User Levels merged into Admin -> Employees & Cards (app-core.js)
 // =========================================================================
     let jobTimeEntries = [];
     let activePmPortalTab = 'docs';
     let adminViewingPersonalCard = false;
     let lastLoggedInUserSessionKey = null;
 
-    // Reference-safe cache for applyStoredRolesSync() to avoid repeated JSON.parse in render loops
-    let _rolesCacheRaw = null;
-    let _rolesCacheMeta = null;
-    let _rolesCacheEmpsRef = null;
-    let _rolesCacheJobsRef = null;
-    let _rolesCacheEmpsLen = -1;
-    let _rolesCacheJobsLen = -1;
-
     const USER_ROLE_LABELS = {
       admin:      { label: 'Administrator',   short: 'Admin',      badgeClass: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40', textClass: 'text-emerald-400' },
       pm:         { label: 'Project Manager', short: 'PM',         badgeClass: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40',   textClass: 'text-indigo-400' },
       supervisor: { label: 'Supervisor',      short: 'Supervisor', badgeClass: 'bg-amber-500/20 text-amber-300 border-amber-500/40',     textClass: 'text-amber-400' },
       crew:       { label: 'Crew Member',     short: 'Crew',       badgeClass: 'bg-slate-700/60 text-slate-300 border-slate-600',        textClass: 'text-slate-400' }
-    };
-
-    const APPOINTED_ROLE_DEFAULTS = {
-      'jake textor':   { role: 'admin',      email: 'jake@advconcrete.com' },
-      'eddie varner':  { role: 'pm',         email: '' },
-      'gary salyers':  { role: 'supervisor', email: '' },
-      'grant gilbert': { role: 'supervisor', email: '' }
     };
 
     function escPmHtml(str) {
@@ -43,11 +28,17 @@
     }
 
     function getJobPmName(job) {
+      if (typeof window.getJobPmName === 'function' && window.getJobPmName !== getJobPmName) {
+        return window.getJobPmName(job);
+      }
       if (!job) return '';
       return String(job.pm_name || job.project_manager || '').trim();
     }
 
     function jobMatchesEmployeePm(job, emp) {
+      if (typeof window.jobMatchesEmployeePm === 'function' && window.jobMatchesEmployeePm !== jobMatchesEmployeePm) {
+        return window.jobMatchesEmployeePm(job, emp);
+      }
       if (!job || !emp) return false;
       if (job.pm_employee_id && String(job.pm_employee_id) === String(emp.id)) return true;
       const jobPm = getJobPmName(job).toLowerCase();
@@ -57,120 +48,14 @@
       return (fullLower && jobPm === fullLower) || (sageLower && jobPm === sageLower);
     }
 
-    function invalidateRolesSyncCache() {
-      _rolesCacheRaw = null;
-      _rolesCacheMeta = null;
-      _rolesCacheEmpsRef = null;
-      _rolesCacheJobsRef = null;
-      _rolesCacheEmpsLen = -1;
-      _rolesCacheJobsLen = -1;
-    }
-    window.invalidateRolesSyncCache = invalidateRolesSyncCache;
-
-    function applyStoredRolesSync(force = false) {
-      try {
-        const raw = localStorage.getItem('fieldops_roles_pm_meta') || '';
-        const empsRef = Array.isArray(state?.employees) ? state.employees : null;
-        const jobsRef = Array.isArray(state?.jobs) ? state.jobs : null;
-        const empsLen = empsRef ? empsRef.length : 0;
-        const jobsLen = jobsRef ? jobsRef.length : 0;
-
-        if (
-          !force &&
-          raw === _rolesCacheRaw &&
-          empsRef === _rolesCacheEmpsRef &&
-          jobsRef === _rolesCacheJobsRef &&
-          empsLen === _rolesCacheEmpsLen &&
-          jobsLen === _rolesCacheJobsLen
-        ) {
-          return;
-        }
-
-        let meta;
-        if (raw === _rolesCacheRaw && _rolesCacheMeta) {
-          meta = _rolesCacheMeta;
-        } else {
-          meta = raw ? JSON.parse(raw) : { empRoles: {}, jobPms: {} };
-          _rolesCacheRaw = raw;
-          _rolesCacheMeta = meta;
-        }
-
-        if (!meta.v3_fixed) {
-          meta.empRoles = meta.empRoles || {};
-          Object.entries(APPOINTED_ROLE_DEFAULTS).forEach(([lowerName, cfg]) => {
-            (empsRef || []).forEach(e => {
-              if ((e.full_name || '').trim().toLowerCase() === lowerName) {
-                meta.empRoles[e.id] = { role: cfg.role, email: e.email || cfg.email || '', explicitly_saved: true };
-                meta.empRoles[e.full_name] = { role: cfg.role, email: e.email || cfg.email || '', explicitly_saved: true };
-                e.role = cfg.role;
-                if (cfg.email && !e.email) e.email = cfg.email;
-              }
-            });
-          });
-          meta.v3_fixed = true;
-          try {
-            const serialized = JSON.stringify(meta);
-            localStorage.setItem('fieldops_roles_pm_meta', serialized);
-            _rolesCacheRaw = serialized;
-            _rolesCacheMeta = meta;
-          } catch (e) {}
-        }
-
-        if (meta.empRoles && empsRef) {
-          empsRef.forEach(e => {
-            const lowerName = (e.full_name || '').trim().toLowerCase();
-            const dbRole = (e.role || '').toLowerCase().trim();
-            const saved = meta.empRoles[e.id] || meta.empRoles[e.full_name];
-            if (dbRole === 'admin' || dbRole === 'pm' || dbRole === 'supervisor') {
-              if (saved?.email && !e.email) e.email = saved.email;
-            } else if (saved && saved.role && (saved.role !== 'crew' || saved.explicitly_saved)) {
-              e.role = saved.role;
-              if (saved.email && !e.email) e.email = saved.email;
-            } else if (APPOINTED_ROLE_DEFAULTS[lowerName]) {
-              e.role = APPOINTED_ROLE_DEFAULTS[lowerName].role;
-              if (APPOINTED_ROLE_DEFAULTS[lowerName].email && !e.email) {
-                e.email = APPOINTED_ROLE_DEFAULTS[lowerName].email;
-              }
-            }
-          });
-        }
-
-        if (meta.jobPms && jobsRef) {
-          jobsRef.forEach(j => {
-            const saved = meta.jobPms[j.id] || meta.jobPms[j.name];
-            if (saved) {
-              if (!j.pm_name && !j.project_manager && saved.pm_name) {
-                j.pm_name = saved.pm_name;
-              }
-              if (!j.pm_email && saved.pm_email) j.pm_email = saved.pm_email;
-              if (!j.pm_employee_id && saved.pm_employee_id) j.pm_employee_id = saved.pm_employee_id;
-            }
-          });
-        }
-
-        _rolesCacheEmpsRef = empsRef;
-        _rolesCacheJobsRef = jobsRef;
-        _rolesCacheEmpsLen = empsLen;
-        _rolesCacheJobsLen = jobsLen;
-      } catch (e) {}
-    }
-
     function getEmployeeRole(emp) {
-      applyStoredRolesSync();
       if (!emp) return 'crew';
-      const lowerName = (emp.full_name || '').trim().toLowerCase();
       const r = (emp.role || '').toLowerCase().trim();
       if (r === 'admin' || r === 'pm' || r === 'supervisor') return r;
-
-      const saved = _rolesCacheMeta?.empRoles?.[emp.id] || _rolesCacheMeta?.empRoles?.[emp.full_name];
-      if (saved && saved.explicitly_saved && saved.role === 'crew') return 'crew';
-
-      if (APPOINTED_ROLE_DEFAULTS[lowerName]) return APPOINTED_ROLE_DEFAULTS[lowerName].role;
       return 'crew';
     }
 
     function getActiveUserEffectiveRole() {
-      applyStoredRolesSync();
       if (typeof activeCrewEmployeeId !== 'undefined' && activeCrewEmployeeId) {
         const emp = (state.employees || []).find(e => e.id === activeCrewEmployeeId);
         if (emp) return getEmployeeRole(emp);
@@ -340,7 +225,6 @@
     };
 
     async function loadPmPortalData() {
-      applyStoredRolesSync();
       try {
         const cached = localStorage.getItem('fieldops_job_time_entries');
         if (cached) jobTimeEntries = JSON.parse(cached);
@@ -351,7 +235,7 @@
           const safeCols = window.SAFE_EMPLOYEE_COLUMNS || 'id, sage_emp_id, full_name, sage_name, username, role, active, app_status_override, email, can_self_clock, default_work_class_id, hire_date, pto_bal, pto_override, last_anniversary_grant_year';
           const fetchRows = typeof window.fetchAllSupabaseRows === 'function' ? window.fetchAllSupabaseRows : null;
 
-          const [jobsRes, empRes, timeRes, metaRes] = await Promise.all([
+          const [jobsRes, empRes, timeRes] = await Promise.all([
             fetchRows
               ? fetchRows('jobs', {
                   filter: q => q.eq('active', true),
@@ -368,16 +252,9 @@
               ? fetchRows('job_time_entries', {
                   orders: [{ column: 'work_date', ascending: false, nullsFirst: false }]
                 })
-              : supabaseClient.from('job_time_entries').select('*').order('work_date', { ascending: false }),
-            supabaseClient.from('app_settings').select('ocr_api_key').eq('id', 'roles_pm_meta').maybeSingle()
+              : supabaseClient.from('job_time_entries').select('*').order('work_date', { ascending: false })
           ]);
 
-          if (!metaRes.error && metaRes.data?.ocr_api_key) {
-            try {
-              localStorage.setItem('fieldops_roles_pm_meta', metaRes.data.ocr_api_key);
-              invalidateRolesSyncCache();
-            } catch (e) {}
-          }
           if (!jobsRes.error && Array.isArray(jobsRes.data)) {
             state.jobs = jobsRes.data;
             if (!Array.isArray(state.allJobs) || state.allJobs.length === 0) {
@@ -402,45 +279,10 @@
         } catch (e) {}
       }
 
-      applyStoredRolesSync(true);
       refreshRoleUiVisibility();
     }
 
-    async function persistRolesAndPmMeta() {
-      const empRoles = {};
-      (state.employees || []).forEach(e => {
-        const r = (e.role || '').toLowerCase().trim() || getEmployeeRole(e);
-        empRoles[e.id] = { role: r, email: e.email || '', explicitly_saved: true };
-        empRoles[e.full_name] = { role: r, email: e.email || '', explicitly_saved: true };
-      });
-      const jobPms = {};
-      (state.jobs || []).forEach(j => {
-        const pmName = getJobPmName(j);
-        if (pmName || j.pm_email) {
-          jobPms[j.id] = { pm_name: pmName, pm_email: j.pm_email || '', pm_employee_id: j.pm_employee_id || '' };
-          jobPms[j.name] = { pm_name: pmName, pm_email: j.pm_email || '', pm_employee_id: j.pm_employee_id || '' };
-        }
-      });
-
-      const payloadObj = { v3_fixed: true, empRoles, jobPms };
-      try {
-        localStorage.setItem('fieldops_roles_pm_meta', JSON.stringify(payloadObj));
-        invalidateRolesSyncCache();
-      } catch (e) {}
-
-      if (supabaseClient && isOnline) {
-        try {
-          await supabaseClient.from('app_settings').upsert({
-            id: 'roles_pm_meta',
-            ocr_api_key: JSON.stringify(payloadObj),
-            updated_at: new Date().toISOString()
-          });
-        } catch (e) {}
-      }
-    }
-    window.persistRolesAndPmMeta = persistRolesAndPmMeta;
-
-    // Legacy safety redirect (User Levels are now edited directly inside Employees & Cards)
+    // Legacy safety redirect (User Levels are edited directly inside Employees & Cards)
     window.openUserRolesManagerModal = function openUserRolesManagerModal() {
       if (typeof closeSideMenu === 'function') closeSideMenu();
       if (getActiveUserEffectiveRole() !== 'admin') {
@@ -449,56 +291,9 @@
       if (typeof openAdminPage === 'function') openAdminPage('employees');
     };
 
-    // 2. Ensure Side Menu & Top Quick-Switch Bar Work for Admin, PM, Supervisor & Crew
+    // 2. Ensure Top Quick-Switch Bar Exists for PMs & Supervisors
     function ensureMenuButtonsExist() {
-      const receiptsBtn = document.getElementById('menuFeatReceipts');
-      if (!receiptsBtn || !receiptsBtn.parentNode) return;
-      const mainFeaturesContainer = receiptsBtn.parentNode;
-
-      ['menuFeatForms', 'menuFeatTimecards'].forEach(id => {
-        const btn = document.getElementById(id);
-        if (btn && btn.parentNode !== mainFeaturesContainer) {
-          mainFeaturesContainer.appendChild(btn);
-        }
-      });
-
       stripPayrollUiFromPmHub();
-
-      // Remove standalone User Levels & Roles menu button (merged into Employees & Cards)
-      document.getElementById('menuFeatUserRoles')?.remove();
-
-      if (!document.getElementById('menuFeatMyPersonalCard')) {
-        const myCardBtn = document.createElement('button');
-        myCardBtn.id = 'menuFeatMyPersonalCard';
-        myCardBtn.setAttribute('onclick', 'openMyPersonalCardView()');
-        myCardBtn.className = 'hidden w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-300 hover:bg-slate-800 hover:text-white transition';
-        myCardBtn.innerHTML = `
-          <span class="flex items-center gap-2.5">
-            <svg class="w-4 h-4 text-emerald-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z"/></svg>
-            <span id="menuMyCardLabel">My Personal Card</span>
-          </span>
-          <span class="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px] font-mono">Card</span>
-        `;
-        mainFeaturesContainer.insertBefore(myCardBtn, receiptsBtn.nextSibling);
-      }
-
-      let pmBtn = document.getElementById('menuFeatPmPortal');
-      if (!pmBtn) {
-        pmBtn = document.createElement('button');
-        pmBtn.id = 'menuFeatPmPortal';
-        pmBtn.setAttribute('onclick', "selectMenuFeature('pm_portal')");
-        pmBtn.className = 'w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-300 hover:bg-slate-800 hover:text-white transition';
-        pmBtn.innerHTML = `
-          <span class="flex items-center gap-2.5">
-            <svg class="w-4 h-4 text-indigo-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/></svg>
-            PM Project Hub
-          </span>
-          <span id="pmMenuBadge" class="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 text-[10px] font-mono">PM</span>
-        `;
-      }
-      if (pmBtn.parentNode !== mainFeaturesContainer) {
-        mainFeaturesContainer.appendChild(pmBtn);
-      }
 
       const mainEl = document.querySelector('main');
       if (mainEl && !document.getElementById('roleWorkspaceQuickBar')) {
@@ -516,7 +311,7 @@
       document.getElementById('viewAdmin')?.classList.add('hidden');
       document.getElementById('viewCrew')?.classList.remove('hidden');
       const emp = (state.employees || []).find(e => e.id === activeCrewEmployeeId);
-      document.getElementById('topBarPageTitle').textContent = emp ? `My Card` : 'My Card & Receipts';
+      document.getElementById('topBarPageTitle').textContent = emp ? 'My Card' : 'My Card & Receipts';
       closeSideMenu();
       if (typeof renderCrewView === 'function') renderCrewView();
     };
@@ -547,47 +342,23 @@
 
       syncPmHubAdminControls();
 
-      const drawer = document.getElementById('sideMenuDrawer');
-      if (drawer) {
-        Array.from(drawer.children).forEach(child => child.classList.remove('hidden'));
-        const receiptsBtn = document.getElementById('menuFeatReceipts');
-        if (receiptsBtn && receiptsBtn.parentElement) {
-          receiptsBtn.parentElement.classList.remove('hidden');
-          if (receiptsBtn.parentElement.parentElement) {
-            receiptsBtn.parentElement.parentElement.classList.remove('hidden');
-          }
-        }
-
-        drawer.querySelectorAll('p, div, span').forEach(el => {
-          const txt = (el.textContent || '').trim();
-          if (
-            el.dataset.roleSubtitle === '1' ||
-            txt === 'Crew Member' ||
-            txt === 'Admin Portal' ||
-            txt === 'Administrator' ||
-            txt === 'Project Manager' ||
-            txt === 'Supervisor'
-          ) {
-            if (el.children.length === 0) {
-              el.dataset.roleSubtitle = '1';
-              el.textContent = emp ? roleInfo.label : (isAdmin ? 'Admin Portal' : roleInfo.label);
-              el.className = `text-[11px] font-semibold ${roleInfo.textClass}`;
-            }
-          }
-        });
-
-        const drawerTitleEl = document.getElementById('drawerUserName') || document.getElementById('sideMenuUserName');
-        if (drawerTitleEl && emp) {
-          drawerTitleEl.textContent = emp.full_name;
-        }
+      const drawerRoleEl = document.getElementById('drawerUserRole');
+      if (drawerRoleEl) {
+        drawerRoleEl.textContent = emp ? roleInfo.label : (isAdmin ? 'Admin Portal' : roleInfo.label);
+        drawerRoleEl.className = `text-[11px] font-semibold ${roleInfo.textClass}`;
       }
 
-      const topUserBadge = document.getElementById('topBarUserName') || document.getElementById('activeUserBadgeText') || document.getElementById('topBarUserLabel');
+      const drawerTitleEl = document.getElementById('drawerUserName');
+      if (drawerTitleEl && emp) {
+        drawerTitleEl.textContent = emp.full_name;
+      }
+
+      const topUserBadge = document.getElementById('topBarUserName');
       if (topUserBadge && emp) {
         topUserBadge.textContent = effRole === 'crew' ? emp.full_name : `${roleInfo.short}: ${emp.full_name}`;
       }
 
-      ['drawerAdminSection', 'drawerOptionsSection', 'drawerResetDataBtn', 'drawerAdminPages', 'drawerAdminTools', 'btnDrawerResetData'].forEach(id => {
+      ['drawerAdminSection', 'drawerOptionsSection'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.classList.toggle('hidden', !isAdmin);
       });
@@ -608,12 +379,7 @@
       const pmBtn = document.getElementById('menuFeatPmPortal');
       if (pmBtn) {
         pmBtn.classList.toggle('hidden', !(isAdmin || isPmOrSupv));
-        const badge = document.getElementById('pmMenuBadge');
-        if (badge) badge.textContent = effRole === 'supervisor' ? 'Supv' : 'PM';
       }
-
-      const futureWrap = document.getElementById('drawerAdminFutureFeatures');
-      if (futureWrap) futureWrap.classList.toggle('hidden', !(isAdmin || isPmOrSupv));
 
       const tcBtn = document.getElementById('menuFeatTimecards');
       if (tcBtn) tcBtn.classList.remove('hidden');
@@ -626,7 +392,7 @@
 
       // Compact Quick-Switch Bar for PMs & Supervisors
       const quickBar = document.getElementById('roleWorkspaceQuickBar');
-      const loginView = document.getElementById('loginScreen') || document.getElementById('viewLogin');
+      const loginView = document.getElementById('loginScreen');
       const isLoggedOut = loginView && !loginView.classList.contains('hidden');
 
       if (quickBar) {
@@ -674,10 +440,7 @@
     if (typeof _baseLoadStateFromDB === 'function') {
       window.loadStateFromDB = async function() {
         const loaded = await _baseLoadStateFromDB.apply(this, arguments);
-        setTimeout(() => {
-          applyStoredRolesSync(true);
-          refreshRoleUiVisibility();
-        }, 30);
+        setTimeout(() => refreshRoleUiVisibility(), 30);
         return loaded;
       };
     }
@@ -773,7 +536,6 @@
     };
 
     (function initRolesAndPmModuleImmediately() {
-      applyStoredRolesSync();
       ensureMenuButtonsExist();
       ensureCleanPmPortalLayout();
       stripPayrollUiFromPmHub();
@@ -957,7 +719,6 @@
         }
       }
 
-      await persistRolesAndPmMeta();
       await saveState();
       closeModal();
       if (!document.getElementById('viewPmPortal')?.classList.contains('hidden')) {
