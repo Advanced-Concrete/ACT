@@ -6,7 +6,9 @@
 //   3. 2-Step Confirmation Guard (Jobs & Cost Codes)        [window.ACTDoubleConfirm]
 //   4. Native Back Button & History Controller              [window.ACTBackNav]
 //   5. Global Non-Login Autofill Blocker                    [window.ACTNoAutofill]
-//   6. Unified Wireframe Drawer Icons
+//   6. Per-User Menu Order & Startup Page                   [window.ACTNavPrefs]
+//   7. Persistent Missing Receipts Popup Alert              [window.ACTMissingReceiptAlert]
+//   8. Unified Wireframe Drawer Icons
 // =========================================================================
 (function initACTUiShell() {
   'use strict';
@@ -38,13 +40,22 @@
     return typeof currentAdminPage !== 'undefined' && currentAdminPage ? currentAdminPage : 'reconcile';
   }
 
+  function getActiveEmployeeId() {
+    return typeof activeCrewEmployeeId !== 'undefined' && activeCrewEmployeeId
+      ? String(activeCrewEmployeeId)
+      : '';
+  }
+
   function getActiveUserKey() {
     const role = getEffectiveRole();
-    const empId =
-      typeof activeCrewEmployeeId !== 'undefined' && activeCrewEmployeeId
-        ? String(activeCrewEmployeeId)
-        : '';
+    const empId = getActiveEmployeeId();
     return `${role}::${empId}`;
+  }
+
+  function isUserSignedIn() {
+    const loginView = document.getElementById('loginScreen') || document.getElementById('viewLogin');
+    const loginVisible = Boolean(loginView && !loginView.classList.contains('hidden'));
+    return !loginVisible && Boolean(getActiveEmployeeId());
   }
 
   // =========================================================================
@@ -222,13 +233,9 @@
 
     let emp = null;
     try {
-      if (
-        typeof activeCrewEmployeeId !== 'undefined' &&
-        activeCrewEmployeeId &&
-        typeof state !== 'undefined' &&
-        Array.isArray(state.employees)
-      ) {
-        emp = state.employees.find((e) => e.id === activeCrewEmployeeId) || null;
+      const empId = getActiveEmployeeId();
+      if (empId && typeof state !== 'undefined' && Array.isArray(state.employees)) {
+        emp = state.employees.find((e) => e.id === empId) || null;
       }
     } catch {}
 
@@ -374,6 +381,61 @@
         border-color: #94a3b8 !important;
         color: #020617 !important;
         box-shadow: 0 12px 30px rgba(15, 23, 42, 0.18) !important;
+      }
+
+      /* Features Reorder Edit Mode */
+      .act-feat-editing button[id^="menuFeat"] {
+        touch-action: none !important;
+        user-select: none !important;
+        -webkit-user-select: none !important;
+        cursor: grab !important;
+        border: 1px dashed rgba(100, 116, 139, 0.6) !important;
+      }
+      .act-feat-editing button[id^="menuFeat"].act-feat-dragging {
+        cursor: grabbing !important;
+        background-color: rgba(14, 165, 233, 0.2) !important;
+        border: 1.5px solid #38bdf8 !important;
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45) !important;
+        transform: scale(1.02);
+        position: relative;
+        z-index: 10;
+      }
+      html.act-light .act-feat-editing button[id^="menuFeat"].act-feat-dragging {
+        background-color: #e0f2fe !important;
+        border-color: #0284c7 !important;
+      }
+      .act-feat-edit-controls {
+        display: none;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+        pointer-events: none;
+      }
+      .act-feat-editing .act-feat-edit-controls {
+        display: inline-flex !important;
+      }
+      .act-feat-landing-pill {
+        font-size: 9px;
+        font-weight: 800;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        padding: 2px 6px;
+        border-radius: 4px;
+        background-color: rgba(16, 185, 129, 0.2);
+        color: #34d399;
+        border: 1px solid rgba(16, 185, 129, 0.45);
+      }
+      html.act-light .act-feat-landing-pill {
+        background-color: #d1fae5 !important;
+        color: #047857 !important;
+        border-color: #10b981 !important;
+      }
+      .act-feat-grip {
+        color: #94a3b8;
+        font-size: 14px;
+        line-height: 1;
+        letter-spacing: -1px;
+        padding-left: 2px;
       }
 
       @media (orientation: landscape) and (max-height: 540px) {
@@ -753,7 +815,9 @@
 
   function classifyAction(btn) {
     if (!btn || btn.disabled) return null;
-    if (btn.closest('#actDoubleConfirmModal') || btn.closest('#appModal')) return null;
+    if (btn.closest('#actDoubleConfirmModal') || btn.closest('#appModal') || btn.closest('#actMissingReceiptModal')) {
+      return null;
+    }
 
     const onclickRaw = btn.getAttribute('onclick') || '';
     const oc = onclickRaw.toLowerCase();
@@ -1034,6 +1098,8 @@
     'viewBlueprints',
     'viewCompanyCalendar',
     'viewCompanyDocuments',
+    'viewConcreteCalc',
+    'viewTimekeeping',
     'viewAdmin',
     'viewOtherModule',
     'viewPmPortal',
@@ -1092,7 +1158,7 @@
     const sideMenuEl = findSideMenuElement();
     const candidates = Array.from(document.querySelectorAll('body > div, body > section')).filter((el) => {
       if (PRIMARY_VIEW_IDS.includes(el.id)) return false;
-      if (el.id === 'actTbUserPopover') return false;
+      if (el.id === 'actTbUserPopover' || el.id === 'actMissingReceiptModal') return false;
       if (el === sideMenuEl || (sideMenuEl && el.contains(sideMenuEl))) return false;
       if (/toast|snackbar|backdrop|overlay/i.test(el.id) && !/modal/i.test(el.id)) return false;
       if (!isVisible(el)) return false;
@@ -1160,16 +1226,30 @@
   }
 
   function getActiveTopModule() {
-    if (isVisible(document.getElementById('viewBlueprints'))) return 'blueprints';
-    if (isVisible(document.getElementById('viewCompanyCalendar'))) return 'calendar';
-    if (isVisible(document.getElementById('viewCompanyDocuments'))) return 'documents';
-    if (isVisible(document.getElementById('viewOtherModule'))) return 'other';
+    const homeTarget = resolveConfiguredLandingTarget();
+    const isHomeFeature = (btnId) => homeTarget && homeTarget.type === 'feature' && homeTarget.buttonId === btnId;
+
+    if (isVisible(document.getElementById('viewBlueprints'))) {
+      return isHomeFeature('menuFeatBlueprints') ? 'home' : 'blueprints';
+    }
+    if (isVisible(document.getElementById('viewCompanyCalendar'))) {
+      return isHomeFeature('menuFeatCalendar') ? 'home' : 'calendar';
+    }
+    if (isVisible(document.getElementById('viewCompanyDocuments'))) {
+      return isHomeFeature('menuFeatDocuments') ? 'home' : 'documents';
+    }
+    if (isVisible(document.getElementById('viewOtherModule'))) {
+      return isHomeFeature('menuFeatForms') ? 'home' : 'other';
+    }
 
     const role = getEffectiveRole();
     if (isVisible(document.getElementById('viewAdmin'))) {
+      if (homeTarget && homeTarget.type === 'admin') return 'home';
+      if (homeTarget && homeTarget.type === 'feature') return 'admin';
       return role === 'admin' ? 'home' : 'admin';
     }
     if (isVisible(document.getElementById('viewPmPortal'))) {
+      if (isHomeFeature('menuFeatPmPortal')) return 'home';
       return role === 'pm' ? 'home' : 'pm_portal';
     }
     return 'home';
@@ -1201,6 +1281,12 @@
 
   function restoreHomeView() {
     closeTopBarPopover();
+
+    // If user has a configured startup page, restore straight to it
+    if (openConfiguredLandingPage({ isRestoreHome: true })) {
+      return;
+    }
+
     window.ACTBlueprints?.close?.();
     window.ACTCalendar?.close?.();
     window.ACTDocuments?.close?.();
@@ -1278,6 +1364,7 @@
   }
 
   function isCompletelyAtHome() {
+    if (isMissingReceiptModalOpen()) return false;
     if (findTopOpenModal()) return false;
     if (tb.popoverOpen) return false;
     if (isSideMenuOpen()) return false;
@@ -1304,6 +1391,12 @@
     if (nav.suppressNextPop) {
       nav.suppressNextPop = false;
       nav.depth = Number(event.state?.actDepth) || 0;
+      return;
+    }
+
+    // Persistent Missing Receipts popup cannot be bypassed with Back button
+    if (isMissingReceiptModalOpen()) {
+      pushLayer('missing_receipts_lock', false);
       return;
     }
 
@@ -1413,6 +1506,7 @@
       nav.activeUserKey = nextKey;
       nav.viewStack = [];
       nav.homeSnapshot = null;
+      applySavedFeatureOrder();
     }
   }
 
@@ -1503,8 +1597,6 @@
       const rawType = (el.getAttribute('type') || 'text').toLowerCase().trim();
       if (!TEXT_ENTRY_INPUT_TYPES.has(rawType)) return;
 
-      // Convert non-login password inputs to CSS-masked text so password managers
-      // never detect a password form or autofill adjacent search/name/email boxes.
       if (rawType === 'password') {
         if (supportsCssTextSecurity) {
           el.setAttribute('type', 'text');
@@ -1517,7 +1609,6 @@
           el.setAttribute('autocomplete', 'new-password');
         }
       } else if (rawType === 'email') {
-        // Keep the '@' mobile keyboard without triggering browser email/login autofill
         el.setAttribute('type', 'text');
         if (!el.getAttribute('inputmode')) el.setAttribute('inputmode', 'email');
         el.setAttribute('autocapitalize', 'none');
@@ -1526,7 +1617,6 @@
       }
     }
 
-    // Non-standard token suppresses Chrome/Android autofill without triggering Strong Password prompts
     if (el.getAttribute('autocomplete') !== 'new-password') {
       el.setAttribute('autocomplete', 'act-no-autofill');
     }
@@ -1536,7 +1626,6 @@
     el.setAttribute('data-bwignore', 'true');
     el.setAttribute('data-form-type', 'other');
 
-    // Lock writable fields as readonly until real user tap/focus to stop silent autofill on load/modal open
     if (
       el.dataset.actNofillRo !== '1' &&
       !el.disabled &&
@@ -1583,7 +1672,6 @@
     syncLoginScreenInputsEnabled();
     hardenManualInputsInTree(document.body);
 
-    // Keep Admin Supabase Key Show/Hide toggle working with CSS-masked input
     if (typeof window.toggleSbKeyVisibility === 'function' && !window.toggleSbKeyVisibility._actMaskWrapped) {
       const origToggleSb = window.toggleSbKeyVisibility;
       const wrappedToggleSb = function () {
@@ -1600,7 +1688,6 @@
       window.toggleSbKeyVisibility = wrappedToggleSb;
     }
 
-    // Unlock before focus on touch/pointer tap so iOS & Android keyboards open on first tap
     const handlePreFocusInteraction = (e) => {
       const target = e.target;
       if (!target || target.nodeType !== 1) return;
@@ -1633,7 +1720,6 @@
       true
     );
 
-    // Guard dynamically injected modals & forms across all modules before paint
     const inputObserver = new MutationObserver((mutations) => {
       for (const m of mutations) {
         if (m.type === 'childList' && m.addedNodes.length > 0) {
@@ -1645,7 +1731,6 @@
     });
     inputObserver.observe(document.body, { childList: true, subtree: true });
 
-    // Disable #loginScreen inputs whenever the login screen is hidden
     const loginScreen = document.getElementById('loginScreen');
     if (loginScreen) {
       const loginClassObserver = new MutationObserver(() => syncLoginScreenInputsEnabled());
@@ -1654,11 +1739,758 @@
   }
 
   // =========================================================================
-  // 6. UNIFIED SHELL HOOKS, EXPORTS & BOOT
+  // 6. PER-USER FEATURES MENU ORDER & STARTUP PAGE (localStorage)
+  // =========================================================================
+  const NAV_PREFS_KEY = 'act_device_nav_prefs_v1';
+
+  const ADMIN_LANDING_PAGES = [
+    { key: 'reconcile',      label: 'Statement Reconciler' },
+    { key: 'batch_receipts', label: 'Batch Upload Receipts' },
+    { key: 'statement_csv',  label: 'Upload Statement CSV' },
+    { key: 'export_csv',     label: 'Export Sage / CSV' },
+    { key: 'employees',      label: 'Employees & Cards' },
+    { key: 'jobs',           label: 'Jobs & Cost Codes' },
+    { key: 'supabase_sage',  label: 'Supabase & Sage Sync' },
+    { key: 'dropbox_setup',  label: 'Dropbox Blueprints Setup' },
+    { key: 'ocr_key',        label: 'OCR Proxy Status' }
+  ];
+
+  const navPrefsState = {
+    editMode: false,
+    draggingBtn: null,
+    draggingPointerId: null,
+    containerObserver: null,
+    suppressClicksBound: false,
+    defaultOrderIds: null
+  };
+
+  function readAllNavPrefs() {
+    try {
+      const raw = window.localStorage.getItem(NAV_PREFS_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function writeAllNavPrefs(map) {
+    try {
+      window.localStorage.setItem(NAV_PREFS_KEY, JSON.stringify(map || {}));
+    } catch {}
+  }
+
+  function getUserNavPrefs(empId = getActiveEmployeeId()) {
+    if (!empId) return null;
+    const all = readAllNavPrefs();
+    const entry = all[empId];
+    return entry && typeof entry === 'object' ? entry : null;
+  }
+
+  function saveUserNavPrefs(patch, empId = getActiveEmployeeId()) {
+    if (!empId) return;
+    const all = readAllNavPrefs();
+    const cur = all[empId] && typeof all[empId] === 'object' ? all[empId] : {};
+    all[empId] = { ...cur, ...patch, updatedAt: Date.now() };
+    writeAllNavPrefs(all);
+  }
+
+  function clearUserNavPrefs(empId = getActiveEmployeeId()) {
+    if (!empId) return;
+    const all = readAllNavPrefs();
+    delete all[empId];
+    writeAllNavPrefs(all);
+  }
+
+  function getFeaturesContainer() {
+    const anchor =
+      document.getElementById('menuFeatReceipts') ||
+      document.getElementById('menuFeatBlueprints') ||
+      document.getElementById('menuFeatCalendar');
+    return anchor ? anchor.parentElement : null;
+  }
+
+  function getFeatureButtons(onlyVisible = false) {
+    const container = getFeaturesContainer();
+    if (!container) return [];
+    const btns = Array.from(container.children).filter(
+      (el) => el.tagName === 'BUTTON' && el.id && el.id.startsWith('menuFeat') && el.id !== 'menuFeatPayroll'
+    );
+    if (!onlyVisible) return btns;
+    return btns.filter((btn) => !btn.classList.contains('hidden') && btn.style.display !== 'none');
+  }
+
+  function getFeatureButtonLabel(btn) {
+    if (!btn) return '';
+    const firstSpan = btn.querySelector(':scope > span');
+    if (firstSpan) {
+      return (firstSpan.textContent || '').replace(/\s+/g, ' ').trim();
+    }
+    return (btn.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function ensureFeatureEditDecorations() {
+    const btns = getFeatureButtons(false);
+    btns.forEach((btn) => {
+      if (!btn.querySelector(':scope > .act-feat-edit-controls')) {
+        const ctrl = document.createElement('div');
+        ctrl.className = 'act-feat-edit-controls';
+        ctrl.innerHTML = `<small class="act-feat-landing-pill hidden">Landing</small><span class="act-feat-grip" aria-hidden="true">⋮⋮</span>`;
+        btn.appendChild(ctrl);
+      }
+
+      if (btn.dataset.actDragBound !== '1') {
+        btn.dataset.actDragBound = '1';
+        btn.addEventListener('pointerdown', handleFeaturePointerDown);
+      }
+    });
+  }
+
+  function updateFeatureLandingBadges() {
+    const visibleBtns = getFeatureButtons(true);
+    const isAdmin = getEffectiveRole() === 'admin';
+    const prefs = getUserNavPrefs();
+    const adminChoice = prefs?.adminLanding || 'admin:reconcile';
+
+    let highlightedBtnId = '';
+    if (!isAdmin) {
+      if (visibleBtns.length > 0) highlightedBtnId = visibleBtns[0].id;
+    } else if (adminChoice === 'top_feature') {
+      if (visibleBtns.length > 0) highlightedBtnId = visibleBtns[0].id;
+    } else if (adminChoice.startsWith('feature:')) {
+      highlightedBtnId = adminChoice.slice(8);
+    }
+
+    getFeatureButtons(false).forEach((btn) => {
+      const pill = btn.querySelector(':scope > .act-feat-edit-controls > .act-feat-landing-pill');
+      if (pill) {
+        pill.classList.toggle('hidden', btn.id !== highlightedBtnId);
+      }
+    });
+  }
+
+  function captureCurrentFeatureOrder() {
+    const prefs = getUserNavPrefs();
+    const domIds = getFeatureButtons(false).map((b) => b.id);
+    const prevSaved = Array.isArray(prefs?.featureOrder) ? prefs.featureOrder : [];
+    const seen = new Set(domIds);
+    const merged = [...domIds];
+    prevSaved.forEach((id) => {
+      if (!seen.has(id)) merged.push(id);
+    });
+    return merged;
+  }
+
+  function applySavedFeatureOrder() {
+    const container = getFeaturesContainer();
+    if (!container) return;
+
+    const allBtns = getFeatureButtons(false);
+    if (!navPrefsState.defaultOrderIds && allBtns.length > 0) {
+      navPrefsState.defaultOrderIds = allBtns.map((b) => b.id);
+    }
+
+    ensureFeatureEditDecorations();
+
+    const prefs = getUserNavPrefs();
+    const savedOrder = Array.isArray(prefs?.featureOrder) ? prefs.featureOrder : null;
+    if (savedOrder && savedOrder.length > 0) {
+      const btnMap = new Map(allBtns.map((b) => [b.id, b]));
+      const ordered = [];
+      savedOrder.forEach((id) => {
+        const b = btnMap.get(id);
+        if (b) {
+          ordered.push(b);
+          btnMap.delete(id);
+        }
+      });
+      // Append any newly introduced features at the end
+      btnMap.forEach((b) => ordered.push(b));
+
+      ordered.forEach((btn) => container.appendChild(btn));
+    }
+
+    updateFeatureLandingBadges();
+  }
+
+  function populateAdminLandingSelect() {
+    const sel = document.getElementById('actAdminLandingSelect');
+    if (!sel) return;
+
+    const prefs = getUserNavPrefs();
+    const currentVal = prefs?.adminLanding || 'admin:reconcile';
+    const visibleFeats = getFeatureButtons(true);
+
+    const featOptions = visibleFeats
+      .map((btn) => `<option value="feature:${esc(btn.id)}">${esc(getFeatureButtonLabel(btn))}</option>`)
+      .join('');
+
+    const adminOptions = ADMIN_LANDING_PAGES
+      .map((p) => `<option value="admin:${esc(p.key)}">${esc(p.label)}</option>`)
+      .join('');
+
+    sel.innerHTML = `
+      <option value="top_feature">Top Feature in Menu</option>
+      <optgroup label="Admin Pages">${adminOptions}</optgroup>
+      ${featOptions ? `<optgroup label="Features">${featOptions}</optgroup>` : ''}
+    `;
+
+    const hasVal = Array.from(sel.options).some((opt) => opt.value === currentVal);
+    sel.value = hasVal ? currentVal : 'admin:reconcile';
+  }
+
+  function setMenuEditMode(enabled) {
+    const container = getFeaturesContainer();
+    if (!container) return;
+
+    const wasEditing = navPrefsState.editMode;
+    navPrefsState.editMode = Boolean(enabled);
+    container.classList.toggle('act-feat-editing', navPrefsState.editMode);
+
+    const editBtn = document.getElementById('actFeatEditToggleBtn');
+    const resetBtn = document.getElementById('actFeatResetBtn');
+    const panel = document.getElementById('actFeatEditPanel');
+    const adminWrap = document.getElementById('actAdminLandingWrap');
+    const hintEl = document.getElementById('actFeatEditHint');
+
+    if (editBtn) {
+      editBtn.textContent = navPrefsState.editMode ? 'Done' : 'Edit';
+      editBtn.className = navPrefsState.editMode
+        ? 'px-2 py-0.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-extrabold transition'
+        : 'px-2 py-0.5 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-[10px] font-bold transition';
+    }
+    if (resetBtn) {
+      resetBtn.classList.toggle('hidden', !navPrefsState.editMode);
+    }
+    if (panel) {
+      panel.classList.toggle('hidden', !navPrefsState.editMode);
+    }
+
+    const isAdmin = getEffectiveRole() === 'admin';
+    if (adminWrap) {
+      adminWrap.classList.toggle('hidden', !isAdmin);
+    }
+    if (hintEl) {
+      hintEl.textContent = isAdmin
+        ? 'Drag features to reorder, or pick your startup page below.'
+        : 'Drag to reorder. The top feature opens first on this device.';
+    }
+
+    if (navPrefsState.editMode) {
+      ensureFeatureEditDecorations();
+      if (isAdmin) populateAdminLandingSelect();
+      updateFeatureLandingBadges();
+    } else if (wasEditing && getActiveEmployeeId()) {
+      // Exiting Edit mode saves current order so even locking in existing #1 works
+      saveUserNavPrefs({ featureOrder: captureCurrentFeatureOrder() });
+      updateFeatureLandingBadges();
+    }
+  }
+
+  function handleFeaturePointerDown(e) {
+    if (!navPrefsState.editMode) return;
+    const btn = e.currentTarget;
+    const container = getFeaturesContainer();
+    if (!btn || !container) return;
+
+    e.preventDefault();
+    navPrefsState.draggingBtn = btn;
+    navPrefsState.draggingPointerId = e.pointerId;
+    btn.classList.add('act-feat-dragging');
+
+    try {
+      btn.setPointerCapture(e.pointerId);
+    } catch {}
+
+    const onMove = (moveEvt) => {
+      if (navPrefsState.draggingBtn !== btn) return;
+      moveEvt.preventDefault();
+
+      const y = moveEvt.clientY;
+      const siblings = getFeatureButtons(true).filter((b) => b !== btn);
+      if (siblings.length === 0) return;
+
+      let insertBeforeNode = null;
+      for (const sib of siblings) {
+        const rect = sib.getBoundingClientRect();
+        const midY = rect.top + rect.height / 2;
+        if (y < midY) {
+          insertBeforeNode = sib;
+          break;
+        }
+      }
+
+      if (insertBeforeNode) {
+        if (btn.nextElementSibling !== insertBeforeNode) {
+          container.insertBefore(btn, insertBeforeNode);
+          updateFeatureLandingBadges();
+        }
+      } else {
+        const lastSib = siblings[siblings.length - 1];
+        if (lastSib && lastSib.nextElementSibling !== btn) {
+          container.insertBefore(btn, lastSib.nextElementSibling);
+          updateFeatureLandingBadges();
+        }
+      }
+    };
+
+    const onUp = () => {
+      if (navPrefsState.draggingBtn !== btn) return;
+      btn.classList.remove('act-feat-dragging');
+      try {
+        btn.releasePointerCapture(navPrefsState.draggingPointerId);
+      } catch {}
+
+      navPrefsState.draggingBtn = null;
+      navPrefsState.draggingPointerId = null;
+
+      window.removeEventListener('pointermove', onMove, { passive: false });
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+
+      saveUserNavPrefs({ featureOrder: captureCurrentFeatureOrder() });
+      if (getEffectiveRole() === 'admin') populateAdminLandingSelect();
+      updateFeatureLandingBadges();
+    };
+
+    window.addEventListener('pointermove', onMove, { passive: false });
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }
+
+  function ensureFeaturesEditControls() {
+    const container = getFeaturesContainer();
+    if (!container) return;
+
+    if (!navPrefsState.suppressClicksBound) {
+      navPrefsState.suppressClicksBound = true;
+      container.addEventListener(
+        'click',
+        (e) => {
+          if (!navPrefsState.editMode) return;
+          const featBtn = e.target?.closest?.('button[id^="menuFeat"]');
+          if (featBtn) {
+            e.preventDefault();
+            e.stopPropagation();
+            e.stopImmediatePropagation();
+          }
+        },
+        true
+      );
+    }
+
+    if (!navPrefsState.containerObserver) {
+      navPrefsState.containerObserver = new MutationObserver((mutations) => {
+        const addedBtn = mutations.some((m) =>
+          Array.from(m.addedNodes || []).some(
+            (n) => n.nodeType === 1 && n.tagName === 'BUTTON' && n.id && n.id.startsWith('menuFeat')
+          )
+        );
+        if (addedBtn && !navPrefsState.draggingBtn) {
+          applySavedFeatureOrder();
+        }
+      });
+      navPrefsState.containerObserver.observe(container, { childList: true });
+    }
+
+    if (document.getElementById('actFeatHeaderRow')) return;
+
+    const headerP = Array.from(container.children).find(
+      (el) => el.tagName === 'P' && /\bfeatures\b/i.test(el.textContent || '')
+    );
+    if (!headerP) return;
+
+    const row = document.createElement('div');
+    row.id = 'actFeatHeaderRow';
+    row.className = 'flex items-center justify-between px-3 mb-1.5';
+    row.innerHTML = `
+      <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Features</span>
+      <div class="flex items-center gap-1.5">
+        <button id="actFeatResetBtn" type="button" class="hidden px-2 py-0.5 rounded-md bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 text-[10px] font-bold transition">Reset</button>
+        <button id="actFeatEditToggleBtn" type="button" class="px-2 py-0.5 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-[10px] font-bold transition">Edit</button>
+      </div>
+    `;
+
+    const panel = document.createElement('div');
+    panel.id = 'actFeatEditPanel';
+    panel.className = 'hidden mx-1 mb-2 p-2.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2';
+    panel.innerHTML = `
+      <p id="actFeatEditHint" class="text-[11px] text-slate-300 leading-snug"></p>
+      <div id="actAdminLandingWrap" class="hidden space-y-1">
+        <label for="actAdminLandingSelect" class="block text-[10px] font-bold uppercase tracking-wider text-sky-400">
+          Admin Startup Page (This Device)
+        </label>
+        <select id="actAdminLandingSelect"
+          class="w-full h-8 px-2 rounded-lg bg-slate-900 border border-slate-700 text-xs font-semibold text-white focus:outline-none focus:border-sky-500"></select>
+      </div>
+    `;
+
+    headerP.replaceWith(row);
+    row.insertAdjacentElement('afterend', panel);
+
+    document.getElementById('actFeatEditToggleBtn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      setMenuEditMode(!navPrefsState.editMode);
+    });
+
+    document.getElementById('actFeatResetBtn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      clearUserNavPrefs();
+      if (Array.isArray(navPrefsState.defaultOrderIds) && navPrefsState.defaultOrderIds.length > 0) {
+        const btnMap = new Map(getFeatureButtons(false).map((b) => [b.id, b]));
+        navPrefsState.defaultOrderIds.forEach((id) => {
+          const b = btnMap.get(id);
+          if (b) container.appendChild(b);
+        });
+      }
+      if (getEffectiveRole() === 'admin') populateAdminLandingSelect();
+      updateFeatureLandingBadges();
+      setMenuEditMode(false);
+      if (typeof showSimpleToast === 'function') showSimpleToast('Menu order reset to default', false);
+    });
+
+    document.getElementById('actAdminLandingSelect').addEventListener('change', (e) => {
+      saveUserNavPrefs({ adminLanding: e.target.value || 'admin:reconcile' });
+      updateFeatureLandingBadges();
+      if (typeof showSimpleToast === 'function') showSimpleToast('Startup page saved for this device', false);
+    });
+  }
+
+  function resolveConfiguredLandingTarget() {
+    const empId = getActiveEmployeeId();
+    if (!empId) return null;
+
+    const prefs = getUserNavPrefs(empId);
+    const isAdmin = getEffectiveRole() === 'admin';
+    const visibleFeats = getFeatureButtons(true);
+
+    if (isAdmin) {
+      if (!prefs || !prefs.adminLanding) return null;
+      const choice = String(prefs.adminLanding);
+      if (choice === 'top_feature') {
+        return visibleFeats.length > 0 ? { type: 'feature', buttonId: visibleFeats[0].id } : null;
+      }
+      if (choice.startsWith('admin:')) {
+        return { type: 'admin', pageKey: choice.slice(6) || 'reconcile' };
+      }
+      if (choice.startsWith('feature:')) {
+        const targetId = choice.slice(8);
+        const match = visibleFeats.find((b) => b.id === targetId);
+        if (match) return { type: 'feature', buttonId: match.id };
+        return visibleFeats.length > 0 ? { type: 'feature', buttonId: visibleFeats[0].id } : null;
+      }
+      return null;
+    }
+
+    // Non-Admin: if they have saved a custom order on this device, top visible feature wins
+    if (prefs && Array.isArray(prefs.featureOrder) && prefs.featureOrder.length > 0) {
+      if (visibleFeats.length > 0) {
+        return { type: 'feature', buttonId: visibleFeats[0].id };
+      }
+    }
+    return null;
+  }
+
+  function activateFeatureButtonById(buttonId) {
+    const btn = document.getElementById(buttonId);
+    if (!btn || btn.classList.contains('hidden') || btn.style.display === 'none') return false;
+
+    const wasEdit = navPrefsState.editMode;
+    if (wasEdit) navPrefsState.editMode = false;
+
+    const prevHandling = nav.isHandlingPop;
+    nav.isHandlingPop = true;
+    try {
+      // Close any fullscreen overlays before switching
+      if (buttonId !== 'menuFeatBlueprints') window.ACTBlueprints?.close?.();
+      if (buttonId !== 'menuFeatCalendar') window.ACTCalendar?.close?.();
+      if (buttonId !== 'menuFeatDocuments') window.ACTDocuments?.close?.();
+      if (buttonId !== 'menuFeatCalc') window.ACTCalc?.close?.();
+      btn.click();
+    } finally {
+      nav.isHandlingPop = prevHandling;
+    }
+
+    if (typeof window.closeSideMenu === 'function') window.closeSideMenu();
+    return true;
+  }
+
+  function openConfiguredLandingPage(options = {}) {
+    applySavedFeatureOrder();
+    const target = resolveConfiguredLandingTarget();
+    if (!target) return false;
+
+    if (target.type === 'admin' && getEffectiveRole() === 'admin') {
+      const prevHandling = nav.isHandlingPop;
+      nav.isHandlingPop = true;
+      try {
+        window.ACTBlueprints?.close?.();
+        window.ACTCalendar?.close?.();
+        window.ACTDocuments?.close?.();
+        window.ACTCalc?.close?.();
+        if (typeof window.openAdminPage === 'function') {
+          window.openAdminPage(target.pageKey || 'reconcile');
+          return true;
+        }
+      } finally {
+        nav.isHandlingPop = prevHandling;
+      }
+      return false;
+    }
+
+    if (target.type === 'feature') {
+      const ok = activateFeatureButtonById(target.buttonId);
+      if (!ok && !options.isRetry) {
+        // Retry briefly in case a late-loading module button mounts right after login
+        setTimeout(() => {
+          applySavedFeatureOrder();
+          activateFeatureButtonById(target.buttonId);
+        }, 160);
+      }
+      return ok;
+    }
+
+    return false;
+  }
+
+  // =========================================================================
+  // 7. PERSISTENT MISSING RECEIPTS POPUP NOTIFICATION
+  // =========================================================================
+  const missingAlertState = {
+    lastHiddenAt: 0,
+    lastFilePickerAt: 0,
+    lastRemoteRefreshAt: 0,
+    checkInFlight: false
+  };
+
+  function isMissingReceiptModalOpen() {
+    const el = document.getElementById('actMissingReceiptModal');
+    return Boolean(el && !el.classList.contains('hidden'));
+  }
+
+  function getMissingReceiptsForCurrentUser() {
+    const empId = getActiveEmployeeId();
+    if (!empId || typeof state === 'undefined') return [];
+
+    const cards = Array.isArray(state.cards) ? state.cards : [];
+    const lines = Array.isArray(state.statementLines) ? state.statementLines : [];
+
+    const myCards = cards.filter(
+      (c) => c && String(c.assigned_employee_id || c.employee_id || '') === empId
+    );
+    if (myCards.length === 0) return [];
+
+    const myCardIds = new Set(myCards.map((c) => String(c.id || '')).filter(Boolean));
+    const myLast4s = new Set(
+      myCards.map((c) => String(c.last_four || c.last4 || '').trim()).filter(Boolean)
+    );
+
+    const missing = lines.filter((l) => {
+      if (!l || !l.is_statement_row) return false;
+      const hasImg = Boolean(l.receipt_image && String(l.receipt_image).trim().length > 0);
+      if (hasImg) return false;
+
+      const lineCardId = String(l.card_id || '');
+      const lineLast4 = String(l.last_four || l.ocr_last_four || '').trim();
+      return (lineCardId && myCardIds.has(lineCardId)) || (lineLast4 && myLast4s.has(lineLast4));
+    });
+
+    missing.sort((a, b) => {
+      const da = String(a.post_date || a.ocr_post_date || '');
+      const db = String(b.post_date || b.ocr_post_date || '');
+      return db.localeCompare(da);
+    });
+
+    return missing;
+  }
+
+  function formatMissingAmt(val) {
+    const num = Number(val);
+    if (isNaN(num)) return '$0.00';
+    const sign = num < 0 ? '-' : '';
+    return `${sign}$${Math.abs(num).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  }
+
+  function ensureMissingReceiptModal() {
+    let modal = document.getElementById('actMissingReceiptModal');
+    if (modal) return modal;
+
+    modal = document.createElement('div');
+    modal.id = 'actMissingReceiptModal';
+    modal.setAttribute('role', 'alertdialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.className =
+      'hidden fixed inset-0 z-[98] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-3';
+
+    modal.innerHTML = `
+      <div class="w-full max-w-md rounded-2xl bg-slate-900 border-2 border-red-500/80 shadow-2xl overflow-hidden text-slate-100 flex flex-col max-h-[88dvh]">
+        <div class="px-4 py-3.5 bg-red-950/85 border-b border-red-500/40 flex items-center justify-between gap-2 shrink-0">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <span class="w-2.5 h-2.5 rounded-full bg-red-400 shrink-0"></span>
+            <h3 class="text-sm font-extrabold text-red-100 truncate">Missing Receipts Needed</h3>
+          </div>
+          <span id="actMissingReceiptCountBadge"
+            class="px-2 py-0.5 rounded-md bg-red-600 text-white text-[11px] font-extrabold font-mono shrink-0">0</span>
+        </div>
+
+        <div class="p-4 space-y-3 overflow-y-auto custom-scroll min-h-0 flex-1 text-xs">
+          <p id="actMissingReceiptLead" class="text-slate-200 leading-relaxed font-medium"></p>
+          <div id="actMissingReceiptList" class="space-y-2"></div>
+        </div>
+
+        <div class="p-3.5 bg-slate-950/80 border-t border-slate-800 space-y-2 shrink-0">
+          <button id="actMissingReceiptGoBtn" type="button"
+            class="w-full py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white font-extrabold text-xs shadow transition">
+            Upload Missing Receipts Now
+          </button>
+          <button id="actMissingReceiptAckBtn" type="button"
+            class="w-full py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-bold text-xs transition">
+            Acknowledge &amp; Dismiss
+          </button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(modal);
+
+    // Intentionally NO backdrop-click or Escape dismissal — requires explicit button tap
+    document.getElementById('actMissingReceiptAckBtn').addEventListener('click', () => {
+      modal.classList.add('hidden');
+    });
+
+    document.getElementById('actMissingReceiptGoBtn').addEventListener('click', () => {
+      modal.classList.add('hidden');
+      window.ACTBlueprints?.close?.();
+      window.ACTCalendar?.close?.();
+      window.ACTDocuments?.close?.();
+      window.ACTCalc?.close?.();
+
+      if (getEffectiveRole() === 'admin' && typeof window.openMyPersonalCardView === 'function') {
+        window.openMyPersonalCardView();
+      } else if (typeof window.selectMenuFeature === 'function') {
+        window.selectMenuFeature('receipts');
+      }
+    });
+
+    return modal;
+  }
+
+  function showMissingReceiptModal(missingItems) {
+    if (!Array.isArray(missingItems) || missingItems.length === 0) return false;
+    if (!isUserSignedIn()) return false;
+
+    const modal = ensureMissingReceiptModal();
+    const count = missingItems.length;
+    const totalAmt = missingItems.reduce((sum, item) => {
+      const n = Number(item.amount ?? item.ocr_amount ?? 0);
+      return sum + (isNaN(n) ? 0 : n);
+    }, 0);
+
+    const badge = document.getElementById('actMissingReceiptCountBadge');
+    const lead = document.getElementById('actMissingReceiptLead');
+    const listEl = document.getElementById('actMissingReceiptList');
+
+    if (badge) badge.textContent = `${count} Missing`;
+    if (lead) {
+      lead.innerHTML = `You have <strong class="text-red-300">${count} credit card charge${count === 1 ? '' : 's'}</strong> (${esc(formatMissingAmt(totalAmt))}) missing a receipt photo. Please upload your receipt${count === 1 ? '' : 's'} or acknowledge this reminder to continue.`;
+    }
+    if (listEl) {
+      listEl.innerHTML = missingItems
+        .map((item) => {
+          const vendor = item.vendor || item.ocr_vendor || 'Unknown Vendor';
+          const date = item.post_date || item.ocr_post_date || 'No Date';
+          const last4 = item.last_four || item.ocr_last_four || '----';
+          const amt = formatMissingAmt(item.amount ?? item.ocr_amount ?? 0);
+          return `
+            <div class="p-2.5 rounded-xl bg-slate-950 border border-red-500/35 flex items-center justify-between gap-2">
+              <div class="min-w-0 flex-1">
+                <div class="font-bold text-white truncate">${esc(vendor)}</div>
+                <div class="text-[11px] text-slate-400 font-mono mt-0.5">${esc(date)} • Card •••• ${esc(last4)}</div>
+              </div>
+              <div class="font-mono font-extrabold text-red-300 text-xs shrink-0">${esc(amt)}</div>
+            </div>
+          `;
+        })
+        .join('');
+    }
+
+    modal.classList.remove('hidden');
+    return true;
+  }
+
+  async function checkMissingReceiptsOnOpen(reason = 'open') {
+    if (missingAlertState.checkInFlight) return;
+    if (!isUserSignedIn()) return;
+
+    // Never interrupt an active receipt upload or camera return
+    if (reason === 'resume') {
+      const inspectionOpen = !document.getElementById('crewInspectionBox')?.classList.contains('hidden');
+      const recentCameraReturn = Date.now() - missingAlertState.lastFilePickerAt < 120000;
+      if (inspectionOpen || recentCameraReturn) return;
+    }
+
+    missingAlertState.checkInFlight = true;
+    try {
+      if (window._actBootReadyPromise && typeof window._actBootReadyPromise.then === 'function') {
+        await window._actBootReadyPromise.catch(() => {});
+      }
+
+      // On app resume after >2 min, silently pull fresh statement lines so new office uploads appear
+      if (
+        reason === 'resume' &&
+        isAppOnline() &&
+        typeof window.pullFromSupabase === 'function' &&
+        Date.now() - missingAlertState.lastRemoteRefreshAt > 120000
+      ) {
+        missingAlertState.lastRemoteRefreshAt = Date.now();
+        await window.pullFromSupabase(false).catch(() => {});
+      }
+
+      if (!isUserSignedIn()) return;
+
+      const missing = getMissingReceiptsForCurrentUser();
+      if (missing.length > 0) {
+        showMissingReceiptModal(missing);
+      }
+    } finally {
+      missingAlertState.checkInFlight = false;
+    }
+  }
+
+  function installMissingReceiptTriggers() {
+    // Track camera/file input clicks so returning from taking a receipt photo doesn't re-pop the modal
+    document.addEventListener(
+      'click',
+      (e) => {
+        const inp = e.target?.closest?.('#cameraInput, #singleFileInput, #captureButtonsGrid button');
+        if (inp) missingAlertState.lastFilePickerAt = Date.now();
+      },
+      true
+    );
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        missingAlertState.lastHiddenAt = Date.now();
+        return;
+      }
+      if (document.visibilityState === 'visible') {
+        if (!isUserSignedIn() || isMissingReceiptModalOpen()) return;
+        const hiddenForMs = missingAlertState.lastHiddenAt ? Date.now() - missingAlertState.lastHiddenAt : 0;
+        if (hiddenForMs >= 1500) {
+          checkMissingReceiptsOnOpen('resume');
+        }
+      }
+    });
+  }
+
+  // =========================================================================
+  // 8. UNIFIED SHELL HOOKS, EXPORTS & BOOT
   // =========================================================================
   function syncShellUi() {
     ensureSidebarThemeToggle();
+    ensureFeaturesEditControls();
     upgradeDrawerIcons();
+    applySavedFeatureOrder();
     syncLoginScreenInputsEnabled();
     if (!tb.mounted) applyTopBarUpgrade();
     else renderTopBarUserChip();
@@ -1690,6 +2522,7 @@
         const res = prevRenderAll.apply(this, arguments);
         if (!tb.mounted) applyTopBarUpgrade();
         else renderTopBarUserChip();
+        applySavedFeatureOrder();
         return res;
       };
     }
@@ -1698,8 +2531,18 @@
     if (typeof prevOpenMenu === 'function') {
       window.openSideMenu = function () {
         closeTopBarPopover();
+        ensureFeaturesEditControls();
         upgradeDrawerIcons();
+        applySavedFeatureOrder();
         return prevOpenMenu.apply(this, arguments);
+      };
+    }
+
+    const prevCloseMenu = window.closeSideMenu;
+    if (typeof prevCloseMenu === 'function') {
+      window.closeSideMenu = function () {
+        if (navPrefsState.editMode) setMenuEditMode(false);
+        return prevCloseMenu.apply(this, arguments);
       };
     }
 
@@ -1737,7 +2580,10 @@
         closeTopBarPopover();
         if (!nav.isHandlingPop) {
           syncNavUserChange();
-          if (getEffectiveRole() === 'admin') {
+          const homeTarget = resolveConfiguredLandingTarget();
+          const isAdminHome = !homeTarget || homeTarget.type === 'admin';
+
+          if (getEffectiveRole() === 'admin' && isAdminHome) {
             nav.viewStack = [];
             nav.homeSnapshot = null;
           } else {
@@ -1769,6 +2615,8 @@
     if (typeof prevLogout === 'function') {
       window.logoutUser = function () {
         closeTopBarPopover();
+        if (navPrefsState.editMode) setMenuEditMode(false);
+        document.getElementById('actMissingReceiptModal')?.classList.add('hidden');
         nav.activeUserKey = '';
         nav.viewStack = [];
         nav.homeSnapshot = null;
@@ -1812,12 +2660,32 @@
     syncLoginState: syncLoginScreenInputsEnabled
   };
 
+  window.ACTNavPrefs = {
+    getPrefs: getUserNavPrefs,
+    hasCustomLanding: () => Boolean(resolveConfiguredLandingTarget()),
+    applyOrder: applySavedFeatureOrder,
+    openLandingPage: openConfiguredLandingPage,
+    setEditMode: setMenuEditMode,
+    reset: () => {
+      clearUserNavPrefs();
+      applySavedFeatureOrder();
+    }
+  };
+
+  window.ACTMissingReceiptAlert = {
+    checkOnOpen: checkMissingReceiptsOnOpen,
+    getMissing: getMissingReceiptsForCurrentUser
+  };
+
   function bootShell() {
     applyTheme(getSavedTheme(), false);
     ensureSidebarThemeToggle();
+    ensureFeaturesEditControls();
     upgradeDrawerIcons();
+    applySavedFeatureOrder();
     applyTopBarUpgrade();
     installNoAutofillGuard();
+    installMissingReceiptTriggers();
     initRootHistoryState();
     nav.activeUserKey = getActiveUserKey();
     installShellHooks();
@@ -1825,8 +2693,10 @@
     nav.lastSignature = computeLayerSignature();
     window.addEventListener('popstate', handleNativeBack);
     setTimeout(() => {
+      ensureFeaturesEditControls();
       applyTopBarUpgrade();
       upgradeDrawerIcons();
+      applySavedFeatureOrder();
       syncLoginScreenInputsEnabled();
       hardenManualInputsInTree(document.body);
     }, 350);
