@@ -1,7 +1,7 @@
 // =========================================================================
 // ACT Service Worker — Unified Release Cache + Web Push
 // To ship a new release:
-//   1. Bump APP_VERSION below (e.g. '2026.12.08-1' -> '2026.12.09-1')
+//   1. Bump APP_VERSION below (e.g. '2026.12.08-4' -> '2026.12.09-1')
 //   2. Find & Replace that same ?v= string in index.html
 //
 // Caching strategy:
@@ -12,7 +12,7 @@
 //   - Cross-origin (Supabase, Dropbox, Gemini): Passed straight through
 // =========================================================================
 
-const APP_VERSION = '2026.12.08-3';
+const APP_VERSION = '2026.12.08-4';
 const VENDOR_CACHE = 'act-vendor-v1';
 const SHELL_CACHE = `act-shell-${APP_VERSION}`;
 const ACTIVE_CACHES = [VENDOR_CACHE, SHELL_CACHE];
