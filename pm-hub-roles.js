@@ -3,11 +3,14 @@
 // - Safe explicit `employees` columns (Phase 3 RLS/column-grant compatible)
 // - Paginated Supabase pulls via `fetchAllSupabaseRows`
 // - Role & Job PM updates routed through `actUpdateEmployee` / `actUpdateJob`
+// - Reads canonical `pm_name` with fallback to Sage `project_manager`
 // =========================================================================
     let jobTimeEntries = [];
     let activePmPortalTab = 'docs';
     let adminViewingPersonalCard = false;
     let lastLoggedInUserSessionKey = null;
+    let rolesModalStatusFilter = 'active';
+    let rolesModalSearchQuery = '';
 
     // Reference-safe cache for applyStoredRolesSync() to avoid repeated JSON.parse in render loops
     let _rolesCacheRaw = null;
@@ -38,6 +41,21 @@
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;');
+    }
+
+    function getJobPmName(job) {
+      if (!job) return '';
+      return String(job.pm_name || job.project_manager || '').trim();
+    }
+
+    function jobMatchesEmployeePm(job, emp) {
+      if (!job || !emp) return false;
+      if (job.pm_employee_id && String(job.pm_employee_id) === String(emp.id)) return true;
+      const jobPm = getJobPmName(job).toLowerCase();
+      if (!jobPm) return false;
+      const fullLower = String(emp.full_name || '').trim().toLowerCase();
+      const sageLower = String(emp.sage_name || '').trim().toLowerCase();
+      return (fullLower && jobPm === fullLower) || (sageLower && jobPm === sageLower);
     }
 
     function invalidateRolesSyncCache() {
@@ -121,7 +139,9 @@
           jobsRef.forEach(j => {
             const saved = meta.jobPms[j.id] || meta.jobPms[j.name];
             if (saved) {
-              if (!j.pm_name && saved.pm_name) j.pm_name = saved.pm_name;
+              if (!j.pm_name && !j.project_manager && saved.pm_name) {
+                j.pm_name = saved.pm_name;
+              }
               if (!j.pm_email && saved.pm_email) j.pm_email = saved.pm_email;
               if (!j.pm_employee_id && saved.pm_employee_id) j.pm_employee_id = saved.pm_employee_id;
             }
@@ -391,9 +411,10 @@
       });
       const jobPms = {};
       (state.jobs || []).forEach(j => {
-        if (j.pm_name || j.pm_email) {
-          jobPms[j.id] = { pm_name: j.pm_name || '', pm_email: j.pm_email || '', pm_employee_id: j.pm_employee_id || '' };
-          jobPms[j.name] = { pm_name: j.pm_name || '', pm_email: j.pm_email || '', pm_employee_id: j.pm_employee_id || '' };
+        const pmName = getJobPmName(j);
+        if (pmName || j.pm_email) {
+          jobPms[j.id] = { pm_name: pmName, pm_email: j.pm_email || '', pm_employee_id: j.pm_employee_id || '' };
+          jobPms[j.name] = { pm_name: pmName, pm_email: j.pm_email || '', pm_employee_id: j.pm_employee_id || '' };
         }
       });
 
@@ -518,9 +539,7 @@
       const emp = (state.employees || []).find(e => e.id === activeCrewEmployeeId);
       const roleInfo = USER_ROLE_LABELS[effRole] || USER_ROLE_LABELS.crew;
       const isAdmin = (effRole === 'admin');
-      const isAssignedPmOnAnyJob = emp && (state.jobs || []).some(
-        j => (j.pm_name || '').trim().toLowerCase() === (emp.full_name || '').trim().toLowerCase()
-      );
+      const isAssignedPmOnAnyJob = emp && (state.jobs || []).some(j => jobMatchesEmployeePm(j, emp));
       const isPmOrSupv = (effRole === 'pm' || effRole === 'supervisor' || isAssignedPmOnAnyJob);
 
       if (isAdmin && typeof currentRole !== 'undefined' && currentRole === 'crew') {
@@ -695,9 +714,7 @@
 
       const effRole = getActiveUserEffectiveRole();
       const emp = (state.employees || []).find(e => e.id === activeCrewEmployeeId);
-      const isAssignedPm = emp && (state.jobs || []).some(
-        j => (j.pm_name || '').trim().toLowerCase() === (emp.full_name || '').trim().toLowerCase()
-      );
+      const isAssignedPm = emp && (state.jobs || []).some(j => jobMatchesEmployeePm(j, emp));
 
       if (featureKey === 'pm_portal' || featureKey === 'timecards') {
         if (effRole !== 'admin' && effRole !== 'pm' && effRole !== 'supervisor' && !isAssignedPm) {
@@ -774,20 +791,58 @@
     })();
 
     // =========================================================================
-    // 4. ADMIN USER LEVELS & ROLES MODAL (RPC-BACKED, SEARCHABLE, PINNED FOOTER)
+    // 4. ADMIN USER LEVELS & ROLES MODAL (ACTIVE/INACTIVE PILLS + RPC-BACKED)
     // =========================================================================
-    window.filterUserRolesModalList = function(query) {
-      const q = String(query || '').trim().toLowerCase();
+    function applyUserRolesModalFilters() {
+      const q = String(rolesModalSearchQuery || '').trim().toLowerCase();
       const rows = document.querySelectorAll('#rolesModalListContainer [data-role-row]');
       let visibleCount = 0;
       rows.forEach(row => {
+        const isActive = row.getAttribute('data-emp-active') === '1';
+        const statusOk =
+          rolesModalStatusFilter === 'all' ||
+          (rolesModalStatusFilter === 'active' && isActive) ||
+          (rolesModalStatusFilter === 'inactive' && !isActive);
         const hay = row.getAttribute('data-search-text') || '';
-        const match = !q || hay.includes(q);
+        const match = statusOk && (!q || hay.includes(q));
         row.classList.toggle('hidden', !match);
         if (match) visibleCount += 1;
       });
       const emptyEl = document.getElementById('rolesModalEmptySearch');
       if (emptyEl) emptyEl.classList.toggle('hidden', visibleCount > 0);
+
+      const pillsEl = document.getElementById('rolesModalStatusPills');
+      if (pillsEl) {
+        const allEmps = state.employees || [];
+        const activeCount = allEmps.filter(e => e.active !== false).length;
+        const inactiveCount = allEmps.length - activeCount;
+        const pillClass = (key, activeColor) =>
+          rolesModalStatusFilter === key
+            ? `px-2.5 py-1 rounded-lg text-[11px] font-bold ${activeColor} shadow`
+            : 'px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-900 text-slate-400 hover:text-white border border-slate-700';
+
+        pillsEl.innerHTML = `
+          <button type="button" onclick="setUserRolesModalStatusFilter('active')" class="${pillClass('active', 'bg-emerald-600 text-white')}">
+            Active (${activeCount})
+          </button>
+          <button type="button" onclick="setUserRolesModalStatusFilter('inactive')" class="${pillClass('inactive', 'bg-amber-600 text-slate-950')}">
+            Inactive (${inactiveCount})
+          </button>
+          <button type="button" onclick="setUserRolesModalStatusFilter('all')" class="${pillClass('all', 'bg-indigo-600 text-white')}">
+            All (${allEmps.length})
+          </button>
+        `;
+      }
+    }
+
+    window.setUserRolesModalStatusFilter = function(filterKey) {
+      rolesModalStatusFilter = filterKey;
+      applyUserRolesModalFilters();
+    };
+
+    window.filterUserRolesModalList = function(query) {
+      rolesModalSearchQuery = String(query || '');
+      applyUserRolesModalFilters();
     };
 
     window.onRoleSelectChange = function(empId, newRole) {
@@ -803,15 +858,18 @@
       if (getActiveUserEffectiveRole() !== 'admin') {
         return showSimpleToast('Only Administrators can change user levels', true);
       }
+      rolesModalStatusFilter = 'active';
+      rolesModalSearchQuery = '';
       const emps = [...(state.employees || [])].sort((a, b) => (a.full_name || '').localeCompare(b.full_name || ''));
 
       document.getElementById('modalTitle').textContent = 'User Levels & Roles';
       document.getElementById('modalBody').innerHTML = `
         <div class="flex flex-col max-h-[72dvh] text-xs">
-          <!-- Fixed Search Bar -->
+          <!-- Fixed Filter Pills + Search Bar -->
           <div class="shrink-0 pb-2.5 space-y-2 border-b border-slate-800">
+            <div id="rolesModalStatusPills" class="flex flex-wrap items-center gap-1.5"></div>
             <input type="search" id="rolesModalSearchInput" oninput="filterUserRolesModalList(this.value)"
-              placeholder="Search ${emps.length} employees..."
+              placeholder="Search employees by name, username, or role..."
               class="w-full h-9 px-3 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-500" />
             <div class="text-[11px] text-slate-400">
               Email routing fields appear automatically for <strong>PM</strong> and <strong>Admin</strong> roles.
@@ -822,15 +880,16 @@
           <div id="rolesModalListContainer" class="flex-1 min-h-0 overflow-y-auto custom-scroll py-2 space-y-1.5 pr-0.5">
             ${emps.map(e => {
               const role = getEmployeeRole(e);
+              const isAct = e.active !== false;
               const showEmail = role === 'pm' || role === 'admin' || Boolean((e.email || '').trim());
-              const searchKey = `${(e.full_name || '').toLowerCase()} ${(e.username || '').toLowerCase()} ${role}`;
+              const searchKey = `${(e.full_name || '').toLowerCase()} ${(e.sage_name || '').toLowerCase()} ${(e.username || '').toLowerCase()} ${role}`;
               return `
-                <div data-role-row="1" data-search-text="${escPmHtml(searchKey)}"
-                  class="p-2 rounded-lg bg-slate-950 border border-slate-800 space-y-1.5">
+                <div data-role-row="1" data-emp-active="${isAct ? '1' : '0'}" data-search-text="${escPmHtml(searchKey)}"
+                  class="p-2 rounded-lg bg-slate-950 border border-slate-800 space-y-1.5 ${isAct ? '' : 'opacity-65'}">
                   <div class="flex items-center justify-between gap-2">
                     <div class="font-bold text-white truncate min-w-0 flex-1">
                       ${escPmHtml(e.full_name)}
-                      ${e.active === false ? `<span class="text-[10px] text-red-400 ml-1">(Inactive)</span>` : ''}
+                      ${!isAct ? `<span class="text-[10px] text-amber-400 ml-1">(Inactive)</span>` : ''}
                     </div>
                     <select id="roleSelect_${e.id}" onchange="onRoleSelectChange('${e.id}', this.value)"
                       class="w-36 shrink-0 h-8 bg-slate-900 border border-slate-700 rounded-md px-2 text-xs text-white font-semibold focus:outline-none focus:border-sky-500">
@@ -865,6 +924,7 @@
         </div>
       `;
       document.getElementById('appModal').classList.remove('hidden');
+      applyUserRolesModalFilters();
     };
 
     window.saveAllUserRoles = async function() {
@@ -896,7 +956,7 @@
 
         if (e.email) {
           (state.jobs || []).forEach(j => {
-            if ((j.pm_name || '').trim().toLowerCase() === (e.full_name || '').trim().toLowerCase() && !j.pm_email) {
+            if (jobMatchesEmployeePm(j, e) && !j.pm_email) {
               j.pm_email = e.email;
               changedJobEmails.push({ id: j.id, patch: { pm_email: e.email } });
             }
@@ -937,7 +997,7 @@
     // 5. JOB PM ASSIGNMENT (RPC-BACKED, SEARCHABLE, STRICTLY ADMINS ONLY)
     // =========================================================================
     function getAppointedPmList() {
-      const allEmps = state.employees || [];
+      const allEmps = (state.employees || []).filter(e => e.active !== false);
       const pmsAndAdmins = allEmps.filter(e => {
         const r = getEmployeeRole(e);
         return r === 'pm' || r === 'admin';
@@ -982,16 +1042,17 @@
 
           <div id="jobPmModalListContainer" class="flex-1 min-h-0 overflow-y-auto custom-scroll py-2 space-y-2 pr-0.5">
             ${jobs.map(j => {
-              const searchKey = `${(j.name || '').toLowerCase()} ${(j.pm_name || '').toLowerCase()}`;
+              const pmDisplay = getJobPmName(j);
+              const searchKey = `${(j.name || '').toLowerCase()} ${pmDisplay.toLowerCase()}`;
               return `
                 <div data-job-pm-row="1" data-search-text="${escPmHtml(searchKey)}"
-                  class="p-2.5 rounded-lg bg-slate-950 border ${(!j.pm_name || !j.pm_email) ? 'border-amber-500/60' : 'border-slate-800'} space-y-2">
+                  class="p-2.5 rounded-lg bg-slate-950 border ${(!pmDisplay || !j.pm_email) ? 'border-amber-500/60' : 'border-slate-800'} space-y-2">
                   <div class="font-bold text-white flex items-center justify-between gap-2">
                     <span class="truncate">${escPmHtml(j.name)}</span>
-                    ${(!j.pm_name || !j.pm_email) ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 shrink-0">Needs PM</span>` : `<span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 shrink-0">✓ Assigned</span>`}
+                    ${(!pmDisplay || !j.pm_email) ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 shrink-0">Needs PM/Email</span>` : `<span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 shrink-0">✓ Assigned</span>`}
                   </div>
                   <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                    <input type="text" list="pmRosterList" id="editJobPmName_${j.id}" value="${escPmHtml(j.pm_name || '')}" placeholder="PM Full Name" class="h-8 bg-slate-900 border border-slate-700 rounded-md px-2.5 text-white font-semibold" />
+                    <input type="text" list="pmRosterList" id="editJobPmName_${j.id}" value="${escPmHtml(pmDisplay)}" placeholder="PM Full Name" class="h-8 bg-slate-900 border border-slate-700 rounded-md px-2.5 text-white font-semibold" />
                     <input type="email" id="editJobPmEmail_${j.id}" value="${escPmHtml(j.pm_email || '')}" placeholder="PM Email Address" class="h-8 bg-slate-900 border border-slate-700 rounded-md px-2.5 text-white font-mono text-[11px]" />
                   </div>
                 </div>
@@ -1035,22 +1096,27 @@
 
         const pmName = nameEl.value.trim();
         const pmEmail = emailEl.value.trim();
-        const prevName = (j.pm_name || '').trim();
+        const prevName = getJobPmName(j);
         const prevEmail = (j.pm_email || '').trim();
 
         const matchedEmp = pmName
-          ? (state.employees || []).find(e => (e.full_name || '').toLowerCase() === pmName.toLowerCase())
+          ? (state.employees || []).find(e =>
+              (e.full_name || '').trim().toLowerCase() === pmName.toLowerCase() ||
+              (e.sage_name || '').trim().toLowerCase() === pmName.toLowerCase()
+            )
           : null;
         const nextEmpId = matchedEmp ? matchedEmp.id : (pmName ? (j.pm_employee_id || null) : null);
 
         if (pmName !== prevName || pmEmail !== prevEmail || nextEmpId !== (j.pm_employee_id || null)) {
           j.pm_name = pmName || null;
+          j.project_manager = pmName || null;
           j.pm_email = pmEmail || null;
           j.pm_employee_id = nextEmpId;
 
           const allMatch = Array.isArray(state.allJobs) ? state.allJobs.find(aj => aj.id === j.id) : null;
           if (allMatch) {
             allMatch.pm_name = j.pm_name;
+            allMatch.project_manager = j.project_manager;
             allMatch.pm_email = j.pm_email;
             allMatch.pm_employee_id = j.pm_employee_id;
           }
@@ -1058,6 +1124,7 @@
             id: j.id,
             patch: {
               pm_name: j.pm_name,
+              project_manager: j.project_manager,
               pm_email: j.pm_email,
               pm_employee_id: j.pm_employee_id
             }
@@ -1125,14 +1192,15 @@
       const matchedJob = (state.jobs || []).find(
         j => (j.name || '').trim().toLowerCase() === (selectedJobName || '').trim().toLowerCase()
       );
+      const matchedPmName = getJobPmName(matchedJob);
 
       if (matchedJob && matchedJob.pm_email) {
         if (emailInp) emailInp.value = matchedJob.pm_email;
         if (badgeEl) {
           badgeEl.className = 'text-[11px] font-semibold text-emerald-400 mt-1';
-          badgeEl.textContent = `✓ Auto-routed to Project Manager: ${matchedJob.pm_name || 'PM'} (${matchedJob.pm_email})`;
+          badgeEl.textContent = `✓ Auto-routed to Project Manager: ${matchedPmName || 'PM'} (${matchedJob.pm_email})`;
         }
-        showSimpleToast(`Email set to PM: ${matchedJob.pm_name}`, false);
+        showSimpleToast(`Email set to PM: ${matchedPmName || 'PM'}`, false);
       } else if (matchedJob && !matchedJob.pm_email) {
         if (badgeEl) {
           badgeEl.className = 'text-[11px] font-semibold text-amber-400 mt-1';
@@ -1188,17 +1256,29 @@
 
       syncPmHubAdminControls();
 
-      const pmNamesSet = new Set();
+      // Collect canonical PM names from active jobs (and active employees marked role='pm')
+      const pmMap = new Map(); // lower -> canonical display name
       (state.jobs || []).forEach(j => {
-        if (j.pm_name && j.pm_name.trim()) pmNamesSet.add(j.pm_name.trim());
+        const name = getJobPmName(j);
+        if (name && !pmMap.has(name.toLowerCase())) {
+          pmMap.set(name.toLowerCase(), name);
+        }
       });
       (state.employees || []).forEach(e => {
-        if (getEmployeeRole(e) === 'pm' && e.full_name) pmNamesSet.add(e.full_name.trim());
+        if (e.active === false) return;
+        if (getEmployeeRole(e) === 'pm' && e.full_name) {
+          const matchedJob = (state.jobs || []).find(j => jobMatchesEmployeePm(j, e));
+          const canonical = matchedJob ? getJobPmName(matchedJob) : e.full_name.trim();
+          if (canonical && !pmMap.has(canonical.toLowerCase())) {
+            pmMap.set(canonical.toLowerCase(), canonical);
+          }
+        }
       });
-      const pmNames = Array.from(pmNamesSet).sort();
+      const pmNames = Array.from(pmMap.values()).sort((a, b) => a.localeCompare(b));
 
       if (effRole === 'pm' && loggedInEmp) {
-        const myName = loggedInEmp.full_name.trim();
+        const myAssignedJob = (state.jobs || []).find(j => jobMatchesEmployeePm(j, loggedInEmp));
+        const myName = (myAssignedJob ? getJobPmName(myAssignedJob) : loggedInEmp.full_name).trim();
         pmSelect.innerHTML = `<option value="${escPmHtml(myName)}">${escPmHtml(myName)}</option>`;
         pmSelect.value = myName;
         pmSelect.disabled = true;
@@ -1206,7 +1286,7 @@
         pmSelect.disabled = false;
         const previousVal = pmSelect.value || pmSelect.dataset.prevVal || 'ALL';
         pmSelect.innerHTML =
-          `<option value="ALL">All PMs (${(state.jobs || []).length})</option>` +
+          `<option value="ALL">All PMs (${pmNames.length})</option>` +
           pmNames.map(name => `<option value="${escPmHtml(name)}">${escPmHtml(name)}</option>`).join('');
         if (previousVal && (previousVal === 'ALL' || pmNames.includes(previousVal))) {
           pmSelect.value = previousVal;
@@ -1226,7 +1306,7 @@
       const prevJob = jobSelect.value || jobSelect.dataset.prevVal || 'ALL';
       const matchingJobs = (state.jobs || []).filter(j => {
         if (selectedPm === 'ALL') return true;
-        return (j.pm_name || '').trim().toLowerCase() === selectedPm.trim().toLowerCase();
+        return getJobPmName(j).toLowerCase() === selectedPm.trim().toLowerCase();
       });
 
       jobSelect.innerHTML =
@@ -1264,7 +1344,7 @@
 
       const pmJobs = (state.jobs || []).filter(j => {
         const nameMatch = selectedJob === 'ALL' || (j.name || '').trim().toLowerCase() === selectedJob.trim().toLowerCase();
-        const pmMatch = selectedPm === 'ALL' || (j.pm_name || '').trim().toLowerCase() === selectedPm.trim().toLowerCase();
+        const pmMatch = selectedPm === 'ALL' || getJobPmName(j).toLowerCase() === selectedPm.trim().toLowerCase();
         return nameMatch && pmMatch;
       });
 
