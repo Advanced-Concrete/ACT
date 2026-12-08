@@ -6,6 +6,8 @@
 // - Never stores passwords, PINs, or password hashes in browser storage
 // - Validates token server-side via `act_validate_session` when online
 // - Supports seamless offline jobsite boot + background revalidation when online
+// - Immediately signs out deactivated/revoked accounts on foreground, reconnect,
+//   or active 60s heartbeat without logging out offline users
 // - Revokes token server-side via `act_logout` on manual Sign Out
 // =========================================================================
 (function () {
@@ -23,6 +25,8 @@
   let loggedOutManually = false;
   let needsOnlineRevalidation = false;
   let restoreFallbackTimer = null;
+  let liveVerifyRunning = false;
+  let lastLiveCheckMs = 0;
 
   // Remove legacy v1 PIN-hash session key if present
   try {
@@ -197,7 +201,7 @@
       if (error) {
         return { status: 'network_error', error };
       }
-      if (data && data.ok === true && data.employee && data.employee.id) {
+      if (data && data.ok === true && data.employee && data.employee.id && data.employee.active !== false) {
         return { status: 'valid', employee: sanitizeCachedEmployee(data.employee) };
       }
       return { status: 'invalid' };
@@ -253,6 +257,7 @@
       if (validation.status === 'valid') {
         activeEmployee = validation.employee;
         needsOnlineRevalidation = false;
+        lastLiveCheckMs = Date.now();
       } else {
         // Offline or transient network hiccup — allow cached active user to open jobsite tools
         if (saved.employee.active === false) {
@@ -290,24 +295,42 @@
     }
   }
 
-  async function revalidateSessionOnReconnect() {
-    if (!needsOnlineRevalidation || loggedOutManually) return;
+  async function verifyLiveSession(force = false) {
+    if (liveVerifyRunning || loggedOutManually || navigator.onLine === false) return;
+    const loginScreen = document.getElementById('loginScreen');
+    if (loginScreen && !loginScreen.classList.contains('hidden')) return;
+
+    const now = Date.now();
+    if (!force && !needsOnlineRevalidation && now - lastLiveCheckMs < 15000) return;
+
     const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
     if (!token) return;
 
-    const validation = await validateTokenWithServer(token);
-    if (validation.status === 'valid') {
-      needsOnlineRevalidation = false;
-      saveSession(token, validation.employee).catch(() => {});
-    } else if (validation.status === 'invalid') {
-      needsOnlineRevalidation = false;
-      clearSavedSession();
-      if (typeof window.logoutUser === 'function') {
-        window.logoutUser();
+    liveVerifyRunning = true;
+    lastLiveCheckMs = now;
+
+    try {
+      const validation = await validateTokenWithServer(token);
+      if (loggedOutManually) return;
+
+      if (validation.status === 'valid') {
+        needsOnlineRevalidation = false;
+        // Refresh cached profile only if persistent session is active
+        if (readSavedSessionSync()) {
+          saveSession(token, validation.employee).catch(() => {});
+        }
+      } else if (validation.status === 'invalid') {
+        needsOnlineRevalidation = false;
+        clearSavedSession();
+        if (typeof window.logoutUser === 'function') {
+          window.logoutUser();
+        }
+        if (typeof showSimpleToast === 'function') {
+          showSimpleToast('Account deactivated or session expired. Please sign in again.', true);
+        }
       }
-      if (typeof showSimpleToast === 'function') {
-        showSimpleToast('Session expired or account deactivated. Please sign in again.', true);
-      }
+    } finally {
+      liveVerifyRunning = false;
     }
   }
 
@@ -317,6 +340,7 @@
     readSync: readSavedSessionSync,
     readAsync: readSavedSessionAsync,
     tryAutoRestore,
+    verifyLiveSession,
     markManualLogout: () => {
       loggedOutManually = true;
       autoRestoreCompleted = true;
@@ -328,6 +352,7 @@
       loggedOutManually = false;
       autoRestoreCompleted = true;
       needsOnlineRevalidation = false;
+      lastLiveCheckMs = Date.now();
     }
   };
 
@@ -341,8 +366,24 @@
   }
 
   window.addEventListener('online', () => {
-    revalidateSessionOnReconnect().catch(() => {});
+    verifyLiveSession(true).catch(() => {});
   });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      verifyLiveSession(true).catch(() => {});
+    }
+  });
+
+  window.addEventListener('focus', () => {
+    verifyLiveSession(false).catch(() => {});
+  });
+
+  setInterval(() => {
+    if (document.visibilityState === 'visible') {
+      verifyLiveSession(false).catch(() => {});
+    }
+  }, 60000);
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => tryAutoRestore());
