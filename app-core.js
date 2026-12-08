@@ -330,7 +330,25 @@
 
       const ocrPage = document.getElementById('adminPage_ocr_key');
       if (ocrPage) {
+        // Hide the leftover "Gemini API Key (supports AIza...)" label
+        ocrPage.querySelectorAll('label').forEach(lbl => {
+          if (/gemini api key/i.test(lbl.textContent || '')) {
+            lbl.classList.add('hidden');
+          }
+        });
+
+        // Clean up the legacy card heading & subtitle
+        const h2 = ocrPage.querySelector('h2, h3');
+        if (h2 && /api key setup/i.test(h2.textContent || '')) {
+          h2.textContent = 'Server-Side Gemini OCR Proxy';
+        }
+        const subP = ocrPage.querySelector('p');
+        if (subP && /configure and verify/i.test(subP.textContent || '')) {
+          subP.textContent = 'Verify live connectivity to the server-managed gemini-proxy Edge Function.';
+        }
+
         ocrPage.querySelectorAll('button').forEach(btn => {
+          if (btn.id === 'btnTestOcrProxy') return;
           const oc = btn.getAttribute('onclick') || '';
           if (oc.includes('saveCanvasKey') || oc.includes('clearSavedApiKey') || oc.includes('toggleApiKeyVisibility')) {
             btn.classList.add('hidden');
@@ -340,7 +358,7 @@
         if (!document.getElementById('ocrProxyNoticeBox')) {
           const notice = document.createElement('div');
           notice.id = 'ocrProxyNoticeBox';
-          notice.className = 'p-3 rounded-xl bg-slate-950/80 border border-slate-800 text-xs text-slate-300 space-y-1.5';
+          notice.className = 'p-3 rounded-xl bg-slate-950/80 border border-slate-800 text-xs text-slate-300 space-y-2.5';
           notice.innerHTML = `
             <div class="font-bold text-emerald-300">API Key Protected on Server</div>
             <p class="text-[11px] text-slate-400">
@@ -351,6 +369,10 @@
               To rotate keys or change AI models, update <span class="font-mono text-slate-200">GEMINI_API_KEY</span> or
               <span class="font-mono text-slate-200">GEMINI_STRICT_MODEL</span> in <strong>Supabase Dashboard → Edge Functions → Secrets</strong>.
             </p>
+            <button type="button" id="btnTestOcrProxy" onclick="testActiveKeyConnection()"
+              class="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition">
+              Test Server OCR Connection
+            </button>
           `;
           const diagEl = document.getElementById('keyDiagnosticResult');
           if (diagEl && diagEl.parentNode) {
