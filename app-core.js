@@ -1192,7 +1192,7 @@
       btn.textContent = inp.type === 'password' ? 'Show' : 'Hide';
     }
 
-    window.completeAuthenticatedLogin = async function completeAuthenticatedLogin(empRecord, sessionToken, options = {}) {
+   window.completeAuthenticatedLogin = async function completeAuthenticatedLogin(empRecord, sessionToken, options = {}) {
       if (!empRecord || !empRecord.id) return false;
       installReceiptsAccessGuard();
 
@@ -1237,8 +1237,6 @@
           roleEl.textContent = 'Administrator';
           roleEl.className = 'text-[11px] font-semibold text-emerald-400';
         }
-        updateTopBarIndicators();
-        openAdminPage('reconcile');
       } else if (effRole === 'pm') {
         currentRole = 'pm';
         document.getElementById('topBarUserName').textContent = `PM: ${cleanEmp.full_name}`;
@@ -1247,8 +1245,6 @@
           roleEl.textContent = 'Project Manager';
           roleEl.className = 'text-[11px] font-semibold text-indigo-400';
         }
-        updateTopBarIndicators();
-        selectMenuFeature('pm_portal');
       } else if (effRole === 'supervisor') {
         currentRole = 'supervisor';
         document.getElementById('topBarUserName').textContent = `Supervisor: ${cleanEmp.full_name}`;
@@ -1256,19 +1252,6 @@
         if (roleEl) {
           roleEl.textContent = 'Supervisor';
           roleEl.className = 'text-[11px] font-semibold text-amber-400';
-        }
-        updateTopBarIndicators();
-        if (hasCard) {
-          document.getElementById('topBarPageTitle').textContent = 'Receipts';
-          selectMenuFeature('receipts');
-        } else {
-          openTimeCardsLandingPage('timecards');
-          setTimeout(() => {
-            const tkView = document.getElementById('viewTimekeeping');
-            if (currentRole !== 'admin' && !employeeHasAssignedCard(activeCrewEmployeeId) && (!tkView || tkView.classList.contains('hidden'))) {
-              openTimeCardsLandingPage('timecards');
-            }
-          }, 150);
         }
       } else {
         currentRole = 'crew';
@@ -1278,8 +1261,18 @@
           roleEl.textContent = 'Crew Member';
           roleEl.className = 'text-[11px] font-semibold text-slate-400';
         }
-        updateTopBarIndicators();
-        if (hasCard) {
+      }
+
+      updateTopBarIndicators();
+
+      // Open the user's device-saved landing page first; fall back to role defaults if unset
+      const openedCustomLanding = Boolean(window.ACTNavPrefs?.openLandingPage?.());
+      if (!openedCustomLanding) {
+        if (effRole === 'admin') {
+          openAdminPage('reconcile');
+        } else if (effRole === 'pm') {
+          selectMenuFeature('pm_portal');
+        } else if (hasCard) {
           document.getElementById('topBarPageTitle').textContent = 'Receipts';
           selectMenuFeature('receipts');
         } else {
@@ -1295,6 +1288,10 @@
 
       if (cleanEmp.must_change_password === true && !options.offlineFallback) {
         setTimeout(() => openChangePasswordModal(true), 250);
+      } else {
+        setTimeout(() => {
+          window.ACTMissingReceiptAlert?.checkOnOpen?.('login');
+        }, 200);
       }
 
       return true;
