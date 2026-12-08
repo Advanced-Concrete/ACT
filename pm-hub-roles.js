@@ -2,15 +2,14 @@
 // 4-TIER USER HIERARCHY (ADMIN / PM / SUPERVISOR / CREW) & PM PROJECT HUB
 // - Safe explicit `employees` columns (Phase 3 RLS/column-grant compatible)
 // - Paginated Supabase pulls via `fetchAllSupabaseRows`
-// - Role & Job PM updates routed through `actUpdateEmployee` / `actUpdateJob`
+// - Job PM updates routed through `actUpdateJob`
 // - Reads canonical `pm_name` with fallback to Sage `project_manager`
+// - User Levels merged into Admin -> Employees & Cards (app-core.js)
 // =========================================================================
     let jobTimeEntries = [];
     let activePmPortalTab = 'docs';
     let adminViewingPersonalCard = false;
     let lastLoggedInUserSessionKey = null;
-    let rolesModalStatusFilter = 'active';
-    let rolesModalSearchQuery = '';
 
     // Reference-safe cache for applyStoredRolesSync() to avoid repeated JSON.parse in render loops
     let _rolesCacheRaw = null;
@@ -66,6 +65,7 @@
       _rolesCacheEmpsLen = -1;
       _rolesCacheJobsLen = -1;
     }
+    window.invalidateRolesSyncCache = invalidateRolesSyncCache;
 
     function applyStoredRolesSync(force = false) {
       try {
@@ -161,6 +161,10 @@
       const lowerName = (emp.full_name || '').trim().toLowerCase();
       const r = (emp.role || '').toLowerCase().trim();
       if (r === 'admin' || r === 'pm' || r === 'supervisor') return r;
+
+      const saved = _rolesCacheMeta?.empRoles?.[emp.id] || _rolesCacheMeta?.empRoles?.[emp.full_name];
+      if (saved && saved.explicitly_saved && saved.role === 'crew') return 'crew';
+
       if (APPOINTED_ROLE_DEFAULTS[lowerName]) return APPOINTED_ROLE_DEFAULTS[lowerName].role;
       return 'crew';
     }
@@ -246,14 +250,14 @@
                   <span>⚙</span><span>Manage</span><span class="text-[9px] opacity-70">▾</span>
                 </button>
                 <div id="pmAdminManageMenu"
-                  class="hidden absolute right-0 mt-1.5 w-52 rounded-xl bg-slate-900 border border-slate-700 shadow-2xl p-1.5 space-y-1 z-40">
+                  class="hidden absolute right-0 mt-1.5 w-56 rounded-xl bg-slate-900 border border-slate-700 shadow-2xl p-1.5 space-y-1 z-40">
                   <button type="button" onclick="closePmManageMenu(); openAssignPmToExistingJobsModal();"
                     class="w-full px-2.5 py-2 rounded-lg hover:bg-slate-800 text-left text-xs font-semibold text-slate-200 flex items-center gap-2">
                     <span>✎</span><span>Edit Job PMs / Emails</span>
                   </button>
-                  <button type="button" onclick="closePmManageMenu(); openUserRolesManagerModal();"
+                  <button type="button" onclick="closePmManageMenu(); openAdminPage('employees');"
                     class="w-full px-2.5 py-2 rounded-lg hover:bg-slate-800 text-left text-xs font-semibold text-slate-200 flex items-center gap-2">
-                    <span>👥</span><span>User Levels &amp; Roles</span>
+                    <span>👥</span><span>Employees, Levels &amp; Cards</span>
                   </button>
                 </div>
               </div>
@@ -344,7 +348,7 @@
 
       if (supabaseClient && isOnline) {
         try {
-          const safeCols = window.SAFE_EMPLOYEE_COLUMNS || 'id, sage_emp_id, full_name, sage_name, username, role, active, email, can_self_clock, default_work_class_id, hire_date, pto_bal, pto_override, last_anniversary_grant_year';
+          const safeCols = window.SAFE_EMPLOYEE_COLUMNS || 'id, sage_emp_id, full_name, sage_name, username, role, active, app_status_override, email, can_self_clock, default_work_class_id, hire_date, pto_bal, pto_override, last_anniversary_grant_year';
           const fetchRows = typeof window.fetchAllSupabaseRows === 'function' ? window.fetchAllSupabaseRows : null;
 
           const [jobsRes, empRes, timeRes, metaRes] = await Promise.all([
@@ -434,6 +438,16 @@
         } catch (e) {}
       }
     }
+    window.persistRolesAndPmMeta = persistRolesAndPmMeta;
+
+    // Legacy safety redirect (User Levels are now edited directly inside Employees & Cards)
+    window.openUserRolesManagerModal = function openUserRolesManagerModal() {
+      if (typeof closeSideMenu === 'function') closeSideMenu();
+      if (getActiveUserEffectiveRole() !== 'admin') {
+        return showSimpleToast('Only Administrators can change user levels', true);
+      }
+      if (typeof openAdminPage === 'function') openAdminPage('employees');
+    };
 
     // 2. Ensure Side Menu & Top Quick-Switch Bar Work for Admin, PM, Supervisor & Crew
     function ensureMenuButtonsExist() {
@@ -449,6 +463,9 @@
       });
 
       stripPayrollUiFromPmHub();
+
+      // Remove standalone User Levels & Roles menu button (merged into Employees & Cards)
+      document.getElementById('menuFeatUserRoles')?.remove();
 
       if (!document.getElementById('menuFeatMyPersonalCard')) {
         const myCardBtn = document.createElement('button');
@@ -481,24 +498,6 @@
       }
       if (pmBtn.parentNode !== mainFeaturesContainer) {
         mainFeaturesContainer.appendChild(pmBtn);
-      }
-
-      let roleBtn = document.getElementById('menuFeatUserRoles');
-      if (!roleBtn) {
-        roleBtn = document.createElement('button');
-        roleBtn.id = 'menuFeatUserRoles';
-        roleBtn.setAttribute('onclick', 'closeSideMenu(); openUserRolesManagerModal();');
-        roleBtn.className = 'w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-300 hover:bg-slate-800 hover:text-white transition';
-        roleBtn.innerHTML = `
-          <span class="flex items-center gap-2.5">
-            <svg class="w-4 h-4 text-amber-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z"/></svg>
-            User Levels &amp; Roles
-          </span>
-          <span class="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px] font-mono">Admin</span>
-        `;
-      }
-      if (roleBtn.parentNode !== mainFeaturesContainer) {
-        mainFeaturesContainer.appendChild(roleBtn);
       }
 
       const mainEl = document.querySelector('main');
@@ -618,9 +617,6 @@
 
       const tcBtn = document.getElementById('menuFeatTimecards');
       if (tcBtn) tcBtn.classList.remove('hidden');
-
-      const roleMenuBtn = document.getElementById('menuFeatUserRoles');
-      if (roleMenuBtn) roleMenuBtn.classList.toggle('hidden', !isAdmin);
 
       const allowCrewForms = localStorage.getItem('fieldops_allow_crew_forms') === 'true';
       const formsBtn = document.getElementById('menuFeatForms');
@@ -791,210 +787,7 @@
     })();
 
     // =========================================================================
-    // 4. ADMIN USER LEVELS & ROLES MODAL (ACTIVE/INACTIVE PILLS + RPC-BACKED)
-    // =========================================================================
-    function applyUserRolesModalFilters() {
-      const q = String(rolesModalSearchQuery || '').trim().toLowerCase();
-      const rows = document.querySelectorAll('#rolesModalListContainer [data-role-row]');
-      let visibleCount = 0;
-      rows.forEach(row => {
-        const isActive = row.getAttribute('data-emp-active') === '1';
-        const statusOk =
-          rolesModalStatusFilter === 'all' ||
-          (rolesModalStatusFilter === 'active' && isActive) ||
-          (rolesModalStatusFilter === 'inactive' && !isActive);
-        const hay = row.getAttribute('data-search-text') || '';
-        const match = statusOk && (!q || hay.includes(q));
-        row.classList.toggle('hidden', !match);
-        if (match) visibleCount += 1;
-      });
-      const emptyEl = document.getElementById('rolesModalEmptySearch');
-      if (emptyEl) emptyEl.classList.toggle('hidden', visibleCount > 0);
-
-      const pillsEl = document.getElementById('rolesModalStatusPills');
-      if (pillsEl) {
-        const allEmps = state.employees || [];
-        const activeCount = allEmps.filter(e => e.active !== false).length;
-        const inactiveCount = allEmps.length - activeCount;
-        const pillClass = (key, activeColor) =>
-          rolesModalStatusFilter === key
-            ? `px-2.5 py-1 rounded-lg text-[11px] font-bold ${activeColor} shadow`
-            : 'px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-900 text-slate-400 hover:text-white border border-slate-700';
-
-        pillsEl.innerHTML = `
-          <button type="button" onclick="setUserRolesModalStatusFilter('active')" class="${pillClass('active', 'bg-emerald-600 text-white')}">
-            Active (${activeCount})
-          </button>
-          <button type="button" onclick="setUserRolesModalStatusFilter('inactive')" class="${pillClass('inactive', 'bg-amber-600 text-slate-950')}">
-            Inactive (${inactiveCount})
-          </button>
-          <button type="button" onclick="setUserRolesModalStatusFilter('all')" class="${pillClass('all', 'bg-indigo-600 text-white')}">
-            All (${allEmps.length})
-          </button>
-        `;
-      }
-    }
-
-    window.setUserRolesModalStatusFilter = function(filterKey) {
-      rolesModalStatusFilter = filterKey;
-      applyUserRolesModalFilters();
-    };
-
-    window.filterUserRolesModalList = function(query) {
-      rolesModalSearchQuery = String(query || '');
-      applyUserRolesModalFilters();
-    };
-
-    window.onRoleSelectChange = function(empId, newRole) {
-      const emailRow = document.getElementById(`roleEmailWrap_${empId}`);
-      const emailInp = document.getElementById(`roleEmail_${empId}`);
-      if (!emailRow) return;
-      const shouldShow = newRole === 'pm' || newRole === 'admin' || Boolean(emailInp?.value?.trim());
-      emailRow.classList.toggle('hidden', !shouldShow);
-    };
-
-    window.openUserRolesManagerModal = function openUserRolesManagerModal() {
-      if (typeof closeSideMenu === 'function') closeSideMenu();
-      if (getActiveUserEffectiveRole() !== 'admin') {
-        return showSimpleToast('Only Administrators can change user levels', true);
-      }
-      rolesModalStatusFilter = 'active';
-      rolesModalSearchQuery = '';
-      const emps = [...(state.employees || [])].sort((a, b) => (a.full_name || '').localeCompare(b.full_name || ''));
-
-      document.getElementById('modalTitle').textContent = 'User Levels & Roles';
-      document.getElementById('modalBody').innerHTML = `
-        <div class="flex flex-col max-h-[72dvh] text-xs">
-          <!-- Fixed Filter Pills + Search Bar -->
-          <div class="shrink-0 pb-2.5 space-y-2 border-b border-slate-800">
-            <div id="rolesModalStatusPills" class="flex flex-wrap items-center gap-1.5"></div>
-            <input type="search" id="rolesModalSearchInput" oninput="filterUserRolesModalList(this.value)"
-              placeholder="Search employees by name, username, or role..."
-              class="w-full h-9 px-3 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-500" />
-            <div class="text-[11px] text-slate-400">
-              Email routing fields appear automatically for <strong>PM</strong> and <strong>Admin</strong> roles.
-            </div>
-          </div>
-
-          <!-- Scrollable Compact Employee Rows -->
-          <div id="rolesModalListContainer" class="flex-1 min-h-0 overflow-y-auto custom-scroll py-2 space-y-1.5 pr-0.5">
-            ${emps.map(e => {
-              const role = getEmployeeRole(e);
-              const isAct = e.active !== false;
-              const showEmail = role === 'pm' || role === 'admin' || Boolean((e.email || '').trim());
-              const searchKey = `${(e.full_name || '').toLowerCase()} ${(e.sage_name || '').toLowerCase()} ${(e.username || '').toLowerCase()} ${role}`;
-              return `
-                <div data-role-row="1" data-emp-active="${isAct ? '1' : '0'}" data-search-text="${escPmHtml(searchKey)}"
-                  class="p-2 rounded-lg bg-slate-950 border border-slate-800 space-y-1.5 ${isAct ? '' : 'opacity-65'}">
-                  <div class="flex items-center justify-between gap-2">
-                    <div class="font-bold text-white truncate min-w-0 flex-1">
-                      ${escPmHtml(e.full_name)}
-                      ${!isAct ? `<span class="text-[10px] text-amber-400 ml-1">(Inactive)</span>` : ''}
-                    </div>
-                    <select id="roleSelect_${e.id}" onchange="onRoleSelectChange('${e.id}', this.value)"
-                      class="w-36 shrink-0 h-8 bg-slate-900 border border-slate-700 rounded-md px-2 text-xs text-white font-semibold focus:outline-none focus:border-sky-500">
-                      <option value="crew" ${role === 'crew' ? 'selected' : ''}>Crew</option>
-                      <option value="supervisor" ${role === 'supervisor' ? 'selected' : ''}>Supervisor</option>
-                      <option value="pm" ${role === 'pm' ? 'selected' : ''}>Project Manager</option>
-                      <option value="admin" ${role === 'admin' ? 'selected' : ''}>Admin</option>
-                    </select>
-                  </div>
-                  <div id="roleEmailWrap_${e.id}" class="${showEmail ? '' : 'hidden'}">
-                    <input type="email" id="roleEmail_${e.id}" value="${escPmHtml(e.email || '')}"
-                      placeholder="Email for PDF / PM routing"
-                      class="w-full h-8 bg-slate-900 border border-slate-700 rounded-md px-2.5 text-white font-mono text-[11px] focus:outline-none focus:border-sky-500" />
-                  </div>
-                </div>
-              `;
-            }).join('')}
-            <div id="rolesModalEmptySearch" class="hidden py-6 text-center text-slate-500 text-xs">
-              No matching employees found.
-            </div>
-          </div>
-
-          <!-- Pinned Footer (Never Clips) -->
-          <div class="shrink-0 flex gap-2 pt-2.5 border-t border-slate-800">
-            <button id="btnSaveAllUserRoles" onclick="saveAllUserRoles()" class="flex-1 h-10 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold shadow">
-              Save All Levels
-            </button>
-            <button onclick="closeModal()" class="px-4 h-10 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold border border-slate-700">
-              Cancel
-            </button>
-          </div>
-        </div>
-      `;
-      document.getElementById('appModal').classList.remove('hidden');
-      applyUserRolesModalFilters();
-    };
-
-    window.saveAllUserRoles = async function() {
-      if (getActiveUserEffectiveRole() !== 'admin') {
-        return showSimpleToast('Only Administrators can change user levels', true);
-      }
-      const saveBtn = document.getElementById('btnSaveAllUserRoles');
-      if (saveBtn) {
-        saveBtn.disabled = true;
-        saveBtn.textContent = 'Saving...';
-      }
-
-      const changedEmps = [];
-      const changedJobEmails = [];
-
-      (state.employees || []).forEach(e => {
-        const rSel = document.getElementById(`roleSelect_${e.id}`);
-        const emInp = document.getElementById(`roleEmail_${e.id}`);
-        const prevRole = getEmployeeRole(e);
-        const prevEmail = (e.email || '').trim();
-        const nextRole = rSel ? rSel.value : prevRole;
-        const nextEmail = emInp ? emInp.value.trim() : prevEmail;
-
-        if (nextRole !== prevRole || nextEmail !== prevEmail) {
-          e.role = nextRole;
-          e.email = nextEmail || null;
-          changedEmps.push({ id: e.id, patch: { role: nextRole, email: nextEmail || null } });
-        }
-
-        if (e.email) {
-          (state.jobs || []).forEach(j => {
-            if (jobMatchesEmployeePm(j, e) && !j.pm_email) {
-              j.pm_email = e.email;
-              changedJobEmails.push({ id: j.id, patch: { pm_email: e.email } });
-            }
-          });
-        }
-      });
-
-      let rpcErrors = 0;
-      if (typeof window.actUpdateEmployee === 'function' && changedEmps.length > 0) {
-        for (let i = 0; i < changedEmps.length; i += 4) {
-          const slice = changedEmps.slice(i, i + 4);
-          const results = await Promise.all(slice.map(c => window.actUpdateEmployee(c.id, c.patch)));
-          results.forEach(res => { if (!res?.ok) rpcErrors += 1; });
-        }
-      }
-
-      if (typeof window.actUpdateJob === 'function' && changedJobEmails.length > 0) {
-        for (let i = 0; i < changedJobEmails.length; i += 4) {
-          const slice = changedJobEmails.slice(i, i + 4);
-          await Promise.all(slice.map(c => window.actUpdateJob(c.id, c.patch)));
-        }
-      }
-
-      await persistRolesAndPmMeta();
-      await saveState();
-      refreshRoleUiVisibility();
-      closeModal();
-      if (!document.getElementById('viewPmPortal')?.classList.contains('hidden')) {
-        initPmPortalView();
-      }
-      showSimpleToast(
-        rpcErrors > 0 ? `Saved with ${rpcErrors} server sync warning(s)` : 'User Levels & Roles Updated!',
-        rpcErrors > 0
-      );
-    };
-
-    // =========================================================================
-    // 5. JOB PM ASSIGNMENT (RPC-BACKED, SEARCHABLE, STRICTLY ADMINS ONLY)
+    // 4. JOB PM ASSIGNMENT (RPC-BACKED, SEARCHABLE, STRICTLY ADMINS ONLY)
     // =========================================================================
     function getAppointedPmList() {
       const allEmps = (state.employees || []).filter(e => e.active !== false);
@@ -1177,7 +970,7 @@
     };
 
     // =========================================================================
-    // 6. AUTO-FILL PM EMAIL WHEN JOB IS SELECTED ON ANY PDF FORM
+    // 5. AUTO-FILL PM EMAIL WHEN JOB IS SELECTED ON ANY PDF FORM
     // =========================================================================
     window.handleFillerJobSelect = function(selectedJobName) {
       const emailInp = document.getElementById('fillerRecipientEmail');
@@ -1238,7 +1031,7 @@
     };
 
     // =========================================================================
-    // 7. PROJECT MANAGER PORTAL: DOCS, RECEIPTS/INVOICES & HOURS
+    // 6. PROJECT MANAGER PORTAL: DOCS, RECEIPTS/INVOICES & HOURS
     // =========================================================================
     window.initPmPortalView = async function initPmPortalView() {
       ensureCleanPmPortalLayout();
@@ -1257,7 +1050,7 @@
       syncPmHubAdminControls();
 
       // Collect canonical PM names from active jobs (and active employees marked role='pm')
-      const pmMap = new Map(); // lower -> canonical display name
+      const pmMap = new Map();
       (state.jobs || []).forEach(j => {
         const name = getJobPmName(j);
         if (name && !pmMap.has(name.toLowerCase())) {
