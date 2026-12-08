@@ -130,13 +130,12 @@
 
       <!-- Features / Modules List -->
       <div class="space-y-1">
-        <p class="px-2 text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Features</p>
+        <p class="px-3 text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Features</p>
         <button id="menuFeatReceipts" onclick="selectMenuFeature('receipts')" class="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-bold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 transition">
           <span class="flex items-center gap-2.5">
             <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 14l6-6m-5.5.5h.01m4.99 5h.01M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16l3.5-2 3.5 2 3.5-2 3.5 2z"/></svg>
             Receipts &amp; Reconciler
           </span>
-          <span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">Active</span>
         </button>
 
         <button id="menuFeatBlueprints" onclick="selectMenuFeature('blueprints')" class="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-300 hover:bg-slate-800 hover:text-white transition">
@@ -144,7 +143,6 @@
             <svg class="w-4 h-4 text-sky-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 20l-5.447-2.724A1 1 0 013 16.382V5.618a1 1 0 011.447-.894L9 7m0 13l6-3m-6 3V7m6 10l4.553 2.276A1 1 0 0021 18.382V7.618a1 1 0 00-.553-.894L15 4m0 13V4m0 0L9 7"/></svg>
             Blueprints
           </span>
-          <span class="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 text-[10px] font-mono">PDF</span>
         </button>
 
         <button id="menuFeatMyPersonalCard" onclick="openMyPersonalCardView()" class="hidden w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-300 hover:bg-slate-800 hover:text-white transition">
@@ -152,7 +150,6 @@
             <svg class="w-4 h-4 text-emerald-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z"/></svg>
             <span id="menuMyCardLabel">My Personal Card</span>
           </span>
-          <span class="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px] font-mono">Card</span>
         </button>
 
         <button id="menuFeatForms" onclick="selectMenuFeature('forms')" class="hidden w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-300 hover:bg-slate-800 hover:text-white transition">
@@ -174,61 +171,59 @@
             <svg class="w-4 h-4 text-indigo-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/></svg>
             PM Project Hub
           </span>
-          <span id="pmMenuBadge" class="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 text-[10px] font-mono">PM</span>
-        </button>
-
-        <button id="menuFeatUserRoles" onclick="closeSideMenu(); openUserRolesManagerModal();" class="hidden w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-300 hover:bg-slate-800 hover:text-white transition">
-          <span class="flex items-center gap-2.5">
-            <svg class="w-4 h-4 text-amber-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z"/></svg>
-            User Levels &amp; Roles
-          </span>
-          <span class="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px] font-mono">Admin</span>
         </button>
       </div>
 
       <!-- Admin Pages -->
       <div id="drawerAdminSection" class="hidden space-y-1 border-t border-slate-800 pt-4">
-        <p class="px-2 text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Admin Pages</p>
-        <button id="navAdmin_reconcile" onclick="openAdminPage('reconcile')" class="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition">
-          <span class="w-2 h-2 rounded-full bg-indigo-400"></span>
-          Statement Reconciler
-        </button>
-        <button id="navAdmin_employees" onclick="openAdminPage('employees')" class="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition">
-          <span class="w-2 h-2 rounded-full bg-indigo-400"></span>
+        <p class="px-3 text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Admin Pages</p>
+
+        <div id="adminCcReceiptsGroup" class="space-y-1">
+          <button id="adminCcReceiptsToggleBtn" type="button" onclick="toggleAdminCcReceiptsMenu()" aria-expanded="false"
+            class="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition">
+            <span class="truncate text-left">Credit Card Receipts</span>
+            <svg id="adminCcReceiptsChevron" class="w-3.5 h-3.5 shrink-0 opacity-75 transition-transform duration-200" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"/>
+            </svg>
+          </button>
+          <div id="adminCcReceiptsSubmenu" class="hidden pl-2.5 ml-3 border-l border-slate-700/70 space-y-1">
+            <button id="navAdmin_reconcile" onclick="openAdminPage('reconcile')" class="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition">
+              Statement Reconciler
+            </button>
+            <button id="navAdmin_statement_csv" onclick="openAdminPage('statement_csv')" class="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition">
+              Upload Statement CSV
+            </button>
+            <button id="navAdmin_batch_receipts" onclick="openAdminPage('batch_receipts')" class="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition">
+              Batch Upload Receipts
+            </button>
+            <button id="navAdmin_export_csv" onclick="openAdminPage('export_csv')" class="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition">
+              Export Sage / CSV
+            </button>
+          </div>
+        </div>
+
+        <button id="navAdmin_employees" onclick="openAdminPage('employees')" class="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition">
           Employees &amp; Cards
         </button>
-        <button id="navAdmin_jobs" onclick="openAdminPage('jobs')" class="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition">
-          <span class="w-2 h-2 rounded-full bg-indigo-400"></span>
+        <button id="navAdmin_jobs" onclick="openAdminPage('jobs')" class="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition">
           Jobs &amp; Cost Codes
-        </button>
-        <button id="navAdmin_statement_csv" onclick="openAdminPage('statement_csv')" class="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition">
-          <span class="w-2 h-2 rounded-full bg-indigo-400"></span>
-          Upload Statement CSV
-        </button>
-        <button id="navAdmin_batch_receipts" onclick="openAdminPage('batch_receipts')" class="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition">
-          <span class="w-2 h-2 rounded-full bg-indigo-400"></span>
-          Batch Upload Receipts
         </button>
       </div>
 
       <!-- Admin Options & Tools -->
       <div id="drawerOptionsSection" class="hidden space-y-1 border-t border-slate-800 pt-4">
-        <p class="px-2 text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Cloud, Sage &amp; OCR Tools</p>
-        <button id="navAdmin_supabase_sage" onclick="openAdminPage('supabase_sage')" class="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition">
+        <p class="px-3 text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Cloud, Sage &amp; OCR Tools</p>
+        <button id="navAdmin_supabase_sage" onclick="openAdminPage('supabase_sage')" class="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition">
           <span>Supabase &amp; Sage Sync</span>
           <span id="drawerSbStatus" class="text-[10px] text-amber-400 font-mono">Local</span>
         </button>
-        <button id="navAdmin_dropbox_setup" onclick="openAdminPage('dropbox_setup')" class="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition">
+        <button id="navAdmin_dropbox_setup" onclick="openAdminPage('dropbox_setup')" class="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition">
           <span>Dropbox Blueprints Setup</span>
           <span id="drawerDbxBpStatus" class="text-[10px] text-amber-400 font-mono">Setup</span>
         </button>
-        <button id="navAdmin_ocr_key" onclick="openAdminPage('ocr_key')" class="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition">
-          <span>OCR API Key Setup</span>
-          <span id="drawerKeyStatus" class="text-[10px] text-amber-400 font-mono">Set Key</span>
-        </button>
-        <button id="navAdmin_export_csv" onclick="openAdminPage('export_csv')" class="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition">
-          <span>Export Sage / CSV</span>
-          <span class="text-[10px] text-slate-400">Page</span>
+        <button id="navAdmin_ocr_key" onclick="openAdminPage('ocr_key')" class="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition">
+          <span>OCR Proxy Status</span>
+          <span id="drawerKeyStatus" class="text-[10px] text-emerald-400 font-mono font-bold">Proxy</span>
         </button>
       </div>
     </div>
@@ -258,7 +253,6 @@
       </div>
 
       <div class="flex items-center gap-2 shrink-0">
-        
         <div class="flex items-center gap-2 bg-slate-800/90 border border-slate-700 rounded-xl px-3 py-1.5">
           <span id="topBarStatusDot" class="w-2 h-2 rounded-full bg-emerald-400"></span>
           <span id="topBarUserName" class="text-xs font-bold text-white">Not Signed In</span>
@@ -513,6 +507,9 @@
     <!-- =================================================================== -->
     <section id="viewAdmin" class="hidden space-y-4">
 
+      <!-- STALE / FAILED SAGE SYNC ALERT BANNER (ADMIN ONLY) -->
+      <div id="adminSageStaleBanner" class="hidden"></div>
+
       <!-- PAGE 1: STATEMENT RECONCILER -->
       <div id="adminPage_reconcile" class="space-y-4">
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
@@ -580,7 +577,7 @@
             <div>
               <h2 class="text-base font-bold text-white">Employees, Cards &amp; Access</h2>
               <p class="text-xs text-slate-400 mt-0.5">
-                Synced automatically from Sage 300 CRE every 15 minutes. Tap <strong>Edit</strong> to customize display names, assign 4-digit credit cards, or reset a login password.
+                Synced automatically from Sage 300 CRE every 15 minutes. Tap <strong>Edit</strong> to customize display names, user levels, 4-digit credit cards, active status, or reset a login password.
               </p>
             </div>
             <button type="button" onclick="pullFromSupabase(true)" class="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-700 text-emerald-400 border border-emerald-500/30 font-bold text-[11px] shrink-0 transition">
@@ -588,10 +585,12 @@
             </button>
           </div>
 
+          <div id="adminEmpFilterPills" class="flex flex-wrap items-center gap-1.5"></div>
+
           <input
             type="text"
             id="adminEmpSearchInput"
-            placeholder="Search by name, username, Sage ID, or card #..."
+            placeholder="Search by name, username, role, Sage ID, or card #..."
             oninput="handleAdminEmpSearchInput(this.value)"
             class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500"
           />
@@ -635,6 +634,18 @@
 
           <div class="space-y-2.5">
             <h3 class="text-xs font-bold uppercase tracking-wider text-slate-300">Jobs</h3>
+            <div id="adminJobsFilterToolbar" class="space-y-2 pt-1">
+              <div class="flex flex-wrap items-center justify-between gap-1.5">
+                <div id="adminJobsFilterPills" class="flex flex-wrap items-center gap-1"></div>
+              </div>
+              <input
+                type="text"
+                id="adminJobsSearchInput"
+                placeholder="Search jobs by name or PM..."
+                oninput="handleAdminJobSearchInput(this.value)"
+                class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
+              />
+            </div>
             <div id="adminJobsList" class="space-y-1.5 max-h-80 overflow-y-auto custom-scroll pt-1"></div>
           </div>
 
@@ -737,33 +748,31 @@
         </div>
       </div>
 
-      <!-- PAGE 7: OCR API KEY SETUP -->
+      <!-- PAGE 7: SERVER-SIDE GEMINI OCR PROXY -->
       <div id="adminPage_ocr_key" class="hidden max-w-md mx-auto">
         <div class="bg-slate-800 border border-slate-700 rounded-2xl p-5 space-y-4">
           <div>
-            <h2 class="text-base font-bold text-white">Gemini OCR API Key Setup</h2>
-            <p class="text-xs text-slate-400 mt-1">Configure and verify the Gemini API key used for receipt OCR scanning. Saved locally and synced to Supabase.</p>
+            <h2 class="text-base font-bold text-white">Server-Side Gemini OCR Proxy</h2>
+            <p class="text-xs text-slate-400 mt-1">Verify live connectivity to the server-managed gemini-proxy Edge Function.</p>
           </div>
-          <div class="p-3 rounded-xl bg-slate-900 border border-slate-700 flex items-center justify-between text-xs">
-            <span class="text-slate-400">Current Status:</span>
-            <code id="pageKeyStatusText" class="text-amber-300 font-mono font-bold">Not Configured</code>
+          <div class="p-3 rounded-xl bg-slate-900 border border-slate-700 flex items-center justify-between gap-2 text-xs">
+            <span class="text-slate-400 shrink-0">Current Status:</span>
+            <code id="pageKeyStatusText" class="text-emerald-300 font-mono font-bold text-right">Server-Managed Proxy Active (gemini-proxy)</code>
           </div>
-          <div class="space-y-2.5">
-            <label class="block text-xs font-semibold text-slate-300">Gemini API Key (supports <code>AIza...</code> and <code>AQ....</code> formats)</label>
-            <div class="flex gap-2">
-              <input type="password" id="canvasKeyInput" placeholder="Paste your Gemini API Key here..." class="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-emerald-500" />
-              <button type="button" onclick="toggleApiKeyVisibility()" id="btnToggleKeyVis" class="px-3 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-700 text-slate-300 border border-slate-700 text-xs font-semibold transition">
-                Show
-              </button>
-            </div>
-            <div class="grid grid-cols-3 gap-2 pt-1">
-              <button type="button" onclick="saveCanvasKey()" class="col-span-2 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition">
-                Save &amp; Verify Key
-              </button>
-              <button type="button" onclick="clearSavedApiKey()" class="py-3 rounded-xl bg-red-950/60 hover:bg-red-900/80 text-red-300 border border-red-500/30 font-bold text-xs transition">
-                Remove Key
-              </button>
-            </div>
+          <div id="ocrProxyNoticeBox" class="p-3 rounded-xl bg-slate-950/80 border border-slate-800 text-xs text-slate-300 space-y-2.5">
+            <div class="font-bold text-emerald-300">API Key Protected on Server</div>
+            <p class="text-[11px] text-slate-400">
+              Receipt OCR and PDF form mapping route through the <span class="font-mono text-sky-300">gemini-proxy</span> Supabase Edge Function.
+              No Google API key is stored in the browser or on crew devices.
+            </p>
+            <p class="text-[11px] text-slate-400">
+              To rotate keys or change AI models, update <span class="font-mono text-slate-200">GEMINI_API_KEY</span> or
+              <span class="font-mono text-slate-200">GEMINI_OCR_MODELS</span> in <strong>Supabase Dashboard → Edge Functions → Secrets</strong>.
+            </p>
+            <button type="button" id="btnTestOcrProxy" onclick="testActiveKeyConnection()"
+              class="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition">
+              Test Server OCR Connection
+            </button>
           </div>
           <div id="keyDiagnosticResult" class="text-xs"></div>
         </div>
@@ -787,7 +796,7 @@
       </div>
 
       <!-- PAGE 9: ADMIN DROPBOX BLUEPRINTS SETUP & GEMINI CALLOUT SCANNER -->
-     <div id="adminPage_dropbox_setup" class="hidden max-w-xl mx-auto space-y-4">
+      <div id="adminPage_dropbox_setup" class="hidden max-w-xl mx-auto space-y-4">
         <div class="bg-slate-800 border border-slate-700 rounded-2xl p-5 space-y-4">
           <div class="flex items-start justify-between gap-2">
             <div>
@@ -854,7 +863,7 @@
               <div>
                 <div class="text-xs font-bold text-indigo-300">Blueprint Callout AI Scanner Settings</div>
                 <div class="text-[11px] text-slate-400 mt-0.5">
-                  Synced across all devices via Supabase. Receipt OCR runs strictly on Gemini 4 Hydrogen.
+                  Synced across all devices via Supabase. Receipt OCR routes through the server-managed gemini-proxy waterfall.
                 </div>
               </div>
               <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 shrink-0">Admin Only</span>
@@ -1221,7 +1230,7 @@
   <!-- ACT Application Modules (Loaded in dependency order) -->
   <span id="kpiTotalCards" class="hidden"></span>
   <script src="error-logger.js?v=1"></script>
-  <script src="app-core.js?v=32"></script>
+  <script src="app-core.js?v=33"></script>
   <script src="receipts-engine.js?v=4"></script>
   <script src="receipts-ui.js?v=3"></script>
   <script src="receipts-export.js?v=2"></script>
