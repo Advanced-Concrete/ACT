@@ -4,7 +4,7 @@
 // (`gemini-proxy` Edge Function), Fullscreen Zoom viewer,
 // Paginated Supabase & IndexedDB storage (zero 1,000-row truncation),
 // Server-Verified Username/Password Auth, Shared Standard Sage Cost Codes,
-// and RPC-Backed Employee Profile / User Level / Card / Job Management.
+// Stale Sage Sync Monitoring, and RPC-Backed Employee / Job Management.
 // Receipt OCR, UI & Exports live in receipts-engine.js, receipts-ui.js,
 // and receipts-export.js.
 // =========================================================================
@@ -77,11 +77,6 @@
       return String(str ?? '')
         .replace(/\\/g, '\\\\')
         .replace(/'/g, "\\'");
-    }
-
-    function removeTopBarCloudBadge() {
-      const topSbBadge = document.getElementById('topBarSbBadge');
-      if (topSbBadge) topSbBadge.remove();
     }
 
     // Automatically attach x-fieldops-code to every Supabase client created by any module
@@ -312,79 +307,16 @@
       if (statusEl) {
         if (proxyReady) {
           statusEl.textContent = 'Server-Managed Proxy Active (gemini-proxy)';
-          statusEl.className = 'text-emerald-300 font-mono font-bold';
+          statusEl.className = 'text-emerald-300 font-mono font-bold text-right';
         } else {
           statusEl.textContent = 'Supabase Connection Required';
-          statusEl.className = 'text-amber-300 font-mono font-bold';
+          statusEl.className = 'text-amber-300 font-mono font-bold text-right';
         }
       }
 
-      const inputEl = document.getElementById('canvasKeyInput');
-      if (inputEl) {
-        inputEl.value = '';
-        inputEl.disabled = true;
-        inputEl.placeholder = 'Managed securely in Supabase Edge Function Secrets';
-        const inputWrap = inputEl.closest('.flex') || inputEl.parentElement;
-        if (inputWrap) inputWrap.classList.add('hidden');
-      }
-
-      const ocrPage = document.getElementById('adminPage_ocr_key');
-      if (ocrPage) {
-        // Hide the leftover "Gemini API Key (supports AIza...)" label
-        ocrPage.querySelectorAll('label').forEach(lbl => {
-          if (/gemini api key/i.test(lbl.textContent || '')) {
-            lbl.classList.add('hidden');
-          }
-        });
-
-        // Clean up the legacy card heading & subtitle
-        const h2 = ocrPage.querySelector('h2, h3');
-        if (h2 && /api key setup/i.test(h2.textContent || '')) {
-          h2.textContent = 'Server-Side Gemini OCR Proxy';
-        }
-        const subP = ocrPage.querySelector('p');
-        if (subP && /configure and verify/i.test(subP.textContent || '')) {
-          subP.textContent = 'Verify live connectivity to the server-managed gemini-proxy Edge Function.';
-        }
-
-        ocrPage.querySelectorAll('button').forEach(btn => {
-          if (btn.id === 'btnTestOcrProxy') return;
-          const oc = btn.getAttribute('onclick') || '';
-          if (oc.includes('saveCanvasKey') || oc.includes('clearSavedApiKey') || oc.includes('toggleApiKeyVisibility')) {
-            btn.classList.add('hidden');
-          }
-        });
-
-        if (!document.getElementById('ocrProxyNoticeBox')) {
-          const notice = document.createElement('div');
-          notice.id = 'ocrProxyNoticeBox';
-          notice.className = 'p-3 rounded-xl bg-slate-950/80 border border-slate-800 text-xs text-slate-300 space-y-2.5';
-          notice.innerHTML = `
-            <div class="font-bold text-emerald-300">API Key Protected on Server</div>
-            <p class="text-[11px] text-slate-400">
-              Receipt OCR and PDF form mapping route through the <span class="font-mono text-sky-300">gemini-proxy</span> Supabase Edge Function.
-              No Google API key is stored in the browser or on crew devices.
-            </p>
-            <p class="text-[11px] text-slate-400">
-              To rotate keys or change AI models, update <span class="font-mono text-slate-200">GEMINI_API_KEY</span> or
-              <span class="font-mono text-slate-200">GEMINI_STRICT_MODEL</span> in <strong>Supabase Dashboard → Edge Functions → Secrets</strong>.
-            </p>
-            <button type="button" id="btnTestOcrProxy" onclick="testActiveKeyConnection()"
-              class="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition">
-              Test Server OCR Connection
-            </button>
-          `;
-          const diagEl = document.getElementById('keyDiagnosticResult');
-          if (diagEl && diagEl.parentNode) {
-            diagEl.parentNode.insertBefore(notice, diagEl);
-          } else {
-            ocrPage.appendChild(notice);
-          }
-        }
-      }
+      const testBtn = document.getElementById('btnTestOcrProxy');
+      if (testBtn) testBtn.disabled = !proxyReady;
     }
-
-    function toggleApiKeyVisibility() {}
 
     function toggleSbKeyVisibility() {
       const inputEl = document.getElementById('sbKeyInput');
@@ -392,21 +324,6 @@
       if (!inputEl || !btnEl) return;
       inputEl.type = inputEl.type === 'password' ? 'text' : 'password';
       btnEl.textContent = inputEl.type === 'password' ? 'Show' : 'Hide';
-    }
-
-    async function saveCanvasKey() {
-      try { localStorage.removeItem('fieldops_canvas_key'); } catch (e) {}
-      state.ocrApiKey = '';
-      renderOcrKeyPage();
-      await testActiveKeyConnection();
-    }
-
-    async function clearSavedApiKey() {
-      state.ocrApiKey = '';
-      try { localStorage.removeItem('fieldops_canvas_key'); } catch (e) {}
-      await persistStateToIndexedDb();
-      renderOcrKeyPage();
-      showSimpleToast('Local Key Cache Cleared', false);
     }
 
     async function testActiveKeyConnection() {
@@ -417,7 +334,7 @@
         contents: [{ role: 'user', parts: [{ text: 'Return JSON: {"ok":true}' }] }]
       }, { strictHydrogen: true });
       out.innerHTML = res.ok
-        ? `<div class="p-3 rounded-xl bg-emerald-950 border border-emerald-500 text-emerald-200 font-semibold">✓ Server OCR Proxy Verified & Ready! (Model: ${escCoreHtml(res.model || STRICT_OCR_MODEL)})</div>`
+        ? `<div class="p-3 rounded-xl bg-emerald-950 border border-emerald-500 text-emerald-200 font-semibold">✓ Server OCR Proxy Verified &amp; Ready! (Model: ${escCoreHtml(res.model || STRICT_OCR_MODEL)})</div>`
         : `<div class="p-3 rounded-xl bg-red-950 border border-red-500 text-red-200">Error: ${escCoreHtml(res.errorReason)}</div>`;
     }
 
@@ -779,11 +696,11 @@
       } catch (e) {}
 
       if (initSupabaseClient()) {
-        if (diag) diag.innerHTML = `<p class="text-indigo-300 animate-pulse">Connecting & syncing tables with Supabase...</p>`;
+        if (diag) diag.innerHTML = `<p class="text-indigo-300 animate-pulse">Connecting &amp; syncing tables with Supabase...</p>`;
         const ok = await pullFromSupabase(true);
         if (diag) {
           diag.innerHTML = ok
-            ? `<div class="p-3 rounded-xl bg-emerald-950 border border-emerald-500 text-emerald-200 font-semibold">✓ Connected to Supabase! Employees, Cards, Jobs, Cost Codes & Receipts synced.</div>`
+            ? `<div class="p-3 rounded-xl bg-emerald-950 border border-emerald-500 text-emerald-200 font-semibold">✓ Connected to Supabase! Employees, Cards, Jobs, Cost Codes &amp; Receipts synced.</div>`
             : `<div class="p-3 rounded-xl bg-amber-950 border border-amber-500 text-amber-200 font-semibold">Connected, but check your Supabase SQL policies.</div>`;
         }
       } else {
@@ -1170,53 +1087,8 @@
     };
 
     // =========================================================================
-    // SIDE MENU ACCESS CONTROL, CREDIT CARD RECEIPTS DROPDOWN & ALIGNMENT
+    // SIDE MENU ACCESS CONTROL & CREDIT CARD RECEIPTS DROPDOWN
     // =========================================================================
-    function cleanSideMenuAlignmentAndBadges() {
-      const drawer = document.getElementById('sideMenuDrawer');
-      if (!drawer) return;
-
-      // 1. Align all section header labels (DISPLAY MODE, FEATURES, ADMIN PAGES, CLOUD, SAGE & OCR TOOLS, etc.) to px-3
-      drawer.querySelectorAll('p, div, h2, h3, h4').forEach(el => {
-        if (el.children.length > 0) return;
-        const cls = typeof el.className === 'string' ? el.className : '';
-        if (!cls.includes('uppercase')) return;
-        if (!(el.textContent || '').trim()) return;
-        if (!el.classList.contains('px-3')) {
-          el.classList.remove('px-0', 'px-1', 'px-1.5', 'px-2', 'px-2.5', 'pl-0', 'pl-1', 'pl-2');
-          el.classList.add('px-3');
-        }
-      });
-
-      // 2. Strip purple indicator dots & redundant "Page" tags from admin menu buttons and align labels left
-      const adminButtons = new Set();
-      drawer.querySelectorAll('button[id^="navAdmin_"]').forEach(b => adminButtons.add(b));
-      ['drawerAdminSection', 'drawerOptionsSection', 'adminCcReceiptsSubmenu'].forEach(secId => {
-        document.getElementById(secId)?.querySelectorAll('button').forEach(b => {
-          if (b.id !== 'adminCcReceiptsToggleBtn') adminButtons.add(b);
-        });
-      });
-
-      adminButtons.forEach(btn => {
-        btn.querySelectorAll('span').forEach(sp => {
-          if (sp.id) return; // preserve status badges like drawerSbStatus / drawerKeyStatus
-          const txt = (sp.textContent || '').trim();
-          const spCls = typeof sp.className === 'string' ? sp.className : '';
-          if (!txt && spCls.includes('rounded-full')) {
-            sp.remove();
-            return;
-          }
-          if (txt.toLowerCase() === 'page') {
-            sp.remove();
-          }
-        });
-
-        if (!btn.classList.contains('justify-center') && !btn.classList.contains('text-left')) {
-          btn.classList.add('text-left');
-        }
-      });
-    }
-
     function updateAdminCcReceiptsDropdownUi() {
       const toggleBtn = document.getElementById('adminCcReceiptsToggleBtn');
       const submenu = document.getElementById('adminCcReceiptsSubmenu');
@@ -1242,57 +1114,6 @@
       updateAdminCcReceiptsDropdownUi();
     };
 
-    function ensureAdminCreditCardReceiptsDropdown() {
-      const existingGroup = document.getElementById('adminCcReceiptsGroup');
-      if (existingGroup) {
-        cleanSideMenuAlignmentAndBadges();
-        updateAdminCcReceiptsDropdownUi();
-        return;
-      }
-
-      const btnIds = [
-        'navAdmin_reconcile',
-        'navAdmin_statement_csv',
-        'navAdmin_batch_receipts',
-        'navAdmin_export_csv'
-      ];
-      const buttons = btnIds.map(id => document.getElementById(id)).filter(Boolean);
-      if (!buttons.length) return;
-
-      const anchorBtn = buttons[0];
-      const parent = anchorBtn.parentNode;
-      if (!parent) return;
-
-      const group = document.createElement('div');
-      group.id = 'adminCcReceiptsGroup';
-      group.className = 'space-y-1';
-
-      const toggleBtn = document.createElement('button');
-      toggleBtn.id = 'adminCcReceiptsToggleBtn';
-      toggleBtn.type = 'button';
-      toggleBtn.setAttribute('onclick', 'toggleAdminCcReceiptsMenu()');
-      toggleBtn.setAttribute('aria-expanded', 'false');
-      toggleBtn.innerHTML = `
-        <span class="truncate text-left">Credit Card Receipts</span>
-        <svg id="adminCcReceiptsChevron" class="w-3.5 h-3.5 shrink-0 opacity-75 transition-transform duration-200" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
-          <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"/>
-        </svg>
-      `;
-
-      const submenu = document.createElement('div');
-      submenu.id = 'adminCcReceiptsSubmenu';
-      submenu.className = 'hidden pl-2.5 ml-3 border-l border-slate-700/70 space-y-1';
-
-      group.appendChild(toggleBtn);
-      group.appendChild(submenu);
-
-      parent.insertBefore(group, anchorBtn);
-      buttons.forEach(btn => submenu.appendChild(btn));
-
-      cleanSideMenuAlignmentAndBadges();
-      updateAdminCcReceiptsDropdownUi();
-    }
-
     function syncSideMenuLabels() {
       const drawer = document.getElementById('sideMenuDrawer');
       if (!drawer) return;
@@ -1303,28 +1124,6 @@
           node.nodeValue = node.nodeValue.replace(/receipt\s+alerts/gi, 'Notifications');
         }
       }
-    }
-
-    function getReceiptsMenuButtons() {
-      const drawer = document.getElementById('sideMenuDrawer');
-      const matches = new Set();
-      const byId = document.getElementById('menuFeatReceipts');
-      if (byId) matches.add(byId);
-
-      if (drawer) {
-        drawer.querySelectorAll('button, a').forEach(el => {
-          if (el.id === 'menuFeatMyPersonalCard' || el.id === 'adminCcReceiptsToggleBtn') return;
-          const oc = el.getAttribute('onclick') || '';
-          const txt = (el.textContent || '').trim();
-          if (
-            /selectMenuFeature\(\s*['"]receipts['"]\s*\)/.test(oc) ||
-            /^receipts(\s*(&|and)\s*reconciler)?$/i.test(txt)
-          ) {
-            matches.add(el);
-          }
-        });
-      }
-      return Array.from(matches);
     }
 
     function openTimeCardsLandingPage(targetTab = 'timecards') {
@@ -1358,32 +1157,6 @@
       };
       wrapped._actCardGuardWrapped = true;
       window.selectMenuFeature = wrapped;
-    }
-
-    let sideMenuObserverInstalled = false;
-    function initSideMenuObserver() {
-      if (sideMenuObserverInstalled) return;
-      const drawer = document.getElementById('sideMenuDrawer');
-      if (!drawer || typeof MutationObserver === 'undefined') return;
-      sideMenuObserverInstalled = true;
-      const obs = new MutationObserver(() => {
-        syncSideMenuLabels();
-        cleanSideMenuAlignmentAndBadges();
-        const isAdmin = currentRole === 'admin';
-        const hasCard = employeeHasAssignedCard(activeCrewEmployeeId);
-        // Admins use ADMIN PAGES -> Credit Card Receipts + My Personal Card; hide redundant top button
-        const shouldHideReceipts = isAdmin || !hasCard;
-        getReceiptsMenuButtons().forEach(btn => {
-          if (btn.classList.contains('hidden') !== shouldHideReceipts) {
-            btn.classList.toggle('hidden', shouldHideReceipts);
-          }
-        });
-        const oldRoleBtn = document.getElementById('menuFeatUserRoles');
-        if (oldRoleBtn && !oldRoleBtn.classList.contains('hidden')) {
-          oldRoleBtn.classList.add('hidden');
-        }
-      });
-      obs.observe(drawer, { childList: true, subtree: true, characterData: true });
     }
 
     // =========================================================================
@@ -1689,9 +1462,6 @@
     }
 
     function openSideMenu() {
-      removeTopBarCloudBadge();
-      ensureAdminCreditCardReceiptsDropdown();
-      cleanSideMenuAlignmentAndBadges();
       updateTopBarIndicators();
       updateAdminCcReceiptsDropdownUi();
       document.getElementById('sideMenuBackdrop').classList.remove('hidden');
@@ -1707,7 +1477,6 @@
       if (currentRole !== 'admin') return;
       pageKey = pageKey || currentAdminPage || 'reconcile';
       currentAdminPage = pageKey;
-      ensureAdminCreditCardReceiptsDropdown();
       updateTopBarIndicators();
 
       document.getElementById('viewOtherModule').classList.add('hidden');
@@ -1740,7 +1509,6 @@
         }
       });
 
-      cleanSideMenuAlignmentAndBadges();
       updateAdminCcReceiptsDropdownUi();
       if (pageKey === 'ocr_key') renderOcrKeyPage();
       if (pageKey === 'supabase_sage') initSupabaseClient();
@@ -2076,18 +1844,6 @@
       renderAdminRosterTableOnly();
     };
 
-    function ensureAdminEmpFilterToolbarExists() {
-      const searchInp = document.getElementById('adminEmpSearchInput');
-      if (!searchInp || !searchInp.parentNode) return;
-      searchInp.placeholder = 'Search by name, username, role, Sage ID, or card #...';
-      if (!document.getElementById('adminEmpFilterPills')) {
-        const pills = document.createElement('div');
-        pills.id = 'adminEmpFilterPills';
-        pills.className = 'flex flex-wrap items-center gap-1.5';
-        searchInp.parentNode.insertBefore(pills, searchInp);
-      }
-    }
-
     function getFilteredAdminJobs() {
       const all = Array.isArray(state.allJobs) && state.allJobs.length ? state.allJobs : (state.jobs || []);
       const q = (adminJobSearchQuery || '').toLowerCase();
@@ -2193,21 +1949,13 @@
       }
 
       // 2. Show/hide Admin-only top warning banner when Sage sync failed or is stale
-      const viewAdmin = document.getElementById('viewAdmin');
-      if (!viewAdmin) return;
+      const banner = document.getElementById('adminSageStaleBanner');
+      if (!banner) return;
 
-      let banner = document.getElementById('adminSageStaleBanner');
       const shouldWarn = currentRole === 'admin' && isOnline && Boolean(supabaseClient) && (isFailed || isStale);
-
       if (!shouldWarn) {
-        if (banner) banner.classList.add('hidden');
+        banner.classList.add('hidden');
         return;
-      }
-
-      if (!banner) {
-        banner = document.createElement('div');
-        banner.id = 'adminSageStaleBanner';
-        viewAdmin.insertBefore(banner, viewAdmin.firstChild);
       }
 
       const when = hasValidTime ? formatSyncTimestamp(sync.last_run_at) : 'Unknown';
@@ -2217,8 +1965,8 @@
         : `Last successful sync was ${when} (${formatAgeShort(ageMinutes)}). Check the office PC scheduled task.`;
 
       banner.className = isFailed
-        ? 'mb-3 p-3 rounded-xl bg-red-950/85 border border-red-500/60 text-red-100 flex flex-wrap items-center justify-between gap-2 text-xs'
-        : 'mb-3 p-3 rounded-xl bg-amber-950/85 border border-amber-500/60 text-amber-100 flex flex-wrap items-center justify-between gap-2 text-xs';
+        ? 'p-3 rounded-xl bg-red-950/85 border border-red-500/60 text-red-100 flex flex-wrap items-center justify-between gap-2 text-xs'
+        : 'p-3 rounded-xl bg-amber-950/85 border border-amber-500/60 text-amber-100 flex flex-wrap items-center justify-between gap-2 text-xs';
 
       banner.innerHTML = `
         <div class="min-w-0 flex-1">
@@ -2236,15 +1984,10 @@
           </button>
         </div>
       `;
-      banner.classList.remove('hidden');
     }
 
     function updateTopBarIndicators() {
-      removeTopBarCloudBadge();
       installReceiptsAccessGuard();
-      initSideMenuObserver();
-      ensureAdminCreditCardReceiptsDropdown();
-      cleanSideMenuAlignmentAndBadges();
       syncSideMenuLabels();
       updateSageSyncStatusBadges();
 
@@ -2293,17 +2036,11 @@
         if (el) el.classList.toggle('hidden', !isAdmin);
       });
 
-      // User Levels are merged into Employees & Cards; always hide legacy standalone menu button
-      const oldRoleBtn = document.getElementById('menuFeatUserRoles');
-      if (oldRoleBtn) oldRoleBtn.classList.add('hidden');
-
       // Admins use ADMIN PAGES -> Credit Card Receipts + My Personal Card; hide redundant top button
-      const shouldHideReceipts = isAdmin || !hasCard;
-      getReceiptsMenuButtons().forEach(btn => {
-        if (btn.classList.contains('hidden') !== shouldHideReceipts) {
-          btn.classList.toggle('hidden', shouldHideReceipts);
-        }
-      });
+      const receiptsBtn = document.getElementById('menuFeatReceipts');
+      if (receiptsBtn) {
+        receiptsBtn.classList.toggle('hidden', isAdmin || !hasCard);
+      }
 
       const myCardBtn = document.getElementById('menuFeatMyPersonalCard');
       if (myCardBtn) {
@@ -2349,8 +2086,6 @@
     }
 
     function renderAdminRosterTableOnly() {
-      ensureAdminEmpFilterToolbarExists();
-
       const allEmps = state.employees || [];
       const activeCount = allEmps.filter(e => e.active !== false).length;
       const inactiveCount = allEmps.length - activeCount;
@@ -2429,34 +2164,8 @@
       }
 
       renderAdminRosterTableOnly();
-      ensureAdminJobsToolbarExists();
       renderAdminJobsListOnly();
       renderAdminCostCodesListOnly();
-    }
-
-    function ensureAdminJobsToolbarExists() {
-      const jobsListEl = document.getElementById('adminJobsList');
-      if (!jobsListEl || !jobsListEl.parentNode) return;
-      jobsListEl.className = 'space-y-1.5 max-h-80 overflow-y-auto custom-scroll pt-1';
-
-      if (!document.getElementById('adminJobsFilterToolbar')) {
-        const bar = document.createElement('div');
-        bar.id = 'adminJobsFilterToolbar';
-        bar.className = 'space-y-2 pt-1';
-        bar.innerHTML = `
-          <div class="flex flex-wrap items-center justify-between gap-1.5">
-            <div id="adminJobsFilterPills" class="flex flex-wrap items-center gap-1"></div>
-          </div>
-          <input
-            type="text"
-            id="adminJobsSearchInput"
-            placeholder="Search jobs by name or PM..."
-            oninput="handleAdminJobSearchInput(this.value)"
-            class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
-          />
-        `;
-        jobsListEl.parentNode.insertBefore(bar, jobsListEl);
-      }
     }
 
     function renderAdminJobsListOnly() {
@@ -2544,23 +2253,14 @@
     }
 
     // Initialize Supabase synchronously for downstream modules, then boot data after receipt modules load
-    removeTopBarCloudBadge();
     initSupabaseClient();
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', () => {
-        removeTopBarCloudBadge();
         installReceiptsAccessGuard();
-        initSideMenuObserver();
-        ensureAdminCreditCardReceiptsDropdown();
-        cleanSideMenuAlignmentAndBadges();
         syncSideMenuLabels();
       });
     } else {
-      removeTopBarCloudBadge();
       installReceiptsAccessGuard();
-      initSideMenuObserver();
-      ensureAdminCreditCardReceiptsDropdown();
-      cleanSideMenuAlignmentAndBadges();
       syncSideMenuLabels();
     }
 
@@ -2569,11 +2269,7 @@
       if (isOnline && typeof window.flushOfflineReceiptsQueue === 'function') {
         await window.flushOfflineReceiptsQueue(false);
       }
-      removeTopBarCloudBadge();
       installReceiptsAccessGuard();
-      initSideMenuObserver();
-      ensureAdminCreditCardReceiptsDropdown();
-      cleanSideMenuAlignmentAndBadges();
       syncSideMenuLabels();
       renderAll();
       return state;
