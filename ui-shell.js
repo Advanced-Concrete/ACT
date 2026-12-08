@@ -5,7 +5,8 @@
 //   2. Compact Top Bar & Account Popover                    [window.ACTTopBar]
 //   3. 2-Step Confirmation Guard (Jobs & Cost Codes)        [window.ACTDoubleConfirm]
 //   4. Native Back Button & History Controller              [window.ACTBackNav]
-//   5. Unified Wireframe Drawer Icons
+//   5. Global Non-Login Autofill Blocker                    [window.ACTNoAutofill]
+//   6. Unified Wireframe Drawer Icons
 // =========================================================================
 (function initACTUiShell() {
   'use strict';
@@ -76,7 +77,6 @@
         if (firstChild && !/[a-z0-9]/i.test((firstChild.textContent || '').trim())) {
           firstChild.replaceWith(svgEl);
         } else {
-          // Strip any leading emoji text node before prepending the SVG
           for (const node of Array.from(leftWrap.childNodes)) {
             if (node.nodeType === Node.TEXT_NODE && node.textContent.trim()) {
               node.textContent = node.textContent.replace(/^[^\w]+/, '').trimStart();
@@ -262,6 +262,11 @@
     const style = document.createElement('style');
     style.id = 'actTopBarStyles';
     style.textContent = `
+      .act-masked-input {
+        -webkit-text-security: disc !important;
+        text-security: disc !important;
+      }
+
       body > header.act-tb-enhanced {
         min-height: 52px !important;
         padding-top: 6px !important;
@@ -655,7 +660,6 @@
         tb.observer.observe(tb.userTextEl, { childList: true, characterData: true, subtree: true });
       }
 
-      // Let fixed views (Calendar, Docs, Blueprints) re-measure header height
       setTimeout(() => window.dispatchEvent(new Event('resize')), 40);
     }
   }
@@ -1446,11 +1450,216 @@
   }
 
   // =========================================================================
-  // 5. UNIFIED SHELL HOOKS, EXPORTS & BOOT
+  // 5. GLOBAL NON-LOGIN AUTOFILL BLOCKER (ONLY #loginScreen MAY AUTOFILL)
+  // =========================================================================
+  const TEXT_ENTRY_INPUT_TYPES = new Set([
+    '',
+    'text',
+    'search',
+    'email',
+    'tel',
+    'url',
+    'number',
+    'password'
+  ]);
+
+  const supportsCssTextSecurity = Boolean(
+    typeof window.CSS !== 'undefined' &&
+      typeof window.CSS.supports === 'function' &&
+      (window.CSS.supports('-webkit-text-security', 'disc') ||
+        window.CSS.supports('text-security', 'disc'))
+  );
+
+  let noAutofillInitialized = false;
+
+  function isInsideMainLogin(el) {
+    return Boolean(el && el.closest && el.closest('#loginScreen'));
+  }
+
+  function syncLoginScreenInputsEnabled() {
+    const loginScreen = document.getElementById('loginScreen');
+    if (!loginScreen) return;
+    const isHidden = loginScreen.classList.contains('hidden');
+    ['loginUsernameInput', 'loginPasswordInput'].forEach((id) => {
+      const inp = document.getElementById(id);
+      if (inp && inp.disabled !== isHidden) {
+        inp.disabled = isHidden;
+      }
+    });
+  }
+
+  function hardenManualInput(el) {
+    if (!el || el.nodeType !== 1 || isInsideMainLogin(el)) return;
+
+    const tag = el.tagName;
+    if (tag === 'FORM') {
+      el.setAttribute('autocomplete', 'off');
+      return;
+    }
+
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA') return;
+
+    if (tag === 'INPUT') {
+      const rawType = (el.getAttribute('type') || 'text').toLowerCase().trim();
+      if (!TEXT_ENTRY_INPUT_TYPES.has(rawType)) return;
+
+      // Convert non-login password inputs to CSS-masked text so password managers
+      // never detect a password form or autofill adjacent search/name/email boxes.
+      if (rawType === 'password') {
+        if (supportsCssTextSecurity) {
+          el.setAttribute('type', 'text');
+          el.classList.add('act-masked-input');
+          el.dataset.actMaskedPwd = '1';
+          el.setAttribute('autocapitalize', 'none');
+          el.setAttribute('autocorrect', 'off');
+          el.setAttribute('spellcheck', 'false');
+        } else {
+          el.setAttribute('autocomplete', 'new-password');
+        }
+      } else if (rawType === 'email') {
+        // Keep the '@' mobile keyboard without triggering browser email/login autofill
+        el.setAttribute('type', 'text');
+        if (!el.getAttribute('inputmode')) el.setAttribute('inputmode', 'email');
+        el.setAttribute('autocapitalize', 'none');
+        el.setAttribute('autocorrect', 'off');
+        el.setAttribute('spellcheck', 'false');
+      }
+    }
+
+    // Non-standard token suppresses Chrome/Android autofill without triggering Strong Password prompts
+    if (el.getAttribute('autocomplete') !== 'new-password') {
+      el.setAttribute('autocomplete', 'act-no-autofill');
+    }
+    el.setAttribute('aria-autocomplete', 'none');
+    el.setAttribute('data-lpignore', 'true');
+    el.setAttribute('data-1p-ignore', 'true');
+    el.setAttribute('data-bwignore', 'true');
+    el.setAttribute('data-form-type', 'other');
+
+    // Lock writable fields as readonly until real user tap/focus to stop silent autofill on load/modal open
+    if (
+      el.dataset.actNofillRo !== '1' &&
+      !el.disabled &&
+      !el.readOnly &&
+      !el.hasAttribute('readonly') &&
+      document.activeElement !== el
+    ) {
+      el.dataset.actNofillRo = '1';
+      el.readOnly = true;
+    }
+  }
+
+  function hardenManualInputsInTree(root) {
+    if (!root || root.nodeType !== 1) return;
+    if (root.id === 'loginScreen' || isInsideMainLogin(root)) return;
+
+    hardenManualInput(root);
+    root.querySelectorAll('form, input, textarea').forEach(hardenManualInput);
+  }
+
+  function unlockManagedInput(el) {
+    if (el && el.dataset && el.dataset.actNofillRo === '1' && el.readOnly) {
+      el.readOnly = false;
+    }
+  }
+
+  function unlockManagedFormForSubmit(triggerEl) {
+    const form = triggerEl?.closest?.('form');
+    if (!form || isInsideMainLogin(form)) return;
+    form.querySelectorAll('[data-act-nofill-ro="1"]').forEach((inp) => {
+      inp.readOnly = false;
+    });
+  }
+
+  function installNoAutofillGuard() {
+    if (noAutofillInitialized) {
+      syncLoginScreenInputsEnabled();
+      hardenManualInputsInTree(document.body);
+      return;
+    }
+    noAutofillInitialized = true;
+
+    injectTopBarStyles();
+    syncLoginScreenInputsEnabled();
+    hardenManualInputsInTree(document.body);
+
+    // Keep Admin Supabase Key Show/Hide toggle working with CSS-masked input
+    if (typeof window.toggleSbKeyVisibility === 'function' && !window.toggleSbKeyVisibility._actMaskWrapped) {
+      const origToggleSb = window.toggleSbKeyVisibility;
+      const wrappedToggleSb = function () {
+        const inputEl = document.getElementById('sbKeyInput');
+        const btnEl = document.getElementById('btnToggleSbKeyVis');
+        if (inputEl && btnEl && inputEl.dataset.actMaskedPwd === '1') {
+          const isNowMasked = inputEl.classList.toggle('act-masked-input');
+          btnEl.textContent = isNowMasked ? 'Show' : 'Hide';
+          return;
+        }
+        return origToggleSb.apply(this, arguments);
+      };
+      wrappedToggleSb._actMaskWrapped = true;
+      window.toggleSbKeyVisibility = wrappedToggleSb;
+    }
+
+    // Unlock before focus on touch/pointer tap so iOS & Android keyboards open on first tap
+    const handlePreFocusInteraction = (e) => {
+      const target = e.target;
+      if (!target || target.nodeType !== 1) return;
+      unlockManagedInput(target);
+
+      const submitTrigger = target.closest?.('button[type="submit"], input[type="submit"]');
+      if (submitTrigger) unlockManagedFormForSubmit(submitTrigger);
+    };
+
+    document.addEventListener('pointerdown', handlePreFocusInteraction, true);
+    document.addEventListener('touchstart', handlePreFocusInteraction, { capture: true, passive: true });
+    document.addEventListener('mousedown', handlePreFocusInteraction, true);
+
+    document.addEventListener(
+      'focusin',
+      (e) => {
+        unlockManagedInput(e.target);
+      },
+      true
+    );
+
+    document.addEventListener(
+      'focusout',
+      (e) => {
+        const el = e.target;
+        if (el && el.dataset && el.dataset.actNofillRo === '1') {
+          el.readOnly = true;
+        }
+      },
+      true
+    );
+
+    // Guard dynamically injected modals & forms across all modules before paint
+    const inputObserver = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        if (m.type === 'childList' && m.addedNodes.length > 0) {
+          for (const node of m.addedNodes) {
+            if (node.nodeType === 1) hardenManualInputsInTree(node);
+          }
+        }
+      }
+    });
+    inputObserver.observe(document.body, { childList: true, subtree: true });
+
+    // Disable #loginScreen inputs whenever the login screen is hidden
+    const loginScreen = document.getElementById('loginScreen');
+    if (loginScreen) {
+      const loginClassObserver = new MutationObserver(() => syncLoginScreenInputsEnabled());
+      loginClassObserver.observe(loginScreen, { attributes: true, attributeFilter: ['class'] });
+    }
+  }
+
+  // =========================================================================
+  // 6. UNIFIED SHELL HOOKS, EXPORTS & BOOT
   // =========================================================================
   function syncShellUi() {
     ensureSidebarThemeToggle();
     upgradeDrawerIcons();
+    syncLoginScreenInputsEnabled();
     if (!tb.mounted) applyTopBarUpgrade();
     else renderTopBarUserChip();
     syncNavUserChange();
@@ -1564,6 +1773,7 @@
         nav.viewStack = [];
         nav.homeSnapshot = null;
         const res = prevLogout.apply(this, arguments);
+        syncLoginScreenInputsEnabled();
         setTimeout(renderTopBarUserChip, 50);
         return res;
       };
@@ -1597,11 +1807,17 @@
     }
   };
 
+  window.ACTNoAutofill = {
+    scan: (root = document.body) => hardenManualInputsInTree(root),
+    syncLoginState: syncLoginScreenInputsEnabled
+  };
+
   function bootShell() {
     applyTheme(getSavedTheme(), false);
     ensureSidebarThemeToggle();
     upgradeDrawerIcons();
     applyTopBarUpgrade();
+    installNoAutofillGuard();
     initRootHistoryState();
     nav.activeUserKey = getActiveUserKey();
     installShellHooks();
@@ -1611,6 +1827,8 @@
     setTimeout(() => {
       applyTopBarUpgrade();
       upgradeDrawerIcons();
+      syncLoginScreenInputsEnabled();
+      hardenManualInputsInTree(document.body);
     }, 350);
   }
 
