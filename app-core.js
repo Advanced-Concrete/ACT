@@ -2145,20 +2145,98 @@
     function updateSageSyncStatusBadges() {
       const sync = state.sageSyncStatus;
       const el = document.getElementById('sageSyncStatusText');
-      if (!el) return;
-      if (!sync || !sync.last_run_at) {
-        el.textContent = 'Waiting for first automatic Sage 300 CRE sync...';
-        el.className = 'text-xs text-amber-300 font-semibold';
+      const now = new Date();
+      const lastDate = sync?.last_run_at ? new Date(sync.last_run_at) : null;
+      const hasValidTime = Boolean(lastDate && !isNaN(lastDate.getTime()));
+      const ageMs = hasValidTime ? Math.max(0, now.getTime() - lastDate.getTime()) : null;
+      const ageMinutes = ageMs !== null ? Math.floor(ageMs / 60000) : null;
+      const ageHours = ageMs !== null ? ageMs / 3600000 : null;
+
+      const day = now.getDay(); // 0 = Sun, 6 = Sat
+      const hour = now.getHours();
+      const isWeekdayWorkHours = day >= 1 && day <= 5 && hour >= 8 && hour < 17;
+
+      const isFailed = Boolean(sync && sync.ok === false);
+      const isStaleWeekday = Boolean(hasValidTime && isWeekdayWorkHours && ageHours > 2);
+      const isStaleAnyday = Boolean(hasValidTime && ageHours > 72);
+      const isStale = isStaleWeekday || isStaleAnyday;
+
+      const formatAgeShort = (mins) => {
+        if (mins === null) return '';
+        if (mins < 60) return `${mins}m ago`;
+        const hrs = Math.floor(mins / 60);
+        const rem = mins % 60;
+        if (hrs < 24) return rem > 0 ? `${hrs}h ${rem}m ago` : `${hrs}h ago`;
+        const days = Math.floor(hrs / 24);
+        const remH = hrs % 24;
+        return remH > 0 ? `${days}d ${remH}h ago` : `${days}d ago`;
+      };
+
+      // 1. Update status line on Admin -> Supabase & Sage Sync page
+      if (el) {
+        if (!hasValidTime) {
+          el.textContent = 'Waiting for first automatic Sage 300 CRE sync...';
+          el.className = 'text-xs text-amber-300 font-semibold';
+        } else {
+          const when = formatSyncTimestamp(sync.last_run_at);
+          if (isFailed) {
+            el.textContent = `Last Sage sync failed (${when}): ${sync.message || 'Check office PC sync'}`;
+            el.className = 'text-xs text-red-300 font-semibold';
+          } else if (isStale) {
+            el.textContent = `⚠ Sage 300 CRE sync overdue — last ran ${when} (${formatAgeShort(ageMinutes)}). Check office PC.`;
+            el.className = 'text-xs text-amber-300 font-semibold';
+          } else {
+            el.textContent = `✓ Sage 300 CRE synced ${when}${sync.message ? ` — ${sync.message}` : ''}`;
+            el.className = 'text-xs text-emerald-300 font-semibold';
+          }
+        }
+      }
+
+      // 2. Show/hide Admin-only top warning banner when Sage sync failed or is stale
+      const viewAdmin = document.getElementById('viewAdmin');
+      if (!viewAdmin) return;
+
+      let banner = document.getElementById('adminSageStaleBanner');
+      const shouldWarn = currentRole === 'admin' && isOnline && Boolean(supabaseClient) && (isFailed || isStale);
+
+      if (!shouldWarn) {
+        if (banner) banner.classList.add('hidden');
         return;
       }
-      const when = formatSyncTimestamp(sync.last_run_at);
-      if (sync.ok === false) {
-        el.textContent = `Last Sage sync failed (${when}): ${sync.message || 'Check office PC sync'}`;
-        el.className = 'text-xs text-red-300 font-semibold';
-      } else {
-        el.textContent = `✓ Sage 300 CRE synced ${when}${sync.message ? ` — ${sync.message}` : ''}`;
-        el.className = 'text-xs text-emerald-300 font-semibold';
+
+      if (!banner) {
+        banner = document.createElement('div');
+        banner.id = 'adminSageStaleBanner';
+        viewAdmin.insertBefore(banner, viewAdmin.firstChild);
       }
+
+      const when = hasValidTime ? formatSyncTimestamp(sync.last_run_at) : 'Unknown';
+      const titleText = isFailed ? 'Sage 300 CRE Sync Failed' : 'Sage 300 CRE Sync Overdue';
+      const detailText = isFailed
+        ? `Last run ${when}: ${sync.message || 'Check the office PC scheduled task.'}`
+        : `Last successful sync was ${when} (${formatAgeShort(ageMinutes)}). Check the office PC scheduled task.`;
+
+      banner.className = isFailed
+        ? 'mb-3 p-3 rounded-xl bg-red-950/85 border border-red-500/60 text-red-100 flex flex-wrap items-center justify-between gap-2 text-xs'
+        : 'mb-3 p-3 rounded-xl bg-amber-950/85 border border-amber-500/60 text-amber-100 flex flex-wrap items-center justify-between gap-2 text-xs';
+
+      banner.innerHTML = `
+        <div class="min-w-0 flex-1">
+          <div class="font-bold ${isFailed ? 'text-red-300' : 'text-amber-300'}">⚠ ${escCoreHtml(titleText)}</div>
+          <div class="text-[11px] opacity-90 mt-0.5">${escCoreHtml(detailText)}</div>
+        </div>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button type="button" onclick="pullFromSupabase(true)"
+            class="px-2.5 py-1.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 text-white border border-slate-600 text-[11px] font-bold transition">
+            ↻ Refresh
+          </button>
+          <button type="button" onclick="openAdminPage('supabase_sage')"
+            class="px-2.5 py-1.5 rounded-lg ${isFailed ? 'bg-red-600 hover:bg-red-500 text-white' : 'bg-amber-500 hover:bg-amber-400 text-slate-950'} text-[11px] font-bold transition">
+            Sync Details
+          </button>
+        </div>
+      `;
+      banner.classList.remove('hidden');
     }
 
     function updateTopBarIndicators() {
