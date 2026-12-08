@@ -65,6 +65,21 @@
       return clean ? `CUSTOM::${clean}` : null;
     };
 
+    window.getJobPmName = function getJobPmName(job) {
+      if (!job) return '';
+      return String(job.pm_name || job.project_manager || '').trim();
+    };
+
+    window.jobMatchesEmployeePm = function jobMatchesEmployeePm(job, emp) {
+      if (!job || !emp) return false;
+      if (job.pm_employee_id && String(job.pm_employee_id) === String(emp.id)) return true;
+      const jobPm = window.getJobPmName(job).toLowerCase();
+      if (!jobPm) return false;
+      const fullLower = String(emp.full_name || '').trim().toLowerCase();
+      const sageLower = String(emp.sage_name || '').trim().toLowerCase();
+      return (fullLower && jobPm === fullLower) || (sageLower && jobPm === sageLower);
+    };
+
     function escCoreHtml(str) {
       return String(str ?? '')
         .replace(/&/g, '&amp;')
@@ -97,9 +112,10 @@
       window.supabase._wrappedWithShopCode = true;
     }
 
-    // Scrub any legacy client-side Gemini API key cached in localStorage on previous builds
+    // Scrub retired client-side API key and legacy role/PM localStorage blobs
     try {
       localStorage.removeItem('fieldops_canvas_key');
+      localStorage.removeItem('fieldops_roles_pm_meta');
     } catch (e) {}
 
     // Compatibility shim: returns a non-secret sentinel when the server proxy is configured
@@ -358,33 +374,7 @@
       if (!emp) return 'crew';
       const r = (emp.role || '').toLowerCase().trim();
       if (r === 'admin' || r === 'pm' || r === 'supervisor') return r;
-
-      try {
-        const raw = localStorage.getItem('fieldops_roles_pm_meta');
-        if (raw) {
-          const meta = JSON.parse(raw);
-          const saved = meta?.empRoles?.[emp.id] || meta?.empRoles?.[emp.full_name];
-          if (saved && saved.role && (saved.role !== 'crew' || saved.explicitly_saved)) {
-            return saved.role;
-          }
-        }
-      } catch (e) {}
-
       return 'crew';
-    }
-
-    function syncLocalRoleMetaForEmployee(emp, explicitRole) {
-      if (!emp || !emp.id) return;
-      try {
-        const raw = localStorage.getItem('fieldops_roles_pm_meta');
-        const meta = raw ? JSON.parse(raw) : { v3_fixed: true, empRoles: {}, jobPms: {} };
-        meta.empRoles = meta.empRoles || {};
-        const roleVal = String(explicitRole || emp.role || 'crew').toLowerCase().trim();
-        const entry = { role: roleVal, email: emp.email || '', explicitly_saved: true };
-        meta.empRoles[emp.id] = entry;
-        if (emp.full_name) meta.empRoles[emp.full_name] = entry;
-        localStorage.setItem('fieldops_roles_pm_meta', JSON.stringify(meta));
-      } catch (e) {}
     }
 
     function getDefaultRosterState() {
@@ -433,7 +423,6 @@
       if (!Array.isArray(loadedState.costCodes)) loadedState.costCodes = [];
       if (!Array.isArray(loadedState.statementLines)) loadedState.statementLines = [];
       if (!Array.isArray(loadedState.offlineQueue)) loadedState.offlineQueue = [];
-      // Never retain legacy client-side API keys in IndexedDB state
       loadedState.ocrApiKey = '';
       if (!('sageSyncStatus' in loadedState)) {
         loadedState.sageSyncStatus = null;
@@ -616,13 +605,7 @@
         }
         if (data.employee && data.employee.id) {
           const clean = stripSensitiveEmployeeFields({ ...data.employee });
-          const hasExplicitRole = patch && Object.prototype.hasOwnProperty.call(patch, 'role');
-          if (hasExplicitRole) {
-            clean.role = String(clean.role || patch.role || 'crew').toLowerCase().trim();
-            syncLocalRoleMetaForEmployee(clean, clean.role);
-          } else {
-            clean.role = resolveCoreEmployeeRole(clean);
-          }
+          clean.role = resolveCoreEmployeeRole(clean);
           const idx = state.employees.findIndex(e => e.id === clean.id);
           if (idx >= 0) state.employees[idx] = { ...state.employees[idx], ...clean };
           else state.employees.push(clean);
@@ -853,20 +836,6 @@
           if (!jobRes.error && Array.isArray(jobRes.data)) {
             localState.allJobs = jobRes.data.map(j => ({ ...j, active: j.active !== false }));
             localState.jobs = localState.allJobs.filter(j => j.active !== false);
-            try {
-              const rawMeta = localStorage.getItem('fieldops_roles_pm_meta');
-              const meta = rawMeta ? JSON.parse(rawMeta) : { v3_fixed: true, empRoles: {}, jobPms: {} };
-              meta.jobPms = meta.jobPms || {};
-              localState.allJobs.forEach(j => {
-                const resolvedPmName = (j.pm_name || j.project_manager || '').trim();
-                if (resolvedPmName) {
-                  const entry = { pm_name: resolvedPmName, pm_email: j.pm_email || '', pm_employee_id: j.pm_employee_id || '' };
-                  meta.jobPms[j.id] = entry;
-                  meta.jobPms[j.name] = entry;
-                }
-              });
-              localStorage.setItem('fieldops_roles_pm_meta', JSON.stringify(meta));
-            } catch (e) {}
           }
           if (!ccRes.error && Array.isArray(ccRes.data)) {
             localState.costCodes = ccRes.data;
@@ -1688,14 +1657,8 @@
 
       // If email was set and this employee is a PM on jobs missing pm_email, propagate it
       if (newEmail) {
-        const lowerFull = newName.toLowerCase();
-        const lowerSage = String(emp.sage_name || '').trim().toLowerCase();
-        const jobsToEmail = (state.jobs || []).filter(j => {
-          if (j.pm_email) return false;
-          if (j.pm_employee_id && String(j.pm_employee_id) === String(emp.id)) return true;
-          const jobPm = String(j.pm_name || j.project_manager || '').trim().toLowerCase();
-          return jobPm && (jobPm === lowerFull || (lowerSage && jobPm === lowerSage));
-        });
+        const updatedEmp = state.employees.find(e => e.id === empId) || emp;
+        const jobsToEmail = (state.jobs || []).filter(j => !j.pm_email && window.jobMatchesEmployeePm(j, updatedEmp));
         for (const j of jobsToEmail) {
           j.pm_email = newEmail;
           await window.actUpdateJob(j.id, { pm_email: newEmail });
@@ -1740,9 +1703,6 @@
         );
       }
 
-      if (typeof window.persistRolesAndPmMeta === 'function') {
-        await window.persistRolesAndPmMeta();
-      }
       await saveState();
       closeModal();
       renderAll();
@@ -2026,9 +1986,7 @@
       const isPm = (effRole === 'pm');
       const isSupv = (effRole === 'supervisor');
       const hasCard = emp ? employeeHasAssignedCard(emp.id) : false;
-      const isAssignedPmOnAnyJob = emp && (state.jobs || []).some(
-        j => (j.pm_name || j.project_manager || '').trim().toLowerCase() === (emp.full_name || '').trim().toLowerCase()
-      );
+      const isAssignedPmOnAnyJob = emp && (state.jobs || []).some(j => window.jobMatchesEmployeePm(j, emp));
       const canSeePmAndForms = (isAdmin || isPm || isSupv || isAssignedPmOnAnyJob);
 
       ['drawerAdminSection', 'drawerOptionsSection'].forEach(id => {
@@ -2207,7 +2165,7 @@
           : (j.app_status_override === 'active'
             ? 'Active'
             : (j.sage_status || (isActive ? 'Active' : 'Closed')));
-        const pmLabel = (j.pm_name || j.project_manager || '').trim();
+        const pmLabel = window.getJobPmName(j);
         const safeJobIdAttr = escCoreHtml(j.id);
         const safeJobIdJs = escCoreJsArg(j.id);
         return `
