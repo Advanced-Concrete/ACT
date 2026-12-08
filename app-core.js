@@ -545,6 +545,8 @@
 
     let state = getDefaultRosterState();
     let supabaseClient = null;
+    let _sbActiveUrl = '';
+    let _sbActiveKey = '';
     let currentRole = 'crew';
     let currentAdminPage = 'reconcile';
     let adminFilter = 'all';
@@ -586,6 +588,10 @@
       if (urlInp && !urlInp.value) urlInp.value = url;
       if (keyInp && !keyInp.value) keyInp.value = key;
 
+      if (supabaseClient && _sbActiveUrl === url && _sbActiveKey === key) {
+        return true;
+      }
+
       if (url && key && window.supabase) {
         try {
           supabaseClient = window.supabase.createClient(url, key, {
@@ -595,13 +601,19 @@
               }
             }
           });
+          _sbActiveUrl = url;
+          _sbActiveKey = key;
           return true;
         } catch (e) {
           supabaseClient = null;
+          _sbActiveUrl = '';
+          _sbActiveKey = '';
           return false;
         }
       }
       supabaseClient = null;
+      _sbActiveUrl = '';
+      _sbActiveKey = '';
       return false;
     }
 
@@ -942,8 +954,9 @@
               const meta = rawMeta ? JSON.parse(rawMeta) : { v3_fixed: true, empRoles: {}, jobPms: {} };
               meta.jobPms = meta.jobPms || {};
               localState.allJobs.forEach(j => {
-                if (j.pm_name) {
-                  const entry = { pm_name: j.pm_name, pm_email: j.pm_email || '', pm_employee_id: j.pm_employee_id || '' };
+                const resolvedPmName = (j.pm_name || j.project_manager || '').trim();
+                if (resolvedPmName) {
+                  const entry = { pm_name: resolvedPmName, pm_email: j.pm_email || '', pm_employee_id: j.pm_employee_id || '' };
                   meta.jobPms[j.id] = entry;
                   meta.jobPms[j.name] = entry;
                 }
@@ -1000,6 +1013,7 @@
           state.allJobs.push({ ...j, active: j.active !== false });
         } else {
           if (j.pm_name !== undefined) existing.pm_name = j.pm_name;
+          if (j.project_manager !== undefined) existing.project_manager = j.project_manager;
           if (j.pm_email !== undefined) existing.pm_email = j.pm_email;
           if (j.pm_employee_id !== undefined) existing.pm_employee_id = j.pm_employee_id;
         }
@@ -1252,7 +1266,8 @@
         syncSideMenuLabels();
         const isAdmin = currentRole === 'admin';
         const hasCard = employeeHasAssignedCard(activeCrewEmployeeId);
-        const shouldHideReceipts = !(isAdmin || hasCard);
+        // Admins use ADMIN PAGES -> Statement Reconciler + My Personal Card; hide redundant top button
+        const shouldHideReceipts = isAdmin || !hasCard;
         getReceiptsMenuButtons().forEach(btn => {
           if (btn.classList.contains('hidden') !== shouldHideReceipts) {
             btn.classList.toggle('hidden', shouldHideReceipts);
@@ -1791,10 +1806,11 @@
     }
 
     // =========================================================================
-    // ADMIN JOBS & STANDARD COST CODES (READ-ONLY SAGE MIRROR)
+    // ADMIN EMPLOYEES, JOBS & STANDARD COST CODES (SAGE MIRROR FILTERS)
     // =========================================================================
     let adminJobStatusFilter = 'active';
     let adminJobSearchQuery = '';
+    let adminEmpStatusFilter = 'active';
     let adminEmpSearchQuery = '';
 
     window.setAdminJobStatusFilter = function setAdminJobStatusFilter(filterKey) {
@@ -1807,10 +1823,26 @@
       renderAdminJobsListOnly();
     };
 
+    window.setAdminEmpStatusFilter = function setAdminEmpStatusFilter(filterKey) {
+      adminEmpStatusFilter = filterKey;
+      renderAdminRosterTableOnly();
+    };
+
     window.handleAdminEmpSearchInput = function handleAdminEmpSearchInput(val) {
       adminEmpSearchQuery = (val || '').trim();
       renderAdminRosterTableOnly();
     };
+
+    function ensureAdminEmpFilterToolbarExists() {
+      const searchInp = document.getElementById('adminEmpSearchInput');
+      if (!searchInp || !searchInp.parentNode) return;
+      if (!document.getElementById('adminEmpFilterPills')) {
+        const pills = document.createElement('div');
+        pills.id = 'adminEmpFilterPills';
+        pills.className = 'flex flex-wrap items-center gap-1.5';
+        searchInp.parentNode.insertBefore(pills, searchInp);
+      }
+    }
 
     function getFilteredAdminJobs() {
       const all = Array.isArray(state.allJobs) && state.allJobs.length ? state.allJobs : (state.jobs || []);
@@ -1820,7 +1852,7 @@
         if (adminJobStatusFilter === 'active' && !isAct) return false;
         if (adminJobStatusFilter === 'inactive' && isAct) return false;
         if (q) {
-          const hay = `${j.name || ''} ${j.sage_job_number || ''} ${j.pm_name || ''} ${j.sage_status || ''}`.toLowerCase();
+          const hay = `${j.name || ''} ${j.sage_job_number || ''} ${j.pm_name || ''} ${j.project_manager || ''} ${j.sage_status || ''}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -1937,7 +1969,7 @@
       const isSupv = (effRole === 'supervisor');
       const hasCard = emp ? employeeHasAssignedCard(emp.id) : false;
       const isAssignedPmOnAnyJob = emp && (state.jobs || []).some(
-        j => (j.pm_name || '').trim().toLowerCase() === (emp.full_name || '').trim().toLowerCase()
+        j => (j.pm_name || j.project_manager || '').trim().toLowerCase() === (emp.full_name || '').trim().toLowerCase()
       );
       const canSeePmAndForms = (isAdmin || isPm || isSupv || isAssignedPmOnAnyJob);
 
@@ -1946,7 +1978,8 @@
         if (el) el.classList.toggle('hidden', !isAdmin);
       });
 
-      const shouldHideReceipts = !(isAdmin || hasCard);
+      // Admins use ADMIN PAGES -> Statement Reconciler + My Personal Card; hide redundant top button
+      const shouldHideReceipts = isAdmin || !hasCard;
       getReceiptsMenuButtons().forEach(btn => {
         if (btn.classList.contains('hidden') !== shouldHideReceipts) {
           btn.classList.toggle('hidden', shouldHideReceipts);
@@ -1995,11 +2028,40 @@
     }
 
     function renderAdminRosterTableOnly() {
+      ensureAdminEmpFilterToolbarExists();
+
+      const allEmps = state.employees || [];
+      const activeCount = allEmps.filter(e => e.active !== false).length;
+      const inactiveCount = allEmps.length - activeCount;
+
+      const pillsEl = document.getElementById('adminEmpFilterPills');
+      if (pillsEl) {
+        const pillClass = (key, activeColor) =>
+          adminEmpStatusFilter === key
+            ? `px-2.5 py-1 rounded-lg text-[11px] font-bold ${activeColor} shadow`
+            : 'px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-900 text-slate-400 hover:text-white border border-slate-700';
+
+        pillsEl.innerHTML = `
+          <button type="button" onclick="setAdminEmpStatusFilter('active')" class="${pillClass('active', 'bg-emerald-600 text-white')}">
+            Active (${activeCount})
+          </button>
+          <button type="button" onclick="setAdminEmpStatusFilter('inactive')" class="${pillClass('inactive', 'bg-amber-600 text-slate-950')}">
+            Inactive (${inactiveCount})
+          </button>
+          <button type="button" onclick="setAdminEmpStatusFilter('all')" class="${pillClass('all', 'bg-indigo-600 text-white')}">
+            All (${allEmps.length})
+          </button>
+        `;
+      }
+
       const rosterBody = document.getElementById('rosterTableBody');
       if (!rosterBody) return;
 
       const q = (adminEmpSearchQuery || '').toLowerCase();
-      const sortedEmps = sortEmployeesAlphabetically(state.employees).filter(e => {
+      const sortedEmps = sortEmployeesAlphabetically(allEmps).filter(e => {
+        const isAct = e.active !== false;
+        if (adminEmpStatusFilter === 'active' && !isAct) return false;
+        if (adminEmpStatusFilter === 'inactive' && isAct) return false;
         if (!q) return true;
         const card = state.cards.find(c => c.assigned_employee_id === e.id);
         const hay = `${e.full_name || ''} ${e.sage_name || ''} ${e.username || ''} ${e.sage_emp_id || ''} ${card?.last_four || ''}`.toLowerCase();
@@ -2025,7 +2087,7 @@
             <button onclick="openEditEmployeeModal('${e.id}')" class="px-2.5 py-1 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-bold text-[11px]">Edit</button>
           </td>
         </tr>`;
-      }).join('') || `<tr><td colspan="4" class="py-3 text-center text-slate-500">No matching employees found.</td></tr>`;
+      }).join('') || `<tr><td colspan="4" class="py-3 text-center text-slate-500">No ${adminEmpStatusFilter !== 'all' ? adminEmpStatusFilter : ''} employees match your search.</td></tr>`;
     }
 
     function renderAdminView() {
@@ -2104,11 +2166,12 @@
       jobsListEl.innerHTML = filteredJobs.map(j => {
         const isActive = j.active !== false;
         const statusLabel = j.sage_status || (isActive ? 'Active' : 'Closed');
+        const pmLabel = (j.pm_name || j.project_manager || '').trim();
         return `
           <div class="flex justify-between items-center gap-2 bg-slate-900 border border-slate-800 ${isActive ? '' : 'opacity-65'} px-3 py-2 rounded-xl text-xs">
             <div class="flex flex-wrap items-center gap-1.5 min-w-0">
               <span class="text-white font-semibold truncate">${escCoreHtml(j.name)}</span>
-              ${j.pm_name ? `<span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">PM: ${escCoreHtml(j.pm_name)}</span>` : ''}
+              ${pmLabel ? `<span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">PM: ${escCoreHtml(pmLabel)}</span>` : ''}
             </div>
             <span class="px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${isActive ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'}">${escCoreHtml(statusLabel)}</span>
           </div>
