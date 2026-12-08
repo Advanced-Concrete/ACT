@@ -14,7 +14,7 @@ Internal reference for keeping **ACT Master** running reliably for 10+ years wit
 | **AI / OCR Proxy** | Supabase Edge Function: `gemini-proxy` | Server-side Gemini OCR & PDF field mapping (multi-model retry waterfall; keeps `GEMINI_API_KEY` off crew devices) |
 | **Scheduled Cleanup** | Supabase Edge Function: `receipts-cleanup` | Weekly purge of receipt photos older than 24 months via Storage API (keeps `statement_lines` accounting rows intact) |
 | **Push Alerts** | Supabase Edge Function: `send-receipt-alerts` | Scheduled missing-receipt notifications every 15 minutes |
-| **Sage 300 CRE Sync** | Office PC: `[Brandon's Secondary]` • Task: `[Automated windows task]` | Pushes Employees, Jobs, and 39 Standard Cost Codes every 15 minutes into Supabase (`sync_status.id = 'sage'`) |
+| **Sage 300 CRE Sync** | Office PC: `[FILL IN PC NAME]` • Task: `[FILL IN TASK SCHEDULER NAME / SCRIPT PATH]` | Pushes Employees, Jobs, and 39 Standard Cost Codes every 15 minutes into Supabase (`sync_status.id = 'sage'`) |
 | **Email Webhook** | Google Apps Script URL (stored in `app_settings.email_webhook_url`) | Emails completed PDF field forms to Job PMs / office |
 | **Blueprints Source** | Dropbox (`/Current Jobs`) | Read-only server-proxied OAuth connection configured under **Admin → Dropbox Blueprints Setup** |
 
@@ -81,7 +81,7 @@ Manage all server secrets in **Supabase Dashboard → Edge Functions → Secrets
 ## 6. Troubleshooting & Recovery
 
 * **Red/Amber "Sage 300 CRE Sync Overdue / Failed" Banner on Admin Pages:**
-  * Check the office PC (`[Brandon's Secondary]`): confirm it is powered on, logged in/running the Task Scheduler job, and has internet access.
+  * Check the office PC (`[FILL IN PC NAME]`): confirm it is powered on, logged in/running the Task Scheduler job, and has internet access.
   * Inspect the sync script log and manually trigger one run; click **Refresh** in **Admin → Supabase & Sage Sync** to verify the green timestamp returns.
 * **Receipt OCR Fails Consistently:**
   * Open **Admin → OCR Proxy Status → Test Server OCR Connection**.
@@ -98,3 +98,6 @@ Manage all server secrets in **Supabase Dashboard → Edge Functions → Secrets
 
   -- Check recent pg_cron execution status
   select jobid, status, return_message, end_time from cron.job_run_details order by end_time desc limit 10;
+  ```
+* **Database Backup & Restore:**
+  * Automated daily PostgreSQL backups are managed under **Supabase Dashboard → Database → Backups**. Restore from Point-in-Time Recovery (Pro) or the latest daily snapshot if accidental bulk corruption occurs.
