@@ -1218,8 +1218,53 @@
     };
 
     // =========================================================================
-    // SIDE MENU ACCESS CONTROL, CREDIT CARD RECEIPTS DROPDOWN & ROUTING
+    // SIDE MENU ACCESS CONTROL, CREDIT CARD RECEIPTS DROPDOWN & ALIGNMENT
     // =========================================================================
+    function cleanSideMenuAlignmentAndBadges() {
+      const drawer = document.getElementById('sideMenuDrawer');
+      if (!drawer) return;
+
+      // 1. Align all section header labels (DISPLAY MODE, FEATURES, ADMIN PAGES, CLOUD, SAGE & OCR TOOLS, etc.) to px-3
+      drawer.querySelectorAll('p, div, h2, h3, h4').forEach(el => {
+        if (el.children.length > 0) return;
+        const cls = typeof el.className === 'string' ? el.className : '';
+        if (!cls.includes('uppercase')) return;
+        if (!(el.textContent || '').trim()) return;
+        if (!el.classList.contains('px-3')) {
+          el.classList.remove('px-0', 'px-1', 'px-1.5', 'px-2', 'px-2.5', 'pl-0', 'pl-1', 'pl-2');
+          el.classList.add('px-3');
+        }
+      });
+
+      // 2. Strip purple indicator dots & redundant "Page" tags from admin menu buttons and align labels left
+      const adminButtons = new Set();
+      drawer.querySelectorAll('button[id^="navAdmin_"]').forEach(b => adminButtons.add(b));
+      ['drawerAdminSection', 'drawerOptionsSection', 'adminCcReceiptsSubmenu'].forEach(secId => {
+        document.getElementById(secId)?.querySelectorAll('button').forEach(b => {
+          if (b.id !== 'adminCcReceiptsToggleBtn') adminButtons.add(b);
+        });
+      });
+
+      adminButtons.forEach(btn => {
+        btn.querySelectorAll('span').forEach(sp => {
+          if (sp.id) return; // preserve status badges like drawerSbStatus / drawerKeyStatus
+          const txt = (sp.textContent || '').trim();
+          const spCls = typeof sp.className === 'string' ? sp.className : '';
+          if (!txt && spCls.includes('rounded-full')) {
+            sp.remove();
+            return;
+          }
+          if (txt.toLowerCase() === 'page') {
+            sp.remove();
+          }
+        });
+
+        if (!btn.classList.contains('justify-center') && !btn.classList.contains('text-left')) {
+          btn.classList.add('text-left');
+        }
+      });
+    }
+
     function updateAdminCcReceiptsDropdownUi() {
       const toggleBtn = document.getElementById('adminCcReceiptsToggleBtn');
       const submenu = document.getElementById('adminCcReceiptsSubmenu');
@@ -1236,8 +1281,8 @@
       const isCcPageActive = currentRole === 'admin' && adminVisible && CC_RECEIPTS_ADMIN_PAGES.includes(currentAdminPage);
 
       toggleBtn.className = isCcPageActive
-        ? 'w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 transition'
-        : 'w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-300 hover:bg-slate-800 hover:text-white transition';
+        ? 'w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-bold text-left bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 transition'
+        : 'w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition';
     }
 
     window.toggleAdminCcReceiptsMenu = function toggleAdminCcReceiptsMenu(forceState) {
@@ -1248,6 +1293,7 @@
     function ensureAdminCreditCardReceiptsDropdown() {
       const existingGroup = document.getElementById('adminCcReceiptsGroup');
       if (existingGroup) {
+        cleanSideMenuAlignmentAndBadges();
         updateAdminCcReceiptsDropdownUi();
         return;
       }
@@ -1275,12 +1321,7 @@
       toggleBtn.setAttribute('onclick', 'toggleAdminCcReceiptsMenu()');
       toggleBtn.setAttribute('aria-expanded', 'false');
       toggleBtn.innerHTML = `
-        <span class="flex items-center gap-2.5 min-w-0">
-          <svg class="w-4 h-4 text-emerald-400 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z"/>
-          </svg>
-          <span class="truncate">Credit Card Receipts</span>
-        </span>
+        <span class="truncate text-left">Credit Card Receipts</span>
         <svg id="adminCcReceiptsChevron" class="w-3.5 h-3.5 shrink-0 opacity-75 transition-transform duration-200" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
           <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"/>
         </svg>
@@ -1288,7 +1329,7 @@
 
       const submenu = document.createElement('div');
       submenu.id = 'adminCcReceiptsSubmenu';
-      submenu.className = 'hidden pl-3 ml-2.5 border-l border-slate-700/70 space-y-1';
+      submenu.className = 'hidden pl-2.5 ml-3 border-l border-slate-700/70 space-y-1';
 
       group.appendChild(toggleBtn);
       group.appendChild(submenu);
@@ -1296,6 +1337,7 @@
       parent.insertBefore(group, anchorBtn);
       buttons.forEach(btn => submenu.appendChild(btn));
 
+      cleanSideMenuAlignmentAndBadges();
       updateAdminCcReceiptsDropdownUi();
     }
 
@@ -1374,6 +1416,7 @@
       sideMenuObserverInstalled = true;
       const obs = new MutationObserver(() => {
         syncSideMenuLabels();
+        cleanSideMenuAlignmentAndBadges();
         const isAdmin = currentRole === 'admin';
         const hasCard = employeeHasAssignedCard(activeCrewEmployeeId);
         // Admins use ADMIN PAGES -> Credit Card Receipts + My Personal Card; hide redundant top button
@@ -1695,6 +1738,7 @@
 
     function openSideMenu() {
       ensureAdminCreditCardReceiptsDropdown();
+      cleanSideMenuAlignmentAndBadges();
       updateTopBarIndicators();
       updateAdminCcReceiptsDropdownUi();
       document.getElementById('sideMenuBackdrop').classList.remove('hidden');
@@ -1738,11 +1782,12 @@
         const navBtn = document.getElementById(`navAdmin_${k}`);
         if (navBtn) {
           navBtn.className = k === pageKey
-            ? 'w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 transition'
-            : 'w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-300 hover:bg-slate-800 hover:text-white transition';
+            ? 'w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-bold text-left bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 transition'
+            : 'w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition';
         }
       });
 
+      cleanSideMenuAlignmentAndBadges();
       updateAdminCcReceiptsDropdownUi();
       if (pageKey === 'ocr_key') renderOcrKeyPage();
       if (pageKey === 'supabase_sage') initSupabaseClient();
@@ -2129,6 +2174,7 @@
       installReceiptsAccessGuard();
       initSideMenuObserver();
       ensureAdminCreditCardReceiptsDropdown();
+      cleanSideMenuAlignmentAndBadges();
       syncSideMenuLabels();
       updateSageSyncStatusBadges();
 
@@ -2424,12 +2470,14 @@
         installReceiptsAccessGuard();
         initSideMenuObserver();
         ensureAdminCreditCardReceiptsDropdown();
+        cleanSideMenuAlignmentAndBadges();
         syncSideMenuLabels();
       });
     } else {
       installReceiptsAccessGuard();
       initSideMenuObserver();
       ensureAdminCreditCardReceiptsDropdown();
+      cleanSideMenuAlignmentAndBadges();
       syncSideMenuLabels();
     }
 
@@ -2441,6 +2489,7 @@
       installReceiptsAccessGuard();
       initSideMenuObserver();
       ensureAdminCreditCardReceiptsDropdown();
+      cleanSideMenuAlignmentAndBadges();
       syncSideMenuLabels();
       renderAll();
       return state;
