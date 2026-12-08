@@ -1,13 +1,20 @@
 // =========================================================================
-// ACT Service Worker — Web Push + Hybrid Offline Cache
-// - ./vendor/*  : Cache-First (pinned immutable libraries, instant boot)
-// - App Shell   : Network-First w/ Cache Fallback (instant GitHub Pages
-//                 updates online + full offline boot on jobsites)
-// - Cross-origin (Supabase, Dropbox, Gemini): Passed straight through
+// ACT Service Worker — Unified Release Cache + Web Push
+// To ship a new release:
+//   1. Bump APP_VERSION below (e.g. '2026.12.08-1' -> '2026.12.09-1')
+//   2. Find & Replace that same ?v= string in index.html
+//
+// Caching strategy:
+//   - ./vendor/*  : Cache-First (immutable pinned libs; zero re-downloads)
+//   - App Shell   : Versioned cache per release, precaches all 18 CSS/JS
+//                   modules atomically, deletes prior release cache on
+//                   activate so phones never mix mismatched file versions
+//   - Cross-origin (Supabase, Dropbox, Gemini): Passed straight through
 // =========================================================================
 
+const APP_VERSION = '2026.12.08-1';
 const VENDOR_CACHE = 'act-vendor-v1';
-const SHELL_CACHE = 'act-shell-v1';
+const SHELL_CACHE = `act-shell-${APP_VERSION}`;
 const ACTIVE_CACHES = [VENDOR_CACHE, SHELL_CACHE];
 
 const VENDOR_FILES = [
@@ -20,13 +27,36 @@ const VENDOR_FILES = [
   'vendor/jszip.min.js'
 ];
 
-const SHELL_PRECACHE_FILES = [
+const STATIC_SHELL_FILES = [
   '',
   'index.html',
   'manifest.json',
   'tailwind.min.css',
   'ACT%20Master%20App%20Icon.png'
 ];
+
+const VERSIONED_APP_FILES = [
+  'styles.css',
+  'error-logger.js',
+  'app-core.js',
+  'receipts-engine.js',
+  'receipts-ui.js',
+  'receipts-export.js',
+  'pdf-forms.js',
+  'pm-hub-roles.js',
+  'blueprints.js',
+  'blueprint-measure.js',
+  'session-persist.js',
+  'push-notify.js',
+  'calendar.js',
+  'documents.js',
+  'calc.js',
+  'timekeeping-engine.js',
+  'timekeeping-ui.js',
+  'ui-shell.js'
+].map((file) => `${file}?v=${APP_VERSION}`);
+
+const SHELL_PRECACHE_FILES = [...STATIC_SHELL_FILES, ...VERSIONED_APP_FILES];
 
 function resolveScopeUrls(paths) {
   const scope = self.registration.scope || self.location.href;
@@ -71,6 +101,12 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
+});
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
@@ -106,9 +142,14 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 2. App shell (HTML, CSS, JS, icons): Network-First with Offline Cache Fallback
+  // 2. App Shell (HTML, CSS, JS, icons): Network-First with Versioned Offline Fallback
+  const isNavOrHtml =
+    req.mode === 'navigate' ||
+    url.pathname.endsWith('/') ||
+    url.pathname.endsWith('/index.html');
+
   event.respondWith(
-    fetch(req)
+    fetch(req, isNavOrHtml ? { cache: 'no-cache' } : undefined)
       .then((netRes) => {
         if (netRes && netRes.status === 200 && netRes.type === 'basic') {
           const copy = netRes.clone();
