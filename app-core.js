@@ -78,6 +78,11 @@
         .replace(/'/g, "\\'");
     }
 
+    function removeTopBarCloudBadge() {
+      const topSbBadge = document.getElementById('topBarSbBadge');
+      if (topSbBadge) topSbBadge.remove();
+    }
+
     // Automatically attach x-fieldops-code to every Supabase client created by any module
     if (window.supabase && typeof window.supabase.createClient === 'function' && !window.supabase._wrappedWithShopCode) {
       const _origCreateClient = window.supabase.createClient.bind(window.supabase);
@@ -838,7 +843,7 @@
       } else {
         updateTopBarIndicators();
         if (diag) diag.innerHTML = `<div class="p-3 rounded-xl bg-slate-900 border border-slate-700 text-slate-300">Supabase credentials cleared. Operating in Local IndexedDB mode.</div>`;
-        showSimpleToast('Local IndexedDB Mode Active', true);
+        showSimpleToast('Local Mode Active', true);
       }
     }
 
@@ -1032,13 +1037,13 @@
 
     async function pullFromSupabase(showToast = false) {
       if (!initSupabaseClient()) {
-        if (showToast) showSimpleToast('Configure Supabase URL & Key First', true);
+        if (showToast) showSimpleToast('Database Not Configured', true);
         return false;
       }
       state = await loadStateFromDB();
       await persistStateToIndexedDb();
       renderAll();
-      if (showToast) showSimpleToast('Synced with Supabase Cloud', false);
+      if (showToast) showSimpleToast('Data Synced', false);
       return true;
     }
 
@@ -1743,6 +1748,7 @@
     }
 
     function openSideMenu() {
+      removeTopBarCloudBadge();
       ensureAdminCreditCardReceiptsDropdown();
       cleanSideMenuAlignmentAndBadges();
       updateTopBarIndicators();
@@ -2215,6 +2221,7 @@
     }
 
     function updateTopBarIndicators() {
+      removeTopBarCloudBadge();
       installReceiptsAccessGuard();
       initSideMenuObserver();
       ensureAdminCreditCardReceiptsDropdown();
@@ -2244,14 +2251,6 @@
         sbPageBadge.className = sbActive
           ? 'text-[11px] font-mono px-2.5 py-1 rounded-lg bg-emerald-950 text-emerald-300 border border-emerald-500/40 shrink-0'
           : 'text-[11px] font-mono px-2.5 py-1 rounded-lg bg-slate-900 text-amber-400 shrink-0';
-      }
-
-      const topSbBadge = document.getElementById('topBarSbBadge');
-      if (topSbBadge) {
-        topSbBadge.textContent = sbActive ? '☁ Supabase' : 'Local DB';
-        topSbBadge.className = sbActive
-          ? 'hidden sm:inline-block cursor-pointer text-[10px] font-mono px-2 py-1 rounded-lg bg-emerald-950/80 text-emerald-300 border border-emerald-500/40'
-          : 'hidden sm:inline-block cursor-pointer text-[10px] font-mono px-2 py-1 rounded-lg bg-slate-800 text-amber-400 border border-slate-700';
       }
 
       const topDot = document.getElementById('topBarStatusDot');
@@ -2528,9 +2527,11 @@
     }
 
     // Initialize Supabase synchronously for downstream modules, then boot data after receipt modules load
+    removeTopBarCloudBadge();
     initSupabaseClient();
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', () => {
+        removeTopBarCloudBadge();
         installReceiptsAccessGuard();
         initSideMenuObserver();
         ensureAdminCreditCardReceiptsDropdown();
@@ -2538,6 +2539,7 @@
         syncSideMenuLabels();
       });
     } else {
+      removeTopBarCloudBadge();
       installReceiptsAccessGuard();
       initSideMenuObserver();
       ensureAdminCreditCardReceiptsDropdown();
@@ -2550,6 +2552,7 @@
       if (isOnline && typeof window.flushOfflineReceiptsQueue === 'function') {
         await window.flushOfflineReceiptsQueue(false);
       }
+      removeTopBarCloudBadge();
       installReceiptsAccessGuard();
       initSideMenuObserver();
       ensureAdminCreditCardReceiptsDropdown();
