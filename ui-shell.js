@@ -2,7 +2,7 @@
 // ACT MASTER - UNIFIED UI SHELL (ui-shell.js)
 // Consolidates:
 //   1. Theme Toggle (Dark / Outdoor Light Mode)             [window.ACTTheme]
-//   2. Compact Top Bar & Account Popover                    [window.ACTTopBar]
+//   2. Compact Top Bar, Account Popover & iPadOS Safe-Area  [window.ACTTopBar]
 //   3. 2-Step Confirmation Guard (Jobs & Cost Codes)        [window.ACTDoubleConfirm]
 //   4. Native Back Button & History Controller              [window.ACTBackNav]
 //   5. Global Non-Login Autofill Blocker                    [window.ACTNoAutofill]
@@ -14,7 +14,7 @@
   'use strict';
 
   // =========================================================================
-  // 0. SHARED SHELL HELPERS
+  // 0. SHARED SHELL HELPERS & STANDALONE iOS/iPadOS DETECTION
   // =========================================================================
   function esc(str) {
     return String(str ?? '')
@@ -57,6 +57,67 @@
     const loginVisible = Boolean(loginView && !loginView.classList.contains('hidden'));
     return !loginVisible && Boolean(getActiveEmployeeId());
   }
+
+  function applyStandalonePlatformClasses() {
+    const isStandalone = Boolean(
+      window.navigator.standalone === true ||
+      (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)
+    );
+    const ua = navigator.userAgent || '';
+    const isIpad = /iPad/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    const isIphone = /iPhone|iPod/i.test(ua);
+    const isAppleStandalone = isStandalone && (isIpad || isIphone);
+
+    document.documentElement.classList.toggle('act-ios-standalone', isAppleStandalone);
+    document.documentElement.classList.toggle('act-ipad-standalone', isStandalone && isIpad);
+  }
+
+  function guardBlueprintFullscreenExitButtons() {
+    if (!document.documentElement.classList.contains('act-ios-standalone')) return;
+    if (!document.body || !document.body.classList.contains('bp-focus-fullscreen')) return;
+
+    const safeMinTop = document.documentElement.classList.contains('act-ipad-standalone') ? 44 : 36;
+    const candidates = document.querySelectorAll(
+      'body > button, #viewBlueprints button, #bpCanvasViewport button'
+    );
+    candidates.forEach((btn) => {
+      const style = window.getComputedStyle(btn);
+      if (style.position !== 'fixed' || style.display === 'none' || style.visibility === 'hidden') return;
+      const rect = btn.getBoundingClientRect();
+      if (rect.height > 0 && rect.top < safeMinTop) {
+        btn.style.setProperty('top', 'calc(var(--act-safe-top) + 10px)', 'important');
+      }
+    });
+  }
+
+  let bodyFullscreenObserver = null;
+  function installFullscreenSafeAreaObserver() {
+    if (bodyFullscreenObserver || !document.body) return;
+    let wasFullscreen = document.body.classList.contains('bp-focus-fullscreen');
+
+    bodyFullscreenObserver = new MutationObserver(() => {
+      const isNowFullscreen = document.body.classList.contains('bp-focus-fullscreen');
+      if (isNowFullscreen === wasFullscreen) return;
+      wasFullscreen = isNowFullscreen;
+
+      if (isNowFullscreen) {
+        requestAnimationFrame(() => {
+          guardBlueprintFullscreenExitButtons();
+          setTimeout(guardBlueprintFullscreenExitButtons, 120);
+        });
+      } else {
+        setTimeout(() => window.dispatchEvent(new Event('resize')), 40);
+      }
+    });
+
+    bodyFullscreenObserver.observe(document.body, {
+      attributes: true,
+      attributeFilter: ['class']
+    });
+  }
+
+  // Apply standalone platform classes immediately before first paint
+  applyStandalonePlatformClasses();
 
   // =========================================================================
   // 1. THEME TOGGLE (DARK / OUTDOOR LIGHT MODE) & WIREFRAME DRAWER ICONS
@@ -269,17 +330,60 @@
     const style = document.createElement('style');
     style.id = 'actTopBarStyles';
     style.textContent = `
+      :root {
+        --act-safe-top: env(safe-area-inset-top, 0px);
+        --act-safe-right: env(safe-area-inset-right, 0px);
+        --act-safe-bottom: env(safe-area-inset-bottom, 0px);
+        --act-safe-left: env(safe-area-inset-left, 0px);
+      }
+
+      html {
+        background-color: #0f172a;
+      }
+      html.act-light {
+        background-color: #ffffff;
+      }
+
+      /* iPadOS standalone PWA: guarantee clearance below Liquid Glass & window controls */
+      html.act-ipad-standalone {
+        --act-safe-top: max(env(safe-area-inset-top, 0px), 38px);
+      }
+
       .act-masked-input {
         -webkit-text-security: disc !important;
         text-security: disc !important;
       }
 
       body > header.act-tb-enhanced {
-        min-height: 52px !important;
-        padding-top: 6px !important;
+        min-height: calc(52px + var(--act-safe-top)) !important;
+        padding-top: calc(var(--act-safe-top) + 6px) !important;
         padding-bottom: 6px !important;
-        padding-left: 10px !important;
-        padding-right: 10px !important;
+        padding-left: calc(var(--act-safe-left) + 10px) !important;
+        padding-right: calc(var(--act-safe-right) + 10px) !important;
+      }
+
+      /* Standalone iOS/iPadOS clearance for drawers, zoom bars, modals & Blueprints fullscreen */
+      html.act-ios-standalone #sideMenuDrawer {
+        padding-top: var(--act-safe-top) !important;
+      }
+
+      html.act-ios-standalone #fullscreenZoomModal > div:first-child {
+        padding-top: calc(var(--act-safe-top) + 10px) !important;
+      }
+
+      html.act-ios-standalone #appModal,
+      html.act-ios-standalone #bpDropboxModal,
+      html.act-ios-standalone #bpCalloutModal,
+      html.act-ios-standalone #actMissingReceiptModal {
+        padding-top: calc(var(--act-safe-top) + 10px) !important;
+      }
+
+      html.act-ios-standalone body.bp-focus-fullscreen {
+        background-color: #0f172a !important;
+      }
+
+      html.act-ios-standalone body.bp-focus-fullscreen #viewBlueprints {
+        top: var(--act-safe-top) !important;
       }
 
       .act-tb-legacy-hidden {
@@ -440,8 +544,8 @@
 
       @media (orientation: landscape) and (max-height: 540px) {
         body > header.act-tb-enhanced {
-          min-height: 44px !important;
-          padding-top: 4px !important;
+          min-height: calc(44px + var(--act-safe-top)) !important;
+          padding-top: calc(var(--act-safe-top) + 4px) !important;
           padding-bottom: 4px !important;
         }
         .act-tb-menu-btn,
@@ -649,6 +753,7 @@
 
   function applyTopBarUpgrade() {
     if (!discoverHeaderElements()) return;
+    applyStandalonePlatformClasses();
     injectTopBarStyles();
 
     tb.header.classList.add('act-tb-enhanced');
@@ -2512,6 +2617,7 @@
   // 8. UNIFIED SHELL HOOKS, EXPORTS & BOOT
   // =========================================================================
   function syncShellUi() {
+    applyStandalonePlatformClasses();
     ensureSidebarThemeToggle();
     ensureFeaturesEditControls();
     upgradeDrawerIcons();
@@ -2703,12 +2809,14 @@
   };
 
   function bootShell() {
+    applyStandalonePlatformClasses();
     applyTheme(getSavedTheme(), false);
     ensureSidebarThemeToggle();
     ensureFeaturesEditControls();
     upgradeDrawerIcons();
     applySavedFeatureOrder();
     applyTopBarUpgrade();
+    installFullscreenSafeAreaObserver();
     installNoAutofillGuard();
     installMissingReceiptTriggers();
     initRootHistoryState();
@@ -2718,12 +2826,14 @@
     nav.lastSignature = computeLayerSignature();
     window.addEventListener('popstate', handleNativeBack);
     setTimeout(() => {
+      applyStandalonePlatformClasses();
       ensureFeaturesEditControls();
       applyTopBarUpgrade();
       upgradeDrawerIcons();
       applySavedFeatureOrder();
       syncLoginScreenInputsEnabled();
       hardenManualInputsInTree(document.body);
+      window.dispatchEvent(new Event('resize'));
     }, 350);
   }
 
