@@ -884,18 +884,20 @@ html.act-light .placeholder-red-300::placeholder {
 
 .bp-callout-desc-tag {
   position: absolute;
+  left: 50%;
   top: 50%;
-   left: 50%;
-  bottom: auto;
-  margin-bottom: 0;
   transform: translate(-50%, -50%) scale(var(--bp-inv-zoom, 1));
   transform-origin: center center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   padding: 2px 7px;
   border-radius: 5px;
   font-size: 11px;
   font-weight: 800;
   line-height: 1.2;
   letter-spacing: 0.01em;
+  text-align: center;
   white-space: nowrap;
   max-width: 200px;
   overflow: hidden;
@@ -906,7 +908,6 @@ html.act-light .placeholder-red-300::placeholder {
   -webkit-user-select: none;
   z-index: 2;
 }
-
 .bp-callout-desc-tag.bp-desc-below {
   bottom: auto;
   top: 100%;
