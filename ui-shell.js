@@ -822,31 +822,33 @@
 
     renderTopBarUserChip();
 
-    if (!tb.mounted) {
-      tb.mounted = true;
+   if (!tb.mounted) {
+  tb.mounted = true;
 
-      document.addEventListener('click', (e) => {
-        if (!tb.popoverOpen) return;
-        const pop = document.getElementById('actTbUserPopover');
-        const btn = document.getElementById('actTbUserBtn');
-        if (pop?.contains(e.target) || btn?.contains(e.target)) return;
-        closeTopBarPopover();
-      });
+  document.addEventListener('click', (e) => {
+    if (!tb.popoverOpen) return;
+    const pop = document.getElementById('actTbUserPopover');
+    const btn = document.getElementById('actTbUserBtn');
+    if (pop?.contains(e.target) || btn?.contains(e.target)) return;
+    closeTopBarPopover();
+  });
 
-      document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && tb.popoverOpen) closeTopBarPopover();
-      });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && tb.popoverOpen) closeTopBarPopover();
+  });
 
-      window.addEventListener('online', renderTopBarUserChip);
-      window.addEventListener('offline', renderTopBarUserChip);
-      window.addEventListener('resize', () => 
-        
-      if (tb.userTextEl) {
-        tb.observer = new MutationObserver(() => renderTopBarUserChip());
-        tb.observer.observe(tb.userTextEl, { childList: true, characterData: true, subtree: true });
-      }
+  window.addEventListener('online', renderTopBarUserChip);
+  window.addEventListener('offline', renderTopBarUserChip);
+  window.addEventListener('resize', () => {
+    // Add your resize logic here (or remove this listener if unused)
+  });
 
-      setTimeout(() => window.dispatchEvent(new Event('resize')), 40);
+  if (tb.userTextEl) {
+    tb.observer = new MutationObserver(() => renderTopBarUserChip());
+    tb.observer.observe(tb.userTextEl, { childList: true, characterData: true, subtree: true });
+  }
+
+  setTimeout(() => window.dispatchEvent(new Event('resize')), 40);
     }
   }
 
