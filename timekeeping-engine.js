@@ -301,11 +301,19 @@
     if (!file) return null;
     let workingBlob = file;
     const lowerName = String(file.name || '').toLowerCase();
+    const isHeic =
+      lowerName.endsWith('.heic') ||
+      lowerName.endsWith('.heif') ||
+      /heic|heif/i.test(file.type || '');
 
-    if ((lowerName.endsWith('.heic') || lowerName.endsWith('.heif')) && window.heic2any) {
+    if (isHeic) {
       try {
-        const converted = await window.heic2any({ blob: file, toType: 'image/jpeg', quality: 0.88 });
-        workingBlob = Array.isArray(converted) ? converted[0] : converted;
+        if (typeof window.actConvertHeicToJpegBlob === 'function') {
+          workingBlob = await window.actConvertHeicToJpegBlob(file, 0.88);
+        } else if (window.heic2any) {
+          const converted = await window.heic2any({ blob: file, toType: 'image/jpeg', quality: 0.88 });
+          workingBlob = Array.isArray(converted) ? converted[0] : converted;
+        }
       } catch (e) {
         console.warn('[Timekeeping] HEIC conversion fallback:', e);
       }
@@ -333,7 +341,10 @@
           canvas.height = h;
           const ctx = canvas.getContext('2d');
           ctx.drawImage(img, 0, 0, w, h);
-          resolve(canvas.toDataURL('image/jpeg', quality));
+          const out = canvas.toDataURL('image/jpeg', quality);
+          canvas.width = 0;
+          canvas.height = 0;
+          resolve(out);
         };
         img.onerror = () => resolve(raw);
         img.src = raw;
