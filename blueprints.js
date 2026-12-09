@@ -2489,6 +2489,7 @@ STRICT RULES:
     const stage = document.getElementById('bpDrawingStage');
     if (stage) {
       stage.style.transform = `translate3d(${bpState.panX}px, ${bpState.panY}px, 0) scale(${bpState.zoom})`;
+      stage.style.setProperty('--bp-inv-zoom', String(1 / Math.max(bpState.zoom || 1, 0.15)));
     }
     const zoomLabel = document.getElementById('bpZoomPercentLabel');
     if (zoomLabel) zoomLabel.textContent = `${Math.round(bpState.zoom * 100)}%`;
@@ -2517,6 +2518,19 @@ STRICT RULES:
       badge.style.height = `${((link.h || 0.026) * 100).toFixed(4)}%`;
       const autoTag = link.isAutoScanned ? ' [Auto-Scanned]' : '';
       badge.title = `${link.label}${link.detailTitle ? ` — ${link.detailTitle}` : ''} → ${link.targetDocName} (Pg ${link.targetPage})${autoTag}`;
+
+      const rawDesc = String(link.detailTitle || '').trim();
+      const isGenericAutoDesc = /^(auto-linked callout|ai callout)$/i.test(rawDesc);
+      if (!link.isAutoScanned && rawDesc && !isGenericAutoDesc) {
+        const tag = document.createElement('span');
+        const posClasses = ['bp-callout-desc-tag', `bp-callout-desc-${link.color || 'blue'}`];
+        if (link.y < 0.04) posClasses.push('bp-desc-below');
+        if (link.x < 0.06) posClasses.push('bp-desc-left');
+        else if (link.x + (link.w || 0.018) > 0.94) posClasses.push('bp-desc-right');
+        tag.className = posClasses.join(' ');
+        tag.textContent = rawDesc;
+        badge.appendChild(tag);
+      }
 
       badge.addEventListener('click', async (e) => {
         e.stopPropagation();
