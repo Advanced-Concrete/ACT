@@ -2029,10 +2029,12 @@ async function generateAndSendFilledPdf(mode) {
     }
 
     if (mode === 'download_only') {
+      const blobUrl = URL.createObjectURL(pdfBlob);
       const a = document.createElement('a');
-      a.href = URL.createObjectURL(pdfBlob);
+      a.href = blobUrl;
       a.download = safeFileName;
       a.click();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
       showSimpleToast('Completed PDF Downloaded!', false);
     } else if (actEmailWebhookUrl && isOnline) {
       const pdfBase64 = uint8ToBase64(pdfBytes);
@@ -2085,10 +2087,12 @@ async function generateAndSendFilledPdf(mode) {
           files: [pdfFile]
         });
       } else {
+        const blobUrl = URL.createObjectURL(pdfBlob);
         const a = document.createElement('a');
-        a.href = URL.createObjectURL(pdfBlob);
+        a.href = blobUrl;
         a.download = safeFileName;
         a.click();
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
       }
       showSimpleToast('Saved! (Configure Auto-Email Webhook for silent sending)', false);
     }
