@@ -1357,13 +1357,15 @@
       }
     }
 
-    function logoutUser() {
+   function logoutUser() {
       const token = window.getActSessionToken();
       window.setActSessionToken(null);
       window.ACTSession?.markManualLogout?.();
 
       if (token && supabaseClient && isOnline) {
-        supabaseClient.rpc('act_logout', { p_session_token: token }).catch(() => {});
+        Promise.resolve(
+          supabaseClient.rpc('act_logout', { p_session_token: token })
+        ).catch(() => {});
       }
 
       activeCrewEmployeeId = null;
