@@ -885,7 +885,7 @@ html.act-light .placeholder-red-300::placeholder {
 .bp-callout-desc-tag {
   position: absolute;
   top: 50%;
-   left: 50%
+   left: 50%;
   bottom: auto;
   margin-bottom: 0;
   transform: translate(-50%, -50%) scale(var(--bp-inv-zoom, 1));
