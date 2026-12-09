@@ -416,6 +416,13 @@
       const isSupervisor = (effRole === 'supervisor');
       const canAccessPmHub = isAdmin || isPm;
       const canAccessTimecards = isAdmin || !window.ACT_TIME_CARDS_ADMIN_ONLY;
+        const receiptsBtn = document.getElementById('menuFeatReceipts');
+        if (receiptsBtn) {
+          receiptsBtn.classList.toggle('hidden', effRole === 'crew');
+        }
+        if (effRole === 'crew') {
+             document.getElementById('viewCrew')?.classList.add('hidden');
+        }
 
       if (isAdmin && typeof currentRole !== 'undefined' && currentRole === 'crew') {
         currentRole = 'admin';
@@ -601,6 +608,10 @@
         syncActiveDrawerFeatureHighlight();
         return;
       }
+        
+        if (featureKey === 'receipts' && effRole === 'crew') {
+  return window.selectMenuFeature('blueprints');
+}
 
       if (_baseSelectMenuFeature) _baseSelectMenuFeature(featureKey);
 
