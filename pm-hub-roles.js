@@ -332,16 +332,26 @@
       };
 
       const isAdmin = getActiveUserEffectiveRole() === 'admin';
+      const title = (document.getElementById('topBarPageTitle')?.textContent || '').trim();
+      const isCalcOpen =
+        isVisibleEl('viewConcreteCalc') ||
+        isVisibleEl('actCalcView') ||
+        isVisibleEl('viewCalc') ||
+        isVisibleEl('actConcreteCalc') ||
+        (/^(Construction|Concrete)\s*Calc/i.test(title) &&
+          !isVisibleEl('viewCrew') &&
+          !isVisibleEl('viewAdmin') &&
+          !isVisibleEl('viewPmPortal'));
+
       let activeBtnId = '';
 
       if (isVisibleEl('viewBlueprints')) activeBtnId = 'menuFeatBlueprints';
       else if (isVisibleEl('viewCompanyCalendar')) activeBtnId = 'menuFeatCalendar';
       else if (isVisibleEl('viewCompanyDocuments')) activeBtnId = 'menuFeatDocuments';
-      else if (isVisibleEl('viewConcreteCalc')) activeBtnId = 'menuFeatCalc';
       else if (isVisibleEl('viewTimekeeping')) activeBtnId = 'menuFeatTimecards';
-      else if (isVisibleEl('viewOtherModule')) activeBtnId = 'menuFeatForms';
+      else if (isCalcOpen) activeBtnId = 'menuFeatCalc';
+      else if (isVisibleEl('viewOtherModule') && isVisibleEl('fieldFormsWorkspace')) activeBtnId = 'menuFeatForms';
       else if (isVisibleEl('viewPmPortal')) {
-        const title = (document.getElementById('topBarPageTitle')?.textContent || '').trim();
         activeBtnId = title === 'Time Cards' ? 'menuFeatTimecards' : 'menuFeatPmPortal';
       } else if (isVisibleEl('viewCrew')) {
         activeBtnId = (isAdmin && adminViewingPersonalCard) ? 'menuFeatMyPersonalCard' : 'menuFeatReceipts';
