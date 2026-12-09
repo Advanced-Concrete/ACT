@@ -1,9 +1,9 @@
 // =========================================================================
 // ACT MASTER - RECEIPTS UI & MODALS (receipts-ui.js)
 // Crew "My Card" screen, Tap-to-Upload missing charges, active Time Clock
-// job bridge, Duplicate Receipt warning modal, single-pass Admin Reconciler
-// feed/KPIs, shared 39 standard Sage cost codes, and Receipt Inspection /
-// Coding / Statement Assignment modal.
+// job bridge, Duplicate Receipt warning modal, 5-bucket toggleable KPI
+// Admin Reconciler feed, shared 39 standard Sage cost codes, and Receipt
+// Inspection / Coding / Statement Assignment modal.
 // Depends on globals from app-core.js and receipts-engine.js.
 // =========================================================================
 
@@ -1099,24 +1099,59 @@
     }
 
     // =========================================================================
-    // 4. CREW "MY CARD" & SINGLE-PASS ADMIN RECONCILER VIEW RENDERERS
+    // 4. CREW "MY CARD" & SINGLE-PASS 5-BUCKET ADMIN RECONCILER RENDERERS
     // =========================================================================
-    function setAdminFilter(f) {
-      adminFilter = f;
-      const inactiveStyles = {
-        all: 'px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 text-slate-300 border border-slate-700',
-        missing: 'px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 text-red-300 border border-red-500/30',
-        linked_missing: 'px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 text-sky-300 border border-sky-500/30',
-        unlinked_ready: 'px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 text-amber-300 border border-amber-500/40',
-        matched: 'px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 text-emerald-300 border border-emerald-500/30'
-      };
-      ['all', 'missing', 'linked_missing', 'unlinked_ready', 'matched'].forEach(k => {
-        const btn = document.getElementById(`filterBtn_${k}`);
-        if (!btn) return;
-        btn.className = k === f
-          ? 'px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 text-white shadow'
-          : inactiveStyles[k];
+    const ADMIN_KPI_CARD_STYLES = {
+      matched: {
+        label: 'Matched / Complete',
+        idle: 'text-left bg-slate-800 hover:bg-slate-700/80 border border-emerald-500/40 rounded-2xl p-3 sm:p-4 min-w-0 overflow-hidden flex flex-col justify-between transition',
+        active: 'text-left bg-slate-700/80 border-2 border-emerald-500 rounded-2xl p-3 sm:p-4 min-w-0 overflow-hidden flex flex-col justify-between shadow-lg transition'
+      },
+      unlinked_ready: {
+        label: 'Filled / Unlinked',
+        idle: 'text-left bg-slate-800 hover:bg-slate-700/80 border border-amber-500/50 rounded-2xl p-3 sm:p-4 min-w-0 overflow-hidden flex flex-col justify-between transition',
+        active: 'text-left bg-slate-700/80 border-2 border-amber-500 rounded-2xl p-3 sm:p-4 min-w-0 overflow-hidden flex flex-col justify-between shadow-lg transition'
+      },
+      linked_missing: {
+        label: 'Linked / Missing Info',
+        idle: 'text-left bg-slate-800 hover:bg-slate-700/80 border border-sky-500/40 rounded-2xl p-3 sm:p-4 min-w-0 overflow-hidden flex flex-col justify-between transition',
+        active: 'text-left bg-slate-700/80 border-2 border-sky-500 rounded-2xl p-3 sm:p-4 min-w-0 overflow-hidden flex flex-col justify-between shadow-lg transition'
+      },
+      missing: {
+        label: 'Unmatched Statement Lines',
+        idle: 'text-left bg-slate-800 hover:bg-slate-700/80 border border-red-500/40 rounded-2xl p-3 sm:p-4 min-w-0 overflow-hidden flex flex-col justify-between transition',
+        active: 'text-left bg-slate-700/80 border-2 border-red-500 rounded-2xl p-3 sm:p-4 min-w-0 overflow-hidden flex flex-col justify-between shadow-lg transition'
+      },
+      unmatched_image: {
+        label: 'Unmatched Images',
+        idle: 'text-left bg-slate-800 hover:bg-slate-700/80 border border-indigo-500/40 rounded-2xl p-3 sm:p-4 min-w-0 overflow-hidden flex flex-col justify-between transition',
+        active: 'text-left bg-slate-700/80 border-2 border-indigo-500 rounded-2xl p-3 sm:p-4 min-w-0 overflow-hidden flex flex-col justify-between shadow-lg transition'
+      }
+    };
+
+    function updateAdminKpiFilterUi() {
+      Object.entries(ADMIN_KPI_CARD_STYLES).forEach(([key, cfg]) => {
+        const card = document.getElementById(`kpiCard_${key}`);
+        if (!card) return;
+        const isActive = adminFilter === key;
+        card.className = isActive ? cfg.active : cfg.idle;
+        card.setAttribute('aria-pressed', isActive ? 'true' : 'false');
       });
+
+      const chip = document.getElementById('adminActiveFilterChip');
+      if (chip) {
+        if (adminFilter === 'all' || !ADMIN_KPI_CARD_STYLES[adminFilter]) {
+          chip.classList.add('hidden');
+        } else {
+          chip.textContent = `${ADMIN_KPI_CARD_STYLES[adminFilter].label}  •  ✕ Show All`;
+          chip.classList.remove('hidden');
+        }
+      }
+    }
+
+    function setAdminFilter(f) {
+      adminFilter = (f !== 'all' && adminFilter === f) ? 'all' : (f || 'all');
+      updateAdminKpiFilterUi();
       renderAdminView();
     }
 
@@ -1326,6 +1361,7 @@
                   ${isRefund ? refundBadgeHtml() : ''}
                   ${stage === 'unlinked_ready' ? `<span class="inline-block px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold text-[10px]">Awaiting Statement</span>` : ''}
                   ${stage === 'linked_missing' ? `<span class="inline-block px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-bold text-[10px]">Linked to Statement</span>` : ''}
+                  ${stage === 'unmatched_image' ? `<span class="inline-block px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/40 text-indigo-200 font-bold text-[10px]">Unmatched Image</span>` : ''}
                 </div>
                 <div class="text-[11px] text-slate-400 flex flex-wrap gap-1 items-center">
                   ${fields.date ? `<span>${fields.date}</span>` : redFieldBadge('Date')}
@@ -1359,16 +1395,16 @@
       const knownSet = getKnownCardSet(state.cards);
       const maps = buildReceiptsLookupMaps();
 
-      // Single pass: hydrate, count KPI buckets, sum dollars, and collect visible rows
-      const counts = { matched: 0, unlinked_ready: 0, linked_missing: 0, missing: 0 };
-      const dollars = { matched: 0, unlinked_ready: 0, linked_missing: 0, missing: 0 };
+      // Single pass: hydrate, count 5 KPI buckets, sum dollars, and collect visible rows
+      const counts = { matched: 0, unlinked_ready: 0, linked_missing: 0, missing: 0, unmatched_image: 0 };
+      const dollars = { matched: 0, unlinked_ready: 0, linked_missing: 0, missing: 0, unmatched_image: 0 };
       const visibleEntries = [];
 
       for (const line of state.statementLines) {
         refreshItemStatus(line, knownSet);
         const stage = getReceiptVisualStage(line, true);
-        counts[stage]++;
-        dollars[stage] += getDisplayAmountNum(line);
+        counts[stage] = (counts[stage] || 0) + 1;
+        dollars[stage] = (dollars[stage] || 0) + getDisplayAmountNum(line);
         if (adminFilter === 'all' || adminFilter === stage) {
           visibleEntries.push({ line, stage });
         }
@@ -1387,7 +1423,11 @@
       setTxt('kpiLinkedMissingDollars', formatCurrencyKpi(dollars.linked_missing));
       setTxt('kpiMissingCount', counts.missing);
       setTxt('kpiMissingDollars', formatCurrencyKpi(dollars.missing));
+      setTxt('kpiUnmatchedImgCount', counts.unmatched_image);
+      setTxt('kpiUnmatchedImgDollars', formatCurrencyKpi(dollars.unmatched_image));
       setTxt('exportRecordCount', state.statementLines.length);
+
+      updateAdminKpiFilterUi();
 
       if (typeof window.renderReceiptsExportControls === 'function') {
         window.renderReceiptsExportControls();
@@ -1420,6 +1460,7 @@
                   ${isRefund ? refundBadgeHtml() : ''}
                   ${stage === 'unlinked_ready' ? `<span class="inline-block px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold text-[10px]">Awaiting Statement Link</span>` : ''}
                   ${stage === 'linked_missing' ? `<span class="inline-block px-2 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-bold text-[10px]">Linked to Statement</span>` : ''}
+                  ${stage === 'unmatched_image' ? `<span class="inline-block px-2 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/40 text-indigo-200 font-bold text-[10px]">Unmatched Image</span>` : ''}
                 </div>
                 <div class="text-[11px] text-slate-400 flex flex-wrap items-center gap-1.5">
                   ${fields.date ? `<span>${fields.date}</span>` : redFieldBadge('Date')}
