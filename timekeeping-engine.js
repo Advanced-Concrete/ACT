@@ -304,18 +304,22 @@
     const isHeic =
       lowerName.endsWith('.heic') ||
       lowerName.endsWith('.heif') ||
-      /heic|heif/i.test(file.type || '');
+      /heic|heif/i.test(String(file.type || ''));
 
     if (isHeic) {
-      try {
-        if (typeof window.actConvertHeicToJpegBlob === 'function') {
+      if (typeof window.actConvertHeicToJpegBlob === 'function') {
+        try {
           workingBlob = await window.actConvertHeicToJpegBlob(file, 0.88);
-        } else if (window.heic2any) {
+        } catch (e) {
+          console.warn('[Timekeeping] Unified HEIC conversion fallback:', e);
+        }
+      } else if (typeof window.heic2any === 'function') {
+        try {
           const converted = await window.heic2any({ blob: file, toType: 'image/jpeg', quality: 0.88 });
           workingBlob = Array.isArray(converted) ? converted[0] : converted;
+        } catch (e) {
+          console.warn('[Timekeeping] HEIC conversion fallback:', e);
         }
-      } catch (e) {
-        console.warn('[Timekeeping] HEIC conversion fallback:', e);
       }
     }
 
