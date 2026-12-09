@@ -908,33 +908,38 @@ html.act-light .placeholder-red-300::placeholder {
   -webkit-user-select: none;
   z-index: 2;
 }
+
 .bp-callout-desc-tag.bp-desc-below {
   bottom: auto;
   top: 100%;
   margin-bottom: 0;
   margin-top: calc(4px * var(--bp-inv-zoom, 1));
+  transform: translateX(-50%) scale(var(--bp-inv-zoom, 1));
   transform-origin: top center;
 }
 
 .bp-callout-desc-tag.bp-desc-left {
   left: 0;
-  transform: scale(var(--bp-inv-zoom, 1));
-  transform-origin: bottom left;
+  transform: translateY(-50%) scale(var(--bp-inv-zoom, 1));
+  transform-origin: center left;
 }
+
 .bp-callout-desc-tag.bp-desc-left.bp-desc-below {
+  transform: scale(var(--bp-inv-zoom, 1));
   transform-origin: top left;
 }
 
 .bp-callout-desc-tag.bp-desc-right {
   left: auto;
   right: 0;
-  transform: scale(var(--bp-inv-zoom, 1));
-  transform-origin: bottom right;
-}
-.bp-callout-desc-tag.bp-desc-right.bp-desc-below {
-  transform-origin: top right;
+  transform: translateY(-50%) scale(var(--bp-inv-zoom, 1));
+  transform-origin: center right;
 }
 
+.bp-callout-desc-tag.bp-desc-right.bp-desc-below {
+  transform: scale(var(--bp-inv-zoom, 1));
+  transform-origin: top right;
+}
 .bp-callout-desc-blue {
   background-color: #0284c7;
   color: #ffffff;
