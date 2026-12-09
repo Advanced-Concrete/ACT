@@ -124,7 +124,9 @@
             ? 'AWAITING_STATEMENT'
             : adminStage === 'linked_missing'
               ? 'LINKED_MISSING_INFO'
-              : 'INCOMPLETE';
+              : adminStage === 'unmatched_image'
+                ? 'UNMATCHED_IMAGE'
+                : 'UNMATCHED_STATEMENT';
 
         const amtNum = (fields.amount !== null && fields.amount !== undefined && !isNaN(Number(fields.amount)))
           ? Number(fields.amount)
@@ -179,7 +181,7 @@
       let totalRefunds = 0;
       let netTotal = 0;
       let withPhotos = 0;
-      const stageCounts = { matched: 0, unlinked_ready: 0, linked_missing: 0, missing: 0 };
+      const stageCounts = { matched: 0, unlinked_ready: 0, linked_missing: 0, missing: 0, unmatched_image: 0 };
       const byEmployee = new Map();
       const byJob = new Map();
 
@@ -286,10 +288,11 @@
         '',
         'RECONCILIATION STATUS BREAKDOWN',
         '------------------------------------------------------------------------',
-        `Complete & Linked:       ${totals.stageCounts.matched}`,
-        `Linked / Missing Info:   ${totals.stageCounts.linked_missing}`,
-        `Filled / Awaiting Stmt:  ${totals.stageCounts.unlinked_ready}`,
-        `Missing / Incomplete:    ${totals.stageCounts.missing}`,
+        `Complete & Linked:         ${totals.stageCounts.matched}`,
+        `Linked / Missing Info:     ${totals.stageCounts.linked_missing}`,
+        `Filled / Awaiting Stmt:    ${totals.stageCounts.unlinked_ready}`,
+        `Unmatched Statement Lines: ${totals.stageCounts.missing}`,
+        `Unmatched Images:          ${totals.stageCounts.unmatched_image}`,
         '',
         'BY CARDHOLDER / EMPLOYEE',
         '------------------------------------------------------------------------'
@@ -462,6 +465,8 @@
       const cBlueBg = rgb(0.91, 0.96, 0.99);
       const cAmber = rgb(0.70, 0.42, 0.02);
       const cAmberBg = rgb(0.99, 0.96, 0.88);
+      const cIndigo = rgb(0.26, 0.22, 0.72);
+      const cIndigoBg = rgb(0.93, 0.94, 0.99);
       const cRed = rgb(0.72, 0.14, 0.14);
       const cRedBg = rgb(0.99, 0.92, 0.92);
 
@@ -505,9 +510,9 @@
       cover.drawRectangle({ x: MARGIN, y: statusY, width: PAGE_W - MARGIN * 2, height: 28, color: cLightBg, borderColor: cBorder, borderWidth: 0.75 });
       cover.drawText(
         sanitizePdfText(
-          `Status Breakdown:   Complete & Linked: ${totals.stageCounts.matched}   |   Linked / Missing Info: ${totals.stageCounts.linked_missing}   |   Filled / Awaiting Stmt: ${totals.stageCounts.unlinked_ready}   |   Missing / Incomplete: ${totals.stageCounts.missing}`
+          `Complete: ${totals.stageCounts.matched}  |  Linked/Missing: ${totals.stageCounts.linked_missing}  |  Filled/Unlinked: ${totals.stageCounts.unlinked_ready}  |  Unmatched Stmt: ${totals.stageCounts.missing}  |  Unmatched Img: ${totals.stageCounts.unmatched_image}`
         ),
-        { x: MARGIN + 10, y: statusY + 10, size: 8.5, font: fontBold, color: cDark }
+        { x: MARGIN + 10, y: statusY + 10, size: 8, font: fontBold, color: cDark }
       );
 
       // Two side-by-side summary tables on Cover Sheet: By Cardholder (left) and By Job (right)
@@ -634,13 +639,15 @@
         // Status Banner inside Right Panel
         let badgeBg = cRedBg;
         let badgeFg = cRed;
-        let badgeText = 'INCOMPLETE / MISSING INFO';
+        let badgeText = 'UNMATCHED STATEMENT LINE';
         if (e.adminStage === 'matched') {
           badgeBg = cGreenBg; badgeFg = cGreen; badgeText = 'FULLY RECONCILED & LINKED';
         } else if (e.adminStage === 'linked_missing') {
           badgeBg = cBlueBg; badgeFg = cBlue; badgeText = 'LINKED TO STATEMENT - MISSING INFO';
         } else if (e.adminStage === 'unlinked_ready') {
           badgeBg = cAmberBg; badgeFg = cAmber; badgeText = 'CODED - AWAITING STATEMENT LINK';
+        } else if (e.adminStage === 'unmatched_image') {
+          badgeBg = cIndigoBg; badgeFg = cIndigo; badgeText = 'UNMATCHED IMAGE - MISSING INFO';
         }
 
         const statusBoxY = BOX_Y + BOX_H - 36;
