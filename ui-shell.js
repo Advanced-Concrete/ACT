@@ -1224,7 +1224,7 @@
     'viewBlueprints',
     'viewCompanyCalendar',
     'viewCompanyDocuments',
-    'viewConcreteCalc',
+    'viewConstructionCalc',
     'viewTimekeeping',
     'viewAdmin',
     'viewOtherModule',
@@ -1364,6 +1364,9 @@
     if (isVisible(document.getElementById('viewCompanyDocuments'))) {
       return isHomeFeature('menuFeatDocuments') ? 'home' : 'documents';
     }
+    if (isVisible(document.getElementById('viewConstructionCalc'))) {
+  return isHomeFeature('menuFeatCalc') ? 'home' : 'calc';
+}
     if (isVisible(document.getElementById('viewOtherModule'))) {
       return isHomeFeature('menuFeatForms') ? 'home' : 'other';
     }
