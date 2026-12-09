@@ -1,18 +1,18 @@
 // =========================================================================
 // ACT Service Worker — Unified Release Cache + Web Push
 // To ship a new release:
-//   1. Bump APP_VERSION below (e.g. '2026.12.08-5' -> '2026.12.09-1')
+//   1. Bump APP_VERSION below (e.g. '2026.12.08-6' -> '2026.12.09-1')
 //   2. Find & Replace that same ?v= string in index.html
 //
 // Caching strategy:
 //   - ./vendor/*  : Cache-First (immutable pinned libs; zero re-downloads)
-//   - App Shell   : Versioned cache per release, precaches all 18 CSS/JS
+//   - App Shell   : Versioned cache per release, precaches all 19 CSS/JS
 //                   modules atomically, deletes prior release cache on
 //                   activate so phones never mix mismatched file versions
 //   - Cross-origin (Supabase, Dropbox, Gemini): Passed straight through
 // =========================================================================
 
-const APP_VERSION = '2026.12.08-5';
+const APP_VERSION = '2026.12.08-6';
 const VENDOR_CACHE = 'act-vendor-v1';
 const SHELL_CACHE = `act-shell-${APP_VERSION}`;
 const ACTIVE_CACHES = [VENDOR_CACHE, SHELL_CACHE];
@@ -31,11 +31,11 @@ const STATIC_SHELL_FILES = [
   '',
   'index.html',
   'manifest.json',
-  'tailwind.min.css',
   'ACT%20Master%20App%20Icon.png'
 ];
 
 const VERSIONED_APP_FILES = [
+  'tailwind.min.css',
   'styles.css',
   'error-logger.js',
   'app-core.js',
