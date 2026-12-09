@@ -334,6 +334,7 @@
       const isAdmin = getActiveUserEffectiveRole() === 'admin';
       const title = (document.getElementById('topBarPageTitle')?.textContent || '').trim();
       const isCalcOpen =
+        isVisibleEl('viewConstructionCalc') ||
         isVisibleEl('viewConcreteCalc') ||
         isVisibleEl('actCalcView') ||
         isVisibleEl('viewCalc') ||
