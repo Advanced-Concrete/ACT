@@ -1946,7 +1946,7 @@
     });
   }
 
-  function updateRebarResults() {
+ function updateRebarResults() {
     const rf = cState.rebarForm;
     const L = combineFtInToFeet(rf.lenFt, rf.lenIn);
     const W = combineFtInToFeet(rf.widFt, rf.widIn);
@@ -1955,8 +1955,6 @@
     const lapFt = parseNumericValue(rf.lap) / 12;
     const effStick = Math.max(5, 20 - lapFt);
 
-    const barsAlongL = L > 0 && W > 0 ? Math.floor(W / ocFt) + 1 : 0;
-    const barsAlongW = L > 0 && W > 0 ? Math.floor(L / ocFt) + 1 : 0;
     const sticksForRun = (runFt) => {
       if (runFt <= 0) return 0;
       if (runFt <= 20) return 1;
