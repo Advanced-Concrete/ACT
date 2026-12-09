@@ -840,7 +840,7 @@
   window.addEventListener('online', renderTopBarUserChip);
   window.addEventListener('offline', renderTopBarUserChip);
   window.addEventListener('resize', () => {
-    // Add your resize logic here (or remove this listener if unused)
+    if (tb.popoverOpen) positionTopBarPopover();
   });
 
   if (tb.userTextEl) {
