@@ -3,6 +3,8 @@
 // Zero-conflict drop-in PDF blueprint & cross-sheet callout viewer
 // - Uses local vendored PDF.js worker (`./vendor/pdf.worker.min.js`)
 // - All Dropbox calls route through Supabase Edge Function `dropbox-proxy`
+// - Blueprint AI Callout Scanner routes through `callGeminiWithFallback()`
+//   (`gemini-proxy` Edge Function — zero client-side Gemini keys)
 // - Shared callout overlays sync via paginated `supabaseClient` (`blueprint_callout_links`)
 // - First-open Auto-Scan runs for ALL roles (strictly once per page across all
 //   devices via `blueprint_scanned_pages`); manual Re-Scan & AI Model Settings
@@ -29,20 +31,7 @@
   const PINNED_STORAGE_KEY = 'bp_pinned_sets_v1';
   const LOCAL_IMPORTS_VIRTUAL_PATH = '__local_imports__';
 
-  // High-tier Gemini model fallback chain (used ONLY for blueprint callout scanning;
-  // ACT receipt OCR in app-core.js remains untouched)
-  const BLUEPRINT_GEMINI_MODEL_CHAIN = [
-    'gemini-4-neon',
-    'gemini-4-carbon',
-    'gemini-4-hydrogen',
-    'gemini-4-argon',
-    'gemini-3.1-pro-preview',
-    'gemini-2.5-pro',
-    'gemini-3.8-flash',
-    'gemini-2.5-flash'
-  ];
-
-  // Official Structured Outputs schema for rock-solid JSON on Gemini 4 & 3.1 Pro
+  // Official Structured Outputs schema for rock-solid JSON on Gemini models
   const CALLOUT_RESPONSE_SCHEMA = {
     type: 'OBJECT',
     properties: {
@@ -438,7 +427,6 @@
     inFlightScans: new Set(),
     isScanningNow: false,
     cachedBlueprintModel: null,
-    availableGeminiModels: null,
     scannerSettingsLoaded: false,
 
     // Device-local pins & offline folder browser state
@@ -744,7 +732,7 @@
         token_access_type: 'offline'
       });
       window.open(`https://www.dropbox.com/oauth2/authorize?${params.toString()}`, '_blank', 'noopener,noreferrer');
-      notify('Dropbox opened in a new tab. Copy the code, enter your Admin PIN, and click Connect.', 'info');
+      notify('Dropbox opened in a new tab. Copy the code and paste it here to click Connect.', 'info');
     },
 
     async startAdminRedirectFlow() {
@@ -772,7 +760,7 @@
       window.location.href = `https://www.dropbox.com/oauth2/authorize?${params.toString()}`;
     },
 
-   async exchangeAdminCode(code, useRedirectUri = false) {
+    async exchangeAdminCode(code, useRedirectUri = false) {
       if (!isAdminUser()) throw new Error('Only Administrators can connect Dropbox.');
       const cleanCode = String(code || '').trim();
       const sessionToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : '';
@@ -841,7 +829,7 @@
 
         if (code) {
           bpState.pendingRedirectCode = code;
-          notify('Dropbox redirect code received. Sign in as Admin → Dropbox Blueprints Setup and enter your PIN to finish.', 'info');
+          notify('Dropbox redirect code received. Open Admin → Dropbox Blueprints Setup and click Connect to finish.', 'info');
         } else if (err) {
           notify(`Dropbox OAuth error: ${err}`, 'error');
         }
@@ -1520,134 +1508,57 @@
   }
 
   // -----------------------------------------------------------------------
-  // 7. DEDICATED HIGH-TIER GEMINI 4 / 3.1 PRO CALLOUT SCANNER (ADMIN-ONLY)
+  // 7. SERVER-PROXIED GEMINI CALLOUT SCANNER (ROUTES VIA `gemini-proxy`)
   // -----------------------------------------------------------------------
-  async function discoverAvailableBlueprintModels(key) {
-    if (Array.isArray(bpState.availableGeminiModels)) {
-      return bpState.availableGeminiModels;
-    }
-    try {
-      const resp = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`
-      );
-      if (!resp.ok) return null;
-      const data = await resp.json();
-      const liveNames = (data.models || [])
-        .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
-        .map((m) => String(m.name || '').replace(/^models\//, ''))
-        .filter(Boolean);
-
-      if (liveNames.length > 0) {
-        bpState.availableGeminiModels = liveNames;
-        return liveNames;
-      }
-    } catch {}
-    return null;
-  }
-
   async function callGeminiForBlueprints(contents) {
-    const key = typeof getCleanApiKey === 'function' ? getCleanApiKey() : '';
-    if (!key) {
+    if (typeof callGeminiWithFallback !== 'function') {
       return {
         ok: false,
-        errorReason: 'No Gemini API Key configured (Admin → OCR API Key Setup).'
+        errorReason: 'Server Gemini proxy (callGeminiWithFallback) is not available.'
       };
     }
 
     const pref = getBlueprintModelPreference();
-    let candidates =
-      pref && pref !== 'auto'
-        ? [pref, ...BLUEPRINT_GEMINI_MODEL_CHAIN.filter((m) => m !== pref)]
-        : [...BLUEPRINT_GEMINI_MODEL_CHAIN];
-
-    const liveModels = await discoverAvailableBlueprintModels(key);
-    if (Array.isArray(liveModels) && liveModels.length > 0) {
-      const liveSet = new Set(liveModels);
-      const filteredChain = candidates.filter((m) => liveSet.has(m) || (pref !== 'auto' && m === pref));
-      const extraProModels = liveModels.filter(
-        (m) => /gemini-(4|3\.1|3|2\.5)-(neon|carbon|hydrogen|argon|pro)/i.test(m) && !filteredChain.includes(m)
-      );
-      const extraFlashModels = liveModels.filter(
-        (m) => /gemini-(3\.8|3|2\.5)-flash/i.test(m) && !filteredChain.includes(m)
-      );
-      const merged = [...filteredChain, ...extraProModels, ...extraFlashModels];
-      if (merged.length > 0) {
-        candidates = merged;
-      }
+    const proxyOpts = { strictHydrogen: false };
+    if (pref && pref !== 'auto') {
+      proxyOpts.preferredModel = pref;
+      proxyOpts.model = pref;
     }
 
-    if (bpState.cachedBlueprintModel && candidates.includes(bpState.cachedBlueprintModel)) {
-      candidates = [
-        bpState.cachedBlueprintModel,
-        ...candidates.filter((m) => m !== bpState.cachedBlueprintModel)
-      ];
-    }
-
-    const errors = [];
-
-    const postModel = async (modelName, includeThinking) => {
-      const isGemini4 = /^gemini-4-/i.test(modelName);
+    const buildPayload = (includeSchema) => {
       const generationConfig = {
         responseMimeType: 'application/json',
-        responseSchema: CALLOUT_RESPONSE_SCHEMA,
         maxOutputTokens: 16384
       };
-
-      if (isGemini4 && includeThinking) {
-        generationConfig.thinkingConfig = { thinkingLevel: 'medium' };
+      if (includeSchema) {
+        generationConfig.responseSchema = CALLOUT_RESPONSE_SCHEMA;
       }
-
-      const payload = { contents, generationConfig };
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(key)}`;
-
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 45000);
-
-      try {
-        const resp = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-          signal: controller.signal
-        });
-        clearTimeout(timer);
-        const data = await resp.json().catch(() => ({}));
-        return { resp, data };
-      } catch (fetchErr) {
-        clearTimeout(timer);
-        throw fetchErr;
-      }
+      return { contents, generationConfig };
     };
 
-    for (const modelName of candidates) {
-      try {
-        let { resp, data } = await postModel(modelName, true);
+    try {
+      let res = await callGeminiWithFallback(buildPayload(true), proxyOpts);
 
-        if (!resp.ok && resp.status === 400 && /thinking/i.test(String(data?.error?.message || ''))) {
-          ({ resp, data } = await postModel(modelName, false));
-        }
-
-        if (resp.ok && data?.candidates?.length) {
-          bpState.cachedBlueprintModel = modelName;
-          return { ok: true, data, modelUsed: modelName };
-        }
-
-        const errMsg = data?.error?.message || `HTTP ${resp.status}`;
-        errors.push(`${modelName}: ${errMsg}`);
-
-        if (bpState.cachedBlueprintModel === modelName) {
-          bpState.cachedBlueprintModel = null;
-        }
-      } catch (fetchErr) {
-        const msg = fetchErr.name === 'AbortError' ? 'Timed out (45s)' : (fetchErr.message || 'Network error');
-        errors.push(`${modelName}: ${msg}`);
-        if (bpState.cachedBlueprintModel === modelName) {
-          bpState.cachedBlueprintModel = null;
-        }
+      if (!res?.ok && /schema|400|invalid/i.test(String(res?.errorReason || ''))) {
+        res = await callGeminiWithFallback(buildPayload(false), proxyOpts);
       }
-    }
 
-    return { ok: false, errorReason: errors.slice(0, 3).join(' | ') };
+      if (res?.ok && res.data?.candidates?.length) {
+        const modelUsed = res.modelUsed || res.model || 'gemini-proxy';
+        bpState.cachedBlueprintModel = modelUsed;
+        return { ok: true, data: res.data, modelUsed };
+      }
+
+      return {
+        ok: false,
+        errorReason: res?.errorReason || 'Server Gemini proxy failed for blueprint scan.'
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        errorReason: err?.message || 'Blueprint AI scan request failed.'
+      };
+    }
   }
 
   function extractSheetCodesFromFilename(filename) {
@@ -1891,10 +1802,10 @@
   }
 
   async function scanPageGeminiVisionTiled(page, siblingIndex, onProgress) {
-    if (typeof getCleanApiKey === 'function' && !getCleanApiKey()) {
+    if (typeof callGeminiWithFallback !== 'function') {
       return {
         ok: false,
-        reason: 'Gemini OCR API key not configured (Admin → OCR API Key Setup).',
+        reason: 'Server Gemini proxy (callGeminiWithFallback) is not available.',
         detections: [],
         modelUsed: ''
       };
@@ -2035,14 +1946,8 @@ STRICT RULES:
     };
 
     try {
-      if (!bpState.cachedBlueprintModel) {
-        await scanSingleTile(tiles[0]);
-        await Promise.all([scanSingleTile(tiles[1]), scanSingleTile(tiles[2])]);
-        await scanSingleTile(tiles[3]);
-      } else {
-        await Promise.all([scanSingleTile(tiles[0]), scanSingleTile(tiles[1])]);
-        await Promise.all([scanSingleTile(tiles[2]), scanSingleTile(tiles[3])]);
-      }
+      await Promise.all([scanSingleTile(tiles[0]), scanSingleTile(tiles[1])]);
+      await Promise.all([scanSingleTile(tiles[2]), scanSingleTile(tiles[3])]);
     } finally {
       releaseBpCanvas(fullCanvas);
     }
@@ -3055,8 +2960,8 @@ STRICT RULES:
       }
       if (adminInfo) {
         adminInfo.textContent = bpState.pendingRedirectCode
-          ? 'Redirect authorization code captured! Enter your 4-digit Admin PIN and click Connect below to finish.'
-          : 'Not connected yet. Enter your Dropbox App Key and 4-digit Admin PIN below to authorize read-only access for all ACT users.';
+          ? 'Redirect authorization code captured! Click Connect below to finish.'
+          : 'Not connected yet. Enter your Dropbox App Key below to authorize read-only access for all ACT users.';
       }
       adminDiscBtn?.classList.add('hidden');
     }
