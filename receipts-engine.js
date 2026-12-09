@@ -34,6 +34,12 @@
         amount: 'text-sky-400',
         banner: 'p-2.5 rounded-xl bg-sky-950/60 border border-sky-500/50 text-sky-200 text-xs flex items-center justify-between gap-2'
       },
+      unmatched_image: {
+        crewCard: 'bg-indigo-950/70 border-indigo-500/40 hover:bg-indigo-900',
+        adminRow: 'bg-indigo-950/70 border border-indigo-500/40 hover:bg-indigo-900',
+        amount: 'text-indigo-300',
+        banner: 'p-2.5 rounded-xl bg-indigo-950/80 border border-indigo-500/50 text-indigo-200 text-xs flex items-center justify-between gap-2'
+      },
       missing: {
         crewCard: 'bg-red-950/30 border-red-500/40 hover:bg-red-950/50',
         adminRow: 'bg-red-950/40 border border-red-500/40 hover:bg-red-950/60',
@@ -574,8 +580,7 @@
         throw new Error('PDF engine (pdf.js) failed to load. Refresh the page and try again.');
       }
       if (!window.pdfjsLib.GlobalWorkerOptions.workerSrc) {
-        window.pdfjsLib.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.js'
-;
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.js';
       }
 
       const rawBytes = new Uint8Array(await file.arrayBuffer());
@@ -1220,6 +1225,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         if (allInfo && item.reconciled_with_statement) return 'matched';
         if (allInfo && !item.reconciled_with_statement) return 'unlinked_ready';
         if (!allInfo && item.reconciled_with_statement) return 'linked_missing';
+        if (item.receipt_image) return 'unmatched_image';
         return 'missing';
       }
       return allInfo ? 'matched' : 'missing';
@@ -1241,6 +1247,12 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       }
       if (stage === 'linked_missing') {
         return { bannerClass: style.banner, text: 'ℹ Linked to Statement — Missing Required Field(s)' };
+      }
+      if (stage === 'unmatched_image') {
+        return { bannerClass: style.banner, text: '⚠ Unmatched Image — Missing Required Field(s) & Not Linked to Statement' };
+      }
+      if (currentRole === 'admin' && !item.receipt_image) {
+        return { bannerClass: style.banner, text: '⚠ Unmatched Statement Line — Missing Receipt Photo & Coding' };
       }
       return { bannerClass: style.banner, text: '⚠ Incomplete — Requires All 4 Fields + Job Name & Cost Code' };
     }
