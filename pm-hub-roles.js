@@ -5,6 +5,7 @@
 // - Paginated Supabase pulls via `fetchAllSupabaseRows`
 // - Job PM updates routed through `actUpdateJob` & `actUpdateEmployee` RPCs
 // - Reads canonical `pm_name` with fallback to Sage `project_manager`
+// - Respects per-device custom landing page (ACTNavPrefs)
 // =========================================================================
     let jobTimeEntries = [];
     let activePmPortalTab = 'docs';
@@ -435,6 +436,7 @@
       } else if (!sessionKey) {
         lastLoggedInUserSessionKey = null;
       }
+    }
 
     const _baseLoadStateFromDB = window.loadStateFromDB;
     if (typeof _baseLoadStateFromDB === 'function') {
