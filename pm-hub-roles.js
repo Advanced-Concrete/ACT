@@ -592,6 +592,22 @@
       }
 
       if (_baseSelectMenuFeature) _baseSelectMenuFeature(featureKey);
+
+      if (featureKey === 'receipts') {
+        const titleEl = document.getElementById('topBarPageTitle');
+        if (titleEl) {
+          if (effRole !== 'admin') {
+            titleEl.textContent = 'My Receipts';
+          } else if (
+            /^(Calendar|Blueprints|Company Docs|Construction Calc|Time Cards|PM Project Hub|Field Forms)$/i.test(
+              (titleEl.textContent || '').trim()
+            )
+          ) {
+            titleEl.textContent = 'Receipts & Reconciler';
+          }
+        }
+      }
+
       refreshRoleUiVisibility();
     };
     const _baseOpenAdminPage = window.openAdminPage;
