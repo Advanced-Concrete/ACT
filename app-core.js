@@ -1290,13 +1290,8 @@
           document.getElementById('topBarPageTitle').textContent = 'Receipts';
           selectMenuFeature('receipts');
         } else {
-          openTimeCardsLandingPage('timecards');
-          setTimeout(() => {
-            const tkView = document.getElementById('viewTimekeeping');
-            if (currentRole !== 'admin' && !employeeHasAssignedCard(activeCrewEmployeeId) && (!tkView || tkView.classList.contains('hidden'))) {
-              openTimeCardsLandingPage('timecards');
-            }
-          }, 150);
+          selectMenuFeature('blueprints');  
+          }
         }
       }
 
