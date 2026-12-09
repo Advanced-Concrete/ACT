@@ -11,6 +11,8 @@
     let activePmPortalTab = 'docs';
     let adminViewingPersonalCard = false;
     let lastLoggedInUserSessionKey = null;
+    // Flip to false when Time Cards is ready to roll out to non-admin users
+    window.ACT_TIME_CARDS_ADMIN_ONLY = true;
 
     const USER_ROLE_LABELS = {
       admin:      { label: 'Administrator',   short: 'Admin',      badgeClass: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40', textClass: 'text-emerald-400' },
@@ -391,7 +393,7 @@
       if (!isAdmin) closePmManageMenu();
     }
 
-    function refreshRoleUiVisibility() {
+   function refreshRoleUiVisibility() {
       ensureMenuButtonsExist();
       ensureCleanPmPortalLayout();
       stripPayrollUiFromPmHub();
@@ -399,8 +401,10 @@
       const emp = (state.employees || []).find(e => e.id === activeCrewEmployeeId);
       const roleInfo = USER_ROLE_LABELS[effRole] || USER_ROLE_LABELS.crew;
       const isAdmin = (effRole === 'admin');
-      const isAssignedPmOnAnyJob = emp && (state.jobs || []).some(j => jobMatchesEmployeePm(j, emp));
-      const isPmOrSupv = (effRole === 'pm' || effRole === 'supervisor' || isAssignedPmOnAnyJob);
+      const isPm = (effRole === 'pm');
+      const isSupervisor = (effRole === 'supervisor');
+      const canAccessPmHub = isAdmin || isPm;
+      const canAccessTimecards = isAdmin || !window.ACT_TIME_CARDS_ADMIN_ONLY;
 
       if (isAdmin && typeof currentRole !== 'undefined' && currentRole === 'crew') {
         currentRole = 'admin';
@@ -445,16 +449,24 @@
 
       const pmBtn = document.getElementById('menuFeatPmPortal');
       if (pmBtn) {
-        pmBtn.classList.toggle('hidden', !(isAdmin || isPmOrSupv));
+        pmBtn.classList.toggle('hidden', !canAccessPmHub);
+      }
+      if (!canAccessPmHub) {
+        document.getElementById('viewPmPortal')?.classList.add('hidden');
       }
 
       const tcBtn = document.getElementById('menuFeatTimecards');
-      if (tcBtn) tcBtn.classList.remove('hidden');
+      if (tcBtn) {
+        tcBtn.classList.toggle('hidden', !canAccessTimecards);
+      }
+      if (!canAccessTimecards) {
+        document.getElementById('viewTimekeeping')?.classList.add('hidden');
+      }
 
       const allowCrewForms = localStorage.getItem('fieldops_allow_crew_forms') === 'true';
       const formsBtn = document.getElementById('menuFeatForms');
       if (formsBtn) {
-        formsBtn.classList.toggle('hidden', !(isAdmin || isPmOrSupv || allowCrewForms));
+        formsBtn.classList.toggle('hidden', !(isAdmin || isPm || isSupervisor || allowCrewForms));
       }
 
       const loginView = document.getElementById('loginScreen');
@@ -465,7 +477,7 @@
       if (sessionKey && sessionKey !== lastLoggedInUserSessionKey) {
         lastLoggedInUserSessionKey = sessionKey;
         const hasCustomLanding = Boolean(window.ACTNavPrefs?.hasCustomLanding?.());
-        if (!hasCustomLanding && !isAdmin && (effRole === 'pm' || isAssignedPmOnAnyJob)) {
+        if (!hasCustomLanding && !isAdmin && isPm) {
           setTimeout(() => selectMenuFeature('pm_portal'), 50);
         }
       } else if (!sessionKey) {
@@ -512,35 +524,52 @@
       if (pmSection) pmSection.classList.add('hidden');
 
       const effRole = getActiveUserEffectiveRole();
-      const emp = (state.employees || []).find(e => e.id === activeCrewEmployeeId);
-      const isAssignedPm = emp && (state.jobs || []).some(j => jobMatchesEmployeePm(j, emp));
 
-      if (featureKey === 'pm_portal' || featureKey === 'timecards') {
-        if (effRole !== 'admin' && effRole !== 'pm' && effRole !== 'supervisor' && !isAssignedPm) {
+      if (featureKey === 'pm_portal') {
+        if (effRole !== 'admin' && effRole !== 'pm') {
           closeSideMenu();
-          return showSimpleToast('PM Project Hub requires PM, Supervisor, or Admin level', true);
+          return showSimpleToast('PM Project Hub is only available to Project Managers and Admins', true);
         }
         ensureCleanPmPortalLayout();
-        const hubLabel = effRole === 'supervisor' ? 'Supervisor Job Hub' : 'PM Project Hub';
-        const viewMeta = {
-          pm_portal: { top: hubLabel,     eye: 'Project Workspace', h1: hubLabel,     tab: 'docs' },
-          timecards: { top: 'Time Cards', eye: 'Crew Timekeeping',  h1: 'Time Cards', tab: 'hours' }
-        };
-        const cfg = viewMeta[featureKey] || viewMeta.pm_portal;
-        activePmPortalTab = cfg.tab;
+        activePmPortalTab = 'docs';
 
-        document.getElementById('topBarPageTitle').textContent = cfg.top;
+        document.getElementById('topBarPageTitle').textContent = 'PM Project Hub';
         const eyeEl = document.getElementById('pmHubEyebrow');
         const h1El = document.getElementById('pmHubMainHeading');
-        if (eyeEl) eyeEl.textContent = cfg.eye;
-        if (h1El) h1El.textContent = cfg.h1;
+        if (eyeEl) eyeEl.textContent = 'Project Workspace';
+        if (h1El) h1El.textContent = 'PM Project Hub';
 
         document.getElementById('viewCrew')?.classList.add('hidden');
         document.getElementById('viewAdmin')?.classList.add('hidden');
         document.getElementById('viewOtherModule')?.classList.add('hidden');
         if (pmSection) pmSection.classList.remove('hidden');
         closeSideMenu();
-        switchPmPortalTab(cfg.tab);
+        switchPmPortalTab('docs');
+        initPmPortalView();
+        syncActiveDrawerFeatureHighlight();
+        return;
+      }
+
+      if (featureKey === 'timecards') {
+        if (window.ACT_TIME_CARDS_ADMIN_ONLY && effRole !== 'admin') {
+          closeSideMenu();
+          return showSimpleToast('Time Cards is currently limited to Administrators', true);
+        }
+        ensureCleanPmPortalLayout();
+        activePmPortalTab = 'hours';
+
+        document.getElementById('topBarPageTitle').textContent = 'Time Cards';
+        const eyeEl = document.getElementById('pmHubEyebrow');
+        const h1El = document.getElementById('pmHubMainHeading');
+        if (eyeEl) eyeEl.textContent = 'Crew Timekeeping';
+        if (h1El) h1El.textContent = 'Time Cards';
+
+        document.getElementById('viewCrew')?.classList.add('hidden');
+        document.getElementById('viewAdmin')?.classList.add('hidden');
+        document.getElementById('viewOtherModule')?.classList.add('hidden');
+        if (pmSection) pmSection.classList.remove('hidden');
+        closeSideMenu();
+        switchPmPortalTab('hours');
         initPmPortalView();
         syncActiveDrawerFeatureHighlight();
         return;
@@ -565,7 +594,6 @@
       if (_baseSelectMenuFeature) _baseSelectMenuFeature(featureKey);
       refreshRoleUiVisibility();
     };
-
     const _baseOpenAdminPage = window.openAdminPage;
     window.openAdminPage = function(pageKey) {
       adminViewingPersonalCard = false;
