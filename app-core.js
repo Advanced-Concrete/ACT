@@ -147,7 +147,6 @@
         const cleanPayload = { ...(payload || {}) };
         if (cleanPayload.generationConfig && typeof cleanPayload.generationConfig === 'object') {
           cleanPayload.generationConfig = { ...cleanPayload.generationConfig };
-          delete cleanPayload.generationConfig.thinkingConfig;
         }
 
         const proxyUrl = getGeminiProxyUrl();
