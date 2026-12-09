@@ -292,17 +292,81 @@
       if (typeof openAdminPage === 'function') openAdminPage('employees');
     };
 
-    // 2. Ensure Top Quick-Switch Bar Exists for PMs & Supervisors
+    // 2. Remove legacy Quick-Switch Bar & sync drawer labels/highlights
     function ensureMenuButtonsExist() {
       stripPayrollUiFromPmHub();
+      document.getElementById('roleWorkspaceQuickBar')?.remove();
+    }
 
-      const mainEl = document.querySelector('main');
-      if (mainEl && !document.getElementById('roleWorkspaceQuickBar')) {
-        const bar = document.createElement('div');
-        bar.id = 'roleWorkspaceQuickBar';
-        bar.className = 'hidden mb-3 bg-slate-900 border border-slate-800 rounded-xl p-2.5 flex flex-wrap items-center justify-between gap-2';
-        mainEl.insertBefore(bar, mainEl.firstChild);
+    function updateReceiptsMenuButtonLabel(isAdmin) {
+      const btn = document.getElementById('menuFeatReceipts');
+      if (!btn) return;
+      const targetLabel = isAdmin ? 'Receipts & Reconciler' : 'My Receipts';
+
+      const leafSpan = Array.from(btn.querySelectorAll('span')).find(
+        (s) =>
+          !s.querySelector('svg') &&
+          !s.closest('.act-feat-edit-controls') &&
+          /receipts/i.test(s.textContent || '')
+      );
+      if (leafSpan) {
+        leafSpan.textContent = targetLabel;
+        return;
       }
+
+      const container = btn.querySelector(':scope > span') || btn;
+      for (const node of Array.from(container.childNodes)) {
+        if (node.nodeType === Node.TEXT_NODE && /receipts/i.test(node.textContent || '')) {
+          node.textContent = ` ${targetLabel}`;
+          return;
+        }
+      }
+    }
+
+    function syncActiveDrawerFeatureHighlight() {
+      const isVisibleEl = (id) => {
+        const el = document.getElementById(id);
+        return Boolean(el && !el.classList.contains('hidden'));
+      };
+
+      const isAdmin = getActiveUserEffectiveRole() === 'admin';
+      let activeBtnId = '';
+
+      if (isVisibleEl('viewBlueprints')) activeBtnId = 'menuFeatBlueprints';
+      else if (isVisibleEl('viewCompanyCalendar')) activeBtnId = 'menuFeatCalendar';
+      else if (isVisibleEl('viewCompanyDocuments')) activeBtnId = 'menuFeatDocuments';
+      else if (isVisibleEl('viewConcreteCalc')) activeBtnId = 'menuFeatCalc';
+      else if (isVisibleEl('viewTimekeeping')) activeBtnId = 'menuFeatTimecards';
+      else if (isVisibleEl('viewOtherModule')) activeBtnId = 'menuFeatForms';
+      else if (isVisibleEl('viewPmPortal')) {
+        const title = (document.getElementById('topBarPageTitle')?.textContent || '').trim();
+        activeBtnId = title === 'Time Cards' ? 'menuFeatTimecards' : 'menuFeatPmPortal';
+      } else if (isVisibleEl('viewCrew')) {
+        activeBtnId = (isAdmin && adminViewingPersonalCard) ? 'menuFeatMyPersonalCard' : 'menuFeatReceipts';
+      }
+
+      const activeClasses = ['bg-emerald-500/15', 'text-emerald-300', 'border-emerald-500/40', 'font-bold'];
+      const clearClasses = [
+        'bg-emerald-500/10', 'bg-emerald-500/15', 'bg-emerald-500/20',
+        'bg-indigo-500/15', 'bg-indigo-500/20', 'bg-sky-500/15',
+        'bg-slate-800', 'bg-slate-800/50', 'bg-slate-800/60', 'bg-slate-800/70', 'bg-slate-800/80',
+        'border-emerald-500/30', 'border-emerald-500/40', 'border-emerald-500/50',
+        'border-indigo-500/30', 'border-sky-500/30', 'border-slate-700', 'border-slate-700/60', 'border-slate-800',
+        'text-emerald-300', 'text-emerald-400', 'text-indigo-300', 'text-sky-300', 'text-white',
+        'font-bold'
+      ];
+
+      document.querySelectorAll('button[id^="menuFeat"]').forEach((btn) => {
+        if (btn.id === 'menuFeatPayroll') return;
+        btn.classList.remove(...clearClasses);
+        btn.classList.add('border');
+        if (activeBtnId && btn.id === activeBtnId) {
+          btn.classList.remove('border-transparent', 'text-slate-300', 'font-semibold');
+          btn.classList.add(...activeClasses);
+        } else {
+          btn.classList.add('border-transparent', 'text-slate-300', 'font-semibold');
+        }
+      });
     }
 
     window.openMyPersonalCardView = function() {
@@ -315,6 +379,7 @@
       document.getElementById('topBarPageTitle').textContent = emp ? 'My Card' : 'My Card & Receipts';
       closeSideMenu();
       if (typeof renderCrewView === 'function') renderCrewView();
+      syncActiveDrawerFeatureHighlight();
     };
 
     function syncPmHubAdminControls() {
@@ -342,6 +407,7 @@
       }
 
       syncPmHubAdminControls();
+      updateReceiptsMenuButtonLabel(isAdmin);
 
       const drawerRoleEl = document.getElementById('drawerUserRole');
       if (drawerRoleEl) {
@@ -391,39 +457,8 @@
         formsBtn.classList.toggle('hidden', !(isAdmin || isPmOrSupv || allowCrewForms));
       }
 
-      // Compact Quick-Switch Bar for PMs & Supervisors
-      const quickBar = document.getElementById('roleWorkspaceQuickBar');
       const loginView = document.getElementById('loginScreen');
       const isLoggedOut = loginView && !loginView.classList.contains('hidden');
-
-      if (quickBar) {
-        if (!isLoggedOut && !isAdmin && isPmOrSupv && emp) {
-          const empCards = (state.cards || []).filter(c => (c.assigned_employee_id || c.employee_id) === emp.id);
-          const cNum = empCards.length ? String(empCards[0].last_four || empCards[0].last4 || '').trim() : '';
-          quickBar.classList.remove('hidden');
-          quickBar.innerHTML = `
-            <div class="flex items-center gap-2 min-w-0">
-              <span class="px-2 py-0.5 rounded border text-[10px] font-extrabold shrink-0 ${roleInfo.badgeClass}">${roleInfo.short}</span>
-              <span class="text-xs font-bold text-white truncate">${escPmHtml(emp.full_name)}</span>
-            </div>
-            <div class="flex items-center gap-1.5">
-              <button type="button" onclick="selectMenuFeature('pm_portal')" class="h-8 px-2.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-extrabold text-xs">
-                PM Hub
-              </button>
-              ${cNum ? `
-                <button type="button" onclick="openMyPersonalCardView()" class="h-8 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 font-bold text-xs">
-                  My Card •••• ${escPmHtml(cNum)}
-                </button>
-              ` : ''}
-              <button type="button" onclick="selectMenuFeature('forms')" class="h-8 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-bold text-xs">
-                Forms
-              </button>
-            </div>
-          `;
-        } else {
-          quickBar.classList.add('hidden');
-        }
-      }
 
       // Auto-route Project Managers to their PM Project Hub when they first log in (unless custom landing saved)
       const sessionKey = isLoggedOut ? null : `${effRole}_${activeCrewEmployeeId || 'root'}`;
@@ -436,6 +471,8 @@
       } else if (!sessionKey) {
         lastLoggedInUserSessionKey = null;
       }
+
+      syncActiveDrawerFeatureHighlight();
     }
 
     const _baseLoadStateFromDB = window.loadStateFromDB;
@@ -462,6 +499,7 @@
       if (adminViewingPersonalCard && getActiveUserEffectiveRole() === 'admin' && activeCrewEmployeeId) {
         document.getElementById('viewAdmin')?.classList.add('hidden');
         document.getElementById('viewCrew')?.classList.remove('hidden');
+        syncActiveDrawerFeatureHighlight();
       }
     };
 
@@ -504,6 +542,7 @@
         closeSideMenu();
         switchPmPortalTab(cfg.tab);
         initPmPortalView();
+        syncActiveDrawerFeatureHighlight();
         return;
       }
 
@@ -519,6 +558,7 @@
         showFormsSubView('list');
         loadFormTemplatesFromSupabase();
         closeSideMenu();
+        syncActiveDrawerFeatureHighlight();
         return;
       }
 
