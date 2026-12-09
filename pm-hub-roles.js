@@ -69,6 +69,17 @@
       return 'crew';
     }
 
+    function hasAssignedCompanyCard(emp) {
+      const empId = emp?.id || (typeof activeCrewEmployeeId !== 'undefined' ? activeCrewEmployeeId : null);
+      if (!empId) return false;
+      if (typeof employeeHasAssignedCard === 'function') {
+        return Boolean(employeeHasAssignedCard(empId));
+      }
+      return (state.cards || []).some(
+        c => (c.assigned_employee_id || c.employee_id) === empId && c.active !== false
+      );
+    }
+
     function resolveRecordJobInfo(rec) {
       if (!rec) return { jobId: '', jobName: '' };
       const rawCandidates = [
@@ -384,6 +395,9 @@
 
     window.openMyPersonalCardView = function() {
       adminViewingPersonalCard = true;
+      window.ACTBlueprints?.close?.();
+      window.ACTCalendar?.close?.();
+      window.ACTDocuments?.close?.();
       document.getElementById('viewPmPortal')?.classList.add('hidden');
       document.getElementById('viewOtherModule')?.classList.add('hidden');
       document.getElementById('viewAdmin')?.classList.add('hidden');
@@ -404,7 +418,7 @@
       if (!isAdmin) closePmManageMenu();
     }
 
-   function refreshRoleUiVisibility() {
+    function refreshRoleUiVisibility() {
       ensureMenuButtonsExist();
       ensureCleanPmPortalLayout();
       stripPayrollUiFromPmHub();
@@ -416,13 +430,7 @@
       const isSupervisor = (effRole === 'supervisor');
       const canAccessPmHub = isAdmin || isPm;
       const canAccessTimecards = isAdmin || !window.ACT_TIME_CARDS_ADMIN_ONLY;
-        const receiptsBtn = document.getElementById('menuFeatReceipts');
-        if (receiptsBtn) {
-          receiptsBtn.classList.toggle('hidden', effRole === 'crew');
-        }
-        if (effRole === 'crew') {
-             document.getElementById('viewCrew')?.classList.add('hidden');
-        }
+      const canAccessReceipts = isAdmin || hasAssignedCompanyCard(emp);
 
       if (isAdmin && typeof currentRole !== 'undefined' && currentRole === 'crew') {
         currentRole = 'admin';
@@ -430,6 +438,14 @@
 
       syncPmHubAdminControls();
       updateReceiptsMenuButtonLabel(isAdmin);
+
+      const receiptsBtn = document.getElementById('menuFeatReceipts');
+      if (receiptsBtn) {
+        receiptsBtn.classList.toggle('hidden', !canAccessReceipts);
+      }
+      if (!canAccessReceipts) {
+        document.getElementById('viewCrew')?.classList.add('hidden');
+      }
 
       const drawerRoleEl = document.getElementById('drawerUserRole');
       if (drawerRoleEl) {
@@ -542,6 +558,8 @@
       if (pmSection) pmSection.classList.add('hidden');
 
       const effRole = getActiveUserEffectiveRole();
+      const emp = (state.employees || []).find(e => e.id === activeCrewEmployeeId);
+      const canAccessReceipts = effRole === 'admin' || hasAssignedCompanyCard(emp);
 
       if (featureKey === 'pm_portal') {
         if (effRole !== 'admin' && effRole !== 'pm') {
@@ -608,10 +626,10 @@
         syncActiveDrawerFeatureHighlight();
         return;
       }
-        
-        if (featureKey === 'receipts' && effRole === 'crew') {
-  return window.selectMenuFeature('blueprints');
-}
+
+      if (featureKey === 'receipts' && !canAccessReceipts) {
+        return window.selectMenuFeature(effRole === 'pm' ? 'pm_portal' : 'blueprints');
+      }
 
       if (_baseSelectMenuFeature) _baseSelectMenuFeature(featureKey);
 
@@ -632,6 +650,7 @@
 
       refreshRoleUiVisibility();
     };
+
     const _baseOpenAdminPage = window.openAdminPage;
     window.openAdminPage = function(pageKey) {
       adminViewingPersonalCard = false;
