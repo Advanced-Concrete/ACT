@@ -1,9 +1,9 @@
 // =========================================================================
 // ACT MASTER - RECEIPTS UI & MODALS (receipts-ui.js)
 // Crew "My Card" screen, Tap-to-Upload missing charges, active Time Clock
-// job bridge, Duplicate Receipt warning modal, 5-bucket toggleable KPI
-// Admin Reconciler feed, shared 39 standard Sage cost codes, and Receipt
-// Inspection / Coding / Statement Assignment modal.
+// job bridge, Duplicate Receipt warning modal, compact 5-bucket toggleable
+// KPI Admin Reconciler feed, shared 39 standard Sage cost codes, and
+// Receipt Inspection / Coding / Statement Assignment modal.
 // Depends on globals from app-core.js and receipts-engine.js.
 // =========================================================================
 
@@ -83,11 +83,11 @@
     }
 
     function redFieldBadge(label) {
-      return `<span class="inline-block px-2 py-0.5 rounded bg-red-950 border border-red-500 text-red-200 font-bold text-[10px]">Missing: ${label}</span>`;
+      return `<span class="inline-block px-1.5 py-0.5 rounded bg-red-950/90 border border-red-500/70 text-red-200 font-bold text-[10px] leading-tight">Missing: ${label}</span>`;
     }
 
     function refundBadgeHtml() {
-      return `<span class="inline-block px-2 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-bold text-[10px]">REFUND / CREDIT</span>`;
+      return `<span class="inline-block px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-bold text-[10px] leading-tight">REFUND</span>`;
     }
 
     function styleFieldForOcrStatus(inputEl, isExtracted, placeholder) {
@@ -1099,33 +1099,33 @@
     }
 
     // =========================================================================
-    // 4. CREW "MY CARD" & SINGLE-PASS 5-BUCKET ADMIN RECONCILER RENDERERS
+    // 4. CREW "MY CARD" & COMPACT 5-BUCKET ADMIN RECONCILER RENDERERS
     // =========================================================================
     const ADMIN_KPI_CARD_STYLES = {
       matched: {
         label: 'Matched / Complete',
-        idle: 'text-left bg-slate-800 hover:bg-slate-700/80 border border-emerald-500/40 rounded-2xl p-3 sm:p-4 min-w-0 overflow-hidden flex flex-col justify-between transition',
-        active: 'text-left bg-slate-700/80 border-2 border-emerald-500 rounded-2xl p-3 sm:p-4 min-w-0 overflow-hidden flex flex-col justify-between shadow-lg transition'
+        idle: 'act-kpi-matched text-left bg-slate-800 hover:bg-slate-700/80 border border-emerald-500/40 rounded-xl px-3 py-2.5 min-w-0 overflow-hidden transition',
+        active: 'act-kpi-matched text-left bg-slate-700/80 border-2 border-emerald-500 rounded-xl px-3 py-2.5 min-w-0 overflow-hidden shadow-lg transition'
       },
       unlinked_ready: {
         label: 'Filled / Unlinked',
-        idle: 'text-left bg-slate-800 hover:bg-slate-700/80 border border-amber-500/50 rounded-2xl p-3 sm:p-4 min-w-0 overflow-hidden flex flex-col justify-between transition',
-        active: 'text-left bg-slate-700/80 border-2 border-amber-500 rounded-2xl p-3 sm:p-4 min-w-0 overflow-hidden flex flex-col justify-between shadow-lg transition'
+        idle: 'text-left bg-slate-800 hover:bg-slate-700/80 border border-amber-500/50 rounded-xl px-3 py-2.5 min-w-0 overflow-hidden flex flex-col justify-between gap-1.5 transition',
+        active: 'text-left bg-slate-700/80 border-2 border-amber-500 rounded-xl px-3 py-2.5 min-w-0 overflow-hidden flex flex-col justify-between gap-1.5 shadow-lg transition'
       },
       linked_missing: {
         label: 'Linked / Missing Info',
-        idle: 'text-left bg-slate-800 hover:bg-slate-700/80 border border-sky-500/40 rounded-2xl p-3 sm:p-4 min-w-0 overflow-hidden flex flex-col justify-between transition',
-        active: 'text-left bg-slate-700/80 border-2 border-sky-500 rounded-2xl p-3 sm:p-4 min-w-0 overflow-hidden flex flex-col justify-between shadow-lg transition'
+        idle: 'text-left bg-slate-800 hover:bg-slate-700/80 border border-sky-500/40 rounded-xl px-3 py-2.5 min-w-0 overflow-hidden flex flex-col justify-between gap-1.5 transition',
+        active: 'text-left bg-slate-700/80 border-2 border-sky-500 rounded-xl px-3 py-2.5 min-w-0 overflow-hidden flex flex-col justify-between gap-1.5 shadow-lg transition'
       },
       missing: {
-        label: 'Unmatched Statement Lines',
-        idle: 'text-left bg-slate-800 hover:bg-slate-700/80 border border-red-500/40 rounded-2xl p-3 sm:p-4 min-w-0 overflow-hidden flex flex-col justify-between transition',
-        active: 'text-left bg-slate-700/80 border-2 border-red-500 rounded-2xl p-3 sm:p-4 min-w-0 overflow-hidden flex flex-col justify-between shadow-lg transition'
+        label: 'Unmatched Statements',
+        idle: 'text-left bg-slate-800 hover:bg-slate-700/80 border border-red-500/40 rounded-xl px-3 py-2.5 min-w-0 overflow-hidden flex flex-col justify-between gap-1.5 transition',
+        active: 'text-left bg-slate-700/80 border-2 border-red-500 rounded-xl px-3 py-2.5 min-w-0 overflow-hidden flex flex-col justify-between gap-1.5 shadow-lg transition'
       },
       unmatched_image: {
         label: 'Unmatched Images',
-        idle: 'text-left bg-slate-800 hover:bg-slate-700/80 border border-indigo-500/40 rounded-2xl p-3 sm:p-4 min-w-0 overflow-hidden flex flex-col justify-between transition',
-        active: 'text-left bg-slate-700/80 border-2 border-indigo-500 rounded-2xl p-3 sm:p-4 min-w-0 overflow-hidden flex flex-col justify-between shadow-lg transition'
+        idle: 'text-left bg-slate-800 hover:bg-slate-700/80 border border-indigo-500/40 rounded-xl px-3 py-2.5 min-w-0 overflow-hidden flex flex-col justify-between gap-1.5 transition',
+        active: 'text-left bg-slate-700/80 border-2 border-indigo-500 rounded-xl px-3 py-2.5 min-w-0 overflow-hidden flex flex-col justify-between gap-1.5 shadow-lg transition'
       }
     };
 
@@ -1352,28 +1352,38 @@
         const amtStyle = isRefund ? 'text-sky-300' : styles.amount;
 
         return `
-          <div onclick="viewReceiptModal('${s.id}')" class="cursor-pointer p-2.5 rounded-xl border ${styles.crewCard} flex items-center justify-between gap-2 text-xs transition">
-            <div class="flex items-center gap-2.5 truncate">
-              <img src="${s.receipt_image}" class="w-10 h-10 rounded-lg object-cover border border-slate-700 shrink-0" />
-              <div class="space-y-0.5 truncate">
-                <div class="flex flex-wrap items-center gap-1.5">
+          <div onclick="viewReceiptModal('${s.id}')" class="cursor-pointer p-2.5 rounded-xl border ${styles.crewCard} flex items-center gap-2.5 text-xs transition active:scale-[0.99]">
+            <img src="${s.receipt_image}" class="w-11 h-11 rounded-lg object-cover border border-slate-700 shrink-0 bg-black" />
+            <div class="flex-1 min-w-0 space-y-1">
+              <div class="flex items-baseline justify-between gap-2">
+                <div class="min-w-0 truncate">
                   ${fields.vendor ? `<span class="font-bold text-white">${escCoreHtml(fields.vendor)}</span>` : redFieldBadge('Vendor')}
-                  ${isRefund ? refundBadgeHtml() : ''}
-                  ${stage === 'unlinked_ready' ? `<span class="inline-block px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold text-[10px]">Awaiting Statement</span>` : ''}
-                  ${stage === 'linked_missing' ? `<span class="inline-block px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-bold text-[10px]">Linked to Statement</span>` : ''}
-                  ${stage === 'unmatched_image' ? `<span class="inline-block px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/40 text-indigo-200 font-bold text-[10px]">Unmatched Image</span>` : ''}
                 </div>
-                <div class="text-[11px] text-slate-400 flex flex-wrap gap-1 items-center">
-                  ${fields.date ? `<span>${fields.date}</span>` : redFieldBadge('Date')}
-                  ${fields.last4 ? `<span>• •••• ${fields.last4}</span>` : redFieldBadge('Card #')}
+                <div class="shrink-0">
+                  ${fields.amount !== null && fields.amount !== undefined
+                    ? `<span class="font-mono font-extrabold ${amtStyle}">${formatSignedCurrency(fields.amount)}</span>`
+                    : redFieldBadge('Total $')
+                  }
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                ${fields.date ? `<span class="font-mono text-slate-300">${fields.date}</span>` : redFieldBadge('Date')}
+                ${fields.last4 ? `<span>• •••• ${fields.last4}</span>` : redFieldBadge('Card #')}
+                ${isRefund ? refundBadgeHtml() : ''}
+                ${stage === 'unlinked_ready' ? `<span class="inline-block px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold text-[10px]">Awaiting Stmt</span>` : ''}
+                ${stage === 'linked_missing' ? `<span class="inline-block px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-bold text-[10px]">Linked</span>` : ''}
+                ${stage === 'unmatched_image' ? `<span class="inline-block px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/40 text-indigo-200 font-bold text-[10px]">Unmatched</span>` : ''}
+              </div>
+              ${(!job || !cc) ? `
+                <div class="flex flex-wrap items-center gap-1">
                   ${!job ? redFieldBadge('Job') : ''}
                   ${!cc ? redFieldBadge('Cost Code') : ''}
                 </div>
-              </div>
-            </div>
-            <div class="flex items-center gap-2 shrink-0">
-              ${fields.amount !== null && fields.amount !== undefined ? `<span class="font-mono font-bold ${amtStyle}">${formatSignedCurrency(fields.amount)}</span>` : redFieldBadge('Total $')}
-              <span class="px-2 py-1 rounded bg-slate-800 text-slate-300 text-[11px] font-semibold">Inspect</span>
+              ` : `
+                <div class="text-[11px] text-emerald-300/90 font-medium truncate">
+                  ${escCoreHtml(job.name)} <span class="text-slate-500">•</span> <span class="text-indigo-300">${escCoreHtml(formatReceiptCcLabel(cc))}</span>
+                </div>
+              `}
             </div>
           </div>
         `;
@@ -1381,17 +1391,6 @@
     }
 
     window.renderReceiptsAdminView = function renderReceiptsAdminView() {
-      const rescanBtn = document.getElementById('btnRescanAllReceipts');
-      if (rescanBtn && rescanBtn.parentNode && !document.getElementById('btnRematchOpenReceipts')) {
-        const rematchBtn = document.createElement('button');
-        rematchBtn.id = 'btnRematchOpenReceipts';
-        rematchBtn.type = 'button';
-        rematchBtn.onclick = reconcileOpenReceiptsNow;
-        rematchBtn.className = 'px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/40 transition';
-        rematchBtn.textContent = '⚡ Re-Match Open';
-        rescanBtn.parentNode.insertBefore(rematchBtn, rescanBtn);
-      }
-
       const knownSet = getKnownCardSet(state.cards);
       const maps = buildReceiptsLookupMaps();
 
@@ -1446,41 +1445,62 @@
         const styles = RECEIPT_STAGE_STYLES[stage] || RECEIPT_STAGE_STYLES.missing;
         const amtStyle = isRefund ? 'text-sky-300' : styles.amount;
 
+        let stagePillHtml = '';
+        if (stage === 'unlinked_ready') {
+          stagePillHtml = `<span class="inline-block px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold text-[10px] leading-tight">Awaiting Stmt</span>`;
+        } else if (stage === 'linked_missing') {
+          stagePillHtml = `<span class="inline-block px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-bold text-[10px] leading-tight">Linked</span>`;
+        } else if (stage === 'unmatched_image') {
+          stagePillHtml = `<span class="inline-block px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/40 text-indigo-200 font-bold text-[10px] leading-tight">Unmatched Img</span>`;
+        }
+
         return `
-          <div onclick="viewReceiptModal('${line.id}')" class="cursor-pointer p-3 rounded-xl ${styles.adminRow} flex flex-wrap justify-between items-center gap-2 text-xs transition">
-            <div class="flex items-center gap-3 min-w-0">
-              ${line.receipt_image
-                ? `<img src="${line.receipt_image}" class="w-11 h-11 rounded-lg object-cover border border-slate-700 shrink-0" />`
-                : `<div class="w-11 h-11 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-center text-[10px] font-bold text-red-400 shrink-0">NONE</div>`
-              }
-              <div class="space-y-1 min-w-0">
-                <div class="flex flex-wrap items-center gap-1.5">
-                  ${fields.vendor ? `<span class="font-bold text-white">${escCoreHtml(fields.vendor)}</span>` : redFieldBadge('Vendor')}
-                  ${fields.last4 ? `<span class="text-slate-300">(•••• ${fields.last4}${emp ? ' — ' + escCoreHtml(emp.full_name) : ''})</span>` : redFieldBadge('Card Last 4')}
-                  ${isRefund ? refundBadgeHtml() : ''}
-                  ${stage === 'unlinked_ready' ? `<span class="inline-block px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold text-[10px]">Awaiting Statement Link</span>` : ''}
-                  ${stage === 'linked_missing' ? `<span class="inline-block px-2 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-bold text-[10px]">Linked to Statement</span>` : ''}
-                  ${stage === 'unmatched_image' ? `<span class="inline-block px-2 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/40 text-indigo-200 font-bold text-[10px]">Unmatched Image</span>` : ''}
+          <div onclick="viewReceiptModal('${line.id}')" class="cursor-pointer p-2.5 sm:p-3 rounded-xl ${styles.adminRow} flex items-center gap-3 text-xs transition active:scale-[0.99]">
+            ${line.receipt_image
+              ? `<img src="${line.receipt_image}" class="w-12 h-12 rounded-lg object-cover border border-slate-700 shrink-0 bg-black" />`
+              : `<div class="w-12 h-12 rounded-lg bg-slate-900 border border-red-500/40 flex items-center justify-center text-[10px] font-extrabold text-red-400 shrink-0">NONE</div>`
+            }
+            <div class="flex-1 min-w-0 space-y-1">
+              <div class="flex items-baseline justify-between gap-2">
+                <div class="min-w-0 truncate">
+                  ${fields.vendor ? `<span class="font-bold text-white text-xs sm:text-sm">${escCoreHtml(fields.vendor)}</span>` : redFieldBadge('Vendor')}
                 </div>
-                <div class="text-[11px] text-slate-400 flex flex-wrap items-center gap-1.5">
-                  ${fields.date ? `<span>${fields.date}</span>` : redFieldBadge('Date')}
-                  ${job ? `<span class="text-emerald-300 font-semibold">• ${escCoreHtml(job.name)}${job.isCustom ? ' (Manual)' : ''}</span>` : redFieldBadge('Job Name')}
-                  ${cc ? `<span class="text-indigo-300 font-semibold">• ${escCoreHtml(formatReceiptCcLabel(cc))}</span>` : redFieldBadge('Cost Code')}
+                <div class="shrink-0">
+                  ${fields.amount !== null && fields.amount !== undefined
+                    ? `<span class="font-mono font-extrabold text-sm ${amtStyle}">${formatSignedCurrency(fields.amount)}</span>`
+                    : redFieldBadge('Total $')
+                  }
                 </div>
               </div>
+
+              <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-400">
+                ${fields.date ? `<span class="font-mono text-slate-300">${fields.date}</span>` : redFieldBadge('Date')}
+                ${fields.last4
+                  ? `<span class="truncate">• •••• ${fields.last4}${emp ? ' — ' + escCoreHtml(emp.full_name) : ''}</span>`
+                  : redFieldBadge('Card #')
+                }
+                ${isRefund ? refundBadgeHtml() : ''}
+                ${stagePillHtml}
+              </div>
+
+              <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+                ${job
+                  ? `<span class="text-emerald-300 font-semibold truncate">${escCoreHtml(job.name)}${job.isCustom ? ' (Manual)' : ''}</span>`
+                  : redFieldBadge('Job')
+                }
+                ${job && cc ? `<span class="text-slate-500">•</span>` : ''}
+                ${cc
+                  ? `<span class="text-indigo-300 font-semibold truncate">${escCoreHtml(formatReceiptCcLabel(cc))}</span>`
+                  : redFieldBadge('Cost Code')
+                }
+              </div>
             </div>
-            <div class="flex items-center gap-2.5 shrink-0">
-              ${fields.amount !== null && fields.amount !== undefined
-                ? `<span class="font-mono font-bold text-sm ${amtStyle}">${formatSignedCurrency(fields.amount)}</span>`
-                : redFieldBadge('Total $')
-              }
-              <button onclick="event.stopPropagation(); viewReceiptModal('${line.id}')" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs border border-slate-700">
-                ${line.receipt_image ? 'Inspect / Assign' : 'Edit / Code'}
-              </button>
-            </div>
+            <svg class="w-4 h-4 text-slate-500 shrink-0 hidden sm:block" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/>
+            </svg>
           </div>
         `;
-      }).join('') || `<div class="bg-slate-800 border border-slate-700 rounded-2xl p-6 text-center text-xs text-slate-400">No items match this view.</div>`;
+      }).join('') || `<div class="bg-slate-800 border border-slate-700 rounded-xl p-6 text-center text-xs text-slate-400">No items match this view.</div>`;
     };
 
     // =========================================================================
