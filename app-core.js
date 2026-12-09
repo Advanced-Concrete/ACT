@@ -1147,20 +1147,19 @@
      const isAdmin = typeof getActiveUserEffectiveRole === 'function'
         ? getActiveUserEffectiveRole() === 'admin'
         : (typeof currentRole !== 'undefined' && currentRole === 'admin');
+      const hasCustomLanding = Boolean(window.ACTNavPrefs?.hasCustomLanding?.());
 
       if (window.ACT_TIME_CARDS_ADMIN_ONLY !== false && !isAdmin) {
         window._actPendingTimecardsTab = null;
-        if (typeof window.selectMenuFeature === 'function') {
+        if (!hasCustomLanding && typeof window.selectMenuFeature === 'function') {
           window.selectMenuFeature('blueprints');
         }
-      } else {
+      } else if (!hasCustomLanding) {
         window._actPendingTimecardsTab = targetTab;
         if (typeof window.selectMenuFeature === 'function') {
           window.selectMenuFeature('timecards', targetTab);
         }
       }
-      closeSideMenu();
-    }
 
     function installReceiptsAccessGuard() {
       if (typeof window.selectMenuFeature !== 'function' || window.selectMenuFeature._actCardGuardWrapped) return;
