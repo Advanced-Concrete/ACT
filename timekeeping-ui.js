@@ -3829,15 +3829,31 @@
     }
   }
 
-  // =========================================================================
+ // =========================================================================
   // 7. ACT NAVIGATION, ROLE MENU VISIBILITY & KIOSK BACK GUARD
   // =========================================================================
-  function unhideTimecardsMenuForAllRoles() {
+  function canAccessTimecards() {
+    if (E()?.state?.kioskLocked) return true;
+    if (window.ACT_TIME_CARDS_ADMIN_ONLY === false) return true;
+    return roleInfo().isAdmin;
+  }
+
+  function syncTimecardsMenuVisibility() {
+    const allowed = canAccessTimecards();
     const tcBtn = document.getElementById('menuFeatTimecards');
-    if (tcBtn) tcBtn.classList.remove('hidden');
+    if (tcBtn) tcBtn.classList.toggle('hidden', !allowed);
+    if (!allowed && ui.isOpen) {
+      closeTimekeepingView();
+    }
   }
 
   function openTimekeepingView(targetTab) {
+    if (!canAccessTimecards()) {
+      if (typeof closeSideMenu === 'function') closeSideMenu();
+      toast('Time Cards is currently limited to Administrators.', true);
+      return;
+    }
+
     window.ACTBlueprints?.close?.();
     window.ACTCalendar?.close?.();
     window.ACTDocuments?.close?.();
@@ -3952,7 +3968,7 @@
     if (typeof prevRefreshRole === 'function') {
       window.refreshRoleUiVisibility = function () {
         const res = prevRefreshRole.apply(this, arguments);
-        unhideTimecardsMenuForAllRoles();
+        syncTimecardsMenuVisibility();
         return res;
       };
     }
@@ -3961,7 +3977,7 @@
     if (typeof prevTopBar === 'function') {
       window.updateTopBarIndicators = function () {
         const res = prevTopBar.apply(this, arguments);
-        unhideTimecardsMenuForAllRoles();
+        syncTimecardsMenuVisibility();
         return res;
       };
     }
@@ -4000,7 +4016,7 @@
 
   function boot() {
     installHooks();
-    unhideTimecardsMenuForAllRoles();
+    syncTimecardsMenuVisibility();
     startLiveTimer();
     if (E()) {
       E().subscribe(() => {
@@ -4029,7 +4045,9 @@
     if (window._actPendingTimecardsTab) {
       const pendingTab = window._actPendingTimecardsTab;
       window._actPendingTimecardsTab = null;
-      openTimekeepingView(pendingTab);
+      if (canAccessTimecards()) {
+        openTimekeepingView(pendingTab);
+      }
     }
   }
 
