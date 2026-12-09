@@ -430,7 +430,10 @@
       const isSupervisor = (effRole === 'supervisor');
       const canAccessPmHub = isAdmin || isPm;
       const canAccessTimecards = isAdmin || !window.ACT_TIME_CARDS_ADMIN_ONLY;
-      const canAccessReceipts = isAdmin || hasAssignedCompanyCard(emp);
+      const hasCard = hasAssignedCompanyCard(emp);
+      const canAccessReceipts = isAdmin || hasCard;
+      // Admins use Admin Pages -> Credit Card Receipts -> Statement Reconciler + My Personal Card
+      const showReceiptsFeatureBtn = !isAdmin && hasCard;
 
       if (isAdmin && typeof currentRole !== 'undefined' && currentRole === 'crew') {
         currentRole = 'admin';
@@ -441,7 +444,7 @@
 
       const receiptsBtn = document.getElementById('menuFeatReceipts');
       if (receiptsBtn) {
-        receiptsBtn.classList.toggle('hidden', !canAccessReceipts);
+        receiptsBtn.classList.toggle('hidden', !showReceiptsFeatureBtn);
       }
       if (!canAccessReceipts) {
         document.getElementById('viewCrew')?.classList.add('hidden');
