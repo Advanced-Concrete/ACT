@@ -1510,7 +1510,7 @@
   // -----------------------------------------------------------------------
   // 7. SERVER-PROXIED GEMINI CALLOUT SCANNER (ROUTES VIA `gemini-proxy`)
   // -----------------------------------------------------------------------
-  async function callGeminiForBlueprints(contents) {
+ async function callGeminiForBlueprints(contents) {
     if (typeof callGeminiWithFallback !== 'function') {
       return {
         ok: false,
@@ -1525,22 +1525,39 @@
       proxyOpts.model = pref;
     }
 
-    const buildPayload = (includeSchema) => {
+    const buildPayload = ({ includeSchema, includeThinkingCap }) => {
       const generationConfig = {
+        temperature: 0,
         responseMimeType: 'application/json',
         maxOutputTokens: 16384
       };
       if (includeSchema) {
         generationConfig.responseSchema = CALLOUT_RESPONSE_SCHEMA;
       }
+      if (includeThinkingCap) {
+        generationConfig.thinkingConfig = { thinkingBudget: 0 };
+      }
       return { contents, generationConfig };
     };
 
     try {
-      let res = await callGeminiWithFallback(buildPayload(true), proxyOpts);
+      let res = await callGeminiWithFallback(
+        buildPayload({ includeSchema: true, includeThinkingCap: true }),
+        proxyOpts
+      );
+
+      if (!res?.ok && /thinking|budget|400|invalid/i.test(String(res?.errorReason || ''))) {
+        res = await callGeminiWithFallback(
+          buildPayload({ includeSchema: true, includeThinkingCap: false }),
+          proxyOpts
+        );
+      }
 
       if (!res?.ok && /schema|400|invalid/i.test(String(res?.errorReason || ''))) {
-        res = await callGeminiWithFallback(buildPayload(false), proxyOpts);
+        res = await callGeminiWithFallback(
+          buildPayload({ includeSchema: false, includeThinkingCap: false }),
+          proxyOpts
+        );
       }
 
       if (res?.ok && res.data?.candidates?.length) {
@@ -1560,7 +1577,6 @@
       };
     }
   }
-
   function extractSheetCodesFromFilename(filename) {
     const base = String(filename || '').replace(/\.pdf$/i, '').trim();
     const codes = new Set();
@@ -1807,6 +1823,7 @@
         ok: false,
         reason: 'Server Gemini proxy (callGeminiWithFallback) is not available.',
         detections: [],
+        failedTiles: [],
         modelUsed: ''
       };
     }
@@ -1829,10 +1846,10 @@
 
     const overlap = 0.08;
     const tiles = [
-      { x0: 0, y0: 0, x1: 0.5 + overlap / 2, y1: 0.5 + overlap / 2 },
-      { x0: 0.5 - overlap / 2, y0: 0, x1: 1, y1: 0.5 + overlap / 2 },
-      { x0: 0, y0: 0.5 - overlap / 2, x1: 0.5 + overlap / 2, y1: 1 },
-      { x0: 0.5 - overlap / 2, y0: 0.5 - overlap / 2, x1: 1, y1: 1 }
+      { name: 'Top-Left',     x0: 0,               y0: 0,               x1: 0.5 + overlap / 2, y1: 0.5 + overlap / 2 },
+      { name: 'Top-Right',    x0: 0.5 - overlap / 2, y0: 0,             x1: 1,                 y1: 0.5 + overlap / 2 },
+      { name: 'Bottom-Left',  x0: 0,               y0: 0.5 - overlap / 2, x1: 0.5 + overlap / 2, y1: 1 },
+      { name: 'Bottom-Right', x0: 0.5 - overlap / 2, y0: 0.5 - overlap / 2, x1: 1,               y1: 1 }
     ];
 
     const catalogText = siblingCatalog
@@ -1853,6 +1870,7 @@ STRICT RULES:
 5. Return ONLY JSON matching the response schema (empty "callouts" array if none are present in this quadrant).`;
 
     const detections = [];
+    const failedTiles = [];
     let completedTiles = 0;
     let succeededTiles = 0;
     let modelUsed = '';
@@ -1871,7 +1889,7 @@ STRICT RULES:
       const b64 = tileCanvas.toDataURL('image/jpeg', 0.86).split(',')[1];
       releaseBpCanvas(tileCanvas);
 
-      const res = await callGeminiForBlueprints([
+      const contents = [
         {
           role: 'user',
           parts: [
@@ -1879,33 +1897,60 @@ STRICT RULES:
             { inlineData: { mimeType: 'image/jpeg', data: b64 } }
           ]
         }
-      ]);
+      ];
+
+      let parsed = null;
+      let tileErr = '';
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) {
+          if (typeof onProgress === 'function') {
+            onProgress(completedTiles, tiles.length, modelUsed, `retrying ${tile.name}`);
+          }
+          await new Promise((r) => setTimeout(r, 1200 + Math.round(Math.random() * 400)));
+        }
+
+        const res = await callGeminiForBlueprints(contents);
+        if (!res.ok) {
+          tileErr = res.errorReason || 'Gemini Vision scan failed.';
+          continue;
+        }
+
+        if (res.modelUsed) modelUsed = res.modelUsed;
+
+        const rawText = (res.data?.candidates?.[0]?.content?.parts || [])
+          .filter((p) => !p.thought && p.text)
+          .map((p) => p.text)
+          .join('\n');
+        const cleaned = rawText.replace(/```json|```/gi, '').trim();
+
+        try {
+          const obj = JSON.parse(cleaned.match(/\{[\s\S]*\}/)?.[0] || cleaned);
+          if (obj && typeof obj === 'object') {
+            parsed = obj;
+            break;
+          }
+          tileErr = 'Empty JSON response from Vision model.';
+        } catch {
+          tileErr = 'Malformed or truncated JSON response.';
+        }
+      }
 
       completedTiles += 1;
-      if (res.ok && res.modelUsed) modelUsed = res.modelUsed;
       if (typeof onProgress === 'function') {
-        onProgress(completedTiles, tiles.length, modelUsed);
+        onProgress(completedTiles, tiles.length, modelUsed, '');
       }
 
-      if (!res.ok) {
-        lastErrorReason = res.errorReason || 'Gemini Vision scan failed.';
+      if (!parsed) {
+        lastErrorReason = tileErr || 'Gemini Vision scan failed.';
+        failedTiles.push({ name: tile.name, reason: lastErrorReason });
+        console.warn(`[Blueprints] ${tile.name} tile failed after retry:`, lastErrorReason);
         return;
       }
+
       succeededTiles += 1;
 
-      const rawText = (res.data?.candidates?.[0]?.content?.parts || [])
-        .filter((p) => !p.thought && p.text)
-        .map((p) => p.text)
-        .join('\n');
-      const cleaned = rawText.replace(/```json|```/gi, '').trim();
-      let parsed = null;
-      try {
-        parsed = JSON.parse(cleaned.match(/\{[\s\S]*\}/)?.[0] || cleaned);
-      } catch {
-        return;
-      }
-
-      const callouts = Array.isArray(parsed?.callouts) ? parsed.callouts : [];
+      const callouts = Array.isArray(parsed.callouts) ? parsed.callouts : [];
       for (const c of callouts) {
         if (!Array.isArray(c.box_2d) || c.box_2d.length !== 4) continue;
         const [rawY1, rawX1, rawY2, rawX2] = c.box_2d.map(Number);
@@ -1947,6 +1992,7 @@ STRICT RULES:
 
     try {
       await Promise.all([scanSingleTile(tiles[0]), scanSingleTile(tiles[1])]);
+      await new Promise((r) => setTimeout(r, 450));
       await Promise.all([scanSingleTile(tiles[2]), scanSingleTile(tiles[3])]);
     } finally {
       releaseBpCanvas(fullCanvas);
@@ -1957,11 +2003,19 @@ STRICT RULES:
         ok: false,
         reason: lastErrorReason || 'Gemini Vision scan failed.',
         detections: [],
+        failedTiles,
+        partialFailure: false,
         modelUsed: ''
       };
     }
 
-    return { ok: true, detections, modelUsed };
+    return {
+      ok: true,
+      detections,
+      failedTiles,
+      partialFailure: failedTiles.length > 0,
+      modelUsed
+    };
   }
 
   async function scanActivePageForCallouts({ isManualRescan = false } = {}) {
@@ -2041,40 +2095,45 @@ STRICT RULES:
       const page = await proxy.getPage(pageNum);
       const scanMode = getBlueprintScanMode();
 
-      let vectorDetections = [];
-      let ocrDetections = [];
-      let ocrModelUsed = '';
-      let scanMethod = 'vector_text';
+     let vectorDetections = [];
+       let ocrDetections = [];
+       let ocrModelUsed = '';
+       let scanMethod = 'vector_text';
++      let failedTiles = [];
 
-      if (scanMode !== 'vision_only') {
-        setBusy('Scanning PDF vector text for callouts...');
-        const vectorResult = await scanPageVectorText(page, siblingIndex);
-        vectorDetections = vectorResult.detections || [];
-      }
+       if (scanMode !== 'vision_only') {
+         setBusy('Scanning PDF vector text for callouts...');
+         const vectorResult = await scanPageVectorText(page, siblingIndex);
+         vectorDetections = vectorResult.detections || [];
+       }
 
-      const shouldRunVision =
-        scanMode === 'combined' ||
-        scanMode === 'vision_only' ||
-        isManualRescan ||
-        vectorDetections.length === 0;
+       const shouldRunVision =
+         scanMode === 'combined' ||
+         scanMode === 'vision_only' ||
+         isManualRescan ||
+         vectorDetections.length === 0;
 
-      if (shouldRunVision) {
-        setBusy('Running Gemini Vision callout scan (tile 0/4)...');
-        const ocrResult = await scanPageGeminiVisionTiled(page, siblingIndex, (done, total, activeModel) => {
-          const tag = activeModel ? ` [${activeModel}]` : '';
-          setBusy(`Gemini Vision callout scan${tag} (tile ${done}/${total})...`);
-        });
-        if (ocrResult.ok) {
-          ocrDetections = ocrResult.detections || [];
-          ocrModelUsed = ocrResult.modelUsed || 'gemini-vision';
-          scanMethod = vectorDetections.length > 0 ? `vector+${ocrModelUsed}` : ocrModelUsed;
-        } else {
-          scanMethod = vectorDetections.length > 0 ? 'vector_only_ocr_error' : 'failed_ocr';
-          if (isManualRescan) {
-            notify(ocrResult.reason || 'Gemini Vision scan unavailable.', 'warning');
-          }
-        }
-      }
+       if (shouldRunVision) {
+         setBusy('Running Gemini Vision callout scan (tile 0/4)...');
+-        const ocrResult = await scanPageGeminiVisionTiled(page, siblingIndex, (done, total, activeModel) => {
++        const ocrResult = await scanPageGeminiVisionTiled(page, siblingIndex, (done, total, activeModel, note) => {
+           const tag = activeModel ? ` [${activeModel}]` : '';
+-          setBusy(`Gemini Vision callout scan${tag} (tile ${done}/${total})...`);
++          const noteSuffix = note ? ` — ${note}` : '';
++          setBusy(`Gemini Vision callout scan${tag} (tile ${done}/${total}${noteSuffix})...`);
+         });
++        failedTiles = Array.isArray(ocrResult.failedTiles) ? ocrResult.failedTiles : [];
+         if (ocrResult.ok) {
+           ocrDetections = ocrResult.detections || [];
+           ocrModelUsed = ocrResult.modelUsed || 'gemini-vision';
+           scanMethod = vectorDetections.length > 0 ? `vector+${ocrModelUsed}` : ocrModelUsed;
+         } else {
+           scanMethod = vectorDetections.length > 0 ? 'vector_only_ocr_error' : 'failed_ocr';
+           if (isManualRescan) {
+             notify(ocrResult.reason || 'Gemini Vision scan unavailable.', 'warning');
+           }
+         }
+       }
 
       const combinedDetections = [...vectorDetections, ...ocrDetections];
 
@@ -2131,31 +2190,37 @@ STRICT RULES:
         }
       }
 
-      if (scanMethod !== 'failed_ocr') {
-        await CalloutRepo.markPageScanned({
-          docId: docMeta.docId,
-          pageNum,
-          sourcePath: docMeta.dropboxPath || '',
-          folderPath,
-          scanMethod,
-          linksFound: newLinkObjects.length
-        });
-      }
+    -      if (scanMethod !== 'failed_ocr') {
++      const hadTileFailures = failedTiles.length > 0;
++
++      if (scanMethod !== 'failed_ocr' && !hadTileFailures) {
+         await CalloutRepo.markPageScanned({
+           docId: docMeta.docId,
+           pageNum,
+           sourcePath: docMeta.dropboxPath || '',
+           folderPath,
+           scanMethod,
+           linksFound: newLinkObjects.length
+         });
+       }
 
-      if (bpState.activeDoc?.docId === docMeta.docId && bpState.activePage === pageNum) {
-        renderCalloutOverlays();
-      }
+       if (bpState.activeDoc?.docId === docMeta.docId && bpState.activePage === pageNum) {
+         renderCalloutOverlays();
+       }
 
-      const engineTag = ocrModelUsed ? `Gemini (${ocrModelUsed})` : 'Vector Scan';
-      if (newLinkObjects.length > 0) {
-        notify(`${engineTag}: auto-linked ${newLinkObjects.length} callout(s) to sibling drawings!`, 'success');
-      } else if (isManualRescan) {
-        notify(`${engineTag} complete: no matching sibling callouts found on this page.`, 'info');
-      }
-    } catch (err) {
-      console.error('Blueprint callout scan error:', err);
-      if (isManualRescan) {
-        notify(`Scan error: ${err.message}`, 'error');
+       const engineTag = ocrModelUsed ? `Gemini (${ocrModelUsed})` : 'Vector Scan';
+-      if (newLinkObjects.length > 0) {
++      if (hadTileFailures) {
++        const failedNames = failedTiles.map((t) => t.name).join(', ');
++        notify(
++          `${engineTag}: linked ${newLinkObjects.length} callout(s), but ${failedNames} tile(s) failed — tap Re-Scan Links to retry.`,
++          'warning'
++        );
++      } else if (newLinkObjects.length > 0) {
+         notify(`${engineTag}: auto-linked ${newLinkObjects.length} callout(s) to sibling drawings!`, 'success');
+       } else if (isManualRescan) {
+         notify(`${engineTag} complete: no matching sibling callouts found on this page.`, 'info');
+       }
       }
     } finally {
       bpState.inFlightScans.delete(scanKey);
