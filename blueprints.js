@@ -2095,45 +2095,43 @@ STRICT RULES:
       const page = await proxy.getPage(pageNum);
       const scanMode = getBlueprintScanMode();
 
-     let vectorDetections = [];
-       let ocrDetections = [];
-       let ocrModelUsed = '';
-       let scanMethod = 'vector_text';
-+      let failedTiles = [];
+      let vectorDetections = [];
+      let ocrDetections = [];
+      let ocrModelUsed = '';
+      let scanMethod = 'vector_text';
+      let failedTiles = [];
 
-       if (scanMode !== 'vision_only') {
-         setBusy('Scanning PDF vector text for callouts...');
-         const vectorResult = await scanPageVectorText(page, siblingIndex);
-         vectorDetections = vectorResult.detections || [];
-       }
+      if (scanMode !== 'vision_only') {
+        setBusy('Scanning PDF vector text for callouts...');
+        const vectorResult = await scanPageVectorText(page, siblingIndex);
+        vectorDetections = vectorResult.detections || [];
+      }
 
-       const shouldRunVision =
-         scanMode === 'combined' ||
-         scanMode === 'vision_only' ||
-         isManualRescan ||
-         vectorDetections.length === 0;
+      const shouldRunVision =
+        scanMode === 'combined' ||
+        scanMode === 'vision_only' ||
+        isManualRescan ||
+        vectorDetections.length === 0;
 
-       if (shouldRunVision) {
-         setBusy('Running Gemini Vision callout scan (tile 0/4)...');
--        const ocrResult = await scanPageGeminiVisionTiled(page, siblingIndex, (done, total, activeModel) => {
-+        const ocrResult = await scanPageGeminiVisionTiled(page, siblingIndex, (done, total, activeModel, note) => {
-           const tag = activeModel ? ` [${activeModel}]` : '';
--          setBusy(`Gemini Vision callout scan${tag} (tile ${done}/${total})...`);
-+          const noteSuffix = note ? ` — ${note}` : '';
-+          setBusy(`Gemini Vision callout scan${tag} (tile ${done}/${total}${noteSuffix})...`);
-         });
-+        failedTiles = Array.isArray(ocrResult.failedTiles) ? ocrResult.failedTiles : [];
-         if (ocrResult.ok) {
-           ocrDetections = ocrResult.detections || [];
-           ocrModelUsed = ocrResult.modelUsed || 'gemini-vision';
-           scanMethod = vectorDetections.length > 0 ? `vector+${ocrModelUsed}` : ocrModelUsed;
-         } else {
-           scanMethod = vectorDetections.length > 0 ? 'vector_only_ocr_error' : 'failed_ocr';
-           if (isManualRescan) {
-             notify(ocrResult.reason || 'Gemini Vision scan unavailable.', 'warning');
-           }
-         }
-       }
+      if (shouldRunVision) {
+        setBusy('Running Gemini Vision callout scan (tile 0/4)...');
+        const ocrResult = await scanPageGeminiVisionTiled(page, siblingIndex, (done, total, activeModel, note) => {
+          const tag = activeModel ? ` [${activeModel}]` : '';
+          const noteSuffix = note ? ` — ${note}` : '';
+          setBusy(`Gemini Vision callout scan${tag} (tile ${done}/${total}${noteSuffix})...`);
+        });
+        failedTiles = Array.isArray(ocrResult.failedTiles) ? ocrResult.failedTiles : [];
+        if (ocrResult.ok) {
+          ocrDetections = ocrResult.detections || [];
+          ocrModelUsed = ocrResult.modelUsed || 'gemini-vision';
+          scanMethod = vectorDetections.length > 0 ? `vector+${ocrModelUsed}` : ocrModelUsed;
+        } else {
+          scanMethod = vectorDetections.length > 0 ? 'vector_only_ocr_error' : 'failed_ocr';
+          if (isManualRescan) {
+            notify(ocrResult.reason || 'Gemini Vision scan unavailable.', 'warning');
+          }
+        }
+      }
 
       const combinedDetections = [...vectorDetections, ...ocrDetections];
 
@@ -2190,37 +2188,39 @@ STRICT RULES:
         }
       }
 
-    -      if (scanMethod !== 'failed_ocr') {
-+      const hadTileFailures = failedTiles.length > 0;
-+
-+      if (scanMethod !== 'failed_ocr' && !hadTileFailures) {
-         await CalloutRepo.markPageScanned({
-           docId: docMeta.docId,
-           pageNum,
-           sourcePath: docMeta.dropboxPath || '',
-           folderPath,
-           scanMethod,
-           linksFound: newLinkObjects.length
-         });
-       }
+      const hadTileFailures = failedTiles.length > 0;
 
-       if (bpState.activeDoc?.docId === docMeta.docId && bpState.activePage === pageNum) {
-         renderCalloutOverlays();
-       }
+      if (scanMethod !== 'failed_ocr' && !hadTileFailures) {
+        await CalloutRepo.markPageScanned({
+          docId: docMeta.docId,
+          pageNum,
+          sourcePath: docMeta.dropboxPath || '',
+          folderPath,
+          scanMethod,
+          linksFound: newLinkObjects.length
+        });
+      }
 
-       const engineTag = ocrModelUsed ? `Gemini (${ocrModelUsed})` : 'Vector Scan';
--      if (newLinkObjects.length > 0) {
-+      if (hadTileFailures) {
-+        const failedNames = failedTiles.map((t) => t.name).join(', ');
-+        notify(
-+          `${engineTag}: linked ${newLinkObjects.length} callout(s), but ${failedNames} tile(s) failed — tap Re-Scan Links to retry.`,
-+          'warning'
-+        );
-+      } else if (newLinkObjects.length > 0) {
-         notify(`${engineTag}: auto-linked ${newLinkObjects.length} callout(s) to sibling drawings!`, 'success');
-       } else if (isManualRescan) {
-         notify(`${engineTag} complete: no matching sibling callouts found on this page.`, 'info');
-       }
+      if (bpState.activeDoc?.docId === docMeta.docId && bpState.activePage === pageNum) {
+        renderCalloutOverlays();
+      }
+
+      const engineTag = ocrModelUsed ? `Gemini (${ocrModelUsed})` : 'Vector Scan';
+      if (hadTileFailures) {
+        const failedNames = failedTiles.map((t) => t.name).join(', ');
+        notify(
+          `${engineTag}: linked ${newLinkObjects.length} callout(s), but ${failedNames} tile(s) failed — tap Re-Scan Links to retry.`,
+          'warning'
+        );
+      } else if (newLinkObjects.length > 0) {
+        notify(`${engineTag}: auto-linked ${newLinkObjects.length} callout(s) to sibling drawings!`, 'success');
+      } else if (isManualRescan) {
+        notify(`${engineTag} complete: no matching sibling callouts found on this page.`, 'info');
+      }
+    } catch (err) {
+      console.error('Blueprint callout scan error:', err);
+      if (isManualRescan) {
+        notify(`Scan error: ${err.message}`, 'error');
       }
     } finally {
       bpState.inFlightScans.delete(scanKey);
