@@ -1286,12 +1286,11 @@
           openAdminPage('reconcile');
         } else if (effRole === 'pm') {
           selectMenuFeature('pm_portal');
-        } else if (hasCard) {
+        } else if (hasCard && effRole !== 'crew') {
           document.getElementById('topBarPageTitle').textContent = 'Receipts';
           selectMenuFeature('receipts');
         } else {
-          selectMenuFeature('blueprints');  
-          }
+          selectMenuFeature('blueprints');
         }
       }
 
