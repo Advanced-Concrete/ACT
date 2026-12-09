@@ -1,9 +1,10 @@
 // =========================================================================
 // ACT MASTER - RECEIPTS ENGINE (receipts-engine.js)
-// Media processing (multi-tier HEIC, vertical PDF stitching), 4x batched
-// Gemini 4 Hydrogen OCR + splitter, signed refund/payment CSV importer w/
-// duplicate protection, roster-aware reconciliation, Storage orphan cleanup,
-// parallel uploads, and paginated Broadcast + tab-focus live sync.
+// Media processing (on-demand lazy-loaded HEIC decoders, vertical PDF
+// stitching), 4x batched Gemini 4 Hydrogen OCR + splitter, signed
+// refund/payment CSV importer w/ duplicate protection, roster-aware
+// reconciliation, Storage orphan cleanup, parallel uploads, and paginated
+// Broadcast + tab-focus live sync.
 // Depends on globals from app-core.js.
 // =========================================================================
 
@@ -54,6 +55,36 @@
       const next = heicDecodeTail.then(fn, fn);
       heicDecodeTail = next.catch(() => {});
       return next;
+    }
+
+    // Lazy-load heavy WASM HEIC decoders only when an iPhone HEIC photo is actually selected
+    const heicScriptPromises = {};
+    function ensureHeicDecoderScript(globalName, url) {
+      if (window[globalName]) return Promise.resolve(window[globalName]);
+      if (heicScriptPromises[globalName]) return heicScriptPromises[globalName];
+
+      heicScriptPromises[globalName] = new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = url;
+        s.async = true;
+        s.onload = () => {
+          if (window[globalName]) {
+            resolve(window[globalName]);
+          } else {
+            delete heicScriptPromises[globalName];
+            s.remove();
+            reject(new Error(`${globalName} did not initialize from ${url}`));
+          }
+        };
+        s.onerror = () => {
+          delete heicScriptPromises[globalName];
+          s.remove();
+          reject(new Error(`Could not load ${url}`));
+        };
+        document.head.appendChild(s);
+      });
+
+      return heicScriptPromises[globalName];
     }
 
     function releaseCanvas(canvas) {
@@ -440,7 +471,7 @@
     }
 
     // =========================================================================
-    // 3. IMAGE PROCESSING, MULTI-TIER HEIC DECODER & VERTICAL PDF STITCHING
+    // 3. IMAGE PROCESSING, LAZY-LOADED HEIC DECODER & VERTICAL PDF STITCHING
     // =========================================================================
     function scaleCanvasMax(sourceEl, maxDim) {
       let w = sourceEl.width || sourceEl.naturalWidth || 1000;
@@ -549,6 +580,12 @@
       } catch (e) {}
 
       return withHeicDecodeLock(async () => {
+        try {
+          await ensureHeicDecoderScript('HeicTo', './vendor/heic-to.js');
+        } catch (loadErr) {
+          console.warn('[HEIC] Lazy-load heic-to.js skipped:', loadErr?.message || loadErr);
+        }
+
         const heicToFn = typeof window.HeicTo === 'function'
           ? window.HeicTo
           : (window.HeicTo && typeof window.HeicTo.heicTo === 'function' ? window.HeicTo.heicTo : null);
@@ -559,6 +596,12 @@
           } catch (e) {
             console.warn('[HEIC] HeicTo decode failed, trying fallback:', e);
           }
+        }
+
+        try {
+          await ensureHeicDecoderScript('heic2any', './vendor/heic2any.min.js');
+        } catch (loadErr) {
+          console.warn('[HEIC] Lazy-load heic2any.min.js skipped:', loadErr?.message || loadErr);
         }
 
         if (typeof window.heic2any === 'function') {
@@ -1509,7 +1552,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         bulkOperationInFlight = false;
         if (btn) {
           btn.disabled = false;
-          btn.textContent = '⚡ Re-Match Open';
+          btn.textContent = '⚡ Re-Match';
         }
       }
     }
