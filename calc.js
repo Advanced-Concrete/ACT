@@ -1038,6 +1038,14 @@
       if (r.rise !== null && r.run !== null && r.run > 0) {
         pitchInPerFt = (r.rise / r.run) * 12;
         r.pitch = pitchInPerFt;
+      } else if (r.diag !== null && r.rise !== null && r.diag > r.rise) {
+        r.run = Math.sqrt(r.diag * r.diag - r.rise * r.rise);
+        pitchInPerFt = (r.rise / r.run) * 12;
+        r.pitch = pitchInPerFt;
+      } else if (r.diag !== null && r.run !== null && r.diag > r.run && r.run > 0) {
+        r.rise = Math.sqrt(r.diag * r.diag - r.run * r.run);
+        pitchInPerFt = (r.rise / r.run) * 12;
+        r.pitch = pitchInPerFt;
       }
       if (pitchInPerFt !== null) {
         const deg = (Math.atan(pitchInPerFt / 12) * 180) / Math.PI;
@@ -1068,7 +1076,12 @@
     const q = commitEntryToCurrent();
     const r = cState.reg;
 
-    if (cState.isNewEntry && q.value > 0) {
+   if (cState.isNewEntry && q.value > 0) {
+      if (q.dim > 1) {
+        cState.errorMsg = 'Enter a linear diameter (in or ft)';
+        renderCalcBody();
+        return;
+      }
       r.circDiam = q.value;
       r.circCycle = 0;
       cState.isNewEntry = false;
@@ -1944,8 +1957,16 @@
 
     const barsAlongL = L > 0 && W > 0 ? Math.floor(W / ocFt) + 1 : 0;
     const barsAlongW = L > 0 && W > 0 ? Math.floor(L / ocFt) + 1 : 0;
-    const sticksL = barsAlongL * Math.ceil(L / effStick) * mats;
-    const sticksW = barsAlongW * Math.ceil(W / effStick) * mats;
+    const sticksForRun = (runFt) => {
+      if (runFt <= 0) return 0;
+      if (runFt <= 20) return 1;
+      return 1 + Math.ceil((runFt - 20) / effStick);
+    };
+
+    const barsAlongL = L > 0 && W > 0 ? Math.floor(W / ocFt) + 1 : 0;
+    const barsAlongW = L > 0 && W > 0 ? Math.floor(L / ocFt) + 1 : 0;
+    const sticksL = barsAlongL * sticksForRun(L) * mats;
+    const sticksW = barsAlongW * sticksForRun(W) * mats;
     const totalSticks = sticksL + sticksW;
     const totalLinFt = (barsAlongL * L + barsAlongW * W) * mats;
     const lbPerFt = REBAR_LB_PER_FT[rf.bar] || 0.668;
