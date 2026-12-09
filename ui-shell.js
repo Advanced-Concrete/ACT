@@ -1757,6 +1757,7 @@
 
   const navPrefsState = {
     editMode: false,
+    applyingOrder: false,
     draggingBtn: null,
     draggingPointerId: null,
     containerObserver: null,
@@ -1883,6 +1884,7 @@
   }
 
   function applySavedFeatureOrder() {
+    if (navPrefsState.applyingOrder) return;
     const container = getFeaturesContainer();
     if (!container) return;
 
@@ -1908,7 +1910,21 @@
       // Append any newly introduced features at the end
       btnMap.forEach((b) => ordered.push(b));
 
-      ordered.forEach((btn) => container.appendChild(btn));
+      const needsReorder =
+        ordered.length !== allBtns.length ||
+        ordered.some((btn, idx) => allBtns[idx] !== btn);
+
+      if (needsReorder) {
+        navPrefsState.applyingOrder = true;
+        try {
+          ordered.forEach((btn) => container.appendChild(btn));
+          if (navPrefsState.containerObserver) {
+            navPrefsState.containerObserver.takeRecords();
+          }
+        } finally {
+          navPrefsState.applyingOrder = false;
+        }
+      }
     }
 
     updateFeatureLandingBadges();
@@ -2082,12 +2098,13 @@
 
     if (!navPrefsState.containerObserver) {
       navPrefsState.containerObserver = new MutationObserver((mutations) => {
+        if (navPrefsState.draggingBtn || navPrefsState.applyingOrder) return;
         const addedBtn = mutations.some((m) =>
           Array.from(m.addedNodes || []).some(
             (n) => n.nodeType === 1 && n.tagName === 'BUTTON' && n.id && n.id.startsWith('menuFeat')
           )
         );
-        if (addedBtn && !navPrefsState.draggingBtn) {
+        if (addedBtn) {
           applySavedFeatureOrder();
         }
       });
@@ -2138,11 +2155,19 @@
       e.stopPropagation();
       clearUserNavPrefs();
       if (Array.isArray(navPrefsState.defaultOrderIds) && navPrefsState.defaultOrderIds.length > 0) {
-        const btnMap = new Map(getFeatureButtons(false).map((b) => [b.id, b]));
-        navPrefsState.defaultOrderIds.forEach((id) => {
-          const b = btnMap.get(id);
-          if (b) container.appendChild(b);
-        });
+        navPrefsState.applyingOrder = true;
+        try {
+          const btnMap = new Map(getFeatureButtons(false).map((b) => [b.id, b]));
+          navPrefsState.defaultOrderIds.forEach((id) => {
+            const b = btnMap.get(id);
+            if (b) container.appendChild(b);
+          });
+          if (navPrefsState.containerObserver) {
+            navPrefsState.containerObserver.takeRecords();
+          }
+        } finally {
+          navPrefsState.applyingOrder = false;
+        }
       }
       if (getEffectiveRole() === 'admin') populateAdminLandingSelect();
       updateFeatureLandingBadges();
