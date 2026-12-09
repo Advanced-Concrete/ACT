@@ -704,11 +704,29 @@
     }
   }
 
+ function positionTopBarPopover() {
+    const pop = document.getElementById('actTbUserPopover');
+    const btn = document.getElementById('actTbUserBtn');
+    if (!pop) return;
+
+    const topPx = tb.header ? Math.round(tb.header.getBoundingClientRect().bottom + 6) : 58;
+    pop.style.top = `${topPx}px`;
+
+    const btnRect = btn ? btn.getBoundingClientRect() : null;
+    if (btnRect && btnRect.width > 0) {
+      const rightFromEdge = Math.max(10, Math.round(window.innerWidth - btnRect.right));
+      const popWidth = Math.min(248, window.innerWidth - 20);
+      const maxRight = Math.max(10, window.innerWidth - popWidth - 10);
+      pop.style.right = `${Math.min(rightFromEdge, maxRight)}px`;
+    } else {
+      pop.style.right = '10px';
+    }
+  }
+
   function openTopBarPopover() {
     const pop = ensureTopBarPopover();
     renderTopBarPopoverContent();
-    const topPx = tb.header ? Math.round(tb.header.getBoundingClientRect().bottom + 6) : 58;
-    pop.style.top = `${topPx}px`;
+    positionTopBarPopover();
     pop.classList.remove('hidden');
     tb.popoverOpen = true;
     document.getElementById('actTbUserBtn')?.setAttribute('aria-expanded', 'true');
@@ -821,7 +839,8 @@
 
       window.addEventListener('online', renderTopBarUserChip);
       window.addEventListener('offline', renderTopBarUserChip);
-
+      window.addEventListener('resize', () => 
+        
       if (tb.userTextEl) {
         tb.observer = new MutationObserver(() => renderTopBarUserChip());
         tb.observer.observe(tb.userTextEl, { childList: true, characterData: true, subtree: true });
