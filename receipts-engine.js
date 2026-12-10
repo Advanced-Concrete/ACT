@@ -2,9 +2,10 @@
 // ACT MASTER - RECEIPTS ENGINE (receipts-engine.js)
 // Media processing (on-demand lazy-loaded HEIC decoders, vertical PDF
 // stitching), 4x batched Gemini 4 Hydrogen OCR + splitter, signed
-// refund/payment CSV importer w/ manual statement_month tagging & duplicate
-// protection, roster-aware reconciliation, Storage orphan cleanup, parallel
-// uploads, and paginated Broadcast + tab-focus live sync.
+// Debit (-)/Credit (+) CSV importer prioritizing Transaction Date w/ manual
+// statement_month tagging & duplicate protection, roster-aware
+// reconciliation, Storage orphan cleanup, parallel uploads, and paginated
+// Broadcast + tab-focus live sync.
 // Depends on globals from app-core.js.
 // =========================================================================
 
@@ -201,10 +202,13 @@
       });
     }
 
+    // Expense/Debit = negative (-$23.58); Credit/Refund = positive (+$23.58)
     function formatSignedCurrency(val) {
       if (val === null || val === undefined || isNaN(Number(val))) return '';
       const num = Number(val);
-      return `${num < 0 ? '-' : ''}$${Math.abs(num).toFixed(2)}`;
+      if (num < 0) return `-$${Math.abs(num).toFixed(2)}`;
+      if (num > 0) return `+$${num.toFixed(2)}`;
+      return '$0.00';
     }
 
     function getKnownCardSet(cardsList = state.cards) {
@@ -913,17 +917,25 @@
 
     // =========================================================================
     // 4. GEMINI 4 HYDROGEN OCR (RETRY BACKOFF + 4-IMAGE MULTI-BATCH + SPLITTER)
+    //    Sign convention: Expense/Purchase = negative (-), Credit/Refund = positive (+)
     // =========================================================================
     function normalizeOcrAmount(raw) {
       if (raw === null || raw === undefined || raw === '') return null;
       const str = String(raw).trim();
       if (!str || str.toLowerCase() === 'null') return null;
-      const isNeg = /^\(.*\)$/.test(str) || str.startsWith('-') || str.endsWith('-') || /\b(?:cr|credit|refund)\b/i.test(str);
+      const isNeg = /^\(.*\)$/.test(str) || str.startsWith('-') || str.endsWith('-');
       const cleaned = str.replace(/[^0-9.]/g, '');
       if (!cleaned) return null;
       const val = parseFloat(cleaned);
       if (isNaN(val) || val === 0) return null;
       return isNeg ? -Math.abs(val) : Math.abs(val);
+    }
+
+    function applyReceiptAccountingSign(rawAmount, isRefundFlag) {
+      const amt = normalizeOcrAmount(rawAmount);
+      if (amt === null) return null;
+      // Credits/refunds back to account are positive (+); normal purchases/expenses are negative (-)
+      return isRefundFlag === true ? Math.abs(amt) : -Math.abs(amt);
     }
 
     function normalizeOcrLastFour(raw) {
@@ -959,16 +971,18 @@ ${multiPageNote}
 Extract these fields and return ONLY a valid JSON object:
 {
   "vendor": "Merchant/Store/Supplier name printed at the top (e.g. 'MAVERIK', 'HOME DEPOT', 'ROST FORM & SUPPLY, LLC') or null",
-  "amount": 0.00,
+  "amount": -0.00,
   "is_refund": false,
   "date": "YYYY-MM-DD or null",
   "last_four": "4-digit credit/debit card number or null"
 }
 CRITICAL RULES:
 1. "vendor": Read the primary store/business name header.
-2. "amount": Read the final TOTAL charged or refunded (e.g. 'TOTAL', 'INVOICE TOTAL', 'TOTAL PURCHASES', 'AMOUNT TENDERED', 'BALANCE DUE', 'REFUND TOTAL', 'CREDIT TOTAL'). Do NOT use subtotal or tax alone.
-3. "is_refund" & sign: If this document is a REFUND, MERCHANDISE RETURN, or CREDIT MEMO (money credited back to the card), set "is_refund": true AND return "amount" as a NEGATIVE number (e.g. -45.20). For normal purchases, set "is_refund": false and return a positive number.
-4. "date": Read the transaction/invoice date printed on the document (e.g. '07-31-2026' -> '2026-07-31').
+2. "amount": Read the final TOTAL charged or credited (e.g. 'TOTAL', 'INVOICE TOTAL', 'TOTAL PURCHASES', 'AMOUNT TENDERED', 'BALANCE DUE', 'REFUND TOTAL', 'CREDIT TOTAL'). Do NOT use subtotal or tax alone.
+3. "is_refund" & sign:
+   - For normal purchases / expenses (money spent on the card), set "is_refund": false AND return "amount" as a NEGATIVE number (e.g. -45.20).
+   - If this document is a REFUND, MERCHANDISE RETURN, or CREDIT MEMO (money credited back to the card), set "is_refund": true AND return "amount" as a POSITIVE number (e.g. 45.20).
+4. "date": Read the transaction/purchase date printed on the document (e.g. '07-31-2026' -> '2026-07-31').
 5. "last_four": Look ONLY for a masked payment card number such as 'XXXX2862', '************2862', 'CARD # 2862', 'VISA 2862', 'MC 2862', or 'ACCT # ...2862'. NEVER use store numbers (like '#0062' or '#5087'), zip codes, invoice numbers, or auth codes.`;
 
       try {
@@ -998,8 +1012,7 @@ CRITICAL RULES:
         const vendor = (typeof parsed.vendor === 'string' && parsed.vendor.trim() && parsed.vendor.trim().toLowerCase() !== 'null')
           ? parsed.vendor.trim().toUpperCase() : null;
 
-        let amt = normalizeOcrAmount(parsed.amount);
-        if (amt !== null && parsed.is_refund === true) amt = -Math.abs(amt);
+        const amt = applyReceiptAccountingSign(parsed.amount, parsed.is_refund === true);
 
         return {
           vendor,
@@ -1026,7 +1039,7 @@ Return ONLY valid JSON with one object per image in order:
       "image_index": 1,
       "has_multiple_receipts": false,
       "vendor": "Store/Merchant name or null",
-      "amount": 0.00,
+      "amount": -0.00,
       "is_refund": false,
       "date": "YYYY-MM-DD or null",
       "last_four": "4-digit masked payment card number (e.g. XXXX2862) or null"
@@ -1035,7 +1048,7 @@ Return ONLY valid JSON with one object per image in order:
 }
 RULES:
 1. "has_multiple_receipts": Set true ONLY if that single image physically shows 2 or more separate paper receipts laid side-by-side or in a grid.
-2. "amount": Final TOTAL charged or refunded. If it is a REFUND, RETURN, or CREDIT MEMO, set "is_refund": true and return a NEGATIVE number (e.g. -45.20).
+2. "amount" & "is_refund": Final TOTAL charged or credited. For normal purchases/expenses, set "is_refund": false and return a NEGATIVE number (e.g. -45.20). For a REFUND, RETURN, or CREDIT MEMO back to the card, set "is_refund": true and return a POSITIVE number (e.g. 45.20).
 3. "last_four": ONLY masked payment card digits. NEVER store numbers (like #0062), zip codes, invoice numbers, or auth codes.`;
 
       const parts = [{ text: prompt }];
@@ -1108,8 +1121,7 @@ RULES:
 
         const vendor = (typeof entry.vendor === 'string' && entry.vendor.trim() && entry.vendor.trim().toLowerCase() !== 'null')
           ? entry.vendor.trim().toUpperCase() : null;
-        let amt = normalizeOcrAmount(entry.amount);
-        if (amt !== null && entry.is_refund === true) amt = -Math.abs(amt);
+        const amt = applyReceiptAccountingSign(entry.amount, entry.is_refund === true);
 
         finalOutputs[i] = [{
           index: 1,
@@ -1138,14 +1150,14 @@ Return ONLY JSON in this exact format:
     {
       "box_2d": [ymin, xmin, ymax, xmax],
       "vendor": "Store/Merchant name or null",
-      "amount": 0.00,
+      "amount": -0.00,
       "is_refund": false,
       "date": "YYYY-MM-DD or null",
       "last_four": "4-digit masked payment card number (e.g. from XXXX2862) or null"
     }
   ]
 }
-Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read the final total for amount. If a receipt is a REFUND, RETURN, or CREDIT MEMO, set is_refund: true and return amount as a negative number (e.g. -45.20).`;
+Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read the final total for amount. For normal purchases/expenses, set is_refund: false and return amount as a NEGATIVE number (e.g. -45.20). If a receipt is a REFUND, RETURN, or CREDIT MEMO back to the card, set is_refund: true and return amount as a POSITIVE number (e.g. 45.20).`;
 
       try {
         const res = await callGeminiHydrogenWithRetry({
@@ -1214,8 +1226,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             releaseCanvas(ocrCan);
             releaseCanvas(cropCan);
 
-            let initAmt = normalizeOcrAmount(item.amount);
-            if (initAmt !== null && item.is_refund === true) initAmt = -Math.abs(initAmt);
+            const initAmt = applyReceiptAccountingSign(item.amount, item.is_refund === true);
 
             const initialOcr = {
               vendor: (typeof item.vendor === 'string' && item.vendor.trim() && item.vendor.trim().toLowerCase() !== 'null') ? item.vendor.trim().toUpperCase() : null,
@@ -1248,8 +1259,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
       if (detected && detected.length === 1) {
         const d0 = detected[0];
-        let fastAmt = normalizeOcrAmount(d0.amount);
-        if (fastAmt !== null && d0.is_refund === true) fastAmt = -Math.abs(fastAmt);
+        const fastAmt = applyReceiptAccountingSign(d0.amount, d0.is_refund === true);
 
         const fastSingle = {
           vendor: (typeof d0.vendor === 'string' && d0.vendor.trim() && d0.vendor.trim().toLowerCase() !== 'null') ? d0.vendor.trim().toUpperCase() : null,
@@ -1397,6 +1407,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         if (s.receipt_image) continue;
         if (s.amount === null || s.amount === undefined) continue;
 
+        // Signed comparison ensures negative expenses only match debits and positive credits only match credits
         if (Math.abs(Number(s.amount) - Number(payload.amount)) > 0.02) continue;
 
         const vScore = vendorSimilarityScore(payload.vendor, s.vendor);
@@ -1889,7 +1900,10 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     }
 
     // =========================================================================
-    // 7. STATEMENT CSV IMPORTER (MANUAL STATEMENT_MONTH + DUPLICATE PROTECTION)
+    // 7. STATEMENT CSV IMPORTER
+    //    - Strictly prioritizes Transaction Date over Posted Date
+    //    - Debit = negative expense (-), Credit = positive credit (+)
+    //    - Manual statement_month tagging + duplicate protection
     // =========================================================================
     function parseStrictDateCell(str) {
       if (!str) return null;
@@ -1951,7 +1965,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       let skippedDuplicates = 0;
       let skippedPayments = 0;
       let backfilledCards = 0;
-      let refundCount = 0;
+      let creditCount = 0;
       const newlyAdded = [];
       const backfilledLines = [];
 
@@ -1969,7 +1983,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           const rows = lines.map(l => splitCsvRow(l, delimiter));
 
           let headerIdx = -1;
-          let colMap = { date: -1, card: -1, vendor: -1, amount: -1, debit: -1, credit: -1, category: -1, type: -1 };
+          let colMap = { transDate: -1, postDate: -1, date: -1, card: -1, vendor: -1, amount: -1, debit: -1, credit: -1, category: -1, type: -1 };
 
           for (let r = 0; r < Math.min(10, rows.length); r++) {
             const lowerCols = rows[r].map(c => c.toLowerCase());
@@ -1978,7 +1992,9 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             if (hasDate || hasAmt) {
               headerIdx = r;
               lowerCols.forEach((col, idx) => {
-                if (colMap.date === -1 && (col.includes('post date') || col.includes('trans date') || col.includes('transaction date') || col === 'date' || col.includes('date'))) colMap.date = idx;
+                if (colMap.transDate === -1 && (col.includes('transaction date') || col.includes('trans date') || col.includes('trans. date') || col.includes('purchase date'))) colMap.transDate = idx;
+                if (colMap.postDate === -1 && (col.includes('posted date') || col.includes('post date'))) colMap.postDate = idx;
+                if (colMap.date === -1 && col === 'date') colMap.date = idx;
                 if (colMap.card === -1 && (col.includes('card') || col.includes('last 4') || col.includes('last four') || col.includes('account') || col.includes('acct'))) colMap.card = idx;
                 if (colMap.vendor === -1 && (col.includes('vendor') || col.includes('merchant') || col.includes('description') || col.includes('payee') || col.includes('name') || col.includes('memo'))) colMap.vendor = idx;
                 if (colMap.debit === -1 && col.includes('debit')) colMap.debit = idx;
@@ -1987,6 +2003,13 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
                 if (colMap.category === -1 && col.includes('category')) colMap.category = idx;
                 if (colMap.type === -1 && (col === 'type' || col.includes('trans type') || col.includes('transaction type'))) colMap.type = idx;
               });
+              // Always prefer Transaction Date over Posted Date regardless of column order
+              if (colMap.transDate >= 0) {
+                colMap.date = colMap.transDate;
+              } else if (colMap.date === -1) {
+                const otherDateIdx = lowerCols.findIndex((c, idx) => c.includes('date') && idx !== colMap.postDate);
+                colMap.date = otherDateIdx >= 0 ? otherDateIdx : colMap.postDate;
+              }
               break;
             }
           }
@@ -1999,7 +2022,19 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             const cols = rows[i];
             if (cols.length < 2) continue;
 
-            let postDate = colMap.date >= 0 ? parseStrictDateCell(cols[colMap.date]) : null;
+            // Pull Transaction Date first; only fall back to Posted Date if Transaction Date cell is blank
+            let txnDate = colMap.date >= 0 ? parseStrictDateCell(cols[colMap.date]) : null;
+            if (!txnDate && colMap.postDate >= 0 && colMap.postDate !== colMap.date) {
+              txnDate = parseStrictDateCell(cols[colMap.postDate]);
+            }
+            if (!txnDate) {
+              for (let c = 0; c < cols.length; c++) {
+                if (c === colMap.postDate) continue;
+                const d = parseStrictDateCell(cols[c]);
+                if (d) { txnDate = d; break; }
+              }
+            }
+
             let vendor = colMap.vendor >= 0 ? cols[colMap.vendor] : null;
             const category = colMap.category >= 0 ? cols[colMap.category] : '';
             const transType = colMap.type >= 0 ? cols[colMap.type] : '';
@@ -2014,16 +2049,9 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
               }
             }
 
-            if (!postDate) {
-              for (let c = 0; c < cols.length; c++) {
-                const d = parseStrictDateCell(cols[c]);
-                if (d) { postDate = d; break; }
-              }
-            }
-
             if (!vendor) {
               for (let c = 0; c < cols.length; c++) {
-                if (c === colMap.date || c === colMap.card || c === colMap.amount || c === colMap.debit || c === colMap.credit) continue;
+                if (c === colMap.date || c === colMap.transDate || c === colMap.postDate || c === colMap.card || c === colMap.amount || c === colMap.debit || c === colMap.credit) continue;
                 const cell = cols[c];
                 if (!cell || parseStrictDateCell(cell) || parseStrictCurrencyCell(cell) !== null) continue;
                 if (/[a-zA-Z]{2,}/.test(cell)) { vendor = cell; break; }
@@ -2035,29 +2063,30 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
               continue;
             }
 
+            // Accounting sign convention: Debit = expense (-), Credit = positive credit back (+)
             let amount = null;
             let fromSplitCols = false;
 
             if (hasSplitDebitCredit) {
               const dVal = parseStrictCurrencyCell(cols[colMap.debit]);
               const cVal = parseStrictCurrencyCell(cols[colMap.credit]);
-              if (dVal !== null && Math.abs(dVal) > 0) { amount = Math.abs(dVal); fromSplitCols = true; }
-              else if (cVal !== null && Math.abs(cVal) > 0) { amount = -Math.abs(cVal); fromSplitCols = true; }
+              if (dVal !== null && Math.abs(dVal) > 0) { amount = -Math.abs(dVal); fromSplitCols = true; }
+              else if (cVal !== null && Math.abs(cVal) > 0) { amount = Math.abs(cVal); fromSplitCols = true; }
             }
 
             if (amount === null && colMap.amount >= 0) {
               amount = parseStrictCurrencyCell(cols[colMap.amount]);
             } else if (amount === null && colMap.debit >= 0) {
               const dVal = parseStrictCurrencyCell(cols[colMap.debit]);
-              if (dVal !== null && Math.abs(dVal) > 0) { amount = Math.abs(dVal); fromSplitCols = true; }
+              if (dVal !== null && Math.abs(dVal) > 0) { amount = -Math.abs(dVal); fromSplitCols = true; }
             } else if (amount === null && colMap.credit >= 0) {
               const cVal = parseStrictCurrencyCell(cols[colMap.credit]);
-              if (cVal !== null && Math.abs(cVal) > 0) { amount = -Math.abs(cVal); fromSplitCols = true; }
+              if (cVal !== null && Math.abs(cVal) > 0) { amount = Math.abs(cVal); fromSplitCols = true; }
             }
 
             if (amount === null) {
               for (let c = cols.length - 1; c >= 0; c--) {
-                if (c === colMap.date || c === colMap.card || c === colMap.vendor) continue;
+                if (c === colMap.date || c === colMap.transDate || c === colMap.postDate || c === colMap.card || c === colMap.vendor) continue;
                 const a = parseStrictCurrencyCell(cols[c]);
                 if (a !== null && Math.abs(a) > 0) { amount = a; break; }
               }
@@ -2065,7 +2094,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
             if (!last4 && colMap.card === -1) {
               for (let c = 0; c < cols.length; c++) {
-                if (c === colMap.date || c === colMap.amount || c === colMap.debit || c === colMap.credit || c === colMap.vendor) continue;
+                if (c === colMap.date || c === colMap.transDate || c === colMap.postDate || c === colMap.amount || c === colMap.debit || c === colMap.credit || c === colMap.vendor) continue;
                 const cell = (cols[c] || '').trim();
                 if (!cell || parseStrictDateCell(cell) || cell.includes('.') || cell.includes('#') || /[a-zA-Z]/.test(cell)) continue;
                 const d = cell.replace(/\D/g, '');
@@ -2078,16 +2107,16 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             }
 
             if (last4 && isStoreNumberFromVendor(last4, vendor, knownSet)) last4 = null;
-            if (amount === null && !postDate) continue;
+            if (amount === null && !txnDate) continue;
 
-            stagingRows.push({ rowIndex: i, postDate, vendor, last4, amount, fromSplitCols, transType });
+            stagingRows.push({ rowIndex: i, txnDate, vendor, last4, amount, fromSplitCols, transType });
           }
 
-          // Auto-detect banks that export charges as negative numbers
+          // For single-column Amount CSVs where banks export charges as positive, invert so expenses are (-) and credits are (+)
           const singleColAmts = stagingRows.filter(r => !r.fromSplitCols && r.amount !== null && r.amount !== 0);
           const negCount = singleColAmts.filter(r => r.amount < 0).length;
           const posCount = singleColAmts.filter(r => r.amount > 0).length;
-          const invertSingleColSigns = singleColAmts.length >= 2 && negCount > posCount && (negCount / singleColAmts.length) >= 0.6;
+          const invertSingleColSigns = singleColAmts.length >= 2 && posCount > negCount && (posCount / singleColAmts.length) >= 0.6;
 
           // Build per-file existing statement slots for occurrence-accurate duplicate protection
           const existingSlots = state.statementLines
@@ -2106,11 +2135,11 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             if (finalAmt !== null && !r.fromSplitCols) {
               if (invertSingleColSigns) finalAmt = -finalAmt;
               if (/\b(refund|return|credit)\b/i.test(r.transType || '') && !/credit\s*card/i.test(r.transType || '')) {
-                finalAmt = -Math.abs(finalAmt);
+                finalAmt = Math.abs(finalAmt);
               }
             }
 
-            const dateKey = r.postDate || '';
+            const dateKey = r.txnDate || '';
             const amtKey = (finalAmt !== null && finalAmt !== undefined) ? Number(finalAmt).toFixed(2) : '';
             const vendorUpper = r.vendor ? r.vendor.toUpperCase() : null;
             const vendorKey = normalizeStatementVendorKey(vendorUpper);
@@ -2150,12 +2179,12 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
               continue;
             }
 
-            if (finalAmt !== null && finalAmt < 0) refundCount++;
+            if (finalAmt !== null && finalAmt > 0) creditCount++;
 
             const card = r.last4 ? state.cards.find(c => c.last_four === r.last4) : null;
             const rowObj = {
               id: `stmt-${Date.now()}-${added}-${r.rowIndex}`,
-              post_date: r.postDate,
+              post_date: r.txnDate,
               statement_month: assignedStatementMonth,
               card_id: card ? card.id : null,
               last_four: r.last4,
@@ -2181,7 +2210,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
         const monthLabel = formatStatementMonthLabel(assignedStatementMonth);
         const summaryParts = [`Imported ${added} New Line${added === 1 ? '' : 's'} (${monthLabel})`];
-        if (refundCount > 0) summaryParts.push(`${refundCount} Refund${refundCount === 1 ? '' : 's'}`);
+        if (creditCount > 0) summaryParts.push(`${creditCount} Credit${creditCount === 1 ? '' : 's'}`);
         if (skippedDuplicates > 0) summaryParts.push(`Skipped ${skippedDuplicates} Duplicate${skippedDuplicates === 1 ? '' : 's'}`);
         if (backfilledCards > 0) summaryParts.push(`Fixed ${backfilledCards} Card #${backfilledCards === 1 ? '' : 's'}`);
         if (skippedPayments > 0) summaryParts.push(`Skipped ${skippedPayments} Payment${skippedPayments === 1 ? '' : 's'}`);
