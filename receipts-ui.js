@@ -2,8 +2,9 @@
 // ACT MASTER - RECEIPTS UI & MODALS (receipts-ui.js)
 // Crew "My Card" screen, Tap-to-Upload missing charges, active Time Clock
 // job bridge, Duplicate Receipt warning modal, compact 5-bucket toggleable
-// KPI Admin Reconciler feed, shared 39 standard Sage cost codes, and
-// Receipt Inspection / Coding / Statement Assignment modal.
+// KPI Admin Reconciler feed with collapsible statement_month folders,
+// shared standard Sage cost codes, and Receipt Inspection / Coding /
+// Statement Assignment modal.
 // Depends on globals from app-core.js and receipts-engine.js.
 // =========================================================================
 
@@ -15,6 +16,9 @@
     let crewJobUserTouched = false;
     let crewAutoSelectedJobName = '';
     let lastCrewViewEmpId = null;
+
+    // Preserves expanded/collapsed state of Statement Reconciler monthly folders across re-renders
+    const reconcileFolderOpenState = new Map();
 
     window.onReceiptsModalClose = function onReceiptsModalClose() {
       modalNotListedItems.clear();
@@ -80,6 +84,21 @@
       if (!ccId) return null;
       if (window.isCustomEntryId(ccId)) return findCostCodeAnywhere(ccId);
       return ccById.get(ccId) || findCostCodeAnywhere(ccId);
+    }
+
+    function getReconcileFolderKey(line) {
+      const norm = typeof normalizeStatementMonth === 'function'
+        ? normalizeStatementMonth(line?.statement_month)
+        : null;
+      if (norm) return norm;
+      if (line?.is_statement_row || line?.reconciled_with_statement) return 'UNASSIGNED';
+      return 'UNLINKED_RECEIPTS';
+    }
+
+    function toggleReconcileFolder(folderKey) {
+      const currentlyOpen = reconcileFolderOpenState.get(folderKey) === true;
+      reconcileFolderOpenState.set(folderKey, !currentlyOpen);
+      window.renderReceiptsAdminView();
     }
 
     function redFieldBadge(label) {
@@ -646,6 +665,27 @@
       document.getElementById('appModal').classList.remove('hidden');
     }
 
+    function buildModalStatementMonthOptions(selectedMonth) {
+      const monthNames = (typeof STATEMENT_MONTH_NAMES !== 'undefined' && Array.isArray(STATEMENT_MONTH_NAMES))
+        ? STATEMENT_MONTH_NAMES
+        : ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+      return `<option value="">-- Unassigned --</option>` + monthNames.map((name, idx) => {
+        const mm = String(idx + 1).padStart(2, '0');
+        return `<option value="${mm}" ${selectedMonth === mm ? 'selected' : ''}>${name}</option>`;
+      }).join('');
+    }
+
+    function buildModalStatementYearOptions(selectedYear) {
+      const curYear = new Date().getFullYear();
+      const yrs = new Set();
+      for (let y = curYear + 1; y >= curYear - 5; y--) yrs.add(String(y));
+      if (selectedYear) yrs.add(String(selectedYear));
+      return Array.from(yrs)
+        .sort((a, b) => b.localeCompare(a))
+        .map(y => `<option value="${y}" ${selectedYear === y ? 'selected' : ''}>${y}</option>`)
+        .join('');
+    }
+
     function viewReceiptModal(itemId) {
       const item = state.statementLines.find(x => x.id === itemId);
       if (!item) return;
@@ -658,6 +698,11 @@
       const displayDate = resolved.date;
       const displayLast4 = resolved.last4;
       const isRefund = displayAmount !== null && displayAmount !== undefined && Number(displayAmount) < 0;
+
+      const assignedSm = typeof normalizeStatementMonth === 'function'
+        ? normalizeStatementMonth(item.statement_month)
+        : (item.statement_month || null);
+      const [smYear, smMonth] = assignedSm ? assignedSm.split('-') : [String(new Date().getFullYear()), ''];
 
       const card = displayLast4 ? maps.cardByLast4.get(displayLast4) : null;
       const emp = card ? maps.empById.get(card.assigned_employee_id) : null;
@@ -722,7 +767,8 @@
           const rawV = s.vendor || 'Unknown';
           const shortV = rawV.length > 24 ? rawV.slice(0, 24) + '…' : rawV;
           const cardLabel = s.last_four ? `•••• ${s.last_four}${sEmp ? ' ' + escCoreHtml(sEmp.full_name) : ''}` : 'No Card #';
-          return `<option value="${s.id}">${s.post_date || 'No Date'} • ${escCoreHtml(shortV)} • ${amtStr} (${cardLabel})</option>`;
+          const smTag = s.statement_month ? `[${s.statement_month}] ` : '';
+          return `<option value="${s.id}">${smTag}${s.post_date || 'No Date'} • ${escCoreHtml(shortV)} • ${amtStr} (${cardLabel})</option>`;
         }).join('');
 
       const bannerCfg = getReceiptBannerConfig(item);
@@ -782,6 +828,25 @@
                 <input type="text" maxlength="4" value="${displayLast4 || ''}" placeholder="1234" onchange="updateItemField('${item.id}', 'last_four', this.value)" class="w-full bg-slate-900 border ${displayLast4 ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold" />
               </div>
             </div>
+
+            ${currentRole === 'admin' ? `
+              <div class="pt-2 border-t border-slate-800/80 space-y-1">
+                <div class="flex items-center justify-between gap-2">
+                  <label class="text-slate-300 font-semibold">Assigned Statement Month</label>
+                  <span class="text-[10px] font-mono ${assignedSm ? 'text-emerald-400' : 'text-slate-500'}">${assignedSm ? escCoreHtml(formatStatementMonthLabel(assignedSm)) : 'Unassigned'}</span>
+                </div>
+                <div class="grid grid-cols-2 gap-2">
+                  <select id="modalStmtMonth_${item.id}" onchange="updateItemStatementMonth('${item.id}')"
+                    class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white font-semibold">
+                    ${buildModalStatementMonthOptions(smMonth)}
+                  </select>
+                  <select id="modalStmtYear_${item.id}" onchange="updateItemStatementMonth('${item.id}')"
+                    class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono font-bold">
+                    ${buildModalStatementYearOptions(smYear)}
+                  </select>
+                </div>
+              </div>
+            ` : ''}
 
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-800/80">
               <div>
@@ -869,6 +934,21 @@
         </div>
       `;
       document.getElementById('appModal').classList.remove('hidden');
+    }
+
+    function updateItemStatementMonth(itemId) {
+      if (currentRole !== 'admin') return;
+      const item = state.statementLines.find(x => x.id === itemId);
+      if (!item) return;
+      const mVal = document.getElementById(`modalStmtMonth_${itemId}`)?.value || '';
+      const yVal = document.getElementById(`modalStmtYear_${itemId}`)?.value || '';
+      const nextSm = (mVal && yVal) ? normalizeStatementMonth(`${yVal}-${mVal}`) : null;
+      item.statement_month = nextSm;
+      if (nextSm) reconcileFolderOpenState.set(nextSm, true);
+      refreshItemStatus(item);
+      viewReceiptModal(itemId);
+      renderAll();
+      saveAndBroadcastStatementLine(item);
     }
 
     function toggleItemRefundSign(itemId) {
@@ -1031,6 +1111,7 @@
       const detachedReceipt = {
         id: detachedId,
         post_date: item.ocr_post_date || item.post_date,
+        statement_month: null,
         card_id: item.card_id,
         last_four: item.ocr_last_four || item.last_four,
         vendor: item.ocr_vendor || item.vendor,
@@ -1390,6 +1471,73 @@
       }).join('') || `<p class="text-xs text-slate-500 py-2">${card ? 'No receipts uploaded yet.' : 'No company card assigned to this profile.'}</p>`;
     }
 
+    function renderAdminReconcileRowHtml(line, stage, maps) {
+      const fields = getResolvedDisplayFields(line);
+      const isRefund = fields.amount !== null && fields.amount !== undefined && Number(fields.amount) < 0;
+      const card = fields.last4 ? maps.cardByLast4.get(fields.last4) : null;
+      const emp = card ? maps.empById.get(card.assigned_employee_id) : null;
+      const job = resolveJobFast(line.job_id, maps.jobById);
+      const cc = resolveCostCodeFast(line.cost_code_id, maps.ccById);
+      const styles = RECEIPT_STAGE_STYLES[stage] || RECEIPT_STAGE_STYLES.missing;
+      const amtStyle = isRefund ? 'text-sky-300' : styles.amount;
+
+      let stagePillHtml = '';
+      if (stage === 'unlinked_ready') {
+        stagePillHtml = `<span class="inline-block px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold text-[10px] leading-tight">Awaiting Stmt</span>`;
+      } else if (stage === 'linked_missing') {
+        stagePillHtml = `<span class="inline-block px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-bold text-[10px] leading-tight">Linked</span>`;
+      } else if (stage === 'unmatched_image') {
+        stagePillHtml = `<span class="inline-block px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/40 text-indigo-200 font-bold text-[10px] leading-tight">Unmatched Img</span>`;
+      }
+
+      return `
+        <div onclick="viewReceiptModal('${line.id}')" class="cursor-pointer p-2.5 sm:p-3 rounded-xl ${styles.adminRow} flex items-center gap-3 text-xs transition active:scale-[0.99]">
+          ${line.receipt_image
+            ? `<img src="${line.receipt_image}" class="w-12 h-12 rounded-lg object-cover border border-slate-700 shrink-0 bg-black" />`
+            : `<div class="w-12 h-12 rounded-lg bg-slate-900 border border-red-500/40 flex items-center justify-center text-[10px] font-extrabold text-red-400 shrink-0">NONE</div>`
+          }
+          <div class="flex-1 min-w-0 space-y-1">
+            <div class="flex items-baseline justify-between gap-2">
+              <div class="min-w-0 truncate">
+                ${fields.vendor ? `<span class="font-bold text-white text-xs sm:text-sm">${escCoreHtml(fields.vendor)}</span>` : redFieldBadge('Vendor')}
+              </div>
+              <div class="shrink-0">
+                ${fields.amount !== null && fields.amount !== undefined
+                  ? `<span class="font-mono font-extrabold text-sm ${amtStyle}">${formatSignedCurrency(fields.amount)}</span>`
+                  : redFieldBadge('Total $')
+                }
+              </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-400">
+              ${fields.date ? `<span class="font-mono text-slate-300">${fields.date}</span>` : redFieldBadge('Date')}
+              ${fields.last4
+                ? `<span class="truncate">• •••• ${fields.last4}${emp ? ' — ' + escCoreHtml(emp.full_name) : ''}</span>`
+                : redFieldBadge('Card #')
+              }
+              ${isRefund ? refundBadgeHtml() : ''}
+              ${stagePillHtml}
+            </div>
+
+            <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+              ${job
+                ? `<span class="text-emerald-300 font-semibold truncate">${escCoreHtml(job.name)}${job.isCustom ? ' (Manual)' : ''}</span>`
+                : redFieldBadge('Job')
+              }
+              ${job && cc ? `<span class="text-slate-500">•</span>` : ''}
+              ${cc
+                ? `<span class="text-indigo-300 font-semibold truncate">${escCoreHtml(formatReceiptCcLabel(cc))}</span>`
+                : redFieldBadge('Cost Code')
+              }
+            </div>
+          </div>
+          <svg class="w-4 h-4 text-slate-500 shrink-0 hidden sm:block" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/>
+          </svg>
+        </div>
+      `;
+    }
+
     window.renderReceiptsAdminView = function renderReceiptsAdminView() {
       const knownSet = getKnownCardSet(state.cards);
       const maps = buildReceiptsLookupMaps();
@@ -1435,72 +1583,101 @@
       const feedEl = document.getElementById('reconcileFeedContainer');
       if (!feedEl) return;
 
-      feedEl.innerHTML = visibleEntries.map(({ line, stage }) => {
-        const fields = getResolvedDisplayFields(line);
-        const isRefund = fields.amount !== null && fields.amount !== undefined && Number(fields.amount) < 0;
-        const card = fields.last4 ? maps.cardByLast4.get(fields.last4) : null;
-        const emp = card ? maps.empById.get(card.assigned_employee_id) : null;
-        const job = resolveJobFast(line.job_id, maps.jobById);
-        const cc = resolveCostCodeFast(line.cost_code_id, maps.ccById);
-        const styles = RECEIPT_STAGE_STYLES[stage] || RECEIPT_STAGE_STYLES.missing;
-        const amtStyle = isRefund ? 'text-sky-300' : styles.amount;
+      if (!visibleEntries.length) {
+        feedEl.innerHTML = `<div class="bg-slate-800 border border-slate-700 rounded-xl p-6 text-center text-xs text-slate-400">No items match this view.</div>`;
+        return;
+      }
 
-        let stagePillHtml = '';
-        if (stage === 'unlinked_ready') {
-          stagePillHtml = `<span class="inline-block px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold text-[10px] leading-tight">Awaiting Stmt</span>`;
-        } else if (stage === 'linked_missing') {
-          stagePillHtml = `<span class="inline-block px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-bold text-[10px] leading-tight">Linked</span>`;
-        } else if (stage === 'unmatched_image') {
-          stagePillHtml = `<span class="inline-block px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/40 text-indigo-200 font-bold text-[10px] leading-tight">Unmatched Img</span>`;
+      // Group visible rows strictly by assigned statement_month
+      const groupMap = new Map();
+      for (const entry of visibleEntries) {
+        const key = getReconcileFolderKey(entry.line);
+        if (!groupMap.has(key)) {
+          groupMap.set(key, { key, entries: [], totalDollars: 0, matchedCount: 0 });
+        }
+        const grp = groupMap.get(key);
+        grp.entries.push(entry);
+        grp.totalDollars += getDisplayAmountNum(entry.line);
+        if (entry.stage === 'matched') grp.matchedCount++;
+      }
+
+      // Sort folders: Unlinked Receipt Uploads first (when present), then Assigned Months newest -> oldest, then legacy Unassigned
+      const assignedMonthKeys = Array.from(groupMap.keys())
+        .filter(k => k !== 'UNLINKED_RECEIPTS' && k !== 'UNASSIGNED')
+        .sort((a, b) => b.localeCompare(a));
+
+      const orderedKeys = [];
+      if (groupMap.has('UNLINKED_RECEIPTS')) orderedKeys.push('UNLINKED_RECEIPTS');
+      orderedKeys.push(...assignedMonthKeys);
+      if (groupMap.has('UNASSIGNED')) orderedKeys.push('UNASSIGNED');
+
+      const newestAssignedKey = assignedMonthKeys[0] || null;
+      const isFiltered = adminFilter !== 'all';
+
+      feedEl.innerHTML = orderedKeys.map(key => {
+        const grp = groupMap.get(key);
+
+        if (!reconcileFolderOpenState.has(key)) {
+          const defaultOpen = key === 'UNLINKED_RECEIPTS' || key === newestAssignedKey || (!newestAssignedKey && key === 'UNASSIGNED');
+          reconcileFolderOpenState.set(key, defaultOpen);
+        }
+        const isOpen = isFiltered ? true : (reconcileFolderOpenState.get(key) === true);
+
+        const isAssignedMonth = key !== 'UNLINKED_RECEIPTS' && key !== 'UNASSIGNED';
+        const folderTitle = typeof formatStatementMonthLabel === 'function'
+          ? formatStatementMonthLabel(key)
+          : key;
+        const openCount = grp.entries.length - grp.matchedCount;
+
+        // Sort rows inside folder newest post_date first
+        const sortedEntries = [...grp.entries].sort((a, b) => {
+          const da = getResolvedDisplayFields(a.line).date || '';
+          const db = getResolvedDisplayFields(b.line).date || '';
+          if (da !== db) return db.localeCompare(da);
+          return String(getResolvedDisplayFields(a.line).vendor || '').localeCompare(String(getResolvedDisplayFields(b.line).vendor || ''));
+        });
+
+        let statusBadgeHtml = '';
+        if (key === 'UNLINKED_RECEIPTS') {
+          statusBadgeHtml = `<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 shrink-0">Awaiting Statement</span>`;
+        } else if (openCount === 0) {
+          statusBadgeHtml = `<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 shrink-0">✓ Complete</span>`;
+        } else {
+          statusBadgeHtml = `<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 shrink-0">${openCount} Open</span>`;
         }
 
         return `
-          <div onclick="viewReceiptModal('${line.id}')" class="cursor-pointer p-2.5 sm:p-3 rounded-xl ${styles.adminRow} flex items-center gap-3 text-xs transition active:scale-[0.99]">
-            ${line.receipt_image
-              ? `<img src="${line.receipt_image}" class="w-12 h-12 rounded-lg object-cover border border-slate-700 shrink-0 bg-black" />`
-              : `<div class="w-12 h-12 rounded-lg bg-slate-900 border border-red-500/40 flex items-center justify-center text-[10px] font-extrabold text-red-400 shrink-0">NONE</div>`
-            }
-            <div class="flex-1 min-w-0 space-y-1">
-              <div class="flex items-baseline justify-between gap-2">
-                <div class="min-w-0 truncate">
-                  ${fields.vendor ? `<span class="font-bold text-white text-xs sm:text-sm">${escCoreHtml(fields.vendor)}</span>` : redFieldBadge('Vendor')}
+          <div class="bg-slate-900/70 border border-slate-800 rounded-2xl overflow-hidden">
+            <button type="button" onclick="toggleReconcileFolder('${key}')" aria-expanded="${isOpen ? 'true' : 'false'}"
+              class="w-full px-3.5 py-3 flex items-center justify-between gap-2 bg-slate-800/80 hover:bg-slate-800 text-left transition">
+              <div class="flex items-center gap-2.5 min-w-0">
+                <svg class="w-4 h-4 text-slate-400 shrink-0 transition-transform duration-150 ${isOpen ? 'rotate-90' : ''}" fill="none" stroke="currentColor" stroke-width="2.4" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/>
+                </svg>
+                <div class="min-w-0">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="text-xs sm:text-sm font-extrabold text-white truncate">${escCoreHtml(folderTitle)}</span>
+                    ${isAssignedMonth ? `<span class="text-[10px] font-mono text-slate-400">${escCoreHtml(key)}</span>` : ''}
+                    ${statusBadgeHtml}
+                  </div>
+                  <div class="text-[11px] text-slate-400">
+                    ${grp.entries.length} item${grp.entries.length === 1 ? '' : 's'}
+                    ${isAssignedMonth ? ` • ${grp.matchedCount}/${grp.entries.length} complete` : ''}
+                  </div>
                 </div>
-                <div class="shrink-0">
-                  ${fields.amount !== null && fields.amount !== undefined
-                    ? `<span class="font-mono font-extrabold text-sm ${amtStyle}">${formatSignedCurrency(fields.amount)}</span>`
-                    : redFieldBadge('Total $')
-                  }
-                </div>
               </div>
-
-              <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-400">
-                ${fields.date ? `<span class="font-mono text-slate-300">${fields.date}</span>` : redFieldBadge('Date')}
-                ${fields.last4
-                  ? `<span class="truncate">• •••• ${fields.last4}${emp ? ' — ' + escCoreHtml(emp.full_name) : ''}</span>`
-                  : redFieldBadge('Card #')
-                }
-                ${isRefund ? refundBadgeHtml() : ''}
-                ${stagePillHtml}
+              <div class="text-right shrink-0">
+                <div class="text-xs sm:text-sm font-mono font-extrabold text-emerald-400">${formatCurrencyKpi(grp.totalDollars)}</div>
               </div>
-
-              <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
-                ${job
-                  ? `<span class="text-emerald-300 font-semibold truncate">${escCoreHtml(job.name)}${job.isCustom ? ' (Manual)' : ''}</span>`
-                  : redFieldBadge('Job')
-                }
-                ${job && cc ? `<span class="text-slate-500">•</span>` : ''}
-                ${cc
-                  ? `<span class="text-indigo-300 font-semibold truncate">${escCoreHtml(formatReceiptCcLabel(cc))}</span>`
-                  : redFieldBadge('Cost Code')
-                }
+            </button>
+            ${isOpen ? `
+              <div class="p-2 sm:p-2.5 space-y-2 border-t border-slate-800">
+                ${sortedEntries.map(({ line, stage }) => renderAdminReconcileRowHtml(line, stage, maps)).join('')}
               </div>
-            </div>
-            <svg class="w-4 h-4 text-slate-500 shrink-0 hidden sm:block" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/>
-            </svg>
+            ` : ''}
           </div>
         `;
-      }).join('') || `<div class="bg-slate-800 border border-slate-700 rounded-xl p-6 text-center text-xs text-slate-400">No items match this view.</div>`;
+      }).join('');
     };
 
     // =========================================================================
