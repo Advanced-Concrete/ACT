@@ -696,14 +696,14 @@
         </div>
       </div>
 
-      <!-- PAGE 3: JOBS & STANDARD COST CODES (SAGE-SYNCED) -->
+    <!-- PAGE 3: JOBS & COST CODES (SAGE-SYNCED + IN-APP MANAGEMENT) -->
       <div id="adminPage_jobs" class="hidden max-w-xl mx-auto space-y-4">
         <div class="bg-slate-800 border border-slate-700 rounded-2xl p-5 space-y-5">
           <div class="flex items-center justify-between gap-2">
             <div>
-              <h2 class="text-base font-bold text-white">Jobs &amp; Standard Cost Codes</h2>
+              <h2 class="text-base font-bold text-white">Jobs &amp; Cost Codes</h2>
               <p class="text-xs text-slate-400 mt-0.5">
-                Synced automatically from Sage 300 CRE every 15 minutes. All jobs share the standard cost code list; Sage job numbers stay hidden in the UI and export automatically to CSV.
+                Synced from Sage 300 CRE with protected in-app overrides. Create or edit jobs &amp; cost codes, toggle Active/Common status, or assign specific cost codes per job.
               </p>
             </div>
             <button onclick="openAdminPage('supabase_sage')" class="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-700 text-emerald-400 border border-emerald-500/30 font-bold text-[11px] shrink-0">
@@ -712,7 +712,13 @@
           </div>
 
           <div class="space-y-2.5">
-            <h3 class="text-xs font-bold uppercase tracking-wider text-slate-300">Jobs</h3>
+            <div class="flex items-center justify-between gap-2">
+              <h3 class="text-xs font-bold uppercase tracking-wider text-slate-300">Jobs</h3>
+              <button type="button" onclick="openJobEditorModal(null)"
+                class="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] shadow transition">
+                + New Job
+              </button>
+            </div>
             <div id="adminJobsFilterToolbar" class="space-y-2 pt-1">
               <div class="flex flex-wrap items-center justify-between gap-1.5">
                 <div id="adminJobsFilterPills" class="flex flex-wrap items-center gap-1"></div>
@@ -720,7 +726,7 @@
               <input
                 type="text"
                 id="adminJobsSearchInput"
-                placeholder="Search jobs by name or PM..."
+                placeholder="Search jobs by name, number, or PM..."
                 oninput="handleAdminJobSearchInput(this.value)"
                 class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
               />
@@ -730,10 +736,26 @@
 
           <div class="border-t border-slate-700 pt-4 space-y-2.5">
             <div class="flex items-center justify-between gap-2">
-              <h3 class="text-xs font-bold uppercase tracking-wider text-slate-300">Standard Cost Codes</h3>
-              <span id="adminCostCodesCountBadge" class="text-[11px] font-mono text-emerald-400"></span>
+              <div>
+                <h3 class="text-xs font-bold uppercase tracking-wider text-slate-300">Cost Codes</h3>
+                <span id="adminCostCodesCountBadge" class="text-[11px] font-mono text-emerald-400"></span>
+              </div>
+              <button type="button" onclick="openCostCodeEditorModal(null)"
+                class="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-[11px] shadow transition">
+                + New Cost Code
+              </button>
             </div>
-            <div id="adminCostCodesList" class="space-y-1.5 max-h-64 overflow-y-auto custom-scroll pt-1"></div>
+            <div class="space-y-2 pt-1">
+              <div id="adminCostCodesFilterPills" class="flex flex-wrap items-center gap-1"></div>
+              <input
+                type="text"
+                id="adminCostCodesSearchInput"
+                placeholder="Search cost codes by number or description..."
+                oninput="handleAdminCostCodeSearchInput(this.value)"
+                class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+            <div id="adminCostCodesList" class="space-y-1.5 max-h-80 overflow-y-auto custom-scroll pt-1"></div>
           </div>
         </div>
       </div>
