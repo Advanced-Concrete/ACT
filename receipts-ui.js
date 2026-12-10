@@ -3,8 +3,8 @@
 // Crew "My Card" screen, Tap-to-Upload missing charges, active Time Clock
 // job bridge, Duplicate Receipt warning modal, compact 5-bucket toggleable
 // KPI Admin Reconciler feed with collapsible statement_month folders,
-// shared standard Sage cost codes, and Receipt Inspection / Coding /
-// Statement Assignment modal.
+// Charge (+)/Refund (-) accounting signs, shared standard Sage cost codes,
+// and Receipt Inspection / Coding / Statement Assignment modal.
 // Depends on globals from app-core.js and receipts-engine.js.
 // =========================================================================
 
@@ -95,7 +95,7 @@
       return 'UNLINKED_RECEIPTS';
     }
 
-   window.toggleReconcileFolder = function toggleReconcileFolder(folderKey, event) {
+    window.toggleReconcileFolder = function toggleReconcileFolder(folderKey, event) {
       if (event) {
         event.preventDefault();
         event.stopPropagation();
@@ -149,7 +149,7 @@
           </div>
 
           <p class="text-[11px] text-slate-300 leading-relaxed">
-            Take a picture or choose a saved photo/PDF. It will automatically attach to this charge and fill in any faded or missing fields from the statement.
+            Take a picture or choose a saved photo/PDF. It will automatically attach to this transaction and fill in any faded or missing fields from the statement.
           </p>
 
           <div class="grid grid-cols-2 gap-2.5">
@@ -209,7 +209,7 @@
             ${item.receipt_image ? `<img src="${item.receipt_image}" class="w-14 h-14 rounded-lg object-cover border border-slate-700 shrink-0" />` : ''}
             <div class="min-w-0 space-y-0.5">
               <div class="font-bold text-white truncate">${escCoreHtml(fields.vendor || 'Unknown Vendor')}</div>
-              <div class="font-mono font-bold text-emerald-400">${formatSignedCurrency(fields.amount)}</div>
+              <div class="font-mono font-bold ${Number(fields.amount) < 0 ? 'text-sky-300' : 'text-emerald-400'}">${formatSignedCurrency(fields.amount)}</div>
               <div class="text-[11px] text-slate-400">
                 ${escCoreHtml(fields.date || 'No Date')}${fields.last4 ? ` • •••• ${escCoreHtml(fields.last4)}${emp ? ' (' + escCoreHtml(emp.full_name) + ')' : ''}` : ''}
               </div>
@@ -455,7 +455,7 @@
             </div>
             <div class="grid grid-cols-2 gap-2">
               <div>
-                <label class="block text-[11px] text-slate-400 mb-0.5">Receipt Date</label>
+                <label class="block text-[11px] text-slate-400 mb-0.5">Transaction Date</label>
                 <input type="date" value="${r.post_date || ''}" onchange="handleStagedFieldFix(${idx}, 'post_date', this)" class="${dClass}" />
               </div>
               <div>
@@ -824,7 +824,7 @@
                 <input type="number" step="0.01" value="${displayAmount !== null && displayAmount !== undefined ? Number(displayAmount).toFixed(2) : ''}" placeholder="0.00" onchange="updateItemField('${item.id}', 'amount', this.value)" class="w-full bg-slate-900 border ${displayAmount !== null && displayAmount !== undefined ? (isRefund ? 'border-sky-500 text-sky-300' : 'border-slate-700 text-emerald-400') : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold" />
               </div>
               <div>
-                <label class="text-slate-400 block mb-1">Date</label>
+                <label class="text-slate-400 block mb-1">Transaction Date</label>
                 <input type="date" value="${displayDate || ''}" onchange="updateItemField('${item.id}', 'post_date', this.value)" class="w-full bg-slate-900 border ${displayDate ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono" />
               </div>
               <div>
@@ -1234,14 +1234,14 @@
       }
     }
 
-   function setAdminFilter(f) {
-   adminFilter = (f !== 'all' && adminFilter === f) ? 'all' : (f || 'all');
-   if (adminFilter !== 'all') {
-     reconcileFolderOpenState.forEach((_, k) => reconcileFolderOpenState.set(k, true));
-   }
-   updateAdminKpiFilterUi();
-   renderAdminView();
- }
+    function setAdminFilter(f) {
+      adminFilter = (f !== 'all' && adminFilter === f) ? 'all' : (f || 'all');
+      if (adminFilter !== 'all') {
+        reconcileFolderOpenState.forEach((_, k) => reconcileFolderOpenState.set(k, true));
+      }
+      updateAdminKpiFilterUi();
+      renderAdminView();
+    }
 
     function ensureCrewCustomJobInputs() {
       const crewJobEl = document.getElementById('crewJobSelect');
@@ -1624,18 +1624,19 @@
       feedEl.innerHTML = orderedKeys.map(key => {
         const grp = groupMap.get(key);
 
-       if (!reconcileFolderOpenState.has(key)) {
-       const defaultOpen = isFiltered || key === 'UNLINKED_RECEIPTS' || key === newestAssignedKey || (!newestAssignedKey && key === 'UNASSIGNED');
-       reconcileFolderOpenState.set(key, defaultOpen);
-     }
+        if (!reconcileFolderOpenState.has(key)) {
+          const defaultOpen = isFiltered || key === 'UNLINKED_RECEIPTS' || key === newestAssignedKey || (!newestAssignedKey && key === 'UNASSIGNED');
+          reconcileFolderOpenState.set(key, defaultOpen);
+        }
         const isOpen = reconcileFolderOpenState.get(key) === true;
+
         const isAssignedMonth = key !== 'UNLINKED_RECEIPTS' && key !== 'UNASSIGNED';
         const folderTitle = typeof formatStatementMonthLabel === 'function'
           ? formatStatementMonthLabel(key)
           : key;
         const openCount = grp.entries.length - grp.matchedCount;
 
-        // Sort rows inside folder newest post_date first
+        // Sort rows inside folder newest transaction date first
         const sortedEntries = [...grp.entries].sort((a, b) => {
           const da = getResolvedDisplayFields(a.line).date || '';
           const db = getResolvedDisplayFields(b.line).date || '';
