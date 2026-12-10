@@ -743,10 +743,37 @@
         <div class="bg-slate-800 border border-slate-700 rounded-2xl p-5 space-y-4">
           <div>
             <h2 class="text-base font-bold text-white">Upload Credit Card Statement (CSV)</h2>
-            <p class="text-xs text-slate-400 mt-1">Automatically detects header rows and maps Date, Card Last 4, Vendor, and Amount columns, then reconciles against any uploaded receipts.</p>
+            <p class="text-xs text-slate-400 mt-1">Assign the statement's billing month and year first. Every imported line is tagged with that month for reconciler folders and monthly exports.</p>
           </div>
+
+          <div class="p-3.5 rounded-xl bg-slate-900 border border-slate-700 space-y-2.5">
+            <label class="block text-xs font-bold text-emerald-300">Assigned Statement Month &amp; Year <span class="text-red-400">*</span></label>
+            <div class="grid grid-cols-2 gap-2">
+              <select id="statementUploadMonthSelect"
+                class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-semibold focus:outline-none focus:border-emerald-500">
+                <option value="">-- Select Month --</option>
+                <option value="01">January</option>
+                <option value="02">February</option>
+                <option value="03">March</option>
+                <option value="04">April</option>
+                <option value="05">May</option>
+                <option value="06">June</option>
+                <option value="07">July</option>
+                <option value="08">August</option>
+                <option value="09">September</option>
+                <option value="10">October</option>
+                <option value="11">November</option>
+                <option value="12">December</option>
+              </select>
+              <select id="statementUploadYearSelect"
+                class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-mono font-bold focus:outline-none focus:border-emerald-500">
+              </select>
+            </div>
+            <p class="text-[11px] text-slate-400">Monthly CSV, Audit PDF, and ZIP exports filter strictly by this assigned statement month instead of transaction dates.</p>
+          </div>
+
           <input type="file" id="statementFileDrop" accept="*" multiple class="hidden" onchange="handleStatementImport(event)" />
-          <button type="button" onclick="document.getElementById('statementFileDrop').click()" class="w-full py-4 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow transition">
+          <button type="button" onclick="triggerStatementCsvUpload()" class="w-full py-4 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow transition">
             Select Statement CSV File
           </button>
         </div>
