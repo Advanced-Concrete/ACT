@@ -2,9 +2,9 @@
 // ACT MASTER - RECEIPTS ENGINE (receipts-engine.js)
 // Media processing (on-demand lazy-loaded HEIC decoders, vertical PDF
 // stitching), 4x batched Gemini 4 Hydrogen OCR + splitter, signed
-// refund/payment CSV importer w/ duplicate protection, roster-aware
-// reconciliation, Storage orphan cleanup, parallel uploads, and paginated
-// Broadcast + tab-focus live sync.
+// refund/payment CSV importer w/ manual statement_month tagging & duplicate
+// protection, roster-aware reconciliation, Storage orphan cleanup, parallel
+// uploads, and paginated Broadcast + tab-focus live sync.
 // Depends on globals from app-core.js.
 // =========================================================================
 
@@ -14,6 +14,11 @@
     let receiptsLivePullInFlight = false;
     let lastLocalReceiptWriteAt = 0;
     let lastFocusSyncAt = 0;
+
+    const STATEMENT_MONTH_NAMES = [
+      'January', 'February', 'March', 'April', 'May', 'June',
+      'July', 'August', 'September', 'October', 'November', 'December'
+    ];
 
     // Shared visual styles per reconciliation stage (used by receipts-ui.js)
     const RECEIPT_STAGE_STYLES = {
@@ -48,6 +53,70 @@
         banner: 'p-2.5 rounded-xl bg-red-950/60 border border-red-500/40 text-red-200 text-xs flex items-center justify-between gap-2'
       }
     };
+
+    // =========================================================================
+    // 0. STATEMENT MONTH HELPERS & UPLOAD PICKER CONTROLS
+    // =========================================================================
+    function normalizeStatementMonth(raw) {
+      if (raw === null || raw === undefined) return null;
+      const clean = String(raw).trim();
+      return /^\d{4}-(0[1-9]|1[0-2])$/.test(clean) ? clean : null;
+    }
+
+    function formatStatementMonthLabel(ym) {
+      if (!ym || ym === 'UNASSIGNED') return 'Unassigned Statement Month';
+      if (ym === 'UNLINKED_RECEIPTS') return 'Unlinked Receipt Uploads';
+      const norm = normalizeStatementMonth(ym);
+      if (!norm) return String(ym);
+      const [yr, mo] = norm.split('-');
+      const monthName = STATEMENT_MONTH_NAMES[parseInt(mo, 10) - 1] || mo;
+      return `${monthName} ${yr}`;
+    }
+
+    function initStatementUploadPeriodControls() {
+      const yearSel = document.getElementById('statementUploadYearSelect');
+      if (!yearSel || yearSel.options.length > 0) return;
+
+      const curYear = new Date().getFullYear();
+      const years = [];
+      for (let y = curYear + 1; y >= curYear - 5; y--) years.push(y);
+      yearSel.innerHTML = years
+        .map(y => `<option value="${y}" ${y === curYear ? 'selected' : ''}>${y}</option>`)
+        .join('');
+    }
+
+    function getSelectedStatementUploadMonth() {
+      initStatementUploadPeriodControls();
+      const monthEl = document.getElementById('statementUploadMonthSelect');
+      const yearEl = document.getElementById('statementUploadYearSelect');
+      if (!monthEl || !yearEl) return null;
+      const m = String(monthEl.value || '').trim();
+      const y = String(yearEl.value || '').trim();
+      if (!m || !y) return null;
+      return normalizeStatementMonth(`${y}-${m}`);
+    }
+
+    function triggerStatementCsvUpload() {
+      initStatementUploadPeriodControls();
+      const sm = getSelectedStatementUploadMonth();
+      const monthEl = document.getElementById('statementUploadMonthSelect');
+      if (!sm) {
+        if (monthEl) {
+          monthEl.classList.add('border-red-500');
+          monthEl.focus();
+          setTimeout(() => monthEl.classList.remove('border-red-500'), 2500);
+        }
+        showSimpleToast('Select a Statement Month and Year first', true);
+        return;
+      }
+      document.getElementById('statementFileDrop')?.click();
+    }
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', initStatementUploadPeriodControls);
+    } else {
+      initStatementUploadPeriodControls();
+    }
 
     // Serialize WASM HEIC decoding so concurrent bulk workers never OOM mobile browsers
     let heicDecodeTail = Promise.resolve();
@@ -175,6 +244,7 @@
       item.ocr_last_four = null;
       item.reconciled_with_statement = false;
       item.is_statement_row = true;
+      item.statement_month = normalizeStatementMonth(item.statement_month);
       item.status = 'missing';
     }
 
@@ -206,6 +276,7 @@
 
     function hydrateLinkedStatementFields(item, cardsList = state.cards, knownSet = null) {
       if (!item) return item;
+      item.statement_month = normalizeStatementMonth(item.statement_month);
       if (item.post_date) item.post_date = normalizeOcrDate(item.post_date) || item.post_date;
       if (item.ocr_post_date) item.ocr_post_date = normalizeOcrDate(item.ocr_post_date) || item.ocr_post_date;
 
@@ -242,6 +313,7 @@
 
     // Hooks invoked by app-core.js
     window.postLoadReceiptsCleanup = function postLoadReceiptsCleanup(loadedState) {
+      initStatementUploadPeriodControls();
       if (!loadedState || !Array.isArray(loadedState.statementLines)) return;
       const knownSet = getKnownCardSet(loadedState.cards);
       loadedState.statementLines.forEach(row => hydrateLinkedStatementFields(row, loadedState.cards, knownSet));
@@ -323,6 +395,7 @@
         const knownSet = getKnownCardSet(state.cards);
         const nextLines = data.map(row => hydrateLinkedStatementFields({
           ...row,
+          statement_month: normalizeStatementMonth(row.statement_month),
           amount: row.amount !== null && row.amount !== undefined ? Number(row.amount) : null,
           ocr_amount: row.ocr_amount !== null && row.ocr_amount !== undefined ? Number(row.ocr_amount) : null
         }, state.cards, knownSet));
@@ -456,7 +529,10 @@
       // 4. Upsert ONLY touched statement_lines in chunks of 50
       if (uniqueTouched.length > 0) {
         if (onStatus) onStatus(`Saving ${uniqueTouched.length} record(s) to Supabase...`);
-        const mapped = uniqueTouched.map(mapStatementLineForSupabase);
+        const mapped = uniqueTouched.map(item => ({
+          ...mapStatementLineForSupabase(item),
+          statement_month: normalizeStatementMonth(item.statement_month)
+        }));
         for (let i = 0; i < mapped.length; i += 50) {
           const slice = mapped.slice(i, i + 50);
           try {
@@ -1421,6 +1497,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         ? targetStmt.amount
         : receiptData.amount;
       targetStmt.post_date = normalizeOcrDate(targetStmt.post_date) || normalizeOcrDate(receiptData.post_date) || null;
+      targetStmt.statement_month = normalizeStatementMonth(targetStmt.statement_month);
 
       const stmtCardKnown = isKnownRosterCard(targetStmt.last_four, knownSet);
       const rcptCardKnown = isKnownRosterCard(receiptData.last_four, knownSet);
@@ -1456,6 +1533,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const newItem = {
         id: payload.id || ('stmt-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6)),
         post_date: normalizeOcrDate(payload.post_date) || null,
+        statement_month: normalizeStatementMonth(payload.statement_month),
         card_id: payload.card_id,
         last_four: payload.last_four,
         vendor: payload.vendor,
@@ -1811,7 +1889,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     }
 
     // =========================================================================
-    // 7. STATEMENT CSV IMPORTER (DUPLICATE PROTECTION + PAYMENTS & REFUNDS)
+    // 7. STATEMENT CSV IMPORTER (MANUAL STATEMENT_MONTH + DUPLICATE PROTECTION)
     // =========================================================================
     function parseStrictDateCell(str) {
       if (!str) return null;
@@ -1860,6 +1938,13 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const inputEl = event.target;
       const files = Array.from(inputEl?.files || []);
       if (!files.length) return;
+
+      const assignedStatementMonth = getSelectedStatementUploadMonth();
+      if (!assignedStatementMonth) {
+        try { inputEl.value = ''; } catch (e) {}
+        showSimpleToast('Select a Statement Month and Year before uploading a CSV', true);
+        return;
+      }
 
       bulkOperationInFlight = true;
       let added = 0;
@@ -2071,6 +2156,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             const rowObj = {
               id: `stmt-${Date.now()}-${added}-${r.rowIndex}`,
               post_date: r.postDate,
+              statement_month: assignedStatementMonth,
               card_id: card ? card.id : null,
               last_four: r.last4,
               vendor: vendorUpper,
@@ -2093,7 +2179,8 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         await persistBatchStatementLines([...newlyAdded, ...backfilledLines, ...scrubbed, ...matchedItems], removedIds);
         openAdminPage('reconcile');
 
-        const summaryParts = [`Imported ${added} New Line${added === 1 ? '' : 's'}`];
+        const monthLabel = formatStatementMonthLabel(assignedStatementMonth);
+        const summaryParts = [`Imported ${added} New Line${added === 1 ? '' : 's'} (${monthLabel})`];
         if (refundCount > 0) summaryParts.push(`${refundCount} Refund${refundCount === 1 ? '' : 's'}`);
         if (skippedDuplicates > 0) summaryParts.push(`Skipped ${skippedDuplicates} Duplicate${skippedDuplicates === 1 ? '' : 's'}`);
         if (backfilledCards > 0) summaryParts.push(`Fixed ${backfilledCards} Card #${backfilledCards === 1 ? '' : 's'}`);
