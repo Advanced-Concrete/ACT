@@ -3,6 +3,7 @@
 // Sage 300 CRE CSV export, Searchable Adobe Reader Side-by-Side Audit PDF
 // (receipt image left + searchable reconciliation metadata right), and
 // One-Click Monthly Audit ZIP Binder (CSV + Tie-Out Summary + PDF + JPEGs).
+// Filters strictly by manually assigned `statement_month` (YYYY-MM).
 // Uses local vendored PDF-Lib & JSZip (`./vendor/`).
 // Depends on globals from app-core.js, receipts-engine.js & receipts-ui.js.
 // =========================================================================
@@ -50,28 +51,66 @@
     }
 
     // =========================================================================
-    // 1. PERIOD FILTERING, METADATA RESOLUTION & FILENAME HELPERS
+    // 1. STATEMENT-MONTH FILTERING, METADATA RESOLUTION & FILENAME HELPERS
     // =========================================================================
+    function getExportStatementMonthBucket(line) {
+      const norm = typeof normalizeStatementMonth === 'function'
+        ? normalizeStatementMonth(line?.statement_month)
+        : (line?.statement_month && /^\d{4}-(0[1-9]|1[0-2])$/.test(String(line.statement_month).trim())
+            ? String(line.statement_month).trim()
+            : null);
+      if (norm) return norm;
+      if (line?.is_statement_row || line?.reconciled_with_statement) return 'UNASSIGNED';
+      return 'UNLINKED_RECEIPTS';
+    }
+
+    function formatExportPeriodDisplay(period) {
+      if (!period || period === 'ALL') return 'All Statement Months';
+      if (period === 'UNASSIGNED') return 'Unassigned Statement Month';
+      if (period === 'UNLINKED_RECEIPTS') return 'Unlinked Receipt Uploads';
+      const nice = typeof formatStatementMonthLabel === 'function'
+        ? formatStatementMonthLabel(period)
+        : period;
+      return `${nice} (${period})`;
+    }
+
     function getAvailableExportPeriods() {
       const counts = new Map();
-      let undatedCount = 0;
+      let unassignedCount = 0;
+      let unlinkedCount = 0;
 
       for (const l of (state.statementLines || [])) {
-        const d = getResolvedDisplayFields(l).date;
-        if (d && /^\d{4}-\d{2}/.test(d)) {
-          const ym = d.slice(0, 7);
-          counts.set(ym, (counts.get(ym) || 0) + 1);
+        const bucket = getExportStatementMonthBucket(l);
+        if (bucket === 'UNASSIGNED') {
+          unassignedCount++;
+        } else if (bucket === 'UNLINKED_RECEIPTS') {
+          unlinkedCount++;
         } else {
-          undatedCount++;
+          counts.set(bucket, (counts.get(bucket) || 0) + 1);
         }
       }
 
       const periods = Array.from(counts.entries())
         .sort((a, b) => b[0].localeCompare(a[0]))
-        .map(([ym, count]) => ({ value: ym, label: `${ym} (${count} record${count === 1 ? '' : 's'})`, count }));
+        .map(([ym, count]) => ({
+          value: ym,
+          label: `${formatExportPeriodDisplay(ym)} — ${count} record${count === 1 ? '' : 's'}`,
+          count
+        }));
 
-      if (undatedCount > 0) {
-        periods.push({ value: 'UNDATED', label: `Missing Date (${undatedCount})`, count: undatedCount });
+      if (unlinkedCount > 0) {
+        periods.push({
+          value: 'UNLINKED_RECEIPTS',
+          label: `Unlinked Receipt Uploads (${unlinkedCount})`,
+          count: unlinkedCount
+        });
+      }
+      if (unassignedCount > 0) {
+        periods.push({
+          value: 'UNASSIGNED',
+          label: `Unassigned Statement Month (${unassignedCount})`,
+          count: unassignedCount
+        });
       }
       return periods;
     }
@@ -102,14 +141,13 @@
       const entries = [];
 
       for (const l of (state.statementLines || [])) {
-        const fields = getResolvedDisplayFields(l);
-        const ym = (fields.date && /^\d{4}-\d{2}/.test(fields.date)) ? fields.date.slice(0, 7) : 'UNDATED';
-
-        if (period && period !== 'ALL' && ym !== period) continue;
+        const statementMonthBucket = getExportStatementMonthBucket(l);
+        if (period && period !== 'ALL' && statementMonthBucket !== period) continue;
 
         const adminStage = getReceiptVisualStage(l, true);
         if (scope === 'complete' && adminStage !== 'matched') continue;
 
+        const fields = getResolvedDisplayFields(l);
         const card = fields.last4 ? maps.cardByLast4.get(fields.last4) : null;
         const emp = card ? maps.empById.get(card.assigned_employee_id) : null;
         const job = resolveJobFast(l.job_id, maps.jobById);
@@ -132,6 +170,10 @@
           ? Number(fields.amount)
           : null;
 
+        const assignedMonth = (statementMonthBucket !== 'UNASSIGNED' && statementMonthBucket !== 'UNLINKED_RECEIPTS')
+          ? statementMonthBucket
+          : '';
+
         // Deterministic, clean Windows/Dropbox-safe archive filename for ZIP + PDF cross-reference
         const dateSlug = fields.date || 'NO-DATE';
         const vendSlug = sanitizeFileSlug(fields.vendor || 'UNKNOWN', 24);
@@ -149,7 +191,8 @@
           line: l,
           fields,
           amtNum,
-          ym,
+          statementMonth: assignedMonth,
+          statementMonthBucket,
           adminStage,
           exportStatus,
           card,
@@ -243,7 +286,8 @@
         'Job_Name',
         'Sage_Cost_Code',
         'Cost_Code',
-        'Receipt_Image_URL'
+        'Receipt_Image_URL',
+        'Statement_Month'
       ];
 
       const rows = entries.map(e => {
@@ -263,7 +307,8 @@
           `"${e.job ? e.job.name.replace(/"/g, '""') : 'MISSING'}"`,
           `"${String(e.sageCcNum || '').replace(/"/g, '""')}"`,
           `"${e.cc ? e.cc.name.replace(/"/g, '""') : 'MISSING'}"`,
-          `"${imgUrl.replace(/"/g, '""')}"`
+          `"${imgUrl.replace(/"/g, '""')}"`,
+          e.statementMonth || ''
         ].join(',');
       });
 
@@ -275,10 +320,10 @@
         '========================================================================',
         'ADVANCED CONCRETE TECHNOLOGY, INC. — CREDIT CARD RECONCILIATION SUMMARY',
         '========================================================================',
-        `Period:         ${periodLabel}`,
-        `Scope:          ${selectedExportScope === 'complete' ? 'Complete / Reconciled Only' : 'All Transactions in Period'}`,
-        `Generated:      ${new Date().toLocaleString()}`,
-        `Total Records:  ${entries.length} (${totals.withPhotos} with receipt images)`,
+        `Statement Month: ${periodLabel}`,
+        `Scope:           ${selectedExportScope === 'complete' ? 'Complete / Reconciled Only' : 'All Transactions in Statement Month'}`,
+        `Generated:       ${new Date().toLocaleString()}`,
+        `Total Records:   ${entries.length} (${totals.withPhotos} with receipt images)`,
         '',
         'FINANCIAL TIE-OUT',
         '------------------------------------------------------------------------',
@@ -327,7 +372,7 @@
     function exportReconciledCsv() {
       const entries = getFilteredExportEntries(selectedExportPeriod, selectedExportScope);
       if (!entries.length) {
-        showSimpleToast('No Records Match Selected Export Filter', true);
+        showSimpleToast('No Records Match Selected Statement Month', true);
         return;
       }
       const csvText = buildSageCsvText(entries);
@@ -419,7 +464,6 @@
           current = candidate;
         } else {
           if (current) lines.push(current);
-          // Break single oversized tokens (e.g., long store codes or IDs) cleanly
           if (font.widthOfTextAtSize(word, fontSize) > maxWidth) {
             let chunk = '';
             for (const ch of word) {
@@ -475,19 +519,17 @@
       // -----------------------------------------------------------------------
       const cover = pdfDoc.addPage([PAGE_W, PAGE_H]);
 
-      // Top dark banner
       cover.drawRectangle({ x: 0, y: PAGE_H - 78, width: PAGE_W, height: 78, color: cDark });
       cover.drawText('ADVANCED CONCRETE TECHNOLOGY, INC.', {
         x: MARGIN, y: PAGE_H - 32, size: 15, font: fontBold, color: rgb(1, 1, 1)
       });
-      cover.drawText(sanitizePdfText(`Credit Card Receipt Reconciliation & Searchable Audit Binder  |  Period: ${periodLabel}`), {
+      cover.drawText(sanitizePdfText(`Credit Card Receipt Reconciliation & Searchable Audit Binder  |  Statement Month: ${periodLabel}`), {
         x: MARGIN, y: PAGE_H - 54, size: 10, font: fontReg, color: rgb(0.76, 0.84, 0.92)
       });
       cover.drawText(sanitizePdfText(`Generated: ${new Date().toLocaleString()}`), {
         x: PAGE_W - MARGIN - 185, y: PAGE_H - 54, size: 9, font: fontReg, color: rgb(0.68, 0.75, 0.84)
       });
 
-      // 4 KPI Summary Cards
       const kpiW = (PAGE_W - MARGIN * 2 - 30) / 4;
       const kpiY = PAGE_H - 160;
       const kpiCards = [
@@ -505,7 +547,6 @@
         cover.drawText(k.sub, { x: kx + 10, y: kpiY + 9, size: 7.5, font: fontReg, color: cSlate });
       });
 
-      // Status Breakdown Strip
       const statusY = kpiY - 40;
       cover.drawRectangle({ x: MARGIN, y: statusY, width: PAGE_W - MARGIN * 2, height: 28, color: cLightBg, borderColor: cBorder, borderWidth: 0.75 });
       cover.drawText(
@@ -515,7 +556,6 @@
         { x: MARGIN + 10, y: statusY + 10, size: 8, font: fontBold, color: cDark }
       );
 
-      // Two side-by-side summary tables on Cover Sheet: By Cardholder (left) and By Job (right)
       const colW = (PAGE_W - MARGIN * 2 - 16) / 2;
       const tableTopY = statusY - 22;
 
@@ -563,13 +603,12 @@
       for (let i = 0; i < entries.length; i++) {
         if (onStatus && (i === 0 || (i + 1) % 5 === 0 || i === entries.length - 1)) {
           onStatus(`Building searchable Audit PDF page ${i + 1} of ${entries.length}...`);
-          await new Promise(r => setTimeout(r, 0)); // Keep mobile UI responsive
+          await new Promise(r => setTimeout(r, 0));
         }
 
         const e = entries[i];
         const page = pdfDoc.addPage([PAGE_W, PAGE_H]);
 
-        // Page Header Bar
         const headerVendor = sanitizePdfText(e.fields.vendor || 'UNKNOWN VENDOR');
         const headerAmt = e.amtNum !== null ? formatSignedCurrency(e.amtNum) : 'MISSING AMOUNT';
         const headerDate = e.fields.date || 'NO DATE';
@@ -636,7 +675,6 @@
           color: rgb(1, 1, 1), borderColor: cBorder, borderWidth: 1
         });
 
-        // Status Banner inside Right Panel
         let badgeBg = cRedBg;
         let badgeFg = cRed;
         let badgeText = 'UNMATCHED STATEMENT LINE';
@@ -654,7 +692,6 @@
         page.drawRectangle({ x: RIGHT_X + 12, y: statusBoxY, width: RIGHT_W - 24, height: 24, color: badgeBg, borderColor: badgeFg, borderWidth: 0.75 });
         page.drawText(badgeText, { x: RIGHT_X + 20, y: statusBoxY + 8, size: 8.5, font: fontBold, color: badgeFg });
 
-        // Structured Metadata Fields (All real searchable PDF text)
         const empLabel = e.emp
           ? `${e.emp.full_name}${e.emp.sage_emp_id ? ' (Sage Emp #' + e.emp.sage_emp_id + ')' : ''}`
           : 'Unassigned Employee';
@@ -665,35 +702,39 @@
           ? `${e.cc.name}${e.sageCcNum && !e.cc.name.startsWith(e.sageCcNum) ? ' [Code ' + e.sageCcNum + ']' : ''}`
           : 'MISSING';
         const txnTypeLabel = (e.amtNum !== null && e.amtNum < 0) ? 'REFUND / CREDIT' : 'CARD CHARGE';
+        const stmtMonthLabel = e.statementMonth
+          ? formatExportPeriodDisplay(e.statementMonth)
+          : 'UNASSIGNED';
         const stmtLinkLabel = e.line.reconciled_with_statement
           ? 'Linked to Bank Statement Line'
           : (e.line.is_statement_row ? 'Open Statement Line (No Receipt)' : 'Unlinked Receipt Upload');
 
         const metaRows = [
-          { label: 'VENDOR / MERCHANT', value: e.fields.vendor || 'MISSING', bold: true, size: 10.5 },
-          { label: 'TRANSACTION DATE', value: e.fields.date || 'MISSING', bold: true, size: 10 },
-          { label: 'AMOUNT & TYPE', value: `${headerAmt}   (${txnTypeLabel})`, bold: true, size: 10.5, color: (e.amtNum !== null && e.amtNum < 0) ? cBlue : cDark },
-          { label: 'EMPLOYEE / CARDHOLDER', value: empLabel, bold: true, size: 9.5 },
-          { label: 'CARD LAST 4', value: e.fields.last4 ? `XXXX-${e.fields.last4}` : 'MISSING', mono: true, size: 9.5 },
-          { label: 'JOB NAME', value: jobLabel, bold: true, size: 9.5, color: e.job ? cDark : cRed },
-          { label: 'COST CODE', value: ccLabel, bold: true, size: 9.5, color: e.cc ? cDark : cRed },
-          { label: 'STATEMENT RECONCILIATION', value: stmtLinkLabel, size: 9 },
-          { label: 'EXPORT STATUS', value: e.exportStatus, mono: true, size: 8.5 },
-          { label: 'RECORD ID', value: e.line.id || '', mono: true, size: 8 }
+          { label: 'VENDOR / MERCHANT', value: e.fields.vendor || 'MISSING', bold: true, size: 10 },
+          { label: 'ASSIGNED STATEMENT MONTH', value: stmtMonthLabel, bold: true, size: 9.5 },
+          { label: 'TRANSACTION DATE', value: e.fields.date || 'MISSING', bold: true, size: 9.5 },
+          { label: 'AMOUNT & TYPE', value: `${headerAmt}   (${txnTypeLabel})`, bold: true, size: 10, color: (e.amtNum !== null && e.amtNum < 0) ? cBlue : cDark },
+          { label: 'EMPLOYEE / CARDHOLDER', value: empLabel, bold: true, size: 9 },
+          { label: 'CARD LAST 4', value: e.fields.last4 ? `XXXX-${e.fields.last4}` : 'MISSING', mono: true, size: 9 },
+          { label: 'JOB NAME', value: jobLabel, bold: true, size: 9, color: e.job ? cDark : cRed },
+          { label: 'COST CODE', value: ccLabel, bold: true, size: 9, color: e.cc ? cDark : cRed },
+          { label: 'STATEMENT RECONCILIATION', value: stmtLinkLabel, size: 8.5 },
+          { label: 'EXPORT STATUS', value: e.exportStatus, mono: true, size: 8 },
+          { label: 'RECORD ID', value: e.line.id || '', mono: true, size: 7.5 }
         ];
 
         if (e.archiveFileName) {
           metaRows.push({ label: 'ARCHIVE IMAGE FILE', value: e.archiveFileName, mono: true, size: 7.5 });
         }
 
-        let cursorY = statusBoxY - 18;
+        let cursorY = statusBoxY - 16;
         const innerX = RIGHT_X + 14;
         const innerW = RIGHT_W - 28;
 
         for (const row of metaRows) {
-          if (cursorY < BOX_Y + 24) break;
-          page.drawText(row.label, { x: innerX, y: cursorY, size: 7, font: fontBold, color: cSlate });
-          cursorY -= 12;
+          if (cursorY < BOX_Y + 20) break;
+          page.drawText(row.label, { x: innerX, y: cursorY, size: 6.8, font: fontBold, color: cSlate });
+          cursorY -= 11;
 
           const valFont = row.mono ? fontMono : (row.bold ? fontBold : fontReg);
           const valSize = row.size || 9;
@@ -701,25 +742,23 @@
           const wrapped = wrapPdfText(row.value, valFont, valSize, innerW);
 
           wrapped.slice(0, 3).forEach(lineStr => {
-            if (cursorY >= BOX_Y + 14) {
+            if (cursorY >= BOX_Y + 12) {
               page.drawText(lineStr, { x: innerX, y: cursorY, size: valSize, font: valFont, color: valColor });
-              cursorY -= (valSize + 3);
+              cursorY -= (valSize + 2.5);
             }
           });
 
-          // Subtle divider line
           page.drawLine({
-            start: { x: innerX, y: cursorY + 4 },
-            end: { x: innerX + innerW, y: cursorY + 4 },
+            start: { x: innerX, y: cursorY + 3.5 },
+            end: { x: innerX + innerW, y: cursorY + 3.5 },
             thickness: 0.4,
             color: rgb(0.90, 0.92, 0.94)
           });
-          cursorY -= 8;
+          cursorY -= 7;
         }
 
-        // Page Footer
         page.drawText(
-          sanitizePdfText(`ACT Master Audit Record  |  Period: ${periodLabel}  |  Page ${i + 2} of ${entries.length + 1}`),
+          sanitizePdfText(`ACT Master Audit Record  |  Statement Month: ${periodLabel}  |  Page ${i + 2} of ${entries.length + 1}`),
           { x: MARGIN, y: 16, size: 8, font: fontReg, color: cSlate }
         );
       }
@@ -762,7 +801,7 @@
       if (exportJobInFlight) return;
       const entries = getFilteredExportEntries(selectedExportPeriod, selectedExportScope);
       if (!entries.length) {
-        showSimpleToast('No Records Match Selected Period', true);
+        showSimpleToast('No Records Match Selected Statement Month', true);
         return;
       }
 
@@ -771,7 +810,7 @@
       try {
         await ensurePdfLibLoaded();
         const totals = computeAuditTotals(entries);
-        const periodLabel = selectedExportPeriod === 'ALL' ? 'All Dates' : selectedExportPeriod;
+        const periodLabel = formatExportPeriodDisplay(selectedExportPeriod);
         const imageCache = await preloadExportImages(entries, msg => setExportProgressUi(msg, true));
         const pdfBytes = await buildSearchableAuditPdfBytes(entries, totals, imageCache, periodLabel, msg => setExportProgressUi(msg, true));
 
@@ -791,7 +830,7 @@
       if (exportJobInFlight) return;
       const entries = getFilteredExportEntries(selectedExportPeriod, selectedExportScope);
       if (!entries.length) {
-        showSimpleToast('No Records Match Selected Period', true);
+        showSimpleToast('No Records Match Selected Statement Month', true);
         return;
       }
 
@@ -800,7 +839,7 @@
       try {
         const [JSZipLib] = await Promise.all([ensureJsZipLoaded(), ensurePdfLibLoaded()]);
         const totals = computeAuditTotals(entries);
-        const periodLabel = selectedExportPeriod === 'ALL' ? 'All Dates' : selectedExportPeriod;
+        const periodLabel = formatExportPeriodDisplay(selectedExportPeriod);
         const tag = getPeriodFileTag(selectedExportPeriod, selectedExportScope);
 
         const imageCache = await preloadExportImages(entries, msg => setExportProgressUi(msg, true));
@@ -869,14 +908,17 @@
       const entries = getFilteredExportEntries(selectedExportPeriod, selectedExportScope);
       const totals = computeAuditTotals(entries);
 
-      const periodOpts = `<option value="ALL" ${selectedExportPeriod === 'ALL' ? 'selected' : ''}>All Dates (${(state.statementLines || []).length} total)</option>` +
+      const topCountEl = document.getElementById('exportRecordCount');
+      if (topCountEl) topCountEl.textContent = entries.length;
+
+      const periodOpts = `<option value="ALL" ${selectedExportPeriod === 'ALL' ? 'selected' : ''}>All Statement Months (${(state.statementLines || []).length} total)</option>` +
         periods.map(p => `<option value="${p.value}" ${selectedExportPeriod === p.value ? 'selected' : ''}>${escCoreHtml(p.label)}</option>`).join('');
 
       panel.innerHTML = `
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 class="text-sm font-extrabold text-white">Monthly Audit Binder &amp; Searchable PDF</h3>
-            <p class="text-[11px] text-slate-400">Export a searchable side-by-side Adobe Reader PDF or a complete 7-year IRS archive ZIP.</p>
+            <p class="text-[11px] text-slate-400">Pulls strictly by manually assigned Statement Month (ignoring transaction/post dates).</p>
           </div>
           <span class="text-[11px] font-mono px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-emerald-400 font-bold">
             ${entries.length} txn${entries.length === 1 ? '' : 's'} • ${totals.withPhotos} photo${totals.withPhotos === 1 ? '' : 's'}
@@ -885,7 +927,7 @@
 
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
           <div>
-            <label class="block text-[11px] font-bold text-slate-300 mb-1">Statement Month / Period</label>
+            <label class="block text-[11px] font-bold text-slate-300 mb-1">Assigned Statement Month</label>
             <select onchange="handleExportPeriodChange(this.value)" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-semibold">
               ${periodOpts}
             </select>
@@ -893,7 +935,7 @@
           <div>
             <label class="block text-[11px] font-bold text-slate-300 mb-1">Include Records</label>
             <select onchange="handleExportScopeChange(this.value)" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-semibold">
-              <option value="all" ${selectedExportScope === 'all' ? 'selected' : ''}>All Transactions in Period</option>
+              <option value="all" ${selectedExportScope === 'all' ? 'selected' : ''}>All Transactions in Month</option>
               <option value="complete" ${selectedExportScope === 'complete' ? 'selected' : ''}>Complete &amp; Linked Only</option>
             </select>
           </div>
@@ -927,7 +969,7 @@
           </button>
           <button id="btnExportPeriodCsv" type="button" onclick="exportReconciledCsv()"
             class="py-3 px-3 rounded-xl bg-slate-700 hover:bg-slate-600 text-white font-bold text-xs border border-slate-600 transition">
-            📊 Period Sage CSV
+            📊 Month Sage CSV
           </button>
         </div>
       `;
