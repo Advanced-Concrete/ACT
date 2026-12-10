@@ -3,8 +3,9 @@
 // Crew "My Card" screen, Tap-to-Upload missing charges, active Time Clock
 // job bridge, Duplicate Receipt warning modal, compact 5-bucket toggleable
 // KPI Admin Reconciler feed with collapsible statement_month folders,
-// Charge (+)/Refund (-) accounting signs, shared standard Sage cost codes,
-// and Receipt Inspection / Coding / Statement Assignment modal.
+// Office/Shop GL job pickers, Common/Less-Common grouped cost codes,
+// hidden-until-needed Equipment Number sub-input, Charge (+)/Refund (-)
+// accounting signs, and Receipt Inspection / Coding / Statement Assignment.
 // Depends on globals from app-core.js and receipts-engine.js.
 // =========================================================================
 
@@ -42,6 +43,9 @@
     }
 
     function sortReceiptCostCodes(list) {
+      if (typeof window.sortCostCodesNumeric === 'function') {
+        return window.sortCostCodesNumeric(list);
+      }
       return [...(list || [])].sort((a, b) => {
         const ca = String(a?.sage_cost_code || a?.name || '');
         const cb = String(b?.sage_cost_code || b?.name || '');
@@ -111,6 +115,11 @@
 
     function refundBadgeHtml() {
       return `<span class="inline-block px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-bold text-[10px] leading-tight">REFUND</span>`;
+    }
+
+    function equipmentBadgeHtml(equipNum) {
+      if (!equipNum) return '';
+      return `<span class="inline-block px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-400/40 text-sky-200 font-mono font-bold text-[10px] leading-tight">Equip: ${escCoreHtml(equipNum)}</span>`;
     }
 
     function styleFieldForOcrStatus(inputEl, isExtracted, placeholder) {
@@ -503,6 +512,7 @@
       const jobSelectVal = document.getElementById('crewJobSelect')?.value || '';
       let jobId = null;
       let costCodeId = null;
+      let equipmentNumber = null;
 
       if (jobSelectVal === window.NOT_LISTED_JOB_ID) {
         const customJob = (document.getElementById('crewCustomJobInput')?.value || '').trim();
@@ -512,6 +522,10 @@
       } else {
         jobId = jobSelectVal || null;
         costCodeId = document.getElementById('crewCostCodeSelect')?.value || null;
+        if (costCodeId && window.costCodeRequiresSubInput?.(costCodeId)) {
+          const rawEquip = (document.getElementById('crewEquipmentNumberInput')?.value || '').trim();
+          equipmentNumber = rawEquip || null;
+        }
       }
 
       if (!forceOverrideDuplicate) {
@@ -561,6 +575,7 @@
           amount: r.amount,
           job_id: jobId,
           cost_code_id: costCodeId,
+          equipment_number: equipmentNumber,
           receipt_image: r.receipt_image,
           target_statement_id: isDirectTarget ? targetStmt.id : null
         };
@@ -613,6 +628,8 @@
       if (customJobInp) customJobInp.value = '';
       const customCcInp = document.getElementById('crewCustomCostCodeInput');
       if (customCcInp) customCcInp.value = '';
+      const equipInp = document.getElementById('crewEquipmentNumberInput');
+      if (equipInp) equipInp.value = '';
       const btn = document.getElementById('submitReceiptBtn');
       if (btn) {
         btn.disabled = true;
@@ -717,20 +734,29 @@
       const customCcText = window.isCustomEntryId(item.cost_code_id) ? window.getCustomEntryText(item.cost_code_id) : '';
 
       const currentAssignedJob = (!isCustomJob && item.job_id) ? resolveJobFast(item.job_id, maps.jobById) : null;
-      const modalJobsPool = [...state.jobs];
-      if (currentAssignedJob && !modalJobsPool.some(j => j.id === currentAssignedJob.id)) {
-        modalJobsPool.push(currentAssignedJob);
-      }
-      const sortedModalJobs = sortJobsAlphabetically(modalJobsPool);
-      const jobOptions = `<option value="">-- Select Job Name (Required) --</option>` +
-        sortedModalJobs.map(j => `<option value="${j.id}" ${!isNotListed && item.job_id === j.id ? 'selected' : ''}>${escCoreHtml(j.name)}${j.active === false ? ' (Inactive)' : ''}</option>`).join('') +
-        `<option value="${window.NOT_LISTED_JOB_ID}" ${isNotListed ? 'selected' : ''}>Not Listed</option>`;
+      const jobOptions = typeof window.buildReceiptJobOptionsHtml === 'function'
+        ? window.buildReceiptJobOptionsHtml(item.job_id || '', {
+            isNotListedSelected: isNotListed,
+            emptyLabel: '-- Select Job Name (Required) --',
+            extraJob: currentAssignedJob
+          })
+        : `<option value="">-- Select Job Name (Required) --</option>`;
 
-      const jobCostCodes = (!isNotListed && item.job_id) ? sortReceiptCostCodes(getCostCodesForJob(item.job_id)) : [];
+      const jobCostCodes = (!isNotListed && item.job_id) ? getCostCodesForJob(item.job_id) : [];
       const ccOptions = (!isNotListed && item.job_id)
-        ? (`<option value="">-- Select Cost Code (${jobCostCodes.length} available) --</option>` +
-           jobCostCodes.map(c => `<option value="${c.id}" ${item.cost_code_id === c.id ? 'selected' : ''}>${escCoreHtml(formatReceiptCcLabel(c))}</option>`).join(''))
+        ? (typeof window.buildGroupedCostCodeOptionsHtml === 'function'
+            ? window.buildGroupedCostCodeOptionsHtml(jobCostCodes, item.cost_code_id || '', {
+                emptyLabel: `-- Select Cost Code (${jobCostCodes.length} available) --`,
+                includeHistoricalInactive: true
+              })
+            : `<option value="">-- Select Cost Code --</option>`)
         : `<option value="">-- Select a Job Name First --</option>`;
+
+      const showEquipSubInput = !isNotListed && (
+        Boolean(window.costCodeRequiresSubInput?.(item.cost_code_id)) ||
+        Boolean(item.equipment_number)
+      );
+      const equipPlaceholder = window.getCostCodeSubInputPlaceholder?.(item.cost_code_id) || 'Equipment Number';
 
       const openStatements = state.statementLines
         .filter(s => s.id !== item.id && !s.receipt_image)
@@ -877,6 +903,12 @@
                     ${ccOptions}
                   </select>
                 `}
+                ${showEquipSubInput ? `
+                  <input type="text" id="modalEquipNumInput_${item.id}" value="${escCoreHtml(item.equipment_number || '')}" placeholder="${escCoreHtml(equipPlaceholder)}"
+                    oninput="updateItemEquipmentNumber('${item.id}', this, false)"
+                    onchange="updateItemEquipmentNumber('${item.id}', this, true)"
+                    class="mt-1.5 w-full bg-slate-900 border border-sky-500/50 rounded-lg px-2.5 py-2 text-xs text-white placeholder-slate-400 font-semibold focus:outline-none focus:border-sky-400" />
+                ` : ''}
               </div>
             </div>
           </div>
@@ -1012,6 +1044,7 @@
           item.job_id = null;
           item.cost_code_id = null;
         }
+        item.equipment_number = null;
         refreshItemStatus(item);
         viewReceiptModal(itemId);
         document.getElementById(`modalCustomJobInput_${itemId}`)?.focus();
@@ -1034,10 +1067,33 @@
         }
       }
 
+      const needsSub = Boolean(window.costCodeRequiresSubInput?.(item.cost_code_id));
+      if (!needsSub) {
+        item.equipment_number = null;
+      }
+
       refreshItemStatus(item);
       viewReceiptModal(itemId);
+      if (key === 'cost_code_id' && needsSub) {
+        document.getElementById(`modalEquipNumInput_${itemId}`)?.focus();
+      }
       renderAll();
       saveAndBroadcastStatementLine(item);
+    }
+
+    function updateItemEquipmentNumber(itemId, inputEl, isCommit = true) {
+      const item = state.statementLines.find(x => x.id === itemId);
+      if (!item) return;
+      const clean = String(inputEl?.value || '').trim();
+      item.equipment_number = clean || null;
+
+      if (isCommit) {
+        renderAll();
+        saveAndBroadcastStatementLine(item);
+      } else {
+        lastLocalReceiptWriteAt = Date.now();
+        scheduleSingleLineSave(item, false);
+      }
     }
 
     function updateModalCustomCoding(itemId, key, inputEl, isCommit = true) {
@@ -1087,7 +1143,8 @@
         post_date: sourceItem.ocr_post_date || sourceItem.post_date,
         last_four: sourceItem.ocr_last_four || sourceItem.last_four,
         job_id: sourceItem.job_id,
-        cost_code_id: sourceItem.cost_code_id
+        cost_code_id: sourceItem.cost_code_id,
+        equipment_number: sourceItem.equipment_number || null
       });
 
       const touched = [targetStmt];
@@ -1129,6 +1186,7 @@
         status: 'missing',
         job_id: item.job_id,
         cost_code_id: item.cost_code_id,
+        equipment_number: item.equipment_number || null,
         receipt_image: item.receipt_image
       };
       refreshItemStatus(detachedReceipt);
@@ -1267,6 +1325,40 @@
         `;
         crewCcEl.insertAdjacentElement('afterend', ccWrap);
       }
+
+      if (crewCcEl && !document.getElementById('crewEquipmentNumberWrap')) {
+        const anchor = document.getElementById('crewCustomCcWrap') || crewCcEl;
+        const equipWrap = document.createElement('div');
+        equipWrap.id = 'crewEquipmentNumberWrap';
+        equipWrap.className = 'hidden mt-2';
+        equipWrap.innerHTML = `
+          <input type="text" id="crewEquipmentNumberInput" placeholder="Equipment Number"
+            class="w-full bg-slate-950 border border-sky-500/50 rounded-xl px-3 py-2.5 text-xs text-white placeholder-slate-400 font-semibold focus:outline-none focus:border-sky-400" />
+        `;
+        anchor.insertAdjacentElement('afterend', equipWrap);
+      }
+    }
+
+    function updateCrewEquipmentNumberField(shouldFocus = false) {
+      ensureCrewCustomJobInputs();
+      const crewJobEl = document.getElementById('crewJobSelect');
+      const crewCcEl = document.getElementById('crewCostCodeSelect');
+      const equipWrap = document.getElementById('crewEquipmentNumberWrap');
+      const equipInp = document.getElementById('crewEquipmentNumberInput');
+      if (!equipWrap || !equipInp) return;
+
+      const selectedJobId = crewJobEl ? crewJobEl.value : '';
+      const selectedCcId = crewCcEl ? crewCcEl.value : '';
+      const isNotListed = selectedJobId === window.NOT_LISTED_JOB_ID;
+      const showSub = !isNotListed && Boolean(window.costCodeRequiresSubInput?.(selectedCcId));
+
+      equipWrap.classList.toggle('hidden', !showSub);
+      if (showSub) {
+        equipInp.placeholder = window.getCostCodeSubInputPlaceholder?.(selectedCcId) || 'Equipment Number';
+        if (shouldFocus) equipInp.focus();
+      } else {
+        equipInp.value = '';
+      }
     }
 
     function getActiveClockedInCoding(empId) {
@@ -1308,19 +1400,30 @@
       if (customCcWrap) customCcWrap.classList.toggle('hidden', !isNotListed);
       crewCcEl.classList.toggle('hidden', isNotListed);
 
-      if (isNotListed) return;
+      if (isNotListed) {
+        updateCrewEquipmentNumberField(false);
+        return;
+      }
 
       const prevCcId = preferredCcId || crewCcEl.value;
       if (!selectedJobId) {
         crewCcEl.innerHTML = `<option value="">-- Select a Job Name First --</option>`;
+        updateCrewEquipmentNumberField(false);
         return;
       }
 
-      const jobCodes = sortReceiptCostCodes(getCostCodesForJob(selectedJobId));
+      const jobCodes = getCostCodesForJob(selectedJobId);
+      const keepPrev = jobCodes.some(c => String(c.id) === String(prevCcId)) ? prevCcId : '';
       crewCcEl.innerHTML = jobCodes.length
-        ? `<option value="">-- Select Cost Code (${jobCodes.length} available) --</option>` +
-          jobCodes.map(c => `<option value="${c.id}" ${c.id === prevCcId ? 'selected' : ''}>${escCoreHtml(formatReceiptCcLabel(c))}</option>`).join('')
-        : `<option value="">-- No Standard Cost Codes Synced Yet --</option>`;
+        ? (typeof window.buildGroupedCostCodeOptionsHtml === 'function'
+            ? window.buildGroupedCostCodeOptionsHtml(jobCodes, keepPrev, {
+                emptyLabel: `-- Select Cost Code (${jobCodes.length} available) --`,
+                includeHistoricalInactive: false
+              })
+            : `<option value="">-- Select Cost Code --</option>`)
+        : `<option value="">-- No Cost Codes Available --</option>`;
+
+      updateCrewEquipmentNumberField(false);
     }
 
     function renderCrewView() {
@@ -1376,6 +1479,7 @@
       }
 
       const crewJobEl = document.getElementById('crewJobSelect');
+      const receiptJobsPool = typeof window.getReceiptJobs === 'function' ? window.getReceiptJobs() : (state.jobs || []);
       let desiredJobId = crewJobEl ? crewJobEl.value : '';
       let desiredCcId = '';
 
@@ -1392,7 +1496,7 @@
             if (ccInp && !ccInp.value && window.isCustomEntryId(activeClock.costCodeId)) {
               ccInp.value = window.getCustomEntryText(activeClock.costCodeId);
             }
-          } else if (state.jobs.some(j => j.id === activeClock.jobId)) {
+          } else if (receiptJobsPool.some(j => j.id === activeClock.jobId)) {
             desiredJobId = activeClock.jobId;
             desiredCcId = activeClock.costCodeId || '';
             const jObj = resolveJobFast(activeClock.jobId, maps.jobById);
@@ -1402,12 +1506,13 @@
       }
 
       if (crewJobEl) {
-        const sortedCrewJobs = sortJobsAlphabetically(state.jobs);
-        const jobOpts = sortedCrewJobs.map(j => `<option value="${j.id}" ${j.id === desiredJobId ? 'selected' : ''}>${escCoreHtml(j.name)}</option>`).join('');
-        crewJobEl.innerHTML =
-          `<option value="">-- Select Job Name --</option>` +
-          jobOpts +
-          `<option value="${window.NOT_LISTED_JOB_ID}" ${desiredJobId === window.NOT_LISTED_JOB_ID ? 'selected' : ''}>Not Listed</option>`;
+        crewJobEl.innerHTML = typeof window.buildReceiptJobOptionsHtml === 'function'
+          ? window.buildReceiptJobOptionsHtml(desiredJobId, {
+              isNotListedSelected: desiredJobId === window.NOT_LISTED_JOB_ID,
+              emptyLabel: '-- Select Job Name --'
+            })
+          : `<option value="">-- Select Job Name --</option>`;
+
         crewJobEl.onchange = () => {
           crewJobUserTouched = true;
           crewAutoSelectedJobName = '';
@@ -1423,7 +1528,10 @@
 
       const crewCcEl = document.getElementById('crewCostCodeSelect');
       if (crewCcEl) {
-        crewCcEl.onchange = () => { crewJobUserTouched = true; };
+        crewCcEl.onchange = () => {
+          crewJobUserTouched = true;
+          updateCrewEquipmentNumberField(true);
+        };
       }
 
       const histEl = document.getElementById('crewHistoryList');
@@ -1458,6 +1566,7 @@
                 ${fields.date ? `<span class="font-mono text-slate-300">${fields.date}</span>` : redFieldBadge('Date')}
                 ${fields.last4 ? `<span>• •••• ${fields.last4}</span>` : redFieldBadge('Card #')}
                 ${isRefund ? refundBadgeHtml() : ''}
+                ${s.equipment_number ? equipmentBadgeHtml(s.equipment_number) : ''}
                 ${stage === 'unlinked_ready' ? `<span class="inline-block px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold text-[10px]">Awaiting Stmt</span>` : ''}
                 ${stage === 'linked_missing' ? `<span class="inline-block px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-bold text-[10px]">Linked</span>` : ''}
                 ${stage === 'unmatched_image' ? `<span class="inline-block px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/40 text-indigo-200 font-bold text-[10px]">Unmatched</span>` : ''}
@@ -1523,6 +1632,7 @@
                 : redFieldBadge('Card #')
               }
               ${isRefund ? refundBadgeHtml() : ''}
+              ${line.equipment_number ? equipmentBadgeHtml(line.equipment_number) : ''}
               ${stagePillHtml}
             </div>
 
