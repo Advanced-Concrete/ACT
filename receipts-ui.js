@@ -1629,8 +1629,6 @@
        reconcileFolderOpenState.set(key, defaultOpen);
      }
         const isOpen = reconcileFolderOpenState.get(key) === true;
-        const isOpen = isFiltered ? true : (reconcileFolderOpenState.get(key) === true);
-
         const isAssignedMonth = key !== 'UNLINKED_RECEIPTS' && key !== 'UNASSIGNED';
         const folderTitle = typeof formatStatementMonthLabel === 'function'
           ? formatStatementMonthLabel(key)
