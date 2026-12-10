@@ -4,7 +4,7 @@
 // Searchable Adobe Reader Side-by-Side Audit PDF (receipt image left +
 // searchable reconciliation metadata right), and One-Click Monthly Audit
 // ZIP Binder (CSV + Searchable PDF + JPEGs — no redundant TXT summary).
-// Accounting sign convention: Debits/Expenses (-), Credits/Refunds (+).
+// Sign convention: Charges/Debits (+), Refunds/Credits (-).
 // Filters strictly by manually assigned `statement_month` (YYYY-MM).
 // Uses local vendored PDF-Lib & JSZip (`./vendor/`).
 // Depends on globals from app-core.js, receipts-engine.js & receipts-ui.js.
@@ -180,7 +180,7 @@
         const dateSlug = fields.date || 'NO-DATE';
         const vendSlug = sanitizeFileSlug(fields.vendor || 'UNKNOWN', 24);
         const amtSlug = amtNum !== null
-          ? (amtNum > 0 ? `CR_${amtNum.toFixed(2)}` : Math.abs(amtNum).toFixed(2))
+          ? (amtNum < 0 ? `NEG${Math.abs(amtNum).toFixed(2)}` : amtNum.toFixed(2))
           : 'NOAMT';
         const cardSlug = fields.last4 || 'NOCARD';
         const jobSlug = sanitizeFileSlug(job ? job.name : 'NOJOB', 22);
@@ -224,8 +224,8 @@
     }
 
     function computeAuditTotals(entries) {
-      let grossExpenses = 0; // Negative sum of debits/expenses
-      let totalCredits = 0;  // Positive sum of credits/refunds
+      let grossCharges = 0; // Positive sum of debits/charges
+      let totalRefunds = 0; // Negative sum of refunds/credits
       let netTotal = 0;
       let withPhotos = 0;
       const stageCounts = { matched: 0, unlinked_ready: 0, linked_missing: 0, missing: 0, unmatched_image: 0 };
@@ -234,8 +234,8 @@
 
       for (const e of entries) {
         const amt = e.amtNum || 0;
-        if (amt < 0) grossExpenses += amt;
-        else if (amt > 0) totalCredits += amt;
+        if (amt >= 0) grossCharges += amt;
+        else totalRefunds += amt;
         netTotal += amt;
         if (e.line.receipt_image) withPhotos++;
         stageCounts[e.adminStage] = (stageCounts[e.adminStage] || 0) + 1;
@@ -255,7 +255,7 @@
         byJob.set(jobKey, jobStat);
       }
 
-      return { grossExpenses, totalCredits, netTotal, withPhotos, stageCounts, byEmployee, byJob };
+      return { grossCharges, totalRefunds, netTotal, withPhotos, stageCounts, byEmployee, byJob };
     }
 
     function getPeriodFileTag(period = selectedExportPeriod, scope = selectedExportScope) {
@@ -472,12 +472,11 @@
 
       const kpiW = (PAGE_W - MARGIN * 2 - 30) / 4;
       const kpiY = PAGE_H - 160;
-      const creditsText = totals.totalCredits > 0 ? `+${formatCurrencyKpi(totals.totalCredits)}` : '$0.00';
       const kpiCards = [
         { label: 'TOTAL TRANSACTIONS', val: `${entries.length}`, sub: `${totals.withPhotos} receipt images attached`, color: cDark },
-        { label: 'DEBITS / EXPENSES (-)', val: formatCurrencyKpi(totals.grossExpenses), sub: 'Card charges & purchases', color: cDark },
-        { label: 'CREDITS / REFUNDS (+)', val: creditsText, sub: 'Credits back to account', color: cBlue },
-        { label: 'NET STATEMENT TOTAL', val: formatCurrencyKpi(totals.netTotal), sub: 'Debits + Credits', color: cGreen }
+        { label: 'GROSS CHARGES', val: formatCurrencyKpi(totals.grossCharges), sub: 'Positive card charges', color: cDark },
+        { label: 'REFUNDS / CREDITS', val: formatCurrencyKpi(totals.totalRefunds), sub: 'Returns & vendor credits', color: cBlue },
+        { label: 'NET STATEMENT TOTAL', val: formatCurrencyKpi(totals.netTotal), sub: 'Charges less refunds', color: cGreen }
       ];
 
       kpiCards.forEach((k, idx) => {
@@ -504,8 +503,8 @@
         cover.drawText(title, { x: startX, y: tableTopY, size: 10, font: fontBold, color: cDark });
         cover.drawLine({ start: { x: startX, y: tableTopY - 6 }, end: { x: startX + colW, y: tableTopY - 6 }, thickness: 1, color: cDark });
 
-        // Sort ascending so largest negative net expenses appear first
-        const rows = Array.from(mapData.entries()).sort((a, b) => a[1].total - b[1].total);
+        // Sort descending so highest spenders / jobs appear first
+        const rows = Array.from(mapData.entries()).sort((a, b) => b[1].total - a[1].total);
         let y = tableTopY - 22;
         const maxRows = 18;
         rows.slice(0, maxRows).forEach(([name, stat], rIdx) => {
@@ -515,7 +514,7 @@
           const shortName = sanitizePdfText(name).slice(0, 36);
           cover.drawText(shortName, { x: startX + 4, y, size: 8.5, font: fontReg, color: cDark });
           cover.drawText(`${stat.count} txns`, { x: startX + colW - 115, y, size: 8, font: fontReg, color: cSlate });
-          cover.drawText(sanitizePdfText(formatCurrencyKpi(stat.total)), { x: startX + colW - 68, y, size: 8.5, font: fontBold, color: stat.total > 0 ? cBlue : cDark });
+          cover.drawText(sanitizePdfText(formatCurrencyKpi(stat.total)), { x: startX + colW - 68, y, size: 8.5, font: fontBold, color: stat.total < 0 ? cBlue : cDark });
           y -= 16;
         });
         if (rows.length > maxRows) {
@@ -523,8 +522,8 @@
         }
       };
 
-      drawSummaryColumn('NET ACTIVITY BY CARDHOLDER / EMPLOYEE', totals.byEmployee, MARGIN);
-      drawSummaryColumn('NET ACTIVITY BY JOB', totals.byJob, MARGIN + colW + 16);
+      drawSummaryColumn('SPEND BY CARDHOLDER / EMPLOYEE', totals.byEmployee, MARGIN);
+      drawSummaryColumn('SPEND BY JOB', totals.byJob, MARGIN + colW + 16);
 
       cover.drawText(
         'Tip: Press Ctrl+F in Adobe Reader to search any Vendor, Job Name, Cost Code, Employee, Card Last 4, Date, or Dollar Amount.',
@@ -549,7 +548,7 @@
         }
 
         const e = entries[i];
-        const isCredit = e.amtNum !== null && e.amtNum > 0;
+        const isRefund = e.amtNum !== null && e.amtNum < 0;
         const page = pdfDoc.addPage([PAGE_W, PAGE_H]);
 
         const headerVendor = sanitizePdfText(e.fields.vendor || 'UNKNOWN VENDOR');
@@ -567,7 +566,7 @@
           y: PAGE_H - 27,
           size: 13,
           font: fontBold,
-          color: isCredit ? rgb(0.49, 0.83, 0.99) : rgb(0.43, 0.91, 0.72)
+          color: isRefund ? rgb(0.49, 0.83, 0.99) : rgb(0.43, 0.91, 0.72)
         });
 
         // LEFT PANEL: Receipt Image Container
@@ -642,7 +641,7 @@
         const ccLabel = e.cc
           ? `${e.cc.name}${e.sageCcNum && !e.cc.name.startsWith(e.sageCcNum) ? ' [Code ' + e.sageCcNum + ']' : ''}`
           : 'MISSING';
-        const txnTypeLabel = isCredit ? 'CREDIT / REFUND (+)' : 'DEBIT / EXPENSE (-)';
+        const txnTypeLabel = isRefund ? 'REFUND / CREDIT' : 'CARD CHARGE';
         const stmtMonthLabel = e.statementMonth
           ? formatExportPeriodDisplay(e.statementMonth)
           : 'UNASSIGNED';
@@ -654,7 +653,7 @@
           { label: 'VENDOR / MERCHANT', value: e.fields.vendor || 'MISSING', bold: true, size: 10 },
           { label: 'ASSIGNED STATEMENT MONTH', value: stmtMonthLabel, bold: true, size: 9.5 },
           { label: 'TRANSACTION DATE', value: e.fields.date || 'MISSING', bold: true, size: 9.5 },
-          { label: 'AMOUNT & TYPE', value: `${headerAmt}   (${txnTypeLabel})`, bold: true, size: 10, color: isCredit ? cBlue : cDark },
+          { label: 'AMOUNT & TYPE', value: `${headerAmt}   (${txnTypeLabel})`, bold: true, size: 10, color: isRefund ? cBlue : cDark },
           { label: 'EMPLOYEE / CARDHOLDER', value: empLabel, bold: true, size: 9 },
           { label: 'CARD LAST 4', value: e.fields.last4 ? `XXXX-${e.fields.last4}` : 'MISSING', mono: true, size: 9 },
           { label: 'JOB NAME', value: jobLabel, bold: true, size: 9, color: e.job ? cDark : cRed },
@@ -854,8 +853,6 @@
       const periodOpts = `<option value="ALL" ${selectedExportPeriod === 'ALL' ? 'selected' : ''}>All Statement Months (${(state.statementLines || []).length} total)</option>` +
         periods.map(p => `<option value="${p.value}" ${selectedExportPeriod === p.value ? 'selected' : ''}>${escCoreHtml(p.label)}</option>`).join('');
 
-      const creditsDisplay = totals.totalCredits > 0 ? `+${formatCurrencyKpi(totals.totalCredits)}` : '$0.00';
-
       panel.innerHTML = `
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -885,12 +882,12 @@
 
         <div class="grid grid-cols-3 gap-2 text-center bg-slate-950/70 border border-slate-800 rounded-xl p-2.5">
           <div>
-            <div class="text-[10px] font-bold uppercase text-slate-400">Expenses (−)</div>
-            <div class="text-xs sm:text-sm font-mono font-bold text-white">${formatCurrencyKpi(totals.grossExpenses)}</div>
+            <div class="text-[10px] font-bold uppercase text-slate-400">Charges</div>
+            <div class="text-xs sm:text-sm font-mono font-bold text-white">${formatCurrencyKpi(totals.grossCharges)}</div>
           </div>
           <div>
-            <div class="text-[10px] font-bold uppercase text-slate-400">Credits (+)</div>
-            <div class="text-xs sm:text-sm font-mono font-bold text-sky-300">${creditsDisplay}</div>
+            <div class="text-[10px] font-bold uppercase text-slate-400">Refunds</div>
+            <div class="text-xs sm:text-sm font-mono font-bold text-sky-300">${formatCurrencyKpi(totals.totalRefunds)}</div>
           </div>
           <div>
             <div class="text-[10px] font-bold uppercase text-slate-400">Net Total</div>
