@@ -1,9 +1,8 @@
 // =========================================================================
 // ACT MASTER - RECEIPTS EXPORT & AUDIT BINDER (receipts-export.js)
-// Sage 300 CRE CSV export (clean columns — no Sage_Emp_ID or image URL),
-// Searchable Adobe Reader Side-by-Side Audit PDF (receipt image left +
-// searchable reconciliation metadata right), and One-Click Monthly Audit
-// ZIP Binder (CSV + Searchable PDF + JPEGs — no redundant TXT summary).
+// Sage 300 CRE CSV export (clean columns + optional Equipment_Number,
+// no Sage_Emp_ID or image URL), Searchable Adobe Reader Side-by-Side
+// Audit PDF, and One-Click Monthly Audit ZIP Binder (CSV + PDF + JPEGs).
 // Sign convention: Charges/Debits (+), Refunds/Credits (-).
 // Filters strictly by manually assigned `statement_month` (YYYY-MM).
 // Uses local vendored PDF-Lib & JSZip (`./vendor/`).
@@ -157,6 +156,7 @@
 
         const sageJobNum = job ? (job.sage_job_number || (job.name.match(/^([0-9]{2,4}[\-][0-9A-Za-z]+)/)?.[1] || '')) : '';
         const sageCcNum = cc ? (cc.sage_cost_code || (cc.name.match(/^([0-9A-Za-z.\-]+)/)?.[1] || '')) : '';
+        const equipmentNumber = l.equipment_number ? String(l.equipment_number).trim() : '';
 
         const exportStatus = adminStage === 'matched'
           ? 'COMPLETE'
@@ -205,6 +205,7 @@
           cc,
           sageJobNum,
           sageCcNum,
+          equipmentNumber,
           archiveFileName
         });
       }
@@ -275,7 +276,7 @@
     }
 
     // =========================================================================
-    // 2. SAGE 300 CRE CSV BUILDER (NO Sage_Emp_ID OR Receipt_Image_URL)
+    // 2. SAGE 300 CRE CSV BUILDER (CLEAN COLUMNS + OPTIONAL Equipment_Number)
     // =========================================================================
     function buildSageCsvText(entries) {
       const headers = [
@@ -289,6 +290,7 @@
         'Job_Name',
         'Sage_Cost_Code',
         'Cost_Code',
+        'Equipment_Number',
         'Statement_Month'
       ];
 
@@ -303,6 +305,7 @@
         `"${e.job ? e.job.name.replace(/"/g, '""') : 'MISSING'}"`,
         `"${String(e.sageCcNum || '').replace(/"/g, '""')}"`,
         `"${e.cc ? e.cc.name.replace(/"/g, '""') : 'MISSING'}"`,
+        `"${String(e.equipmentNumber || '').replace(/"/g, '""')}"`,
         e.statementMonth || ''
       ].join(','));
 
@@ -526,7 +529,7 @@
       drawSummaryColumn('SPEND BY JOB', totals.byJob, MARGIN + colW + 16);
 
       cover.drawText(
-        'Tip: Press Ctrl+F in Adobe Reader to search any Vendor, Job Name, Cost Code, Employee, Card Last 4, Date, or Dollar Amount.',
+        'Tip: Press Ctrl+F in Adobe Reader to search any Vendor, Job Name, Cost Code, Equipment Number, Employee, Card Last 4, Date, or Dollar Amount.',
         { x: MARGIN, y: 18, size: 8, font: fontReg, color: cSlate }
       );
 
@@ -657,11 +660,18 @@
           { label: 'EMPLOYEE / CARDHOLDER', value: empLabel, bold: true, size: 9 },
           { label: 'CARD LAST 4', value: e.fields.last4 ? `XXXX-${e.fields.last4}` : 'MISSING', mono: true, size: 9 },
           { label: 'JOB NAME', value: jobLabel, bold: true, size: 9, color: e.job ? cDark : cRed },
-          { label: 'COST CODE', value: ccLabel, bold: true, size: 9, color: e.cc ? cDark : cRed },
+          { label: 'COST CODE', value: ccLabel, bold: true, size: 9, color: e.cc ? cDark : cRed }
+        ];
+
+        if (e.equipmentNumber) {
+          metaRows.push({ label: 'EQUIPMENT NUMBER', value: e.equipmentNumber, bold: true, size: 9.5, color: cBlue });
+        }
+
+        metaRows.push(
           { label: 'STATEMENT RECONCILIATION', value: stmtLinkLabel, size: 8.5 },
           { label: 'EXPORT STATUS', value: e.exportStatus, mono: true, size: 8 },
           { label: 'RECORD ID', value: e.line.id || '', mono: true, size: 7.5 }
-        ];
+        );
 
         if (e.archiveFileName) {
           metaRows.push({ label: 'ARCHIVE IMAGE FILE', value: e.archiveFileName, mono: true, size: 7.5 });
