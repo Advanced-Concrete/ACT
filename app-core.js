@@ -725,6 +725,9 @@
       return {
         id: s.id,
         post_date: s.post_date || null,
+        statement_month: (typeof normalizeStatementMonth === 'function')
+          ? normalizeStatementMonth(s.statement_month)
+          : (s.statement_month || null),
         card_id: s.card_id || null,
         last_four: s.last_four || null,
         vendor: s.vendor || null,
