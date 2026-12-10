@@ -1,8 +1,10 @@
 // =========================================================================
 // ACT MASTER - RECEIPTS EXPORT & AUDIT BINDER (receipts-export.js)
-// Sage 300 CRE CSV export, Searchable Adobe Reader Side-by-Side Audit PDF
-// (receipt image left + searchable reconciliation metadata right), and
-// One-Click Monthly Audit ZIP Binder (CSV + Tie-Out Summary + PDF + JPEGs).
+// Sage 300 CRE CSV export (clean columns — no Sage_Emp_ID or image URL),
+// Searchable Adobe Reader Side-by-Side Audit PDF (receipt image left +
+// searchable reconciliation metadata right), and One-Click Monthly Audit
+// ZIP Binder (CSV + Searchable PDF + JPEGs — no redundant TXT summary).
+// Accounting sign convention: Debits/Expenses (-), Credits/Refunds (+).
 // Filters strictly by manually assigned `statement_month` (YYYY-MM).
 // Uses local vendored PDF-Lib & JSZip (`./vendor/`).
 // Depends on globals from app-core.js, receipts-engine.js & receipts-ui.js.
@@ -177,7 +179,9 @@
         // Deterministic, clean Windows/Dropbox-safe archive filename for ZIP + PDF cross-reference
         const dateSlug = fields.date || 'NO-DATE';
         const vendSlug = sanitizeFileSlug(fields.vendor || 'UNKNOWN', 24);
-        const amtSlug = amtNum !== null ? (amtNum < 0 ? `NEG${Math.abs(amtNum).toFixed(2)}` : amtNum.toFixed(2)) : 'NOAMT';
+        const amtSlug = amtNum !== null
+          ? (amtNum > 0 ? `CR_${amtNum.toFixed(2)}` : Math.abs(amtNum).toFixed(2))
+          : 'NOAMT';
         const cardSlug = fields.last4 || 'NOCARD';
         const jobSlug = sanitizeFileSlug(job ? job.name : 'NOJOB', 22);
         const baseName = `${dateSlug}_${vendSlug}_${amtSlug}_${cardSlug}_${jobSlug}`;
@@ -220,8 +224,8 @@
     }
 
     function computeAuditTotals(entries) {
-      let grossCharges = 0;
-      let totalRefunds = 0;
+      let grossExpenses = 0; // Negative sum of debits/expenses
+      let totalCredits = 0;  // Positive sum of credits/refunds
       let netTotal = 0;
       let withPhotos = 0;
       const stageCounts = { matched: 0, unlinked_ready: 0, linked_missing: 0, missing: 0, unmatched_image: 0 };
@@ -230,8 +234,8 @@
 
       for (const e of entries) {
         const amt = e.amtNum || 0;
-        if (amt >= 0) grossCharges += amt;
-        else totalRefunds += amt;
+        if (amt < 0) grossExpenses += amt;
+        else if (amt > 0) totalCredits += amt;
         netTotal += amt;
         if (e.line.receipt_image) withPhotos++;
         stageCounts[e.adminStage] = (stageCounts[e.adminStage] || 0) + 1;
@@ -251,7 +255,7 @@
         byJob.set(jobKey, jobStat);
       }
 
-      return { grossCharges, totalRefunds, netTotal, withPhotos, stageCounts, byEmployee, byJob };
+      return { grossExpenses, totalCredits, netTotal, withPhotos, stageCounts, byEmployee, byJob };
     }
 
     function getPeriodFileTag(period = selectedExportPeriod, scope = selectedExportScope) {
@@ -271,13 +275,12 @@
     }
 
     // =========================================================================
-    // 2. SAGE 300 CRE CSV & MONTHLY TIE-OUT SUMMARY BUILDERS
+    // 2. SAGE 300 CRE CSV BUILDER (NO Sage_Emp_ID OR Receipt_Image_URL)
     // =========================================================================
     function buildSageCsvText(entries) {
       const headers = [
         'Date',
         'Card_Last_4',
-        'Sage_Emp_ID',
         'Employee',
         'Vendor',
         'Amount',
@@ -286,87 +289,24 @@
         'Job_Name',
         'Sage_Cost_Code',
         'Cost_Code',
-        'Receipt_Image_URL',
         'Statement_Month'
       ];
 
-      const rows = entries.map(e => {
-        const imgUrl = (e.line.receipt_image && e.line.receipt_image.startsWith('http'))
-          ? e.line.receipt_image
-          : (e.line.receipt_image ? 'LOCAL_BASE64_IMAGE' : '');
-
-        return [
-          e.fields.date || 'MISSING',
-          e.fields.last4 || 'MISSING',
-          `"${e.emp && e.emp.sage_emp_id ? String(e.emp.sage_emp_id).replace(/"/g, '""') : ''}"`,
-          `"${e.emp ? e.emp.full_name.replace(/"/g, '""') : ''}"`,
-          `"${(e.fields.vendor || 'MISSING').replace(/"/g, '""')}"`,
-          e.amtNum !== null ? e.amtNum.toFixed(2) : 'MISSING',
-          e.exportStatus,
-          `"${String(e.sageJobNum || '').replace(/"/g, '""')}"`,
-          `"${e.job ? e.job.name.replace(/"/g, '""') : 'MISSING'}"`,
-          `"${String(e.sageCcNum || '').replace(/"/g, '""')}"`,
-          `"${e.cc ? e.cc.name.replace(/"/g, '""') : 'MISSING'}"`,
-          `"${imgUrl.replace(/"/g, '""')}"`,
-          e.statementMonth || ''
-        ].join(',');
-      });
+      const rows = entries.map(e => [
+        e.fields.date || 'MISSING',
+        e.fields.last4 || 'MISSING',
+        `"${e.emp ? e.emp.full_name.replace(/"/g, '""') : ''}"`,
+        `"${(e.fields.vendor || 'MISSING').replace(/"/g, '""')}"`,
+        e.amtNum !== null ? e.amtNum.toFixed(2) : 'MISSING',
+        e.exportStatus,
+        `"${String(e.sageJobNum || '').replace(/"/g, '""')}"`,
+        `"${e.job ? e.job.name.replace(/"/g, '""') : 'MISSING'}"`,
+        `"${String(e.sageCcNum || '').replace(/"/g, '""')}"`,
+        `"${e.cc ? e.cc.name.replace(/"/g, '""') : 'MISSING'}"`,
+        e.statementMonth || ''
+      ].join(','));
 
       return [headers.join(','), ...rows].join('\n');
-    }
-
-    function buildAuditSummaryText(entries, totals, periodLabel) {
-      const lines = [
-        '========================================================================',
-        'ADVANCED CONCRETE TECHNOLOGY, INC. — CREDIT CARD RECONCILIATION SUMMARY',
-        '========================================================================',
-        `Statement Month: ${periodLabel}`,
-        `Scope:           ${selectedExportScope === 'complete' ? 'Complete / Reconciled Only' : 'All Transactions in Statement Month'}`,
-        `Generated:       ${new Date().toLocaleString()}`,
-        `Total Records:   ${entries.length} (${totals.withPhotos} with receipt images)`,
-        '',
-        'FINANCIAL TIE-OUT',
-        '------------------------------------------------------------------------',
-        `Gross Charges:   ${formatCurrencyKpi(totals.grossCharges)}`,
-        `Refunds/Credits: ${formatCurrencyKpi(totals.totalRefunds)}`,
-        `Net Total:       ${formatCurrencyKpi(totals.netTotal)}`,
-        '',
-        'RECONCILIATION STATUS BREAKDOWN',
-        '------------------------------------------------------------------------',
-        `Complete & Linked:         ${totals.stageCounts.matched}`,
-        `Linked / Missing Info:     ${totals.stageCounts.linked_missing}`,
-        `Filled / Awaiting Stmt:    ${totals.stageCounts.unlinked_ready}`,
-        `Unmatched Statement Lines: ${totals.stageCounts.missing}`,
-        `Unmatched Images:          ${totals.stageCounts.unmatched_image}`,
-        '',
-        'BY CARDHOLDER / EMPLOYEE',
-        '------------------------------------------------------------------------'
-      ];
-
-      Array.from(totals.byEmployee.entries())
-        .sort((a, b) => b[1].total - a[1].total)
-        .forEach(([label, stat]) => {
-          lines.push(`${label.padEnd(40)} ${String(stat.count).padStart(4)} txns   ${formatCurrencyKpi(stat.total).padStart(12)}`);
-        });
-
-      lines.push('', 'BY JOB', '------------------------------------------------------------------------');
-      Array.from(totals.byJob.entries())
-        .sort((a, b) => b[1].total - a[1].total)
-        .forEach(([label, stat]) => {
-          lines.push(`${label.slice(0, 40).padEnd(40)} ${String(stat.count).padStart(4)} txns   ${formatCurrencyKpi(stat.total).padStart(12)}`);
-        });
-
-      lines.push('', 'TRANSACTION INDEX (MATCHES AUDIT PDF PAGE ORDER)', '------------------------------------------------------------------------');
-      entries.forEach((e, idx) => {
-        const pg = idx + 2; // Page 1 is cover sheet
-        const amt = e.amtNum !== null ? formatSignedCurrency(e.amtNum) : 'MISSING';
-        const jobTxt = e.job ? e.job.name : 'NO JOB';
-        const ccTxt = e.cc ? e.cc.name : 'NO CODE';
-        const empTxt = e.emp ? e.emp.full_name : (e.fields.last4 ? `Card ${e.fields.last4}` : 'NO CARD');
-        lines.push(`Page ${String(pg).padStart(3)} | ${e.fields.date || 'NO-DATE   '} | ${amt.padStart(10)} | ${(e.fields.vendor || 'UNKNOWN').slice(0, 26).padEnd(26)} | ${empTxt} | ${jobTxt} / ${ccTxt} | ${e.exportStatus}${e.archiveFileName ? ' | ' + e.archiveFileName : ''}`);
-      });
-
-      return lines.join('\n');
     }
 
     function exportReconciledCsv() {
@@ -532,11 +472,12 @@
 
       const kpiW = (PAGE_W - MARGIN * 2 - 30) / 4;
       const kpiY = PAGE_H - 160;
+      const creditsText = totals.totalCredits > 0 ? `+${formatCurrencyKpi(totals.totalCredits)}` : '$0.00';
       const kpiCards = [
         { label: 'TOTAL TRANSACTIONS', val: `${entries.length}`, sub: `${totals.withPhotos} receipt images attached`, color: cDark },
-        { label: 'GROSS CHARGES', val: formatCurrencyKpi(totals.grossCharges), sub: 'Positive card charges', color: cDark },
-        { label: 'REFUNDS / CREDITS', val: formatCurrencyKpi(totals.totalRefunds), sub: 'Returns & vendor credits', color: cBlue },
-        { label: 'NET STATEMENT TOTAL', val: formatCurrencyKpi(totals.netTotal), sub: 'Charges less refunds', color: cGreen }
+        { label: 'DEBITS / EXPENSES (-)', val: formatCurrencyKpi(totals.grossExpenses), sub: 'Card charges & purchases', color: cDark },
+        { label: 'CREDITS / REFUNDS (+)', val: creditsText, sub: 'Credits back to account', color: cBlue },
+        { label: 'NET STATEMENT TOTAL', val: formatCurrencyKpi(totals.netTotal), sub: 'Debits + Credits', color: cGreen }
       ];
 
       kpiCards.forEach((k, idx) => {
@@ -563,7 +504,8 @@
         cover.drawText(title, { x: startX, y: tableTopY, size: 10, font: fontBold, color: cDark });
         cover.drawLine({ start: { x: startX, y: tableTopY - 6 }, end: { x: startX + colW, y: tableTopY - 6 }, thickness: 1, color: cDark });
 
-        const rows = Array.from(mapData.entries()).sort((a, b) => b[1].total - a[1].total);
+        // Sort ascending so largest negative net expenses appear first
+        const rows = Array.from(mapData.entries()).sort((a, b) => a[1].total - b[1].total);
         let y = tableTopY - 22;
         const maxRows = 18;
         rows.slice(0, maxRows).forEach(([name, stat], rIdx) => {
@@ -573,16 +515,16 @@
           const shortName = sanitizePdfText(name).slice(0, 36);
           cover.drawText(shortName, { x: startX + 4, y, size: 8.5, font: fontReg, color: cDark });
           cover.drawText(`${stat.count} txns`, { x: startX + colW - 115, y, size: 8, font: fontReg, color: cSlate });
-          cover.drawText(sanitizePdfText(formatCurrencyKpi(stat.total)), { x: startX + colW - 65, y, size: 8.5, font: fontBold, color: cDark });
+          cover.drawText(sanitizePdfText(formatCurrencyKpi(stat.total)), { x: startX + colW - 68, y, size: 8.5, font: fontBold, color: stat.total > 0 ? cBlue : cDark });
           y -= 16;
         });
         if (rows.length > maxRows) {
-          cover.drawText(`+ ${rows.length - maxRows} more (see full CSV / Summary TXT)`, { x: startX + 4, y: y - 2, size: 8, font: fontReg, color: cSlate });
+          cover.drawText(`+ ${rows.length - maxRows} more (see full CSV)`, { x: startX + 4, y: y - 2, size: 8, font: fontReg, color: cSlate });
         }
       };
 
-      drawSummaryColumn('SPEND BY CARDHOLDER / EMPLOYEE', totals.byEmployee, MARGIN);
-      drawSummaryColumn('SPEND BY JOB', totals.byJob, MARGIN + colW + 16);
+      drawSummaryColumn('NET ACTIVITY BY CARDHOLDER / EMPLOYEE', totals.byEmployee, MARGIN);
+      drawSummaryColumn('NET ACTIVITY BY JOB', totals.byJob, MARGIN + colW + 16);
 
       cover.drawText(
         'Tip: Press Ctrl+F in Adobe Reader to search any Vendor, Job Name, Cost Code, Employee, Card Last 4, Date, or Dollar Amount.',
@@ -607,6 +549,7 @@
         }
 
         const e = entries[i];
+        const isCredit = e.amtNum !== null && e.amtNum > 0;
         const page = pdfDoc.addPage([PAGE_W, PAGE_H]);
 
         const headerVendor = sanitizePdfText(e.fields.vendor || 'UNKNOWN VENDOR');
@@ -624,7 +567,7 @@
           y: PAGE_H - 27,
           size: 13,
           font: fontBold,
-          color: (e.amtNum !== null && e.amtNum < 0) ? rgb(0.49, 0.83, 0.99) : rgb(0.43, 0.91, 0.72)
+          color: isCredit ? rgb(0.49, 0.83, 0.99) : rgb(0.43, 0.91, 0.72)
         });
 
         // LEFT PANEL: Receipt Image Container
@@ -657,7 +600,7 @@
           page.drawImage(embeddedImg, { x: drawX, y: drawY, width: drawW, height: drawH });
         } else {
           const msg = e.line.receipt_image
-            ? 'RECEIPT IMAGE COULD NOT BE EMBEDDED (SEE CSV URL)'
+            ? 'RECEIPT IMAGE COULD NOT BE EMBEDDED'
             : 'NO RECEIPT IMAGE ATTACHED';
           const tw = fontBold.widthOfTextAtSize(msg, 10);
           page.drawText(msg, {
@@ -692,16 +635,14 @@
         page.drawRectangle({ x: RIGHT_X + 12, y: statusBoxY, width: RIGHT_W - 24, height: 24, color: badgeBg, borderColor: badgeFg, borderWidth: 0.75 });
         page.drawText(badgeText, { x: RIGHT_X + 20, y: statusBoxY + 8, size: 8.5, font: fontBold, color: badgeFg });
 
-        const empLabel = e.emp
-          ? `${e.emp.full_name}${e.emp.sage_emp_id ? ' (Sage Emp #' + e.emp.sage_emp_id + ')' : ''}`
-          : 'Unassigned Employee';
+        const empLabel = e.emp ? e.emp.full_name : 'Unassigned Employee';
         const jobLabel = e.job
           ? `${e.job.name}${e.sageJobNum ? ' [Sage #' + e.sageJobNum + ']' : ''}${e.job.isCustom ? ' (Manual)' : ''}`
           : 'MISSING';
         const ccLabel = e.cc
           ? `${e.cc.name}${e.sageCcNum && !e.cc.name.startsWith(e.sageCcNum) ? ' [Code ' + e.sageCcNum + ']' : ''}`
           : 'MISSING';
-        const txnTypeLabel = (e.amtNum !== null && e.amtNum < 0) ? 'REFUND / CREDIT' : 'CARD CHARGE';
+        const txnTypeLabel = isCredit ? 'CREDIT / REFUND (+)' : 'DEBIT / EXPENSE (-)';
         const stmtMonthLabel = e.statementMonth
           ? formatExportPeriodDisplay(e.statementMonth)
           : 'UNASSIGNED';
@@ -713,7 +654,7 @@
           { label: 'VENDOR / MERCHANT', value: e.fields.vendor || 'MISSING', bold: true, size: 10 },
           { label: 'ASSIGNED STATEMENT MONTH', value: stmtMonthLabel, bold: true, size: 9.5 },
           { label: 'TRANSACTION DATE', value: e.fields.date || 'MISSING', bold: true, size: 9.5 },
-          { label: 'AMOUNT & TYPE', value: `${headerAmt}   (${txnTypeLabel})`, bold: true, size: 10, color: (e.amtNum !== null && e.amtNum < 0) ? cBlue : cDark },
+          { label: 'AMOUNT & TYPE', value: `${headerAmt}   (${txnTypeLabel})`, bold: true, size: 10, color: isCredit ? cBlue : cDark },
           { label: 'EMPLOYEE / CARDHOLDER', value: empLabel, bold: true, size: 9 },
           { label: 'CARD LAST 4', value: e.fields.last4 ? `XXXX-${e.fields.last4}` : 'MISSING', mono: true, size: 9 },
           { label: 'JOB NAME', value: jobLabel, bold: true, size: 9, color: e.job ? cDark : cRed },
@@ -845,11 +786,10 @@
         const imageCache = await preloadExportImages(entries, msg => setExportProgressUi(msg, true));
         const pdfBytes = await buildSearchableAuditPdfBytes(entries, totals, imageCache, periodLabel, msg => setExportProgressUi(msg, true));
 
-        setExportProgressUi('Packing Audit ZIP binder (CSV + Summary + Searchable PDF + JPEGs)...', true);
+        setExportProgressUi('Packing Audit ZIP binder (CSV + Searchable PDF + JPEGs)...', true);
         const zip = new JSZipLib();
         zip.file(`01_Sage_Reconciled_${tag}.csv`, buildSageCsvText(entries));
-        zip.file(`02_Audit_Summary_${tag}.txt`, buildAuditSummaryText(entries, totals, periodLabel));
-        zip.file(`03_Searchable_Receipt_Binder_${tag}.pdf`, pdfBytes);
+        zip.file(`02_Searchable_Receipt_Binder_${tag}.pdf`, pdfBytes);
 
         const imgFolder = zip.folder('receipts');
         let packedImgs = 0;
@@ -914,6 +854,8 @@
       const periodOpts = `<option value="ALL" ${selectedExportPeriod === 'ALL' ? 'selected' : ''}>All Statement Months (${(state.statementLines || []).length} total)</option>` +
         periods.map(p => `<option value="${p.value}" ${selectedExportPeriod === p.value ? 'selected' : ''}>${escCoreHtml(p.label)}</option>`).join('');
 
+      const creditsDisplay = totals.totalCredits > 0 ? `+${formatCurrencyKpi(totals.totalCredits)}` : '$0.00';
+
       panel.innerHTML = `
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -943,12 +885,12 @@
 
         <div class="grid grid-cols-3 gap-2 text-center bg-slate-950/70 border border-slate-800 rounded-xl p-2.5">
           <div>
-            <div class="text-[10px] font-bold uppercase text-slate-400">Charges</div>
-            <div class="text-xs sm:text-sm font-mono font-bold text-white">${formatCurrencyKpi(totals.grossCharges)}</div>
+            <div class="text-[10px] font-bold uppercase text-slate-400">Expenses (−)</div>
+            <div class="text-xs sm:text-sm font-mono font-bold text-white">${formatCurrencyKpi(totals.grossExpenses)}</div>
           </div>
           <div>
-            <div class="text-[10px] font-bold uppercase text-slate-400">Refunds</div>
-            <div class="text-xs sm:text-sm font-mono font-bold text-sky-300">${formatCurrencyKpi(totals.totalRefunds)}</div>
+            <div class="text-[10px] font-bold uppercase text-slate-400">Credits (+)</div>
+            <div class="text-xs sm:text-sm font-mono font-bold text-sky-300">${creditsDisplay}</div>
           </div>
           <div>
             <div class="text-[10px] font-bold uppercase text-slate-400">Net Total</div>
