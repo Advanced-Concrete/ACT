@@ -1,11 +1,11 @@
 // =========================================================================
 // ACT MASTER - RECEIPTS UI & MODALS (receipts-ui.js)
-// Crew "My Card" screen, Tap-to-Upload missing charges, active Time Clock
-// job bridge, Duplicate Receipt warning modal, compact 5-bucket toggleable
-// KPI Admin Reconciler feed with collapsible statement_month folders,
-// Office/Shop GL job pickers, Common/Less-Common grouped cost codes,
-// hidden-until-needed Equipment Number sub-input, Charge (+)/Refund (-)
-// accounting signs, and Receipt Inspection / Coding / Statement Assignment.
+// Crew "My Card" screen (auto-matching uploader only for non-Admins),
+// active Time Clock job bridge, Duplicate Receipt warning modal, compact
+// 5-bucket toggleable KPI Admin Reconciler feed with collapsible
+// statement_month folders, Office/Shop GL job pickers, Common/Less-Common
+// grouped cost codes, hidden-until-needed Equipment Number sub-input,
+// Charge (+)/Refund (-) accounting signs, and Admin-only Statement Linking.
 // Depends on globals from app-core.js and receipts-engine.js.
 // =========================================================================
 
@@ -135,15 +135,30 @@
     }
 
     // =========================================================================
-    // 2. CREW TAP-TO-UPLOAD, DUPLICATE CATCH & RECEIPT CAPTURE WORKFLOW
+    // 2. CREW RECEIPT CAPTURE, DUPLICATE CATCH & ADMIN-ONLY DIRECT LINKING
     // =========================================================================
+    function focusCrewStandardUploader() {
+      targetedStatementId = null;
+      const grid = document.getElementById('captureButtonsGrid');
+      if (grid) {
+        try { grid.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
+      }
+      showSimpleToast('Use Take Picture or Choose Receipt below — receipts match automatically.', false);
+    }
+
     function openMissingReceiptUploadPrompt(stmtId) {
+      // Only Admins are permitted to manually assign an upload directly to a statement line
+      if (currentRole !== 'admin') {
+        focusCrewStandardUploader();
+        return;
+      }
+
       const stmt = state.statementLines.find(s => s.id === stmtId);
       if (!stmt) return;
       const amtStr = formatSignedCurrency(stmt.amount || 0);
       const isRef = Number(stmt.amount) < 0;
 
-      document.getElementById('modalTitle').textContent = 'Upload Missing Receipt';
+      document.getElementById('modalTitle').textContent = 'Upload Missing Receipt (Admin Direct Link)';
       document.getElementById('modalBody').innerHTML = `
         <div class="space-y-3.5 text-xs">
           <div class="p-3 rounded-xl bg-slate-950 border border-emerald-500/40 space-y-1">
@@ -182,6 +197,11 @@
     }
 
     function triggerTargetedReceiptCapture(stmtId, source) {
+      if (currentRole !== 'admin') {
+        targetedStatementId = null;
+        focusCrewStandardUploader();
+        return;
+      }
       targetedStatementId = stmtId;
       document.getElementById('appModal')?.classList.add('hidden');
       const inputId = source === 'camera' ? 'cameraInput' : 'singleFileInput';
@@ -245,6 +265,8 @@
       const inputEl = event.target;
       const file = inputEl?.files?.[0];
       if (!file) return;
+
+      if (currentRole !== 'admin') targetedStatementId = null;
 
       document.getElementById('captureButtonsGrid')?.classList.add('hidden');
       document.getElementById('crewInspectionBox')?.classList.remove('hidden');
@@ -327,7 +349,7 @@
       const activeEmpCard = activeCrewEmployeeId
         ? state.cards.find(c => c.assigned_employee_id === activeCrewEmployeeId)
         : null;
-      const targetStmt = targetedStatementId
+      const targetStmt = (currentRole === 'admin' && targetedStatementId)
         ? state.statementLines.find(s => s.id === targetedStatementId && !s.receipt_image)
         : null;
 
@@ -406,7 +428,7 @@
       const container = document.getElementById('crewStagedReceiptsContainer');
       if (!container) return;
 
-      const targetStmt = targetedStatementId
+      const targetStmt = (currentRole === 'admin' && targetedStatementId)
         ? state.statementLines.find(s => s.id === targetedStatementId && !s.receipt_image)
         : null;
 
@@ -528,9 +550,12 @@
         }
       }
 
+      // Non-Admins never directly target a statement line; receipts match automatically by OCR
+      const effectiveTargetId = currentRole === 'admin' ? targetedStatementId : null;
+
       if (!forceOverrideDuplicate) {
         for (const r of stagedReceiptsList) {
-          const dup = findPotentialDuplicateReceipt(r, targetedStatementId);
+          const dup = findPotentialDuplicateReceipt(r, effectiveTargetId);
           if (dup) {
             showDuplicateReceiptWarningModal(dup);
             return;
@@ -538,8 +563,8 @@
         }
       }
 
-      const targetStmt = targetedStatementId
-        ? state.statementLines.find(s => s.id === targetedStatementId && !s.receipt_image)
+      const targetStmt = effectiveTargetId
+        ? state.statementLines.find(s => s.id === effectiveTargetId && !s.receipt_image)
         : null;
 
       let targetReceiptIdx = -1;
@@ -1124,6 +1149,11 @@
     }
 
     async function manuallyLinkReceiptToStatement(sourceId) {
+      if (currentRole !== 'admin') {
+        showSimpleToast('Only Administrators can manually assign statement lines.', true);
+        return;
+      }
+
       const sourceItem = state.statementLines.find(x => x.id === sourceId);
       const selectEl = document.getElementById(`manualStmtSelect_${sourceId}`);
       if (!sourceItem || !selectEl || !selectEl.value) {
@@ -1165,6 +1195,11 @@
     }
 
     async function unlinkReceiptFromStatement(itemId) {
+      if (currentRole !== 'admin') {
+        showSimpleToast('Only Administrators can unlink statement lines.', true);
+        return;
+      }
+
       const item = state.statementLines.find(x => x.id === itemId);
       if (!item || !item.receipt_image) return;
 
@@ -1449,7 +1484,19 @@
       const myUploaded = [];
       for (const s of state.statementLines) {
         if (!s.receipt_image) {
-          if (card && s.last_four === card.last_four) myMissing.push(s);
+          const isCardMatch = Boolean(
+            card &&
+            ((s.card_id && String(s.card_id) === String(card.id)) ||
+              (s.last_four && s.last_four === card.last_four))
+          );
+          if (
+            isCardMatch &&
+            s.is_statement_row &&
+            s.reconciled_with_statement !== true &&
+            s.discrepancy_dismissed !== true
+          ) {
+            myMissing.push(s);
+          }
         } else if (card) {
           if (!s.last_four || s.last_four === card.last_four) myUploaded.push(s);
         } else if (emp && s.employee_id === emp.id) {
@@ -1457,25 +1504,49 @@
         }
       }
 
+      myMissing.sort((a, b) => String(b.post_date || '').localeCompare(String(a.post_date || '')));
+
+      const isAdminView = currentRole === 'admin';
       const alertEl = document.getElementById('crewMissingAlert');
       const textEl = document.getElementById('crewMissingText');
       if (alertEl) alertEl.classList.toggle('hidden', myMissing.length === 0);
       if (textEl) {
         textEl.className = 'text-xs text-red-100 space-y-2 max-h-60 overflow-y-auto custom-scroll pr-1';
-        textEl.innerHTML = myMissing.map(m => `
-          <button type="button" onclick="openMissingReceiptUploadPrompt('${m.id}')"
-            class="w-full text-left flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-black/15 hover:bg-black/25 border border-red-500/40 transition">
-            <div class="min-w-0">
-              <div class="font-bold truncate">${escCoreHtml(m.vendor || 'Unknown')}</div>
-              <div class="text-[11px] opacity-90 font-mono">
-                <strong>${formatSignedCurrency(m.amount || 0)}</strong>${Number(m.amount) < 0 ? ' (Refund)' : ''} • ${escCoreHtml(m.post_date || 'No Date')}
+        if (isAdminView) {
+          textEl.innerHTML = myMissing.map(m => `
+            <button type="button" onclick="openMissingReceiptUploadPrompt('${m.id}')"
+              class="w-full text-left flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-black/15 hover:bg-black/25 border border-red-500/40 transition">
+              <div class="min-w-0">
+                <div class="font-bold truncate">${escCoreHtml(m.vendor || 'Unknown')}</div>
+                <div class="text-[11px] opacity-90 font-mono">
+                  <strong>${formatSignedCurrency(m.amount || 0)}</strong>${Number(m.amount) < 0 ? ' (Refund)' : ''} • ${escCoreHtml(m.post_date || 'No Date')}
+                </div>
+              </div>
+              <span class="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold text-[11px] shrink-0 shadow-sm">
+                📷 Upload
+              </span>
+            </button>
+          `).join('');
+        } else {
+          // Non-Admins view missing charges as read-only reminders and upload via the standard uploader so OCR auto-matches
+          const hintHtml = myMissing.length > 0
+            ? `<p class="text-[11px] text-red-200/90 leading-snug">Use <strong>Take Picture</strong> or <strong>Choose Receipt</strong> below — uploaded receipts match automatically.</p>`
+            : '';
+          textEl.innerHTML = hintHtml + myMissing.map(m => `
+            <div onclick="focusCrewStandardUploader()"
+              class="cursor-pointer flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-black/15 border border-red-500/40">
+              <div class="min-w-0">
+                <div class="font-bold truncate">${escCoreHtml(m.vendor || 'Unknown')}</div>
+                <div class="text-[11px] opacity-90 font-mono">
+                  ${escCoreHtml(m.post_date || 'No Date')}
+                </div>
+              </div>
+              <div class="font-mono font-extrabold text-red-200 text-xs shrink-0">
+                ${formatSignedCurrency(m.amount || 0)}${Number(m.amount) < 0 ? ' (Refund)' : ''}
               </div>
             </div>
-            <span class="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold text-[11px] shrink-0 shadow-sm">
-              📷 Upload
-            </span>
-          </button>
-        `).join('');
+          `).join('');
+        }
       }
 
       const crewJobEl = document.getElementById('crewJobSelect');
@@ -1537,7 +1608,6 @@
       const histEl = document.getElementById('crewHistoryList');
       if (!histEl) return;
 
-      const isAdminView = currentRole === 'admin';
       histEl.innerHTML = myUploaded.map(s => {
         const fields = getResolvedDisplayFields(s);
         const isRefund = fields.amount !== null && fields.amount !== undefined && Number(fields.amount) < 0;
@@ -1604,6 +1674,8 @@
         stagePillHtml = `<span class="inline-block px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-bold text-[10px] leading-tight">Linked</span>`;
       } else if (stage === 'unmatched_image') {
         stagePillHtml = `<span class="inline-block px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/40 text-indigo-200 font-bold text-[10px] leading-tight">Unmatched Img</span>`;
+      } else if (stage === 'missing' && line.discrepancy_dismissed === true) {
+        stagePillHtml = `<span class="inline-block px-1.5 py-0.5 rounded bg-slate-800 border border-slate-600 text-slate-300 font-bold text-[10px] leading-tight">Alerts Cleared</span>`;
       }
 
       return `
@@ -1659,7 +1731,6 @@
       const knownSet = getKnownCardSet(state.cards);
       const maps = buildReceiptsLookupMaps();
 
-      // Single pass: hydrate, count 5 KPI buckets, sum dollars, and collect visible rows
       const counts = { matched: 0, unlinked_ready: 0, linked_missing: 0, missing: 0, unmatched_image: 0 };
       const dollars = { matched: 0, unlinked_ready: 0, linked_missing: 0, missing: 0, unmatched_image: 0 };
       const visibleEntries = [];
@@ -1705,7 +1776,6 @@
         return;
       }
 
-      // Group visible rows strictly by assigned statement_month
       const groupMap = new Map();
       for (const entry of visibleEntries) {
         const key = getReconcileFolderKey(entry.line);
@@ -1718,7 +1788,6 @@
         if (entry.stage === 'matched') grp.matchedCount++;
       }
 
-      // Sort folders: Unlinked Receipt Uploads first (when present), then Assigned Months newest -> oldest, then legacy Unassigned
       const assignedMonthKeys = Array.from(groupMap.keys())
         .filter(k => k !== 'UNLINKED_RECEIPTS' && k !== 'UNASSIGNED')
         .sort((a, b) => b.localeCompare(a));
@@ -1746,7 +1815,6 @@
           : key;
         const openCount = grp.entries.length - grp.matchedCount;
 
-        // Sort rows inside folder newest transaction date first
         const sortedEntries = [...grp.entries].sort((a, b) => {
           const da = getResolvedDisplayFields(a.line).date || '';
           const db = getResolvedDisplayFields(b.line).date || '';
