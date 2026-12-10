@@ -95,11 +95,15 @@
       return 'UNLINKED_RECEIPTS';
     }
 
-    function toggleReconcileFolder(folderKey) {
+   window.toggleReconcileFolder = function toggleReconcileFolder(folderKey, event) {
+      if (event) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
       const currentlyOpen = reconcileFolderOpenState.get(folderKey) === true;
       reconcileFolderOpenState.set(folderKey, !currentlyOpen);
       window.renderReceiptsAdminView();
-    }
+    };
 
     function redFieldBadge(label) {
       return `<span class="inline-block px-1.5 py-0.5 rounded bg-red-950/90 border border-red-500/70 text-red-200 font-bold text-[10px] leading-tight">Missing: ${label}</span>`;
@@ -1230,11 +1234,14 @@
       }
     }
 
-    function setAdminFilter(f) {
-      adminFilter = (f !== 'all' && adminFilter === f) ? 'all' : (f || 'all');
-      updateAdminKpiFilterUi();
-      renderAdminView();
-    }
+   function setAdminFilter(f) {
+   adminFilter = (f !== 'all' && adminFilter === f) ? 'all' : (f || 'all');
+   if (adminFilter !== 'all') {
+     reconcileFolderOpenState.forEach((_, k) => reconcileFolderOpenState.set(k, true));
+   }
+   updateAdminKpiFilterUi();
+   renderAdminView();
+ }
 
     function ensureCrewCustomJobInputs() {
       const crewJobEl = document.getElementById('crewJobSelect');
@@ -1617,10 +1624,11 @@
       feedEl.innerHTML = orderedKeys.map(key => {
         const grp = groupMap.get(key);
 
-        if (!reconcileFolderOpenState.has(key)) {
-          const defaultOpen = key === 'UNLINKED_RECEIPTS' || key === newestAssignedKey || (!newestAssignedKey && key === 'UNASSIGNED');
-          reconcileFolderOpenState.set(key, defaultOpen);
-        }
+       if (!reconcileFolderOpenState.has(key)) {
+       const defaultOpen = isFiltered || key === 'UNLINKED_RECEIPTS' || key === newestAssignedKey || (!newestAssignedKey && key === 'UNASSIGNED');
+       reconcileFolderOpenState.set(key, defaultOpen);
+     }
+        const isOpen = reconcileFolderOpenState.get(key) === true;
         const isOpen = isFiltered ? true : (reconcileFolderOpenState.get(key) === true);
 
         const isAssignedMonth = key !== 'UNLINKED_RECEIPTS' && key !== 'UNASSIGNED';
@@ -1648,7 +1656,7 @@
 
         return `
           <div class="bg-slate-900/70 border border-slate-800 rounded-2xl overflow-hidden">
-            <button type="button" onclick="toggleReconcileFolder('${key}')" aria-expanded="${isOpen ? 'true' : 'false'}"
+            <button type="button" onclick="window.toggleReconcileFolder('${key}', event)" aria-expanded="${isOpen ? 'true' : 'false'}"
               class="w-full px-3.5 py-3 flex items-center justify-between gap-2 bg-slate-800/80 hover:bg-slate-800 text-left transition">
               <div class="flex items-center gap-2.5 min-w-0">
                 <svg class="w-4 h-4 text-slate-400 shrink-0 transition-transform duration-150 ${isOpen ? 'rotate-90' : ''}" fill="none" stroke="currentColor" stroke-width="2.4" viewBox="0 0 24 24">
