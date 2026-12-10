@@ -3,8 +3,9 @@
 // Shared core infrastructure: Server-Proxied Gemini OCR/AI Client
 // (`gemini-proxy` Edge Function), Fullscreen Zoom viewer,
 // Paginated Supabase & IndexedDB storage (zero 1,000-row truncation),
-// Server-Verified Username/Password Auth, Shared Standard Sage Cost Codes,
-// Stale Sage Sync Monitoring, and RPC-Backed Employee / Job Management.
+// Server-Verified Username/Password Auth, Common/Less-Common & Per-Job
+// Cost Codes, Receipts-Only Office/Shop GL Jobs, Stale Sage Sync
+// Monitoring, and RPC-Backed Employee / Job / Cost Code Management.
 // Receipt OCR, UI & Exports live in receipts-engine.js, receipts-ui.js,
 // and receipts-export.js.
 // =========================================================================
@@ -119,7 +120,6 @@
     } catch (e) {}
 
     // Compatibility shim: returns a non-secret sentinel when the server proxy is configured
-    // so downstream receipt/PDF modules never block waiting for a client-side key.
     function getCleanApiKey() {
       return (_sbActiveUrl && _sbActiveKey) ? GEMINI_PROXY_SENTINEL : '';
     }
@@ -366,7 +366,7 @@
       crew:       { label: 'Crew',       cls: 'bg-slate-800 text-slate-300 border border-slate-700' }
     };
 
-   const CC_RECEIPTS_ADMIN_PAGES = ['batch_receipts', 'statement_csv', 'reconcile', 'export_csv'];
+    const CC_RECEIPTS_ADMIN_PAGES = ['batch_receipts', 'statement_csv', 'reconcile', 'export_csv'];
     let adminCcReceiptsMenuOpen = false;
 
     const CLOUD_TOOLS_ADMIN_PAGES = ['supabase_sage', 'dropbox_setup', 'ocr_key'];
@@ -402,6 +402,37 @@
       return emp;
     }
 
+    function normalizeJobRecord(j) {
+      if (!j || typeof j !== 'object') return j;
+      return {
+        ...j,
+        active: j.active !== false,
+        receipts_only: Boolean(j.receipts_only),
+        is_app_managed: Boolean(j.is_app_managed),
+        allowed_cost_code_ids: Array.isArray(j.allowed_cost_code_ids) ? j.allowed_cost_code_ids.map(String) : null
+      };
+    }
+
+    function normalizeCostCodeRecord(c) {
+      if (!c || typeof c !== 'object') return c;
+      return {
+        ...c,
+        active: c.active !== false,
+        category: c.category === 'office_shop' ? 'office_shop' : 'project',
+        is_common: Boolean(c.is_common),
+        requires_sub_input: Boolean(c.requires_sub_input),
+        sub_input_placeholder: c.sub_input_placeholder || (c.requires_sub_input ? 'Equipment Number' : null),
+        is_app_managed: Boolean(c.is_app_managed)
+      };
+    }
+
+    function rebuildActiveLaborJobsList(targetState) {
+      if (!targetState) return;
+      targetState.allJobs = (Array.isArray(targetState.allJobs) ? targetState.allJobs : []).map(normalizeJobRecord);
+      // `state.jobs` intentionally excludes `receipts_only` GL jobs (Office/Shop) so labor/time/PM tools stay clean
+      targetState.jobs = targetState.allJobs.filter(j => j.active !== false && !j.receipts_only);
+    }
+
     function ensurePreloadedRoster(loadedState) {
       if (!loadedState || typeof loadedState !== 'object') return getDefaultRosterState();
       if (!Array.isArray(loadedState.employees)) loadedState.employees = [];
@@ -415,14 +446,13 @@
 
       if (!Array.isArray(loadedState.jobs)) loadedState.jobs = [];
       if (!Array.isArray(loadedState.allJobs) || loadedState.allJobs.length === 0) {
-        loadedState.allJobs = loadedState.jobs.map(j => ({ ...j, active: j.active !== false }));
-      } else {
-        loadedState.allJobs.forEach(j => {
-          if (typeof j.active !== 'boolean') j.active = true;
-        });
+        loadedState.allJobs = loadedState.jobs.map(normalizeJobRecord);
       }
-      loadedState.jobs = loadedState.allJobs.filter(j => j.active !== false);
+      rebuildActiveLaborJobsList(loadedState);
+
       if (!Array.isArray(loadedState.costCodes)) loadedState.costCodes = [];
+      else loadedState.costCodes = loadedState.costCodes.map(normalizeCostCodeRecord);
+
       if (!Array.isArray(loadedState.statementLines)) loadedState.statementLines = [];
       if (!Array.isArray(loadedState.offlineQueue)) loadedState.offlineQueue = [];
       loadedState.ocrApiKey = '';
@@ -619,6 +649,33 @@
       }
     };
 
+    window.actCreateJob = async function actCreateJob(payload) {
+      if (!supabaseClient || !isOnline) {
+        return { ok: false, error: 'Internet connection required to create a job.' };
+      }
+      const token = window.getActSessionToken();
+      if (!token) {
+        return { ok: false, error: 'Session expired. Please sign in again.' };
+      }
+      try {
+        const { data, error } = await supabaseClient.rpc('act_app_create_job', {
+          p_session_token: token,
+          p_payload: payload || {}
+        });
+        if (error) return { ok: false, error: error.message || 'Could not create job.' };
+        if (!data || data.ok !== true || !data.job) {
+          return { ok: false, error: data?.error || 'Create job denied.' };
+        }
+        const created = normalizeJobRecord(data.job);
+        state.allJobs.push(created);
+        rebuildActiveLaborJobsList(state);
+        await persistStateToIndexedDb();
+        return { ok: true, job: created };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'Network error creating job.' };
+      }
+    };
+
     window.actUpdateJob = async function actUpdateJob(jobId, patch) {
       if (!supabaseClient || !isOnline) {
         return { ok: false, error: 'Internet connection required to update job metadata.' };
@@ -638,16 +695,44 @@
           return { ok: false, error: data?.error || 'Update denied.' };
         }
         if (data.job && data.job.id) {
-          const updatedJob = { ...data.job, active: data.job.active !== false };
+          const updatedJob = normalizeJobRecord(data.job);
           const allIdx = (state.allJobs || []).findIndex(j => j.id === updatedJob.id);
           if (allIdx >= 0) state.allJobs[allIdx] = { ...state.allJobs[allIdx], ...updatedJob };
           else state.allJobs.push(updatedJob);
-          state.jobs = state.allJobs.filter(j => j.active !== false);
+          rebuildActiveLaborJobsList(state);
           await persistStateToIndexedDb();
         }
         return { ok: true, job: data.job };
       } catch (err) {
         return { ok: false, error: err?.message || 'Network error updating job.' };
+      }
+    };
+
+    window.actUpsertCostCode = async function actUpsertCostCode(payload) {
+      if (!supabaseClient || !isOnline) {
+        return { ok: false, error: 'Internet connection required to save cost code.' };
+      }
+      const token = window.getActSessionToken();
+      if (!token) {
+        return { ok: false, error: 'Session expired. Please sign in again.' };
+      }
+      try {
+        const { data, error } = await supabaseClient.rpc('act_app_upsert_cost_code', {
+          p_session_token: token,
+          p_payload: payload || {}
+        });
+        if (error) return { ok: false, error: error.message || 'Could not save cost code.' };
+        if (!data || data.ok !== true || !data.cost_code) {
+          return { ok: false, error: data?.error || 'Cost code save denied.' };
+        }
+        const saved = normalizeCostCodeRecord(data.cost_code);
+        const idx = (state.costCodes || []).findIndex(c => c.id === saved.id);
+        if (idx >= 0) state.costCodes[idx] = { ...state.costCodes[idx], ...saved };
+        else state.costCodes.push(saved);
+        await persistStateToIndexedDb();
+        return { ok: true, cost_code: saved };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'Network error saving cost code.' };
       }
     };
 
@@ -741,6 +826,7 @@
         status: s.status || 'missing',
         job_id: s.job_id || null,
         cost_code_id: s.cost_code_id || null,
+        equipment_number: s.equipment_number ? String(s.equipment_number).trim() : null,
         receipt_image: s.receipt_image || null
       };
     }
@@ -839,17 +925,18 @@
             localState.cards = cardRes.data;
           }
           if (!jobRes.error && Array.isArray(jobRes.data)) {
-            localState.allJobs = jobRes.data.map(j => ({ ...j, active: j.active !== false }));
-            localState.jobs = localState.allJobs.filter(j => j.active !== false);
+            localState.allJobs = jobRes.data.map(normalizeJobRecord);
+            rebuildActiveLaborJobsList(localState);
           }
           if (!ccRes.error && Array.isArray(ccRes.data)) {
-            localState.costCodes = ccRes.data;
+            localState.costCodes = ccRes.data.map(normalizeCostCodeRecord);
           }
           if (!stmtRes.error && Array.isArray(stmtRes.data)) {
             localState.statementLines = stmtRes.data.map(row => ({
               ...row,
               amount: row.amount !== null && row.amount !== undefined ? Number(row.amount) : null,
-              ocr_amount: row.ocr_amount !== null && row.ocr_amount !== undefined ? Number(row.ocr_amount) : null
+              ocr_amount: row.ocr_amount !== null && row.ocr_amount !== undefined ? Number(row.ocr_amount) : null,
+              equipment_number: row.equipment_number ? String(row.equipment_number).trim() : null
             }));
           }
           if (!syncRes.error && syncRes.data) {
@@ -884,7 +971,7 @@
       (state.jobs || []).forEach(j => {
         const existing = state.allJobs.find(aj => aj.id === j.id);
         if (!existing) {
-          state.allJobs.push({ ...j, active: j.active !== false });
+          state.allJobs.push(normalizeJobRecord(j));
         } else {
           if (j.pm_name !== undefined) existing.pm_name = j.pm_name;
           if (j.project_manager !== undefined) existing.project_manager = j.project_manager;
@@ -892,17 +979,12 @@
           if (j.pm_employee_id !== undefined) existing.pm_employee_id = j.pm_employee_id;
         }
       });
-      state.jobs = state.allJobs.filter(j => j.active !== false);
+      rebuildActiveLaborJobsList(state);
       updateTopBarIndicators();
       await persistStateToIndexedDb();
 
       if (!supabaseClient || !isOnline) return;
 
-      // Note:
-      // - `employees`, `jobs`, `cost_codes`, and `sync_status` are synced from Sage 300 CRE
-      //   (app-owned fields update through actUpdateEmployee / actUpdateJob RPCs).
-      // - `statement_lines` are persisted per-row / per-batch by receipts-engine.js.
-      // - `cards` remain app-managed and sync here.
       try {
         if (state.cards.length) {
           await upsertSupabaseInChunks(
@@ -921,7 +1003,7 @@
     }
 
     // =========================================================================
-    // SHARED CSV, DATE, CURRENCY & JOB / STANDARD COST CODE HELPERS
+    // SHARED CSV, DATE, CURRENCY & JOB / COST CODE HELPERS
     // =========================================================================
     function splitCsvRow(line, delimiter = ',') {
       const result = [];
@@ -1002,6 +1084,7 @@
           name,
           sage_job_number: null,
           active: true,
+          receipts_only: false,
           isCustom: true,
           is_prevailing_wage: false
         };
@@ -1040,16 +1123,74 @@
       return `${code} — ${name}`;
     };
 
-    window.getStandardCostCodes = function getStandardCostCodes() {
-      const activeCodes = (state.costCodes || []).filter(c => c && c.active !== false);
-      return [...activeCodes].sort((a, b) => {
-        const ca = String(a.sage_cost_code || a.name || '');
-        const cb = String(b.sage_cost_code || b.name || '');
-        return ca.localeCompare(cb, undefined, { numeric: true, sensitivity: 'base' });
+    window.sortCostCodesNumeric = function sortCostCodesNumeric(list) {
+      return [...(list || [])].sort((a, b) => {
+        const ca = String(a?.sage_cost_code || a?.name || '').trim();
+        const cb = String(b?.sage_cost_code || b?.name || '').trim();
+        const cmp = ca.localeCompare(cb, undefined, { numeric: true, sensitivity: 'base' });
+        if (cmp !== 0) return cmp;
+        return String(a?.name || '').trim().localeCompare(
+          String(b?.name || '').trim(),
+          undefined,
+          { numeric: true, sensitivity: 'base' }
+        );
       });
     };
 
-    // All jobs share the 39 standard Sage 300 CRE cost codes
+    // Active jobs available on Receipts (includes Office & Shop GL accounts)
+    window.getReceiptJobs = function getReceiptJobs() {
+      const pool = (Array.isArray(state.allJobs) && state.allJobs.length) ? state.allJobs : (state.jobs || []);
+      return pool.filter(j => j && j.active !== false);
+    };
+
+    window.buildReceiptJobOptionsHtml = function buildReceiptJobOptionsHtml(selectedJobId = '', options = {}) {
+      const includeNotListed = options.includeNotListed !== false;
+      const isNotListedSelected = Boolean(options.isNotListedSelected || selectedJobId === window.NOT_LISTED_JOB_ID);
+      const emptyLabel = options.emptyLabel || '-- Select Job Name --';
+      const extraJob = options.extraJob || null;
+
+      const pool = [...window.getReceiptJobs()];
+      if (extraJob && !extraJob.isCustom && !pool.some(j => j.id === extraJob.id)) {
+        pool.push(extraJob);
+      }
+
+      const sortAlpha = (arr) => [...arr].sort((a, b) =>
+        String(a?.name || '').trim().localeCompare(String(b?.name || '').trim(), undefined, { numeric: true, sensitivity: 'base' })
+      );
+
+      const glJobs = sortAlpha(pool.filter(j => j.receipts_only === true));
+      const projectJobs = sortAlpha(pool.filter(j => !j.receipts_only));
+
+      const renderOpt = (j) => {
+        const sel = (!isNotListedSelected && selectedJobId === j.id) ? 'selected' : '';
+        const suffix = j.active === false ? ' (Inactive)' : '';
+        return `<option value="${escCoreHtml(j.id)}" ${sel}>${escCoreHtml(j.name)}${suffix}</option>`;
+      };
+
+      let html = `<option value="">${escCoreHtml(emptyLabel)}</option>`;
+      if (glJobs.length > 0) {
+        html += `<optgroup label="Office / Shop (GL Accounts)">${glJobs.map(renderOpt).join('')}</optgroup>`;
+      }
+      if (projectJobs.length > 0) {
+        html += `<optgroup label="Projects">${projectJobs.map(renderOpt).join('')}</optgroup>`;
+      }
+      if (includeNotListed) {
+        html += `<option value="${window.NOT_LISTED_JOB_ID}" ${isNotListedSelected ? 'selected' : ''}>Not Listed</option>`;
+      }
+      return html;
+    };
+
+    window.getStandardCostCodes = function getStandardCostCodes(category = 'project') {
+      const targetCat = category === 'office_shop' ? 'office_shop' : 'project';
+      const activeCodes = (state.costCodes || []).filter(c =>
+        c && c.active !== false && (c.category || 'project') === targetCat
+      );
+      return window.sortCostCodesNumeric(activeCodes);
+    };
+
+    // Resolves cost codes for a job:
+    // - If job has explicit `allowed_cost_code_ids`, restrict to those active codes.
+    // - Otherwise, Office/Shop GL jobs use active `office_shop` codes; regular projects use active `project` codes.
     window.getCostCodesForJob = function getCostCodesForJob(jobIdOrName) {
       if (jobIdOrName === 'ALL' || jobIdOrName === window.NOT_LISTED_JOB_ID || window.isCustomEntryId(jobIdOrName)) {
         return [];
@@ -1057,7 +1198,73 @@
       if (!jobIdOrName) return [];
       const job = findJobAnywhere(jobIdOrName);
       if (!job || job.isCustom) return [];
-      return window.getStandardCostCodes();
+
+      if (Array.isArray(job.allowed_cost_code_ids) && job.allowed_cost_code_ids.length > 0) {
+        const allowedSet = new Set(job.allowed_cost_code_ids.map(String));
+        const assigned = (state.costCodes || []).filter(c =>
+          c && c.active !== false && allowedSet.has(String(c.id))
+        );
+        return window.sortCostCodesNumeric(assigned);
+      }
+
+      return window.getStandardCostCodes(job.receipts_only ? 'office_shop' : 'project');
+    };
+
+    // Separates cost codes into Common (top) and Less Common (below), each sorted numerically
+    window.buildGroupedCostCodeOptionsHtml = function buildGroupedCostCodeOptionsHtml(
+      codesList,
+      selectedVal = '',
+      options = {}
+    ) {
+      const emptyLabel = options.emptyLabel || `-- Select Cost Code (${(codesList || []).length} available) --`;
+      const useLabelAsValue = Boolean(options.useLabelAsValue);
+      const includeHistoricalInactive = options.includeHistoricalInactive !== false;
+
+      const list = Array.isArray(codesList) ? codesList : [];
+      const common = window.sortCostCodesNumeric(list.filter(c => c.is_common === true));
+      const lessCommon = window.sortCostCodesNumeric(list.filter(c => !c.is_common));
+
+      const optHtml = (c, suffix = '') => {
+        const lbl = window.formatCostCodeLabel(c);
+        const val = useLabelAsValue ? lbl : c.id;
+        const isSel = selectedVal && String(selectedVal) === String(val);
+        return `<option value="${escCoreHtml(val)}" ${isSel ? 'selected' : ''}>${escCoreHtml(lbl)}${suffix}</option>`;
+      };
+
+      let html = `<option value="">${escCoreHtml(emptyLabel)}</option>`;
+
+      if (common.length > 0 && lessCommon.length > 0) {
+        html += `<optgroup label="Common Cost Codes">${common.map(c => optHtml(c)).join('')}</optgroup>`;
+        html += `<optgroup label="Less Common Cost Codes">${lessCommon.map(c => optHtml(c)).join('')}</optgroup>`;
+      } else {
+        const flat = window.sortCostCodesNumeric(list);
+        html += flat.map(c => optHtml(c)).join('');
+      }
+
+      // Preserve a historical inactive/unassigned cost code when inspecting an older receipt
+      if (includeHistoricalInactive && selectedVal && !useLabelAsValue && !window.isCustomEntryId(selectedVal)) {
+        const alreadyPresent = list.some(c => String(c.id) === String(selectedVal));
+        if (!alreadyPresent) {
+          const histCc = window.findCostCodeAnywhere(selectedVal);
+          if (histCc && !histCc.isCustom) {
+            const suffix = histCc.active === false ? ' (Inactive)' : ' (Not Assigned to Job)';
+            html += `<optgroup label="Current Assignment">${optHtml(histCc, suffix)}</optgroup>`;
+          }
+        }
+      }
+
+      return html;
+    };
+
+    window.costCodeRequiresSubInput = function costCodeRequiresSubInput(ccId) {
+      if (!ccId || window.isCustomEntryId(ccId)) return false;
+      const cc = window.findCostCodeAnywhere(ccId);
+      return Boolean(cc && cc.requires_sub_input === true);
+    };
+
+    window.getCostCodeSubInputPlaceholder = function getCostCodeSubInputPlaceholder(ccId) {
+      const cc = window.findCostCodeAnywhere(ccId);
+      return (cc && cc.sub_input_placeholder) ? cc.sub_input_placeholder : 'Equipment Number';
     };
 
     // =========================================================================
@@ -1135,13 +1342,12 @@
       }
     }
 
-   function openTimeCardsLandingPage(targetTab = 'timecards') {
+    function openTimeCardsLandingPage(targetTab = 'timecards') {
       const isAdmin = typeof getActiveUserEffectiveRole === 'function'
         ? getActiveUserEffectiveRole() === 'admin'
         : (typeof currentRole !== 'undefined' && currentRole === 'admin');
       const hasCustomLanding = Boolean(window.ACTNavPrefs?.hasCustomLanding?.());
 
-      // If Time Cards is admin-only, route non-admins to Blueprints (unless they set a custom landing)
       if (window.ACT_TIME_CARDS_ADMIN_ONLY !== false && !isAdmin) {
         window._actPendingTimecardsTab = null;
         if (!hasCustomLanding && typeof window.selectMenuFeature === 'function') {
@@ -1186,7 +1392,6 @@
     // =========================================================================
     // AUTHENTICATION (USERNAME + PASSWORD) & CHANGE PASSWORD
     // =========================================================================
-    // Kept as a no-op stub so any legacy module hooks never fail
     function populateLoginUserDropdown() {}
 
     function setLoginFormError(msg) {
@@ -1209,14 +1414,13 @@
       btn.textContent = inp.type === 'password' ? 'Show' : 'Hide';
     }
 
-   window.completeAuthenticatedLogin = async function completeAuthenticatedLogin(empRecord, sessionToken, options = {}) {
+    window.completeAuthenticatedLogin = async function completeAuthenticatedLogin(empRecord, sessionToken, options = {}) {
       if (!empRecord || !empRecord.id) return false;
       installReceiptsAccessGuard();
 
       const cleanEmp = stripSensitiveEmployeeFields({ ...empRecord });
       cleanEmp.role = resolveCoreEmployeeRole(cleanEmp);
 
-      // Ensure active user exists in local state.employees even on a fresh device
       const idx = state.employees.findIndex(e => e.id === cleanEmp.id);
       if (idx >= 0) {
         state.employees[idx] = { ...state.employees[idx], ...cleanEmp };
@@ -1282,7 +1486,6 @@
 
       updateTopBarIndicators();
 
-      // Open the user's device-saved landing page first; fall back to role defaults if unset
       const openedCustomLanding = Boolean(window.ACTNavPrefs?.openLandingPage?.());
       if (!openedCustomLanding) {
         if (effRole === 'admin') {
@@ -1369,7 +1572,7 @@
       }
     }
 
-   function logoutUser() {
+    function logoutUser() {
       const token = window.getActSessionToken();
       window.setActSessionToken(null);
       window.ACTSession?.markManualLogout?.();
@@ -1703,7 +1906,6 @@
         return showSimpleToast(empRes.error || 'Could not save employee profile', true);
       }
 
-      // If email was set and this employee is a PM on jobs missing pm_email, propagate it
       if (newEmail) {
         const updatedEmp = state.employees.find(e => e.id === empId) || emp;
         const jobsToEmail = (state.jobs || []).filter(j => !j.pm_email && window.jobMatchesEmployeePm(j, updatedEmp));
@@ -1787,12 +1989,14 @@
     }
 
     // =========================================================================
-    // ADMIN EMPLOYEES, JOBS & STANDARD COST CODES (SAGE MIRROR + OVERRIDES)
+    // ADMIN JOBS & COST CODES MANAGEMENT (CRUD, COMMON TOGGLE & PER-JOB LISTS)
     // =========================================================================
     let adminJobStatusFilter = 'active';
     let adminJobSearchQuery = '';
     let adminEmpStatusFilter = 'active';
     let adminEmpSearchQuery = '';
+    let adminCostCodeFilter = 'project'; // 'project' | 'office_shop' | 'inactive' | 'all'
+    let adminCostCodeSearchQuery = '';
 
     window.setAdminJobStatusFilter = function setAdminJobStatusFilter(filterKey) {
       adminJobStatusFilter = filterKey;
@@ -1802,6 +2006,16 @@
     window.handleAdminJobSearchInput = function handleAdminJobSearchInput(val) {
       adminJobSearchQuery = (val || '').trim();
       renderAdminJobsListOnly();
+    };
+
+    window.setAdminCostCodeFilter = function setAdminCostCodeFilter(filterKey) {
+      adminCostCodeFilter = filterKey;
+      renderAdminCostCodesListOnly();
+    };
+
+    window.handleAdminCostCodeSearchInput = function handleAdminCostCodeSearchInput(val) {
+      adminCostCodeSearchQuery = (val || '').trim();
+      renderAdminCostCodesListOnly();
     };
 
     window.toggleAdminJobActiveStatus = async function toggleAdminJobActiveStatus(jobId) {
@@ -1842,6 +2056,360 @@
       );
     };
 
+    window.openJobEditorModal = function openJobEditorModal(jobId = null) {
+      if (currentRole !== 'admin') return;
+      const isEdit = Boolean(jobId);
+      const job = isEdit ? (state.allJobs || []).find(j => j.id === jobId) : null;
+      if (isEdit && !job) return;
+
+      const isActive = job ? job.active !== false : true;
+      const isReceiptsOnly = job ? Boolean(job.receipts_only) : false;
+      const hasRestrictedCodes = Boolean(job && Array.isArray(job.allowed_cost_code_ids) && job.allowed_cost_code_ids.length > 0);
+      const selectedCodeIds = hasRestrictedCodes ? job.allowed_cost_code_ids.map(String) : [];
+
+      document.getElementById('modalTitle').textContent = isEdit ? `Edit Job — ${job.name}` : 'Create New Job';
+      document.getElementById('modalBody').innerHTML = `
+        <form onsubmit="saveJobEditorForm(event, '${isEdit ? escCoreJsArg(job.id) : ''}')" class="space-y-3.5 text-xs">
+          <div class="grid grid-cols-3 gap-2">
+            <div class="col-span-2">
+              <label class="block text-xs font-bold text-slate-300 mb-1">Job Name <span class="text-red-400">*</span></label>
+              <input type="text" id="jobEdName" required value="${escCoreHtml(job?.name || '')}" placeholder="e.g. 26-045 New Warehouse"
+                class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-semibold focus:outline-none focus:border-emerald-500" />
+            </div>
+            <div>
+              <label class="block text-xs font-bold text-slate-300 mb-1">Sage Job #</label>
+              <input type="text" id="jobEdSageNum" value="${escCoreHtml(job?.sage_job_number || '')}" placeholder="Optional"
+                class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-indigo-300 font-mono focus:outline-none focus:border-emerald-500" />
+            </div>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2">
+            <label class="flex items-center gap-2 p-2.5 rounded-xl bg-slate-950 border border-slate-800 cursor-pointer">
+              <input type="checkbox" id="jobEdActive" ${isActive ? 'checked' : ''} class="rounded text-emerald-500" />
+              <span class="font-semibold text-slate-200">Active Job</span>
+            </label>
+            <label class="flex items-center gap-2 p-2.5 rounded-xl bg-slate-950 border border-slate-800 cursor-pointer">
+              <input type="checkbox" id="jobEdReceiptsOnly" ${isReceiptsOnly ? 'checked' : ''} onchange="refreshJobEditorCostCodeChecklist()" class="rounded text-sky-500" />
+              <span class="font-semibold text-slate-200">Receipts Only (GL)</span>
+            </label>
+          </div>
+
+          <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5">
+            <div class="flex items-center justify-between gap-2">
+              <div>
+                <div class="font-bold text-white">Cost Code Assignment</div>
+                <p class="text-[11px] text-slate-400">Leave unchecked to show all standard codes, or restrict field pickers on this job.</p>
+              </div>
+            </div>
+
+            <label class="flex items-center gap-2 cursor-pointer">
+              <input type="checkbox" id="jobEdRestrictCodes" ${hasRestrictedCodes ? 'checked' : ''} onchange="refreshJobEditorCostCodeChecklist()" class="rounded text-indigo-500" />
+              <span class="font-bold text-indigo-300">Restrict to Specific Cost Codes Only</span>
+            </label>
+
+            <div id="jobEdCodesChecklistWrap" class="${hasRestrictedCodes ? '' : 'hidden'} space-y-2 pt-1">
+              <div class="flex flex-wrap items-center justify-between gap-1.5">
+                <span id="jobEdSelectedCount" class="text-[11px] font-mono text-emerald-400"></span>
+                <div class="flex items-center gap-1">
+                  <button type="button" onclick="jobEditorSelectCodesPreset('common')" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300 font-bold text-[10px] border border-slate-700">Common Only</button>
+                  <button type="button" onclick="jobEditorSelectCodesPreset('all')" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold text-[10px] border border-slate-700">All</button>
+                  <button type="button" onclick="jobEditorSelectCodesPreset('none')" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-400 font-bold text-[10px] border border-slate-700">Clear</button>
+                </div>
+              </div>
+              <div id="jobEdCodesChecklist" data-initial-ids="${escCoreHtml(JSON.stringify(selectedCodeIds))}" class="max-h-56 overflow-y-auto custom-scroll space-y-1 pr-1"></div>
+            </div>
+          </div>
+
+          <div class="flex gap-2 pt-1">
+            <button type="submit" id="btnSaveJobEditor" class="flex-1 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition">
+              ${isEdit ? 'Save Job Changes' : 'Create Job'}
+            </button>
+            <button type="button" onclick="closeModal()" class="px-4 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs transition">
+              Cancel
+            </button>
+          </div>
+        </form>
+      `;
+
+      document.getElementById('appModal').classList.remove('hidden');
+      refreshJobEditorCostCodeChecklist(selectedCodeIds);
+    };
+
+    window.refreshJobEditorCostCodeChecklist = function refreshJobEditorCostCodeChecklist(presetIds = null) {
+      const restrictBox = document.getElementById('jobEdRestrictCodes');
+      const wrap = document.getElementById('jobEdCodesChecklistWrap');
+      const listEl = document.getElementById('jobEdCodesChecklist');
+      const receiptsOnlyBox = document.getElementById('jobEdReceiptsOnly');
+      if (!restrictBox || !wrap || !listEl) return;
+
+      const isRestricted = Boolean(restrictBox.checked);
+      wrap.classList.toggle('hidden', !isRestricted);
+      if (!isRestricted) return;
+
+      let checkedSet;
+      if (Array.isArray(presetIds)) {
+        checkedSet = new Set(presetIds.map(String));
+      } else {
+        const existingBoxes = listEl.querySelectorAll('input[type="checkbox"][data-cc-id]');
+        if (existingBoxes.length > 0) {
+          checkedSet = new Set(Array.from(existingBoxes).filter(b => b.checked).map(b => b.dataset.ccId));
+        } else {
+          try {
+            checkedSet = new Set(JSON.parse(listEl.dataset.initialIds || '[]').map(String));
+          } catch {
+            checkedSet = new Set();
+          }
+        }
+      }
+
+      const targetCategory = receiptsOnlyBox?.checked ? 'office_shop' : 'project';
+      const availableCodes = window.getStandardCostCodes(targetCategory);
+      const common = availableCodes.filter(c => c.is_common);
+      const lessCommon = availableCodes.filter(c => !c.is_common);
+
+      const renderRow = (c) => `
+        <label class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800/80 border border-slate-800 cursor-pointer">
+          <div class="flex items-center gap-2 min-w-0">
+            <input type="checkbox" data-cc-id="${escCoreHtml(c.id)}" data-cc-common="${c.is_common ? '1' : '0'}" ${checkedSet.has(String(c.id)) ? 'checked' : ''} onchange="updateJobEditorSelectedCodeCount()" class="rounded text-emerald-500 shrink-0" />
+            <span class="text-[11px] text-white font-medium truncate">${escCoreHtml(window.formatCostCodeLabel(c))}</span>
+          </div>
+          ${c.is_common ? `<span class="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 shrink-0">Common</span>` : ''}
+        </label>
+      `;
+
+      let html = '';
+      if (common.length > 0 && lessCommon.length > 0) {
+        html += `<div class="text-[10px] font-bold uppercase tracking-wider text-emerald-400 pt-1">Common Cost Codes</div>` + common.map(renderRow).join('');
+        html += `<div class="text-[10px] font-bold uppercase tracking-wider text-slate-400 pt-2">Less Common Cost Codes</div>` + lessCommon.map(renderRow).join('');
+      } else {
+        html = availableCodes.map(renderRow).join('') || `<p class="text-[11px] text-slate-500 py-2 text-center">No active cost codes in this category.</p>`;
+      }
+
+      listEl.innerHTML = html;
+      updateJobEditorSelectedCodeCount();
+    };
+
+    window.updateJobEditorSelectedCodeCount = function updateJobEditorSelectedCodeCount() {
+      const listEl = document.getElementById('jobEdCodesChecklist');
+      const countEl = document.getElementById('jobEdSelectedCount');
+      if (!listEl || !countEl) return;
+      const all = listEl.querySelectorAll('input[type="checkbox"][data-cc-id]');
+      const checked = Array.from(all).filter(b => b.checked).length;
+      countEl.textContent = `${checked} of ${all.length} selected`;
+    };
+
+    window.jobEditorSelectCodesPreset = function jobEditorSelectCodesPreset(mode) {
+      const listEl = document.getElementById('jobEdCodesChecklist');
+      if (!listEl) return;
+      listEl.querySelectorAll('input[type="checkbox"][data-cc-id]').forEach(box => {
+        if (mode === 'all') box.checked = true;
+        else if (mode === 'none') box.checked = false;
+        else if (mode === 'common') box.checked = box.dataset.ccCommon === '1';
+      });
+      updateJobEditorSelectedCodeCount();
+    };
+
+    window.saveJobEditorForm = async function saveJobEditorForm(event, jobId) {
+      event.preventDefault();
+      if (currentRole !== 'admin') return;
+
+      const name = (document.getElementById('jobEdName')?.value || '').trim();
+      const sageJobNumber = (document.getElementById('jobEdSageNum')?.value || '').trim() || null;
+      const active = Boolean(document.getElementById('jobEdActive')?.checked);
+      const receiptsOnly = Boolean(document.getElementById('jobEdReceiptsOnly')?.checked);
+      const restrictCodes = Boolean(document.getElementById('jobEdRestrictCodes')?.checked);
+
+      if (!name) return showSimpleToast('Job Name is required', true);
+
+      let allowedCostCodeIds = null;
+      if (restrictCodes) {
+        const listEl = document.getElementById('jobEdCodesChecklist');
+        const checkedIds = Array.from(listEl?.querySelectorAll('input[type="checkbox"][data-cc-id]:checked') || [])
+          .map(b => b.dataset.ccId);
+        if (checkedIds.length === 0) {
+          return showSimpleToast('Select at least 1 cost code or uncheck Restrict', true);
+        }
+        allowedCostCodeIds = checkedIds;
+      }
+
+      const btn = document.getElementById('btnSaveJobEditor');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Saving...';
+      }
+
+      const payload = {
+        name,
+        sage_job_number: sageJobNumber,
+        active,
+        receipts_only: receiptsOnly,
+        allowed_cost_code_ids: allowedCostCodeIds
+      };
+
+      const res = jobId
+        ? await window.actUpdateJob(jobId, payload)
+        : await window.actCreateJob(payload);
+
+      if (!res.ok) {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = jobId ? 'Save Job Changes' : 'Create Job';
+        }
+        return showSimpleToast(res.error || 'Could not save job', true);
+      }
+
+      closeModal();
+      renderAll();
+      showSimpleToast(jobId ? `Updated "${name}"` : `Created Job "${name}"`, false);
+    };
+
+    window.openCostCodeEditorModal = function openCostCodeEditorModal(ccId = null) {
+      if (currentRole !== 'admin') return;
+      const isEdit = Boolean(ccId);
+      const cc = isEdit ? (state.costCodes || []).find(c => c.id === ccId) : null;
+      if (isEdit && !cc) return;
+
+      const isActive = cc ? cc.active !== false : true;
+      const category = cc ? (cc.category === 'office_shop' ? 'office_shop' : 'project') : (adminCostCodeFilter === 'office_shop' ? 'office_shop' : 'project');
+      const isCommon = Boolean(cc?.is_common);
+      const reqSub = Boolean(cc?.requires_sub_input);
+      const subPlaceholder = cc?.sub_input_placeholder || 'Equipment Number';
+
+      document.getElementById('modalTitle').textContent = isEdit ? `Edit Cost Code — ${window.formatCostCodeLabel(cc)}` : 'Create New Cost Code';
+      document.getElementById('modalBody').innerHTML = `
+        <form onsubmit="saveCostCodeEditorForm(event, '${isEdit ? escCoreJsArg(cc.id) : ''}')" class="space-y-3.5 text-xs">
+          <div class="grid grid-cols-3 gap-2">
+            <div>
+              <label class="block text-xs font-bold text-slate-300 mb-1">Code #</label>
+              <input type="text" id="ccEdNumber" value="${escCoreHtml(cc?.sage_cost_code || '')}" placeholder="e.g. 3-900"
+                class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-indigo-300 font-mono font-bold focus:outline-none focus:border-indigo-500" />
+            </div>
+            <div class="col-span-2">
+              <label class="block text-xs font-bold text-slate-300 mb-1">Description <span class="text-red-400">*</span></label>
+              <input type="text" id="ccEdName" required value="${escCoreHtml(cc?.name || '')}" placeholder="e.g. Waterproofing"
+                class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-semibold focus:outline-none focus:border-indigo-500" />
+            </div>
+          </div>
+
+          <div>
+            <label class="block text-xs font-bold text-slate-300 mb-1">Cost Code Group</label>
+            <select id="ccEdCategory" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-semibold">
+              <option value="project" ${category === 'project' ? 'selected' : ''}>Project Cost Code (Construction Jobs)</option>
+              <option value="office_shop" ${category === 'office_shop' ? 'selected' : ''}>Office / Shop GL Code (Receipts Only)</option>
+            </select>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2">
+            <label class="flex items-center gap-2 p-2.5 rounded-xl bg-slate-950 border border-slate-800 cursor-pointer">
+              <input type="checkbox" id="ccEdCommon" ${isCommon ? 'checked' : ''} class="rounded text-emerald-500" />
+              <span class="font-semibold text-emerald-300">Common (Top List)</span>
+            </label>
+            <label class="flex items-center gap-2 p-2.5 rounded-xl bg-slate-950 border border-slate-800 cursor-pointer">
+              <input type="checkbox" id="ccEdActive" ${isActive ? 'checked' : ''} class="rounded text-emerald-500" />
+              <span class="font-semibold text-slate-200">Active</span>
+            </label>
+          </div>
+
+          <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-2">
+            <label class="flex items-center gap-2 cursor-pointer">
+              <input type="checkbox" id="ccEdReqSub" ${reqSub ? 'checked' : ''} onchange="document.getElementById('ccEdSubPhWrap')?.classList.toggle('hidden', !this.checked)" class="rounded text-sky-500" />
+              <span class="font-bold text-sky-300">Show Hidden Text Box on Receipt Entry</span>
+            </label>
+            <div id="ccEdSubPhWrap" class="${reqSub ? '' : 'hidden'}">
+              <label class="block text-[11px] text-slate-400 mb-1">Text Box Prompt / Placeholder</label>
+              <input type="text" id="ccEdSubPh" value="${escCoreHtml(subPlaceholder)}" placeholder="Equipment Number"
+                class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-white font-semibold" />
+            </div>
+          </div>
+
+          <div class="flex gap-2 pt-1">
+            <button type="submit" id="btnSaveCcEditor" class="flex-1 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow transition">
+              ${isEdit ? 'Save Cost Code Changes' : 'Create Cost Code'}
+            </button>
+            <button type="button" onclick="closeModal()" class="px-4 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs transition">
+              Cancel
+            </button>
+          </div>
+        </form>
+      `;
+      document.getElementById('appModal').classList.remove('hidden');
+    };
+
+    window.saveCostCodeEditorForm = async function saveCostCodeEditorForm(event, ccId) {
+      event.preventDefault();
+      if (currentRole !== 'admin') return;
+
+      const sage_cost_code = (document.getElementById('ccEdNumber')?.value || '').trim() || null;
+      const name = (document.getElementById('ccEdName')?.value || '').trim();
+      const category = document.getElementById('ccEdCategory')?.value === 'office_shop' ? 'office_shop' : 'project';
+      const is_common = Boolean(document.getElementById('ccEdCommon')?.checked);
+      const active = Boolean(document.getElementById('ccEdActive')?.checked);
+      const requires_sub_input = Boolean(document.getElementById('ccEdReqSub')?.checked);
+      const sub_input_placeholder = requires_sub_input
+        ? ((document.getElementById('ccEdSubPh')?.value || '').trim() || 'Equipment Number')
+        : null;
+
+      if (!name) return showSimpleToast('Cost code description is required', true);
+
+      const btn = document.getElementById('btnSaveCcEditor');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Saving...';
+      }
+
+      const payload = {
+        sage_cost_code,
+        name,
+        category,
+        is_common,
+        active,
+        requires_sub_input,
+        sub_input_placeholder
+      };
+      if (ccId) payload.id = ccId;
+
+      const res = await window.actUpsertCostCode(payload);
+      if (!res.ok) {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = ccId ? 'Save Cost Code Changes' : 'Create Cost Code';
+        }
+        return showSimpleToast(res.error || 'Could not save cost code', true);
+      }
+
+      closeModal();
+      renderAll();
+      showSimpleToast(ccId ? 'Cost Code Updated' : 'Cost Code Created', false);
+    };
+
+    window.toggleAdminCostCodeCommon = async function toggleAdminCostCodeCommon(ccId) {
+      if (currentRole !== 'admin') return;
+      const cc = (state.costCodes || []).find(c => c.id === ccId);
+      if (!cc) return;
+      const nextCommon = !cc.is_common;
+      const res = await window.actUpsertCostCode({ id: ccId, is_common: nextCommon });
+      if (!res.ok) return showSimpleToast(res.error || 'Could not update Common flag', true);
+      renderAll();
+      showSimpleToast(
+        `${window.formatCostCodeLabel(cc)} → ${nextCommon ? 'Common (Top)' : 'Less Common'}`,
+        false
+      );
+    };
+
+    window.toggleAdminCostCodeActive = async function toggleAdminCostCodeActive(ccId) {
+      if (currentRole !== 'admin') return;
+      const cc = (state.costCodes || []).find(c => c.id === ccId);
+      if (!cc) return;
+      const nextActive = cc.active === false;
+      const res = await window.actUpsertCostCode({ id: ccId, active: nextActive });
+      if (!res.ok) return showSimpleToast(res.error || 'Could not update cost code status', true);
+      renderAll();
+      showSimpleToast(
+        `${window.formatCostCodeLabel(cc)} marked ${nextActive ? 'Active' : 'Inactive'}`,
+        !nextActive
+      );
+    };
+
     window.setAdminEmpStatusFilter = function setAdminEmpStatusFilter(filterKey) {
       adminEmpStatusFilter = filterKey;
       renderAdminRosterTableOnly();
@@ -1857,7 +2425,8 @@
       const q = (adminJobSearchQuery || '').toLowerCase();
       return all.filter(j => {
         const isAct = j.active !== false;
-        if (adminJobStatusFilter === 'active' && !isAct) return false;
+        if (adminJobStatusFilter === 'active' && (!isAct || j.receipts_only)) return false;
+        if (adminJobStatusFilter === 'gl' && !j.receipts_only) return false;
         if (adminJobStatusFilter === 'inactive' && isAct) return false;
         if (q) {
           const hay = `${j.name || ''} ${j.sage_job_number || ''} ${j.pm_name || ''} ${j.project_manager || ''} ${j.sage_status || ''}`.toLowerCase();
@@ -1874,11 +2443,11 @@
         if (!ccSel) return;
         const jobCodes = getCostCodesForJob(e.target.value);
         ccSel.innerHTML = jobCodes.length
-          ? `<option value="">-- Cost Code (${jobCodes.length}) --</option>` +
-            jobCodes.map(c => {
-              const lbl = formatCostCodeLabel(c);
-              return `<option value="${escCoreHtml(lbl)}">${escCoreHtml(lbl)}</option>`;
-            }).join('')
+          ? window.buildGroupedCostCodeOptionsHtml(jobCodes, '', {
+              emptyLabel: `-- Cost Code (${jobCodes.length}) --`,
+              useLabelAsValue: true,
+              includeHistoricalInactive: false
+            })
           : `<option value="">-- Select a Job First --</option>`;
       }
     });
@@ -1916,7 +2485,7 @@
       const ageMinutes = ageMs !== null ? Math.floor(ageMs / 60000) : null;
       const ageHours = ageMs !== null ? ageMs / 3600000 : null;
 
-      const day = now.getDay(); // 0 = Sun, 6 = Sat
+      const day = now.getDay();
       const hour = now.getHours();
       const isWeekdayWorkHours = day >= 1 && day <= 5 && hour >= 8 && hour < 17;
 
@@ -1936,7 +2505,6 @@
         return remH > 0 ? `${days}d ${remH}h ago` : `${days}d ago`;
       };
 
-      // 1. Update status line on Admin -> Supabase & Sage Sync page
       if (el) {
         if (!hasValidTime) {
           el.textContent = 'Waiting for first automatic Sage 300 CRE sync...';
@@ -1956,7 +2524,6 @@
         }
       }
 
-      // 2. Show/hide Admin-only top warning banner when Sage sync failed or is stale
       const banner = document.getElementById('adminSageStaleBanner');
       if (!banner) return;
 
@@ -2042,7 +2609,6 @@
         if (el) el.classList.toggle('hidden', !isAdmin);
       });
 
-      // Admins use ADMIN PAGES -> Credit Card Receipts + My Personal Card; hide redundant top button
       const receiptsBtn = document.getElementById('menuFeatReceipts');
       if (receiptsBtn) {
         receiptsBtn.classList.toggle('hidden', isAdmin || !hasCard);
@@ -2180,8 +2746,9 @@
 
       const isAdmin = currentRole === 'admin';
       const allPool = Array.isArray(state.allJobs) && state.allJobs.length ? state.allJobs : (state.jobs || []);
-      const activeCount = allPool.filter(j => j.active !== false).length;
-      const inactiveCount = allPool.length - activeCount;
+      const activeProjectCount = allPool.filter(j => j.active !== false && !j.receipts_only).length;
+      const glCount = allPool.filter(j => j.receipts_only === true).length;
+      const inactiveCount = allPool.filter(j => j.active === false).length;
 
       const pillsEl = document.getElementById('adminJobsFilterPills');
       if (pillsEl) {
@@ -2192,10 +2759,13 @@
 
         pillsEl.innerHTML = `
           <button type="button" onclick="setAdminJobStatusFilter('active')" class="${pillClass('active', 'bg-emerald-600 text-white')}">
-            Active (${activeCount})
+            Active (${activeProjectCount})
+          </button>
+          <button type="button" onclick="setAdminJobStatusFilter('gl')" class="${pillClass('gl', 'bg-sky-600 text-white')}">
+            Office / Shop (${glCount})
           </button>
           <button type="button" onclick="setAdminJobStatusFilter('inactive')" class="${pillClass('inactive', 'bg-amber-600 text-slate-950')}">
-            Closed / Inactive (${inactiveCount})
+            Inactive (${inactiveCount})
           </button>
           <button type="button" onclick="setAdminJobStatusFilter('all')" class="${pillClass('all', 'bg-indigo-600 text-white')}">
             All (${allPool.length})
@@ -2208,54 +2778,148 @@
       jobsListEl.innerHTML = filteredJobs.map(j => {
         const isActive = j.active !== false;
         const hasOverride = j.app_status_override === 'active' || j.app_status_override === 'inactive';
-        const statusLabel = j.app_status_override === 'inactive'
-          ? 'Inactive'
-          : (j.app_status_override === 'active'
-            ? 'Active'
-            : (j.sage_status || (isActive ? 'Active' : 'Closed')));
+        const statusLabel = j.receipts_only
+          ? (isActive ? 'GL / Receipts Only' : 'Inactive GL')
+          : (j.app_status_override === 'inactive'
+            ? 'Inactive'
+            : (j.app_status_override === 'active'
+              ? 'Active'
+              : (j.sage_status || (isActive ? 'Active' : 'Closed'))));
         const pmLabel = window.getJobPmName(j);
+        const restrictedCount = Array.isArray(j.allowed_cost_code_ids) && j.allowed_cost_code_ids.length > 0
+          ? j.allowed_cost_code_ids.length
+          : 0;
         const safeJobIdAttr = escCoreHtml(j.id);
         const safeJobIdJs = escCoreJsArg(j.id);
+
         return `
           <div class="flex justify-between items-center gap-2 bg-slate-900 border border-slate-800 ${isActive ? '' : 'opacity-70'} px-3 py-2 rounded-xl text-xs">
             <div class="min-w-0 flex-1 space-y-1">
               <div class="text-white font-semibold truncate">${escCoreHtml(j.name)}</div>
               <div class="flex flex-wrap items-center gap-1">
-                <span class="px-1.5 py-0.5 rounded text-[10px] font-bold ${isActive ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'}">${escCoreHtml(statusLabel)}</span>
-                ${hasOverride ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-800 text-slate-300 border border-slate-700">Manual</span>` : ''}
+                <span class="px-1.5 py-0.5 rounded text-[10px] font-bold ${j.receipts_only ? 'bg-sky-500/20 text-sky-300' : (isActive ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300')}">${escCoreHtml(statusLabel)}</span>
+                ${restrictedCount > 0 ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/40">${restrictedCount} Assigned Code${restrictedCount === 1 ? '' : 's'}</span>` : ''}
+                ${hasOverride && !j.is_app_managed ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-800 text-slate-300 border border-slate-700">Manual</span>` : ''}
                 ${pmLabel ? `<span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">PM: ${escCoreHtml(pmLabel)}</span>` : ''}
               </div>
             </div>
             ${isAdmin ? `
-              <button
-                type="button"
-                id="btnToggleJobActive_${safeJobIdAttr}"
-                onclick="toggleAdminJobActiveStatus('${safeJobIdJs}')"
-                class="px-2.5 py-1.5 rounded-lg font-bold text-[11px] shrink-0 transition disabled:opacity-50 ${isActive ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40' : 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40'}">
-                ${isActive ? 'Set Inactive' : 'Set Active'}
-              </button>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <button type="button" onclick="openJobEditorModal('${safeJobIdJs}')"
+                  class="px-2.5 py-1.5 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-bold text-[11px] transition">
+                  Edit
+                </button>
+                <button
+                  type="button"
+                  id="btnToggleJobActive_${safeJobIdAttr}"
+                  onclick="toggleAdminJobActiveStatus('${safeJobIdJs}')"
+                  class="px-2.5 py-1.5 rounded-lg font-bold text-[11px] transition disabled:opacity-50 ${isActive ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40' : 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40'}">
+                  ${isActive ? 'Inactive' : 'Active'}
+                </button>
+              </div>
             ` : ''}
           </div>
         `;
-      }).join('') || `<p class="text-xs text-slate-500 py-3 text-center">No ${adminJobStatusFilter !== 'all' ? adminJobStatusFilter : ''} jobs match your search.</p>`;
+      }).join('') || `<p class="text-xs text-slate-500 py-3 text-center">No jobs match this filter.</p>`;
     }
 
     function renderAdminCostCodesListOnly() {
       const ccListEl = document.getElementById('adminCostCodesList');
       if (!ccListEl) return;
 
-      const stdCodes = window.getStandardCostCodes();
+      const isAdmin = currentRole === 'admin';
+      const allCodes = (state.costCodes || []).map(normalizeCostCodeRecord);
+      const projActive = allCodes.filter(c => c.active !== false && c.category === 'project');
+      const glActive = allCodes.filter(c => c.active !== false && c.category === 'office_shop');
+      const inactiveCodes = allCodes.filter(c => c.active === false);
+      const commonCount = projActive.filter(c => c.is_common).length;
+
       const countBadge = document.getElementById('adminCostCodesCountBadge');
       if (countBadge) {
-        countBadge.textContent = `${stdCodes.length} Standard Code${stdCodes.length === 1 ? '' : 's'} (Shared Across All Jobs)`;
+        countBadge.textContent = `${projActive.length} Project (${commonCount} Common) • ${glActive.length} Office/Shop • ${inactiveCodes.length} Inactive`;
       }
 
-      ccListEl.innerHTML = stdCodes.map(c => `
-        <div class="flex justify-between items-center bg-slate-900 border border-slate-800 px-3 py-2 rounded-xl text-xs">
-          <span class="text-white font-medium">${escCoreHtml(formatCostCodeLabel(c))}</span>
-          <span class="text-[10px] font-mono text-emerald-400">Active</span>
-        </div>
-      `).join('') || `<p class="text-xs text-slate-500 py-2 text-center">No standard Sage cost codes synced yet.</p>`;
+      const pillsEl = document.getElementById('adminCostCodesFilterPills');
+      if (pillsEl) {
+        const pillClass = (key, activeColor) =>
+          adminCostCodeFilter === key
+            ? `px-2.5 py-1 rounded-lg text-[11px] font-bold ${activeColor} shadow`
+            : 'px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-900 text-slate-400 hover:text-white border border-slate-700';
+
+        pillsEl.innerHTML = `
+          <button type="button" onclick="setAdminCostCodeFilter('project')" class="${pillClass('project', 'bg-emerald-600 text-white')}">
+            Project (${projActive.length})
+          </button>
+          <button type="button" onclick="setAdminCostCodeFilter('office_shop')" class="${pillClass('office_shop', 'bg-sky-600 text-white')}">
+            Office / Shop (${glActive.length})
+          </button>
+          <button type="button" onclick="setAdminCostCodeFilter('inactive')" class="${pillClass('inactive', 'bg-amber-600 text-slate-950')}">
+            Inactive (${inactiveCodes.length})
+          </button>
+          <button type="button" onclick="setAdminCostCodeFilter('all')" class="${pillClass('all', 'bg-indigo-600 text-white')}">
+            All (${allCodes.length})
+          </button>
+        `;
+      }
+
+      const q = (adminCostCodeSearchQuery || '').toLowerCase();
+      const filtered = allCodes.filter(c => {
+        if (adminCostCodeFilter === 'project' && (c.active === false || c.category !== 'project')) return false;
+        if (adminCostCodeFilter === 'office_shop' && (c.active === false || c.category !== 'office_shop')) return false;
+        if (adminCostCodeFilter === 'inactive' && c.active !== false) return false;
+        if (q) {
+          const hay = `${c.sage_cost_code || ''} ${c.name || ''} ${c.category || ''}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      const sorted = [
+        ...window.sortCostCodesNumeric(filtered.filter(c => c.active !== false && c.is_common)),
+        ...window.sortCostCodesNumeric(filtered.filter(c => c.active !== false && !c.is_common)),
+        ...window.sortCostCodesNumeric(filtered.filter(c => c.active === false))
+      ];
+
+      ccListEl.innerHTML = sorted.map(c => {
+        const isActive = c.active !== false;
+        const safeIdJs = escCoreJsArg(c.id);
+        return `
+          <div class="flex justify-between items-center gap-2 bg-slate-900 border border-slate-800 ${isActive ? '' : 'opacity-65'} px-3 py-2 rounded-xl text-xs">
+            <div class="min-w-0 flex-1 space-y-1">
+              <div class="text-white font-semibold truncate">${escCoreHtml(formatCostCodeLabel(c))}</div>
+              <div class="flex flex-wrap items-center gap-1">
+                ${c.category === 'office_shop'
+                  ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-sky-500/20 text-sky-300">Office/Shop</span>`
+                  : `<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-800 text-slate-300">Project</span>`
+                }
+                ${c.requires_sub_input
+                  ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/40">Sub: ${escCoreHtml(c.sub_input_placeholder || 'Equipment Number')}</span>`
+                  : ''
+                }
+                ${!isActive ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300">Inactive</span>` : ''}
+              </div>
+            </div>
+            ${isAdmin ? `
+              <div class="flex items-center gap-1 shrink-0">
+                ${isActive ? `
+                  <button type="button" onclick="toggleAdminCostCodeCommon('${safeIdJs}')" title="Toggle Common (Top of Dropdown)"
+                    class="px-2 py-1.5 rounded-lg font-bold text-[10px] transition ${c.is_common ? 'bg-emerald-500/25 text-emerald-300 border border-emerald-500/50' : 'bg-slate-800 hover:bg-slate-700 text-slate-400 border border-slate-700'}">
+                    ${c.is_common ? '★ Common' : 'Common'}
+                  </button>
+                ` : ''}
+                <button type="button" onclick="openCostCodeEditorModal('${safeIdJs}')"
+                  class="px-2 py-1.5 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-bold text-[10px] transition">
+                  Edit
+                </button>
+                <button type="button" onclick="toggleAdminCostCodeActive('${safeIdJs}')"
+                  class="px-2 py-1.5 rounded-lg font-bold text-[10px] transition ${isActive ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40' : 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40'}">
+                  ${isActive ? 'Inactive' : 'Active'}
+                </button>
+              </div>
+            ` : ''}
+          </div>
+        `;
+      }).join('') || `<p class="text-xs text-slate-500 py-3 text-center">No cost codes match this filter.</p>`;
     }
 
     // Initialize Supabase synchronously for downstream modules, then boot data after receipt modules load
