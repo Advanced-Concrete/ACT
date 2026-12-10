@@ -1,12 +1,14 @@
 // =========================================================================
-// ACT MASTER - COMPANY DOCUMENTS MODULE (documents.js)
-// Zero-conflict drop-in company document library (Handbook, Insurance, Safety, etc.)
-// - Files stored in Supabase Storage bucket `company-documents`
-// - Metadata synced via `company_documents` table
+// ACT MASTER - COMPANY & PER-EMPLOYEE DOCUMENTS MODULE (documents.js)
+// Unified document library on the Company Docs tab:
+//   - Company-Wide Documents (Handbook, Insurance, Safety, Benefits, Forms)
+//   - Per-Employee Signed Agreements (Credit Card Policy, Cell Phone Policy,
+//     Distracted Driving Policy, Employment / Custom Agreements)
+// - Files stored in private Supabase Storage bucket `company-documents`
+// - Metadata synced via `company_documents` table (`employee_id`, `doc_type`)
 // - Role guards:
-//     Admin:                Upload, Edit, Delete, View & Download
-//     PM / Supv / Crew:     View & Download only
-// - Compact single-row list UI (tap row to open in built-in PDF.js/image viewer)
+//     Admin:            Upload, Edit, Delete, Filter by Employee, View & Download
+//     PM / Supv / Crew: View & Download Company-Wide + Own Personal Docs only
 // =========================================================================
 (function initACTDocuments() {
   'use strict';
@@ -17,7 +19,7 @@
 
   const DOCS_TABLE = 'company_documents';
   const STORAGE_BUCKET = 'company-documents';
-  const CACHE_KEY = 'act_company_docs_list_v1';
+  const CACHE_KEY_PREFIX = 'act_company_docs_v2_';
   const MAX_FILE_BYTES = 25 * 1024 * 1024; // 25 MB
 
   const CATEGORIES = [
@@ -38,12 +40,22 @@
     Other:     'bg-slate-600/30 text-slate-300 border-slate-500/40'
   };
 
+  const PERSONAL_DOC_TYPES = [
+    { key: 'credit_card_policy',        label: 'Credit Card Policy / Agreement', badge: 'CC Policy',          cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40' },
+    { key: 'cell_phone_policy',         label: 'Signed Cell Phone Policy',       badge: 'Cell Phone Policy',  cls: 'bg-sky-500/20 text-sky-300 border-sky-400/40' },
+    { key: 'distracted_driving_policy', label: 'Signed Distracted Driving Policy', badge: 'Distracted Driving', cls: 'bg-amber-500/20 text-amber-300 border-amber-400/40' },
+    { key: 'employment_agreement',      label: 'Employment / Custom Agreement',  badge: 'Agreement',          cls: 'bg-violet-500/20 text-violet-300 border-violet-400/40' },
+    { key: 'other_personal',            label: 'Other Personal Document',        badge: 'Personal Doc',       cls: 'bg-indigo-500/20 text-indigo-300 border-indigo-400/40' }
+  ];
+
   const docState = {
     isOpen: false,
     docs: [],
     loading: false,
     errorMsg: '',
-    activeCategory: 'All',
+    scopeFilter: 'all',          // 'all' | 'company' | 'personal'
+    activeCategory: 'All',       // company doc category filter
+    selectedEmployeeId: 'ALL',   // admin filter for employee docs
     searchQuery: '',
     editingDocId: null,
     viewerRenderSerial: 0,
@@ -73,19 +85,62 @@
     return getEffectiveRole() === 'admin';
   }
 
+  function getActiveEmployeeId() {
+    return typeof activeCrewEmployeeId !== 'undefined' && activeCrewEmployeeId
+      ? String(activeCrewEmployeeId)
+      : '';
+  }
+
+  function getCacheKey() {
+    const empId = getActiveEmployeeId();
+    return `${CACHE_KEY_PREFIX}${isAdminUser() ? 'admin' : (empId || 'anon')}`;
+  }
+
+  function getAllEmployeesSorted() {
+    const list =
+      typeof state !== 'undefined' && Array.isArray(state.employees)
+        ? state.employees
+        : [];
+    return [...list].sort((a, b) => {
+      const aAct = a?.active !== false ? 0 : 1;
+      const bAct = b?.active !== false ? 0 : 1;
+      if (aAct !== bAct) return aAct - bAct;
+      return String(a?.full_name || '').localeCompare(
+        String(b?.full_name || ''),
+        undefined,
+        { sensitivity: 'base' }
+      );
+    });
+  }
+
+  function getEmployeeNameById(empId) {
+    if (!empId) return '';
+    const list =
+      typeof state !== 'undefined' && Array.isArray(state.employees)
+        ? state.employees
+        : [];
+    const emp = list.find((e) => String(e.id) === String(empId));
+    return emp?.full_name ? String(emp.full_name) : String(empId);
+  }
+
   function getActiveUserDisplayName() {
-    try {
-      if (
-        typeof activeCrewEmployeeId !== 'undefined' &&
-        activeCrewEmployeeId &&
-        typeof state !== 'undefined' &&
-        Array.isArray(state.employees)
-      ) {
-        const emp = state.employees.find((e) => e.id === activeCrewEmployeeId);
-        if (emp?.full_name) return emp.full_name;
-      }
-    } catch {}
+    const empId = getActiveEmployeeId();
+    if (empId) {
+      const name = getEmployeeNameById(empId);
+      if (name && name !== empId) return name;
+    }
     return isAdminUser() ? 'Administrator' : 'User';
+  }
+
+  function getPersonalDocTypeMeta(docTypeKey) {
+    return (
+      PERSONAL_DOC_TYPES.find((t) => t.key === docTypeKey) ||
+      PERSONAL_DOC_TYPES[PERSONAL_DOC_TYPES.length - 1]
+    );
+  }
+
+  function isPersonalDoc(doc) {
+    return Boolean(doc && doc.employee_id && String(doc.employee_id).trim().length > 0);
   }
 
   function toast(msg, isError = false) {
@@ -166,15 +221,28 @@
     docState.activeObjectUrls = [];
   }
 
+  function filterDocsForCurrentUser(rows) {
+    const admin = isAdminUser();
+    const myEmpId = getActiveEmployeeId();
+    return (Array.isArray(rows) ? rows : []).filter((d) => {
+      if (!d) return false;
+      if (!isPersonalDoc(d)) return true;
+      if (admin) return true;
+      return Boolean(myEmpId && String(d.employee_id) === myEmpId);
+    });
+  }
+
   // =========================================================================
   // 2. SUPABASE DATA & STORAGE OPERATIONS
   // =========================================================================
   async function loadDocuments(force = false) {
     const sb = getSupabase();
+    const cacheKey = getCacheKey();
+
     if (!force && docState.docs.length === 0) {
-      const cached = loadJSON(CACHE_KEY, []);
+      const cached = loadJSON(cacheKey, []);
       if (Array.isArray(cached) && cached.length > 0) {
-        docState.docs = cached;
+        docState.docs = filterDocsForCurrentUser(cached);
         renderDocumentsBody();
       }
     }
@@ -182,29 +250,43 @@
     if (!sb || !isAppOnline()) {
       docState.loading = false;
       renderDocumentsBody();
-      return;
+      return docState.docs;
     }
 
     docState.loading = true;
     docState.errorMsg = '';
-    renderDocumentsBody();
+    if (docState.isOpen) renderDocumentsBody();
 
     try {
-      const { data, error } = await sb
+      let query = sb
         .from(DOCS_TABLE)
         .select('*')
         .order('category', { ascending: true })
         .order('title', { ascending: true });
 
+      const admin = isAdminUser();
+      const myEmpId = getActiveEmployeeId();
+      if (!admin) {
+        if (myEmpId) {
+          query = query.or(`employee_id.is.null,employee_id.eq.${myEmpId}`);
+        } else {
+          query = query.is('employee_id', null);
+        }
+      }
+
+      const { data, error } = await query;
       if (error) throw error;
-      docState.docs = Array.isArray(data) ? data : [];
-      saveJSON(CACHE_KEY, docState.docs);
+
+      docState.docs = filterDocsForCurrentUser(data);
+      saveJSON(cacheKey, docState.docs);
     } catch (err) {
-      docState.errorMsg = err.message || 'Could not load company documents.';
+      docState.errorMsg = err.message || 'Could not load documents.';
     } finally {
       docState.loading = false;
-      renderDocumentsBody();
+      if (docState.isOpen) renderDocumentsBody();
     }
+
+    return docState.docs;
   }
 
   async function createSignedUrlForDoc(storagePath) {
@@ -229,10 +311,16 @@
     return data;
   }
 
-  async function saveDocumentFromForm({ id, title, category, description, file }) {
+  async function saveDocumentFromForm({ id, scope, employeeId, docType, title, category, description, file }) {
     if (!isAdminUser()) throw new Error('Only Administrators can upload or edit documents.');
     const sb = getSupabase();
     if (!sb || !isAppOnline()) throw new Error('Must be online to upload documents.');
+
+    const isPersonal = scope === 'personal';
+    const cleanEmpId = isPersonal ? String(employeeId || '').trim() : null;
+    if (isPersonal && !cleanEmpId) {
+      throw new Error('Select an employee for this personal document.');
+    }
 
     const existing = id ? docState.docs.find((d) => d.id === id) : null;
     if (!existing && !file) {
@@ -251,7 +339,8 @@
 
     if (file) {
       const cleanName = sanitizeFileName(file.name);
-      const uniquePath = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${cleanName}`;
+      const prefix = isPersonal ? `emp_${sanitizeFileName(cleanEmpId)}_${Date.now()}` : `${Date.now()}`;
+      const uniquePath = `${prefix}_${Math.random().toString(36).slice(2, 7)}_${cleanName}`;
       const { error: uploadErr } = await sb.storage
         .from(STORAGE_BUCKET)
         .upload(uniquePath, file, {
@@ -269,10 +358,16 @@
     }
 
     const nowIso = new Date().toISOString();
+    const cleanDocType = isPersonal
+      ? (PERSONAL_DOC_TYPES.some((t) => t.key === docType) ? docType : 'other_personal')
+      : null;
+
     const record = {
       id: existing?.id || `doc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       title: title.trim(),
-      category: CATEGORIES.includes(category) ? category : 'Other',
+      category: isPersonal ? 'Forms' : (CATEGORIES.includes(category) ? category : 'Other'),
+      employee_id: cleanEmpId,
+      doc_type: cleanDocType,
       description: description.trim(),
       file_name: fileName,
       storage_path: storagePath,
@@ -300,7 +395,7 @@
 
   async function deleteDocumentById(docId) {
     if (!isAdminUser()) {
-      toast('Only Administrators can delete company documents.', true);
+      toast('Only Administrators can delete documents.', true);
       return;
     }
     const sb = getSupabase();
@@ -312,7 +407,11 @@
     const target = docState.docs.find((d) => d.id === docId);
     if (!target) return;
 
-    if (!confirm(`Delete "${target.title}" for all employees? This cannot be undone.`)) {
+    const ownerNote = isPersonalDoc(target)
+      ? ` for ${getEmployeeNameById(target.employee_id)}`
+      : ' for all employees';
+
+    if (!confirm(`Delete "${target.title}"${ownerNote}? This cannot be undone.`)) {
       return;
     }
 
@@ -325,7 +424,7 @@
       }
 
       docState.docs = docState.docs.filter((d) => d.id !== docId);
-      saveJSON(CACHE_KEY, docState.docs);
+      saveJSON(getCacheKey(), docState.docs);
       renderDocumentsBody();
       toast(`Deleted "${target.title}".`, false);
     } catch (err) {
@@ -334,7 +433,63 @@
   }
 
   // =========================================================================
-  // 3. DOM INJECTION (SIDE MENU + MAIN VIEW + VIEWER & UPLOAD MODALS)
+  // 3. PERSONAL CREDIT CARD POLICY LOOKUP (USED BY 24-HOUR POST-EXPORT ALERT)
+  // =========================================================================
+  function pickNewestDoc(list) {
+    if (!list.length) return null;
+    return [...list].sort((a, b) =>
+      String(b.updated_at || b.created_at || '').localeCompare(String(a.updated_at || a.created_at || ''))
+    )[0];
+  }
+
+  async function findEmployeeCreditCardPolicy(targetEmpId = getActiveEmployeeId()) {
+    const empId = String(targetEmpId || '').trim();
+    if (!empId) return null;
+
+    let docs = docState.docs;
+    if (!Array.isArray(docs) || docs.length === 0) {
+      docs = await loadDocuments(true);
+    }
+
+    const myPersonal = docs.filter((d) => isPersonalDoc(d) && String(d.employee_id) === empId);
+
+    // 1. Exact doc_type match on employee's personal signed policy
+    const exactMatch = pickNewestDoc(myPersonal.filter((d) => d.doc_type === 'credit_card_policy'));
+    if (exactMatch) return { doc: exactMatch, isPersonal: true };
+
+    // 2. Title/filename match on employee's personal documents
+    const fuzzyPersonal = pickNewestDoc(
+      myPersonal.filter((d) => /credit\s*card|cc\s*policy|card\s*agreement/i.test(`${d.title || ''} ${d.file_name || ''}`))
+    );
+    if (fuzzyPersonal) return { doc: fuzzyPersonal, isPersonal: true };
+
+    // 3. Fallback to general company Credit Card Policy if personal signed copy isn't uploaded yet
+    const generalPolicy = pickNewestDoc(
+      docs.filter((d) => !isPersonalDoc(d) && /credit\s*card|card\s*policy|card\s*agreement/i.test(`${d.title || ''} ${d.file_name || ''}`))
+    );
+    if (generalPolicy) return { doc: generalPolicy, isPersonal: false };
+
+    return null;
+  }
+
+  async function openEmployeeCreditCardPolicy(targetEmpId = getActiveEmployeeId()) {
+    if (!isAppOnline()) {
+      toast('Connect to the internet to open your Credit Card Policy.', true);
+      return false;
+    }
+
+    const match = await findEmployeeCreditCardPolicy(targetEmpId);
+    if (!match || !match.doc) {
+      toast('Your signed Credit Card Policy is not on file yet. Check Company Docs or contact the office.', true);
+      return false;
+    }
+
+    await openDocumentViewer(match.doc);
+    return true;
+  }
+
+  // =========================================================================
+  // 4. DOM INJECTION (SIDE MENU + MAIN VIEW + VIEWER & UPLOAD MODALS)
   // =========================================================================
   function injectStyles() {
     if (document.getElementById('actDocsStyles')) return;
@@ -418,8 +573,9 @@
     if (document.getElementById('actDocsViewerModal')) return;
     const modal = document.createElement('div');
     modal.id = 'actDocsViewerModal';
+    // z-[99] ensures viewing a signed policy directly from an alert modal always sits cleanly on top
     modal.className =
-      'hidden fixed inset-0 z-[92] bg-slate-950/95 flex flex-col overflow-hidden text-slate-100';
+      'hidden fixed inset-0 z-[99] bg-slate-950/95 flex flex-col overflow-hidden text-slate-100';
     modal.innerHTML = `
       <div class="shrink-0 bg-slate-900 border-b border-slate-800 px-3 py-2 flex items-center justify-between gap-2">
         <div class="min-w-0 flex-1">
@@ -452,8 +608,8 @@
       <div class="w-full max-w-md rounded-t-2xl sm:rounded-xl bg-slate-900 border border-slate-700 shadow-2xl overflow-hidden text-slate-100">
         <div class="flex items-center justify-between px-4 py-3 border-b border-slate-800">
           <div>
-            <h3 id="actDocsUploadHeading" class="text-base font-extrabold text-white">Upload Company Document</h3>
-            <p class="text-[11px] text-slate-400">Visible to all employees (read-only)</p>
+            <h3 id="actDocsUploadHeading" class="text-base font-extrabold text-white">Upload Document</h3>
+            <p id="actDocsUploadSub" class="text-[11px] text-slate-400">Company-wide or private per-employee agreement</p>
           </div>
           <button id="actDocsUploadCloseBtn" type="button"
             class="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 text-lg leading-none text-slate-300">&times;</button>
@@ -470,18 +626,71 @@
   }
 
   // =========================================================================
-  // 4. RENDER COMPACT TOOLBAR & SINGLE-ROW DOCUMENT LIST
+  // 5. RENDER COMPACT TOOLBAR & SPLIT COMPANY / EMPLOYEE DOCUMENT SECTIONS
   // =========================================================================
   function renderToolbar() {
     const bar = document.getElementById('actDocsToolbar');
     if (!bar) return;
 
-    const usedCategories = new Set(docState.docs.map((d) => d.category || 'Other'));
+    const admin = isAdminUser();
+    const companyDocs = docState.docs.filter((d) => !isPersonalDoc(d));
+    const personalDocs = docState.docs.filter((d) => isPersonalDoc(d));
+
+    const usedCategories = new Set(companyDocs.map((d) => d.category || 'Other'));
     if (docState.activeCategory !== 'All' && !usedCategories.has(docState.activeCategory)) {
       docState.activeCategory = 'All';
     }
 
-    const showCategoryRow = usedCategories.size > 1;
+    const showScopeTabs = admin || personalDocs.length > 0;
+    const scopeTabsHtml = showScopeTabs
+      ? `
+        <div class="flex items-center gap-1.5 flex-wrap max-w-4xl mx-auto w-full">
+          <button type="button" data-doc-scope="all"
+            class="h-7 px-2.5 rounded-md border text-[11px] font-bold transition ${
+              docState.scopeFilter === 'all'
+                ? 'bg-sky-500 text-slate-950 border-sky-400'
+                : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-600'
+            }">
+            All (${docState.docs.length})
+          </button>
+          <button type="button" data-doc-scope="personal"
+            class="h-7 px-2.5 rounded-md border text-[11px] font-bold transition ${
+              docState.scopeFilter === 'personal'
+                ? 'bg-emerald-500 text-slate-950 border-emerald-400'
+                : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-600'
+            }">
+            ${admin ? `Employee Docs (${personalDocs.length})` : `My Personal Docs (${personalDocs.length})`}
+          </button>
+          <button type="button" data-doc-scope="company"
+            class="h-7 px-2.5 rounded-md border text-[11px] font-bold transition ${
+              docState.scopeFilter === 'company'
+                ? 'bg-indigo-500 text-white border-indigo-400'
+                : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-600'
+            }">
+            Company Docs (${companyDocs.length})
+          </button>
+        </div>
+      `
+      : '';
+
+    const showEmployeeFilter = admin && docState.scopeFilter !== 'company';
+    const empWithDocsCounts = new Map();
+    personalDocs.forEach((d) => {
+      const eid = String(d.employee_id);
+      empWithDocsCounts.set(eid, (empWithDocsCounts.get(eid) || 0) + 1);
+    });
+
+    const empFilterOptions = showEmployeeFilter
+      ? `<option value="ALL" ${docState.selectedEmployeeId === 'ALL' ? 'selected' : ''}>All Employees (${personalDocs.length} doc${personalDocs.length === 1 ? '' : 's'})</option>` +
+        getAllEmployeesSorted()
+          .map((e) => {
+            const cnt = empWithDocsCounts.get(String(e.id)) || 0;
+            return `<option value="${esc(e.id)}" ${String(docState.selectedEmployeeId) === String(e.id) ? 'selected' : ''}>${esc(e.full_name)}${cnt > 0 ? ` (${cnt})` : ''}${e.active === false ? ' [Inactive]' : ''}</option>`;
+          })
+          .join('')
+      : '';
+
+    const showCategoryRow = docState.scopeFilter !== 'personal' && usedCategories.size > 1;
     const pillCategories = ['All', ...CATEGORIES.filter((c) => usedCategories.has(c))];
 
     const pillsHtml = pillCategories
@@ -503,7 +712,7 @@
     bar.innerHTML = `
       <div class="flex items-center gap-1.5 max-w-4xl mx-auto w-full">
         <div class="relative flex-1 min-w-0">
-          <input id="actDocsSearchInput" type="search" placeholder="Search documents…"
+          <input id="actDocsSearchInput" type="search" placeholder="Search documents${admin ? ' or employee' : ''}…"
             value="${esc(docState.searchQuery)}"
             class="w-full h-9 pl-3 pr-2.5 rounded-lg bg-slate-950 border border-slate-700/80 text-xs sm:text-sm text-white placeholder-slate-500 focus:outline-none focus:border-sky-500" />
         </div>
@@ -512,7 +721,7 @@
           ${docState.loading ? '…' : '↻'}
         </button>
         ${
-          isAdminUser()
+          admin
             ? `<button id="actDocsOpenUploadBtn" type="button"
                 class="h-9 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold flex items-center gap-1 shrink-0">
                 <span>+</span><span>Upload</span>
@@ -520,6 +729,19 @@
             : ''
         }
       </div>
+
+      ${scopeTabsHtml}
+
+      ${
+        showEmployeeFilter
+          ? `<div class="max-w-4xl mx-auto w-full">
+              <select id="actDocsEmpFilterSelect"
+                class="w-full h-8 px-2.5 rounded-lg bg-slate-950 border border-slate-700/80 text-xs font-semibold text-white focus:outline-none focus:border-emerald-500">
+                ${empFilterOptions}
+              </select>
+            </div>`
+          : ''
+      }
 
       ${
         showCategoryRow
@@ -537,7 +759,28 @@
     document.getElementById('actDocsRefreshBtn').onclick = () => loadDocuments(true);
 
     const upBtn = document.getElementById('actDocsOpenUploadBtn');
-    if (upBtn) upBtn.onclick = () => openUploadModal(null);
+    if (upBtn) {
+      upBtn.onclick = () => {
+        const defaultScope = docState.scopeFilter === 'personal' ? 'personal' : 'company';
+        const defaultEmpId = docState.selectedEmployeeId !== 'ALL' ? docState.selectedEmployeeId : '';
+        openUploadModal(null, { defaultScope, defaultEmpId });
+      };
+    }
+
+    bar.querySelectorAll('[data-doc-scope]').forEach((btn) => {
+      btn.onclick = () => {
+        docState.scopeFilter = btn.getAttribute('data-doc-scope');
+        renderDocumentsBody();
+      };
+    });
+
+    const empSel = document.getElementById('actDocsEmpFilterSelect');
+    if (empSel) {
+      empSel.onchange = (e) => {
+        docState.selectedEmployeeId = e.target.value || 'ALL';
+        renderDocumentsListOnly();
+      };
+    }
 
     bar.querySelectorAll('[data-doc-cat]').forEach((btn) => {
       btn.onclick = () => {
@@ -552,10 +795,73 @@
     renderDocumentsListOnly();
   }
 
+  function buildDocRowHtml(doc, options = {}) {
+    const admin = isAdminUser();
+    const fk = getFileKind(doc);
+    const personal = isPersonalDoc(doc);
+    const typeMeta = personal ? getPersonalDocTypeMeta(doc.doc_type) : null;
+    const cat = doc.category || 'Other';
+    const catCls = CATEGORY_BADGES[cat] || CATEGORY_BADGES.Other;
+    const empName = personal ? getEmployeeNameById(doc.employee_id) : '';
+
+    return `
+      <div class="flex items-center gap-2 px-3 py-2.5 border-b border-slate-800 last:border-b-0 hover:bg-slate-800/60 transition">
+        <button type="button" data-view-doc="${esc(doc.id)}"
+          class="flex items-center gap-2.5 min-w-0 flex-1 text-left">
+          <div class="w-9 h-9 rounded-lg border ${fk.cls} flex items-center justify-center text-[10px] font-extrabold shrink-0">
+            ${fk.badge}
+          </div>
+          <div class="min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+              <span class="text-sm font-bold text-white truncate">${esc(doc.title)}</span>
+              ${
+                personal
+                  ? `<span class="px-1.5 py-0.5 rounded border text-[9px] font-bold shrink-0 ${typeMeta.cls}">${esc(typeMeta.badge)}</span>`
+                  : (options.showRowCategoryPill
+                      ? `<span class="px-1.5 py-0.5 rounded border text-[9px] font-bold shrink-0 ${catCls}">${esc(cat)}</span>`
+                      : '')
+              }
+              ${
+                personal && admin
+                  ? `<span class="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-emerald-300 text-[9px] font-bold shrink-0">${esc(empName)}</span>`
+                  : ''
+              }
+            </div>
+            <div class="text-[11px] text-slate-400 truncate mt-0.5">
+              ${
+                doc.description
+                  ? `${esc(doc.description)} • `
+                  : ''
+              }<span class="font-mono text-slate-500">${esc(formatBytes(doc.file_size))}${doc.updated_at ? ` • ${esc(formatDateShort(doc.updated_at))}` : ''}</span>
+            </div>
+          </div>
+        </button>
+
+        ${
+          admin
+            ? `
+              <div class="flex items-center gap-1 shrink-0">
+                <button type="button" data-edit-doc="${esc(doc.id)}" title="Edit document"
+                  class="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold flex items-center justify-center">
+                  ✎
+                </button>
+                <button type="button" data-delete-doc="${esc(doc.id)}" title="Delete document"
+                  class="w-8 h-8 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 border border-rose-500/30 text-rose-300 text-xs font-bold flex items-center justify-center">
+                  ✕
+                </button>
+              </div>
+            `
+            : `<span class="text-slate-500 text-sm font-bold px-1 shrink-0 pointer-events-none">›</span>`
+        }
+      </div>
+    `;
+  }
+
   function renderDocumentsListOnly() {
     const body = document.getElementById('actDocsBody');
     if (!body) return;
 
+    const admin = isAdminUser();
     const notes = [];
     if (!isAppOnline()) {
       notes.push('Offline mode — showing cached list. Connect to open or download files.');
@@ -571,119 +877,155 @@
       : '';
 
     if (docState.loading && docState.docs.length === 0) {
-      body.innerHTML = `${bannerHtml}<div class="py-16 text-center text-sm text-slate-400">Loading company documents…</div>`;
+      body.innerHTML = `${bannerHtml}<div class="py-16 text-center text-sm text-slate-400">Loading documents…</div>`;
       return;
     }
 
     const q = docState.searchQuery.trim().toLowerCase();
-    const filtered = docState.docs.filter((d) => {
-      const catMatch = docState.activeCategory === 'All' || (d.category || 'Other') === docState.activeCategory;
-      if (!catMatch) return false;
+    const matchesSearch = (d) => {
       if (!q) return true;
+      const empName = isPersonalDoc(d) ? getEmployeeNameById(d.employee_id) : '';
+      const typeLabel = isPersonalDoc(d) ? getPersonalDocTypeMeta(d.doc_type).label : '';
       return (
         String(d.title || '').toLowerCase().includes(q) ||
         String(d.category || '').toLowerCase().includes(q) ||
         String(d.description || '').toLowerCase().includes(q) ||
-        String(d.file_name || '').toLowerCase().includes(q)
+        String(d.file_name || '').toLowerCase().includes(q) ||
+        empName.toLowerCase().includes(q) ||
+        typeLabel.toLowerCase().includes(q)
       );
-    });
+    };
 
-    if (filtered.length === 0) {
-      const isFiltered = docState.docs.length > 0;
+    const allCompanyDocs = docState.docs.filter((d) => !isPersonalDoc(d));
+    const allPersonalDocs = docState.docs.filter((d) => isPersonalDoc(d));
+
+    const filteredPersonal =
+      docState.scopeFilter === 'company'
+        ? []
+        : allPersonalDocs
+            .filter((d) => {
+              if (admin && docState.selectedEmployeeId !== 'ALL' && String(d.employee_id) !== String(docState.selectedEmployeeId)) {
+                return false;
+              }
+              return matchesSearch(d);
+            })
+            .sort((a, b) => {
+              const nameCmp = getEmployeeNameById(a.employee_id).localeCompare(getEmployeeNameById(b.employee_id));
+              if (nameCmp !== 0) return nameCmp;
+              return String(a.title || '').localeCompare(String(b.title || ''));
+            });
+
+    const filteredCompany =
+      docState.scopeFilter === 'personal'
+        ? []
+        : allCompanyDocs.filter((d) => {
+            const catMatch = docState.activeCategory === 'All' || (d.category || 'Other') === docState.activeCategory;
+            if (!catMatch) return false;
+            return matchesSearch(d);
+          });
+
+    const totalShown = filteredPersonal.length + filteredCompany.length;
+
+    if (totalShown === 0) {
+      const hasAny = docState.docs.length > 0;
+      const isPersonalTab = docState.scopeFilter === 'personal';
       body.innerHTML = `
         ${bannerHtml}
         <div class="max-w-md mx-auto mt-10 rounded-xl bg-slate-900 border border-slate-800 p-6 text-center space-y-3">
           <div class="text-3xl">📄</div>
           <h3 class="text-base font-extrabold text-white">
-            ${isFiltered ? 'No Matching Documents' : 'No Company Documents Yet'}
+            ${hasAny ? 'No Matching Documents' : 'No Documents Yet'}
           </h3>
           <p class="text-xs text-slate-400">
             ${
-              isFiltered
-                ? 'Try clearing your search or switching back to "All" categories.'
-                : isAdminUser()
-                ? 'Upload your Employee Handbook, insurance info, safety policies, or company forms for all employees.'
-                : 'Company handbooks, insurance details, and reference documents will appear here once uploaded.'
+              isPersonalTab && admin
+                ? 'Upload signed Credit Card Policies, Cell Phone Policies, Distracted Driving Policies, or other employee agreements here.'
+                : hasAny
+                ? 'Try clearing your search or switching filter tabs.'
+                : admin
+                ? 'Upload your Employee Handbook, policies, or per-employee signed agreements.'
+                : 'Company handbooks, policies, and your personal signed agreements will appear here once uploaded.'
             }
           </p>
           ${
-            !isFiltered && isAdminUser()
+            admin
               ? `<button id="actDocsEmptyUploadBtn" type="button"
                   class="px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs">
-                  + Upload First Document
+                  + Upload ${isPersonalTab ? 'Employee Document' : 'Document'}
                 </button>`
               : ''
           }
         </div>
       `;
       const emptyBtn = document.getElementById('actDocsEmptyUploadBtn');
-      if (emptyBtn) emptyBtn.onclick = () => openUploadModal(null);
+      if (emptyBtn) {
+        emptyBtn.onclick = () =>
+          openUploadModal(null, {
+            defaultScope: isPersonalTab ? 'personal' : 'company',
+            defaultEmpId: docState.selectedEmployeeId !== 'ALL' ? docState.selectedEmployeeId : ''
+          });
+      }
       return;
     }
 
-    const admin = isAdminUser();
-    const usedCategories = new Set(docState.docs.map((d) => d.category || 'Other'));
+    const usedCategories = new Set(allCompanyDocs.map((d) => d.category || 'Other'));
     const showRowCategoryPill = docState.activeCategory === 'All' && usedCategories.size > 1;
+    const sections = [];
 
-    const rowsHtml = filtered
-      .map((doc) => {
-        const fk = getFileKind(doc);
-        const cat = doc.category || 'Other';
-        const catCls = CATEGORY_BADGES[cat] || CATEGORY_BADGES.Other;
+    if (filteredPersonal.length > 0) {
+      const personalHeading = admin
+        ? (docState.selectedEmployeeId !== 'ALL'
+            ? `Employee Documents — ${getEmployeeNameById(docState.selectedEmployeeId)}`
+            : 'Employee Personal Documents')
+        : 'My Personal Signed Documents';
 
-        return `
-          <div class="flex items-center gap-2 px-3 py-2.5 border-b border-slate-800 last:border-b-0 hover:bg-slate-800/60 transition">
-            <button type="button" data-view-doc="${esc(doc.id)}"
-              class="flex items-center gap-2.5 min-w-0 flex-1 text-left">
-              <div class="w-9 h-9 rounded-lg border ${fk.cls} flex items-center justify-center text-[10px] font-extrabold shrink-0">
-                ${fk.badge}
-              </div>
-              <div class="min-w-0 flex-1">
-                <div class="flex items-center gap-1.5 min-w-0">
-                  <span class="text-sm font-bold text-white truncate">${esc(doc.title)}</span>
-                  ${
-                    showRowCategoryPill
-                      ? `<span class="px-1.5 py-0.5 rounded border text-[9px] font-bold shrink-0 ${catCls}">${esc(cat)}</span>`
-                      : ''
-                  }
-                </div>
-                <div class="text-[11px] text-slate-400 truncate mt-0.5">
-                  ${
-                    doc.description
-                      ? `${esc(doc.description)} • `
-                      : ''
-                  }<span class="font-mono text-slate-500">${esc(formatBytes(doc.file_size))}${doc.updated_at ? ` • ${esc(formatDateShort(doc.updated_at))}` : ''}</span>
-                </div>
-              </div>
-            </button>
-
+      sections.push(`
+        <div class="max-w-4xl mx-auto space-y-1.5">
+          <div class="flex items-center justify-between px-1">
+            <span class="text-[11px] font-extrabold uppercase tracking-wider text-emerald-400">
+              ${esc(personalHeading)} (${filteredPersonal.length})
+            </span>
             ${
               admin
-                ? `
-                  <div class="flex items-center gap-1 shrink-0">
-                    <button type="button" data-edit-doc="${esc(doc.id)}" title="Edit document"
-                      class="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold flex items-center justify-center">
-                      ✎
-                    </button>
-                    <button type="button" data-delete-doc="${esc(doc.id)}" title="Delete document"
-                      class="w-8 h-8 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 border border-rose-500/30 text-rose-300 text-xs font-bold flex items-center justify-center">
-                      ✕
-                    </button>
-                  </div>
-                `
-                : `<span class="text-slate-500 text-sm font-bold px-1 shrink-0 pointer-events-none">›</span>`
+                ? `<button type="button" id="actDocsQuickAddPersonalBtn"
+                    class="text-[11px] font-bold text-emerald-400 hover:underline">
+                    + Add Employee Doc
+                  </button>`
+                : `<span class="text-[10px] text-slate-500 font-semibold">Private to you</span>`
             }
           </div>
-        `;
-      })
-      .join('');
+          <div class="rounded-xl bg-slate-900 border border-emerald-500/30 overflow-hidden">
+            ${filteredPersonal.map((doc) => buildDocRowHtml(doc)).join('')}
+          </div>
+        </div>
+      `);
+    }
 
-    body.innerHTML = `
-      ${bannerHtml}
-      <div class="max-w-4xl mx-auto rounded-xl bg-slate-900 border border-slate-800 overflow-hidden">
-        ${rowsHtml}
-      </div>
-    `;
+    if (filteredCompany.length > 0) {
+      sections.push(`
+        <div class="max-w-4xl mx-auto space-y-1.5">
+          <div class="flex items-center justify-between px-1">
+            <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-400">
+              Company-Wide Documents (${filteredCompany.length})
+            </span>
+          </div>
+          <div class="rounded-xl bg-slate-900 border border-slate-800 overflow-hidden">
+            ${filteredCompany.map((doc) => buildDocRowHtml(doc, { showRowCategoryPill })).join('')}
+          </div>
+        </div>
+      `);
+    }
+
+    body.innerHTML = `${bannerHtml}<div class="space-y-4">${sections.join('')}</div>`;
+
+    const quickAddPersonal = document.getElementById('actDocsQuickAddPersonalBtn');
+    if (quickAddPersonal) {
+      quickAddPersonal.onclick = () =>
+        openUploadModal(null, {
+          defaultScope: 'personal',
+          defaultEmpId: docState.selectedEmployeeId !== 'ALL' ? docState.selectedEmployeeId : ''
+        });
+    }
 
     body.querySelectorAll('[data-view-doc]').forEach((btn) => {
       btn.onclick = () => {
@@ -712,7 +1054,7 @@
   }
 
   // =========================================================================
-  // 5. BUILT-IN DOCUMENT VIEWER MODAL (PDF.JS + IMAGE + DOWNLOAD)
+  // 6. BUILT-IN DOCUMENT VIEWER MODAL (PDF.JS + IMAGE + DOWNLOAD)
   // =========================================================================
   function closeViewerModal() {
     docState.viewerRenderSerial += 1;
@@ -755,8 +1097,13 @@
     revokeActiveObjectUrls();
     const serial = ++docState.viewerRenderSerial;
 
+    const personal = isPersonalDoc(doc);
+    const subPrefix = personal
+      ? `${getEmployeeNameById(doc.employee_id)} • ${getPersonalDocTypeMeta(doc.doc_type).badge}`
+      : (doc.category || 'Document');
+
     titleEl.textContent = doc.title;
-    subEl.textContent = `${doc.category || 'Document'} • ${formatBytes(doc.file_size)}`;
+    subEl.textContent = `${subPrefix} • ${formatBytes(doc.file_size)}`;
     dlBtn.onclick = () => triggerExternalDownload(doc);
     body.innerHTML = `<div class="py-16 text-sm text-slate-400">Loading document…</div>`;
     modal.classList.remove('hidden');
@@ -786,7 +1133,7 @@
         if (serial !== docState.viewerRenderSerial) return;
 
         const totalPages = pdf.numPages || 1;
-        subEl.textContent = `${doc.category || 'PDF'} • ${totalPages} page${totalPages === 1 ? '' : 's'} • ${formatBytes(doc.file_size)}`;
+        subEl.textContent = `${subPrefix} • ${totalPages} page${totalPages === 1 ? '' : 's'} • ${formatBytes(doc.file_size)}`;
         body.innerHTML = '';
 
         const availWidth = Math.min(body.clientWidth - 24, 920);
@@ -859,11 +1206,11 @@
   }
 
   // =========================================================================
-  // 6. ADMIN UPLOAD / EDIT MODAL
+  // 7. ADMIN UPLOAD / EDIT MODAL (COMPANY-WIDE OR PER-EMPLOYEE AGREEMENT)
   // =========================================================================
-  function openUploadModal(docToEdit = null) {
+  function openUploadModal(docToEdit = null, options = {}) {
     if (!isAdminUser()) {
-      toast('Only Administrators can upload or edit company documents.', true);
+      toast('Only Administrators can upload or edit documents.', true);
       return;
     }
 
@@ -872,15 +1219,64 @@
 
     const modal = document.getElementById('actDocsUploadModal');
     const heading = document.getElementById('actDocsUploadHeading');
+    const sub = document.getElementById('actDocsUploadSub');
     const form = document.getElementById('actDocsUploadForm');
 
-    heading.textContent = docToEdit ? 'Edit Document' : 'Upload Company Document';
+    const initialScope = docToEdit
+      ? (isPersonalDoc(docToEdit) ? 'personal' : 'company')
+      : (options.defaultScope === 'personal' ? 'personal' : 'company');
+    const initialEmpId = docToEdit?.employee_id || options.defaultEmpId || '';
+    const initialDocType = docToEdit?.doc_type || 'credit_card_policy';
+
+    heading.textContent = docToEdit ? 'Edit Document' : 'Upload Document';
+    if (sub) {
+      sub.textContent = initialScope === 'personal'
+        ? 'Private — visible only to this employee and Admins'
+        : 'Visible to all employees (read-only)';
+    }
 
     const catOptions = CATEGORIES.map(
       (c) => `<option value="${esc(c)}" ${(docToEdit?.category || 'Handbook') === c ? 'selected' : ''}>${esc(c)}</option>`
     ).join('');
 
+    const empOptions = `<option value="">-- Select Employee --</option>` +
+      getAllEmployeesSorted()
+        .map(
+          (e) => `<option value="${esc(e.id)}" ${String(initialEmpId) === String(e.id) ? 'selected' : ''}>${esc(e.full_name)}${e.active === false ? ' (Inactive)' : ''}</option>`
+        )
+        .join('');
+
+    const personalTypeOptions = PERSONAL_DOC_TYPES.map(
+      (t) => `<option value="${esc(t.key)}" ${initialDocType === t.key ? 'selected' : ''}>${esc(t.label)}</option>`
+    ).join('');
+
     form.innerHTML = `
+      <div>
+        <label class="block text-[11px] font-bold text-slate-400 mb-1">Document Visibility</label>
+        <select id="actDocsScopeSelect"
+          class="w-full h-9 px-3 rounded-lg bg-slate-950 border border-slate-700 text-xs font-bold text-white focus:outline-none focus:border-emerald-500">
+          <option value="company" ${initialScope === 'company' ? 'selected' : ''}>Company-Wide (All Employees)</option>
+          <option value="personal" ${initialScope === 'personal' ? 'selected' : ''}>Individual Employee (Private Signed Agreement / Policy)</option>
+        </select>
+      </div>
+
+      <div id="actDocsPersonalFields" class="${initialScope === 'personal' ? '' : 'hidden'} space-y-3 p-3 rounded-xl bg-slate-950/70 border border-emerald-500/30">
+        <div>
+          <label class="block text-[11px] font-bold text-emerald-300 mb-1">Employee <span class="text-rose-400">*</span></label>
+          <select id="actDocsEmployeeSelect"
+            class="w-full h-9 px-3 rounded-lg bg-slate-900 border border-slate-700 text-xs font-semibold text-white focus:outline-none focus:border-emerald-500">
+            ${empOptions}
+          </select>
+        </div>
+        <div>
+          <label class="block text-[11px] font-bold text-emerald-300 mb-1">Agreement / Policy Type</label>
+          <select id="actDocsTypeSelect"
+            class="w-full h-9 px-3 rounded-lg bg-slate-900 border border-slate-700 text-xs font-semibold text-white focus:outline-none focus:border-emerald-500">
+            ${personalTypeOptions}
+          </select>
+        </div>
+      </div>
+
       <div>
         <label class="block text-[11px] font-bold text-slate-400 mb-1">
           ${docToEdit ? 'Replace File (optional)' : 'Select File (PDF, Image, Word, Excel — max 25 MB)'}
@@ -897,12 +1293,12 @@
 
       <div>
         <label class="block text-[11px] font-bold text-slate-400 mb-1">Document Title</label>
-        <input id="actDocsTitleInput" type="text" required placeholder="e.g. 2026 Employee Handbook, Health Insurance Guide"
+        <input id="actDocsTitleInput" type="text" required placeholder="e.g. Signed Credit Card Policy, 2026 Employee Handbook"
           value="${esc(docToEdit?.title || '')}"
           class="w-full h-9 px-3 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-sky-500" />
       </div>
 
-      <div>
+      <div id="actDocsCompanyCatWrap" class="${initialScope === 'personal' ? 'hidden' : ''}">
         <label class="block text-[11px] font-bold text-slate-400 mb-1">Category</label>
         <select id="actDocsCategorySelect"
           class="w-full h-9 px-3 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-sky-500">
@@ -912,7 +1308,7 @@
 
       <div>
         <label class="block text-[11px] font-bold text-slate-400 mb-1">Short Note (optional)</label>
-        <textarea id="actDocsDescInput" rows="2" placeholder="e.g. Group #12345 — updated Nov 2026"
+        <textarea id="actDocsDescInput" rows="2" placeholder="e.g. Signed Dec 2026"
           class="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white focus:outline-none focus:border-sky-500">${esc(docToEdit?.description || '')}</textarea>
       </div>
 
@@ -924,8 +1320,34 @@
       </button>
     `;
 
+    const scopeSel = document.getElementById('actDocsScopeSelect');
+    const personalFields = document.getElementById('actDocsPersonalFields');
+    const companyCatWrap = document.getElementById('actDocsCompanyCatWrap');
+    const typeSel = document.getElementById('actDocsTypeSelect');
     const fileInp = document.getElementById('actDocsFileInput');
     const titleInp = document.getElementById('actDocsTitleInput');
+
+    const syncScopeUi = () => {
+      const isPers = scopeSel.value === 'personal';
+      personalFields.classList.toggle('hidden', !isPers);
+      companyCatWrap.classList.toggle('hidden', isPers);
+      if (sub) {
+        sub.textContent = isPers
+          ? 'Private — visible only to this employee and Admins'
+          : 'Visible to all employees (read-only)';
+      }
+      if (isPers && !titleInp.value.trim()) {
+        titleInp.value = getPersonalDocTypeMeta(typeSel.value).label;
+      }
+    };
+
+    scopeSel.onchange = syncScopeUi;
+    typeSel.onchange = () => {
+      const knownLabels = new Set(PERSONAL_DOC_TYPES.map((t) => t.label));
+      if (!titleInp.value.trim() || knownLabels.has(titleInp.value.trim())) {
+        titleInp.value = getPersonalDocTypeMeta(typeSel.value).label;
+      }
+    };
 
     fileInp.onchange = () => {
       const f = fileInp.files?.[0];
@@ -945,11 +1367,19 @@
       errBox.classList.add('hidden');
       errBox.textContent = '';
 
+      const scope = scopeSel.value;
+      const employeeId = document.getElementById('actDocsEmployeeSelect').value;
+      const docType = typeSel.value;
       const title = titleInp.value.trim();
       const category = document.getElementById('actDocsCategorySelect').value;
       const description = document.getElementById('actDocsDescInput').value;
       const file = fileInp.files?.[0] || null;
 
+      if (scope === 'personal' && !employeeId) {
+        errBox.textContent = 'Select an employee for this document.';
+        errBox.classList.remove('hidden');
+        return;
+      }
       if (!title) {
         errBox.textContent = 'Enter a document title.';
         errBox.classList.remove('hidden');
@@ -962,6 +1392,9 @@
       try {
         await saveDocumentFromForm({
           id: docState.editingDocId,
+          scope,
+          employeeId,
+          docType,
           title,
           category,
           description,
@@ -982,11 +1415,12 @@
   }
 
   // =========================================================================
-  // 7. VIEW LIFECYCLE & ACT NAVIGATION HOOKS
+  // 8. VIEW LIFECYCLE & ACT NAVIGATION HOOKS
   // =========================================================================
   async function openDocumentsView() {
     window.ACTBlueprints?.close?.();
     window.ACTCalendar?.close?.();
+    window.ACTCalc?.close?.();
     ['viewCrew', 'viewAdmin', 'viewOtherModule', 'viewPmPortal', 'roleWorkspaceQuickBar'].forEach(
       (id) => document.getElementById(id)?.classList.add('hidden')
     );
@@ -1002,7 +1436,7 @@
     if (typeof closeSideMenu === 'function') closeSideMenu();
 
     renderDocumentsBody();
-    await loadDocuments(false);
+    await loadDocuments(true);
   }
 
   function closeDocumentsView() {
@@ -1055,6 +1489,9 @@
     if (typeof prevLogout === 'function') {
       window.logoutUser = function () {
         closeDocumentsView();
+        docState.docs = [];
+        docState.scopeFilter = 'all';
+        docState.selectedEmployeeId = 'ALL';
         return prevLogout.apply(this, arguments);
       };
     }
@@ -1083,7 +1520,9 @@
   window.ACTDocuments = {
     open: openDocumentsView,
     close: closeDocumentsView,
-    refresh: () => loadDocuments(true)
+    refresh: () => loadDocuments(true),
+    findEmployeeCreditCardPolicy,
+    openEmployeeCreditCardPolicy
   };
 
   function boot() {
