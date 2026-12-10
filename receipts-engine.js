@@ -3,9 +3,9 @@
 // Media processing (on-demand lazy-loaded HEIC decoders, vertical PDF
 // stitching), 4x batched Gemini 4 Hydrogen OCR + splitter, signed
 // Debit (+)/Credit (-) CSV importer prioritizing Transaction Date w/ manual
-// statement_month tagging & duplicate protection, roster-aware
-// reconciliation, Storage orphan cleanup, parallel uploads, and paginated
-// Broadcast + tab-focus live sync.
+// statement_month tagging & duplicate protection, equipment_number support,
+// roster-aware reconciliation, Storage orphan cleanup, parallel uploads,
+// and paginated Broadcast + tab-focus live sync.
 // Depends on globals from app-core.js.
 // =========================================================================
 
@@ -62,6 +62,12 @@
       if (raw === null || raw === undefined) return null;
       const clean = String(raw).trim();
       return /^\d{4}-(0[1-9]|1[0-2])$/.test(clean) ? clean : null;
+    }
+
+    function normalizeEquipmentNumber(raw) {
+      if (raw === null || raw === undefined) return null;
+      const clean = String(raw).trim();
+      return clean ? clean : null;
     }
 
     function formatStatementMonthLabel(ym) {
@@ -279,6 +285,7 @@
     function hydrateLinkedStatementFields(item, cardsList = state.cards, knownSet = null) {
       if (!item) return item;
       item.statement_month = normalizeStatementMonth(item.statement_month);
+      item.equipment_number = normalizeEquipmentNumber(item.equipment_number);
       if (item.post_date) item.post_date = normalizeOcrDate(item.post_date) || item.post_date;
       if (item.ocr_post_date) item.ocr_post_date = normalizeOcrDate(item.ocr_post_date) || item.ocr_post_date;
 
@@ -398,6 +405,7 @@
         const nextLines = data.map(row => hydrateLinkedStatementFields({
           ...row,
           statement_month: normalizeStatementMonth(row.statement_month),
+          equipment_number: normalizeEquipmentNumber(row.equipment_number),
           amount: row.amount !== null && row.amount !== undefined ? Number(row.amount) : null,
           ocr_amount: row.ocr_amount !== null && row.ocr_amount !== undefined ? Number(row.ocr_amount) : null
         }, state.cards, knownSet));
@@ -533,7 +541,8 @@
         if (onStatus) onStatus(`Saving ${uniqueTouched.length} record(s) to Supabase...`);
         const mapped = uniqueTouched.map(item => ({
           ...mapStatementLineForSupabase(item),
-          statement_month: normalizeStatementMonth(item.statement_month)
+          statement_month: normalizeStatementMonth(item.statement_month),
+          equipment_number: normalizeEquipmentNumber(item.equipment_number)
         }));
         for (let i = 0; i < mapped.length; i += 50) {
           const slice = mapped.slice(i, i + 50);
@@ -1500,6 +1509,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       targetStmt.receipt_image = receiptData.receipt_image;
       targetStmt.job_id = receiptData.job_id || targetStmt.job_id;
       targetStmt.cost_code_id = receiptData.cost_code_id || targetStmt.cost_code_id;
+      targetStmt.equipment_number = normalizeEquipmentNumber(receiptData.equipment_number) || normalizeEquipmentNumber(targetStmt.equipment_number);
 
       targetStmt.vendor = targetStmt.vendor || receiptData.vendor || null;
       targetStmt.amount = (targetStmt.amount !== null && targetStmt.amount !== undefined)
@@ -1555,6 +1565,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         status: 'missing',
         job_id: payload.job_id || null,
         cost_code_id: payload.cost_code_id || null,
+        equipment_number: normalizeEquipmentNumber(payload.equipment_number),
         receipt_image: payload.receipt_image
       };
       refreshItemStatus(newItem);
@@ -1576,6 +1587,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           last_four: rcpt.ocr_last_four || rcpt.last_four,
           job_id: rcpt.job_id,
           cost_code_id: rcpt.cost_code_id,
+          equipment_number: rcpt.equipment_number || null,
           receipt_image: rcpt.receipt_image
         };
         const matchRes = findBestStatementMatchDetailed(payload, rcpt.id);
@@ -1679,7 +1691,8 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             oldId: item.id,
             receipt_image: item.receipt_image,
             job_id: item.job_id,
-            cost_code_id: item.cost_code_id
+            cost_code_id: item.cost_code_id,
+            equipment_number: item.equipment_number || null
           })));
         }
 
@@ -1764,6 +1777,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
               amount: part.ocr.amount,
               job_id: photo.job_id,
               cost_code_id: photo.cost_code_id,
+              equipment_number: photo.equipment_number || null,
               receipt_image: part.displayDataUrl
             });
             if (merged) touched.push(merged);
@@ -1791,6 +1805,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const savedImg = item.receipt_image;
       const savedJob = item.job_id;
       const savedCc = item.cost_code_id;
+      const savedEquip = item.equipment_number || null;
 
       document.getElementById('modalBody').innerHTML = `<div class="p-6 text-center text-indigo-300 font-bold animate-pulse">Running Gemini 4 Hydrogen Blind OCR & re-comparing against statement lines...</div>`;
 
@@ -1829,6 +1844,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         amount: ocr.amount,
         job_id: savedJob,
         cost_code_id: savedCc,
+        equipment_number: savedEquip,
         receipt_image: media.displayDataUrl
       });
       if (updatedItem) touched.push(updatedItem);
@@ -1845,6 +1861,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       if (!item || !item.receipt_image) return;
 
       const originalImg = item.receipt_image;
+      const savedEquip = item.equipment_number || null;
       document.getElementById('modalBody').innerHTML = `<div class="p-6 text-center text-indigo-300 font-bold animate-pulse">Detecting multiple receipts via Gemini 4 Hydrogen, cropping, and scanning each individually...</div>`;
 
       const processed = await loadExistingReceiptImageToMedia(originalImg);
@@ -1885,6 +1902,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           amount: part.ocr.amount,
           job_id: item.job_id,
           cost_code_id: item.cost_code_id,
+          equipment_number: savedEquip,
           receipt_image: part.displayDataUrl
         });
         if (created) touched.push(created);
@@ -2193,6 +2211,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
               status: 'missing',
               job_id: null,
               cost_code_id: null,
+              equipment_number: null,
               receipt_image: null
             };
             state.statementLines.push(rowObj);
@@ -2313,6 +2332,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             amount: item.ocr.amount,
             job_id: null,
             cost_code_id: null,
+            equipment_number: null,
             receipt_image: item.displayDataUrl
           });
           if (integrated) touched.push(integrated);
