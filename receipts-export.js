@@ -2,7 +2,9 @@
 // ACT MASTER - RECEIPTS EXPORT & AUDIT BINDER (receipts-export.js)
 // Sage 300 CRE CSV export (clean columns + optional Equipment_Number,
 // no Sage_Emp_ID or image URL), Searchable Adobe Reader Side-by-Side
-// Audit PDF, and One-Click Monthly Audit ZIP Binder (CSV + PDF + JPEGs).
+// Audit PDF, and One-Click Monthly Audit ZIP Binder (CSV + PDF + JPEGs)
+// with Admin Closeout Confirmation, Monthly Missing-Receipt Snapshot,
+// Ongoing Reminder Clearing, and 24-Hour Post-Export Alert Scheduling.
 // Sign convention: Charges/Debits (+), Refunds/Credits (-).
 // Filters strictly by manually assigned `statement_month` (YYYY-MM).
 // Uses local vendored PDF-Lib & JSZip (`./vendor/`).
@@ -49,6 +51,10 @@
 
     function ensureJsZipLoaded() {
       return ensureExternalScript('JSZip', './vendor/jszip.min.js');
+    }
+
+    function isSpecificStatementMonth(period) {
+      return typeof period === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(period.trim());
     }
 
     // =========================================================================
@@ -176,7 +182,6 @@
           ? statementMonthBucket
           : '';
 
-        // Deterministic, clean Windows/Dropbox-safe archive filename for ZIP + PDF cross-reference
         const dateSlug = fields.date || 'NO-DATE';
         const vendSlug = sanitizeFileSlug(fields.vendor || 'UNKNOWN', 24);
         const amtSlug = amtNum !== null
@@ -210,7 +215,6 @@
         });
       }
 
-      // Sort chronologically (oldest -> newest) so the Audit PDF reads like a bank statement
       entries.sort((a, b) => {
         const da = a.fields.date || '9999-99-99';
         const db = b.fields.date || '9999-99-99';
@@ -257,6 +261,51 @@
       }
 
       return { grossCharges, totalRefunds, netTotal, withPhotos, stageCounts, byEmployee, byJob };
+    }
+
+    function computeMonthMissingPreview(statementMonth) {
+      const maps = buildReceiptsLookupMaps();
+      const cardById = new Map();
+      (state.cards || []).forEach(c => {
+        if (c && c.id) cardById.set(String(c.id), c);
+      });
+
+      const byEmp = new Map();
+      let totalMissingLines = 0;
+
+      for (const l of (state.statementLines || [])) {
+        if (!l || getExportStatementMonthBucket(l) !== statementMonth) continue;
+        if (!l.is_statement_row) continue;
+        if (l.receipt_image && String(l.receipt_image).trim().length > 0) continue;
+        if (l.reconciled_with_statement === true) continue;
+        if (l.discrepancy_dismissed === true) continue;
+
+        totalMissingLines++;
+
+        const card = (l.card_id && cardById.get(String(l.card_id))) ||
+          (l.last_four ? maps.cardByLast4.get(String(l.last_four)) : null);
+        const empId = card?.assigned_employee_id ? String(card.assigned_employee_id) : null;
+        if (!empId) continue;
+
+        const emp = maps.empById.get(empId);
+        const stat = byEmp.get(empId) || {
+          employeeId: empId,
+          name: emp ? emp.full_name : empId,
+          count: 0,
+          total: 0
+        };
+        stat.count++;
+        stat.total += Number(l.amount || 0);
+        byEmp.set(empId, stat);
+      }
+
+      const list = Array.from(byEmp.values()).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+      return {
+        totalMissingLines,
+        employeesWith2: list.filter(x => x.count === 2),
+        employeesWith3Plus: list.filter(x => x.count >= 3),
+        allMissingEmployees: list
+      };
     }
 
     function getPeriodFileTag(period = selectedExportPeriod, scope = selectedExportScope) {
@@ -457,9 +506,7 @@
       const cRed = rgb(0.72, 0.14, 0.14);
       const cRedBg = rgb(0.99, 0.92, 0.92);
 
-      // -----------------------------------------------------------------------
       // PAGE 1: COVER SHEET & FINANCIAL TIE-OUT SUMMARY
-      // -----------------------------------------------------------------------
       const cover = pdfDoc.addPage([PAGE_W, PAGE_H]);
 
       cover.drawRectangle({ x: 0, y: PAGE_H - 78, width: PAGE_W, height: 78, color: cDark });
@@ -506,7 +553,6 @@
         cover.drawText(title, { x: startX, y: tableTopY, size: 10, font: fontBold, color: cDark });
         cover.drawLine({ start: { x: startX, y: tableTopY - 6 }, end: { x: startX + colW, y: tableTopY - 6 }, thickness: 1, color: cDark });
 
-        // Sort descending so highest spenders / jobs appear first
         const rows = Array.from(mapData.entries()).sort((a, b) => b[1].total - a[1].total);
         let y = tableTopY - 22;
         const maxRows = 18;
@@ -533,16 +579,14 @@
         { x: MARGIN, y: 18, size: 8, font: fontReg, color: cSlate }
       );
 
-      // -----------------------------------------------------------------------
       // RECEIPT PAGES (1 TRANSACTION PER PAGE — IMAGE LEFT, METADATA RIGHT)
-      // -----------------------------------------------------------------------
       const LEFT_X = MARGIN;
       const LEFT_W = 410;
       const BOX_Y = 38;
-      const BOX_H = PAGE_H - 96; // 516 pt tall
+      const BOX_H = PAGE_H - 96;
 
       const RIGHT_X = LEFT_X + LEFT_W + 18;
-      const RIGHT_W = PAGE_W - RIGHT_X - MARGIN; // ~308 pt wide
+      const RIGHT_W = PAGE_W - RIGHT_X - MARGIN;
 
       for (let i = 0; i < entries.length; i++) {
         if (onStatus && (i === 0 || (i + 1) % 5 === 0 || i === entries.length - 1)) {
@@ -572,7 +616,6 @@
           color: isRefund ? rgb(0.49, 0.83, 0.99) : rgb(0.43, 0.91, 0.72)
         });
 
-        // LEFT PANEL: Receipt Image Container
         page.drawRectangle({
           x: LEFT_X, y: BOX_Y, width: LEFT_W, height: BOX_H,
           color: rgb(0.98, 0.98, 0.99), borderColor: cBorder, borderWidth: 1
@@ -614,7 +657,6 @@
           });
         }
 
-        // RIGHT PANEL: Searchable Reconciliation Metadata Card
         page.drawRectangle({
           x: RIGHT_X, y: BOX_Y, width: RIGHT_W, height: BOX_H,
           color: rgb(1, 1, 1), borderColor: cBorder, borderWidth: 1
@@ -717,7 +759,7 @@
     }
 
     // =========================================================================
-    // 5. PUBLIC EXPORT ACTIONS (SEARCHABLE PDF & FULL MONTHLY AUDIT ZIP)
+    // 5. PUBLIC EXPORT ACTIONS, CLOSEOUT CONFIRMATION & MONTH CLOSEOUT RPC
     // =========================================================================
     function setExportProgressUi(msg, isBusy = true) {
       const el = document.getElementById('receiptsAuditExportProgress');
@@ -776,9 +818,203 @@
       }
     }
 
+    async function fetchExistingCloseoutRecord(statementMonth) {
+      if (!supabaseClient || !isOnline || !isSpecificStatementMonth(statementMonth)) return null;
+      try {
+        const { data, error } = await supabaseClient
+          .from('receipt_month_closeouts')
+          .select('statement_month, exported_at, exported_by, total_missing_receipts')
+          .eq('statement_month', statementMonth)
+          .maybeSingle();
+        if (error) return null;
+        return data || null;
+      } catch {
+        return null;
+      }
+    }
+
+    async function finalizeMonthCloseoutInSupabase(statementMonth) {
+      if (!supabaseClient || !isOnline) {
+        return { ok: false, error: 'Offline — ZIP downloaded, but Supabase closeout could not run.' };
+      }
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      if (!token) {
+        return { ok: false, error: 'Session expired — sign in again to close out the month.' };
+      }
+
+      try {
+        const { data, error } = await supabaseClient.rpc('act_closeout_statement_month', {
+          p_session_token: token,
+          p_statement_month: statementMonth
+        });
+        if (error) return { ok: false, error: error.message || 'Closeout RPC failed.' };
+        if (!data || data.ok !== true) return { ok: false, error: data?.error || 'Closeout denied.' };
+
+        // Mirror cleared state onto local statementLines immediately so UI & crew alerts clear right away
+        const nowIso = new Date().toISOString();
+        (state.statementLines || []).forEach(l => {
+          if (
+            getExportStatementMonthBucket(l) === statementMonth &&
+            l.is_statement_row &&
+            (!l.receipt_image || !String(l.receipt_image).trim()) &&
+            !l.reconciled_with_statement &&
+            !l.discrepancy_dismissed
+          ) {
+            l.discrepancy_dismissed = true;
+            l.discrepancy_dismissed_at = nowIso;
+            l.discrepancy_dismiss_note = `Cleared by Monthly ZIP Export (${statementMonth})`;
+          }
+        });
+
+        if (typeof persistStateToIndexedDb === 'function') await persistStateToIndexedDb();
+        if (typeof broadcastReceiptsChange === 'function') broadcastReceiptsChange();
+        if (typeof renderAll === 'function') renderAll();
+
+        return { ok: true, result: data };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'Network error during month closeout.' };
+      }
+    }
+
     async function exportMonthlyAuditZip() {
       if (exportJobInFlight) return;
-      const entries = getFilteredExportEntries(selectedExportPeriod, selectedExportScope);
+      const period = selectedExportPeriod;
+      const scope = selectedExportScope;
+      const entries = getFilteredExportEntries(period, scope);
+      if (!entries.length) {
+        showSimpleToast('No Records Match Selected Statement Month', true);
+        return;
+      }
+
+      const isMonth = isSpecificStatementMonth(period);
+      const periodLabel = formatExportPeriodDisplay(period);
+      const existingCloseout = isMonth ? await fetchExistingCloseoutRecord(period) : null;
+      const preview = isMonth ? computeMonthMissingPreview(period) : null;
+
+      const modal = document.getElementById('appModal');
+      const titleEl = document.getElementById('modalTitle');
+      const bodyEl = document.getElementById('modalBody');
+
+      if (!modal || !titleEl || !bodyEl) {
+        await runMonthlyAuditZipExport(period, scope, isMonth && !existingCloseout);
+        return;
+      }
+
+      let bodyHtml = '';
+      if (!isMonth) {
+        titleEl.textContent = 'Confirm Audit ZIP Export';
+        bodyHtml = `
+          <div class="space-y-3 text-xs">
+            <div class="p-3 rounded-xl bg-amber-950/70 border border-amber-500/50 text-amber-200 leading-relaxed">
+              <strong>Note:</strong> You currently have <strong>${escCoreHtml(periodLabel)}</strong> selected.
+              Exporting here will download the ZIP archive only — it will <strong>not</strong> close out a billing month or clear employee missing-receipt alerts.
+              Select a specific Statement Month (e.g. November 2026) to run monthly closeout.
+            </div>
+            <div class="flex gap-2 pt-1">
+              <button type="button" id="btnCancelZipConfirm"
+                class="flex-1 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-bold text-xs">
+                Cancel
+              </button>
+              <button type="button" id="btnProceedZipConfirm"
+                class="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs shadow">
+                Export ZIP Anyway
+              </button>
+            </div>
+          </div>
+        `;
+      } else if (existingCloseout) {
+        const exportedDateStr = existingCloseout.exported_at
+          ? new Date(existingCloseout.exported_at).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' })
+          : 'previously';
+        titleEl.textContent = `Re-Export ${periodLabel} ZIP`;
+        bodyHtml = `
+          <div class="space-y-3 text-xs">
+            <div class="p-3 rounded-xl bg-sky-950/70 border border-sky-500/45 text-sky-200 leading-relaxed">
+              <strong>${escCoreHtml(periodLabel)}</strong> was already closed out on <strong>${escCoreHtml(exportedDateStr)}</strong>
+              ${existingCloseout.exported_by ? ` by ${escCoreHtml(existingCloseout.exported_by)}` : ''}.
+              Re-exporting will download a fresh Audit ZIP while preserving the recorded monthly missing-receipt counts and 24-hour alerts.
+            </div>
+            <div class="flex gap-2 pt-1">
+              <button type="button" id="btnCancelZipConfirm"
+                class="flex-1 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-bold text-xs">
+                Cancel
+              </button>
+              <button type="button" id="btnProceedZipConfirm"
+                class="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs shadow">
+                Download Fresh ZIP
+              </button>
+            </div>
+          </div>
+        `;
+      } else {
+        const cnt2 = preview.employeesWith2.length;
+        const cnt3 = preview.employeesWith3Plus.length;
+        const list3Html = cnt3 > 0
+          ? `<div class="mt-1.5 text-[11px] text-rose-200">
+               <strong>3+ Missing (Admin Alert):</strong> ${preview.employeesWith3Plus.map(e => `${escCoreHtml(e.name)} (${e.count})`).join(', ')}
+             </div>`
+          : '';
+        const list2Html = cnt2 > 0
+          ? `<div class="mt-1 text-[11px] text-amber-200">
+               <strong>2 Missing (Policy Reminder):</strong> ${preview.employeesWith2.map(e => `${escCoreHtml(e.name)} (${e.count})`).join(', ')}
+             </div>`
+          : '';
+
+        titleEl.textContent = `Confirm Monthly ZIP Export & Closeout`;
+        bodyHtml = `
+          <div class="space-y-3 text-xs">
+            <div class="p-3 rounded-xl bg-amber-950/75 border border-amber-500/60 text-amber-100 space-y-1.5">
+              <div class="font-extrabold text-amber-300 text-xs uppercase tracking-wider">Exporting ${escCoreHtml(periodLabel)} Will:</div>
+              <ul class="list-disc pl-4 space-y-1 text-[11px] leading-relaxed">
+                <li>Download the Audit ZIP Binder (<strong>${entries.length}</strong> txns: Sage CSV + Searchable Audit PDF + JPEGs).</li>
+                <li>Record each cardholder's final missing receipt count for <strong>${escCoreHtml(period)}</strong> in Supabase.</li>
+                <li><strong>Clear all ongoing missing-receipt popups</strong> and remove the <strong>Missing Receipt Needed</strong> alert box on crew screens for this month.</li>
+                <li>Schedule <strong>24-hour follow-up alerts</strong> for anyone missing <strong>2+ receipts</strong> (with their Credit Card Policy link) and alert <strong>Admins</strong> for anyone missing <strong>3+ receipts</strong>.</li>
+              </ul>
+            </div>
+
+            <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
+              <div class="flex items-center justify-between">
+                <span class="text-slate-400 font-semibold">Open Missing Receipts in ${escCoreHtml(period)}:</span>
+                <span class="font-mono font-extrabold ${preview.totalMissingLines > 0 ? 'text-amber-300' : 'text-emerald-400'}">${preview.totalMissingLines}</span>
+              </div>
+              ${list3Html}
+              ${list2Html}
+              ${cnt2 === 0 && cnt3 === 0 ? `<div class="text-[11px] text-emerald-300 font-semibold">No cardholders have 2+ missing receipts for this month.</div>` : ''}
+            </div>
+
+            <div class="flex gap-2 pt-1">
+              <button type="button" id="btnCancelZipConfirm"
+                class="flex-1 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-bold text-xs">
+                Cancel
+              </button>
+              <button type="button" id="btnProceedZipConfirm"
+                class="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs shadow">
+                Confirm Export &amp; Close Month
+              </button>
+            </div>
+          </div>
+        `;
+      }
+
+      bodyEl.innerHTML = bodyHtml;
+      modal.classList.remove('hidden');
+
+      document.getElementById('btnCancelZipConfirm').onclick = () => {
+        if (typeof closeModal === 'function') closeModal();
+        else modal.classList.add('hidden');
+      };
+
+      document.getElementById('btnProceedZipConfirm').onclick = async () => {
+        if (typeof closeModal === 'function') closeModal();
+        else modal.classList.add('hidden');
+        await runMonthlyAuditZipExport(period, scope, isMonth && !existingCloseout);
+      };
+    }
+
+    async function runMonthlyAuditZipExport(period, scope, shouldCloseoutMonth) {
+      if (exportJobInFlight) return;
+      const entries = getFilteredExportEntries(period, scope);
       if (!entries.length) {
         showSimpleToast('No Records Match Selected Statement Month', true);
         return;
@@ -789,8 +1025,8 @@
       try {
         const [JSZipLib] = await Promise.all([ensureJsZipLoaded(), ensurePdfLibLoaded()]);
         const totals = computeAuditTotals(entries);
-        const periodLabel = formatExportPeriodDisplay(selectedExportPeriod);
-        const tag = getPeriodFileTag(selectedExportPeriod, selectedExportScope);
+        const periodLabel = formatExportPeriodDisplay(period);
+        const tag = getPeriodFileTag(period, scope);
 
         const imageCache = await preloadExportImages(entries, msg => setExportProgressUi(msg, true));
         const pdfBytes = await buildSearchableAuditPdfBytes(entries, totals, imageCache, periodLabel, msg => setExportProgressUi(msg, true));
@@ -815,7 +1051,18 @@
 
         const zipBlob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 5 } });
         triggerBlobDownload(zipBlob, `ACT_Audit_Binder_${tag}.zip`);
-        showSimpleToast(`Audit ZIP Ready (${entries.length} txns • ${packedImgs} photos + PDF)`, false);
+
+        if (shouldCloseoutMonth) {
+          setExportProgressUi('Recording monthly closeout & clearing active missing-receipt reminders...', true);
+          const closeRes = await finalizeMonthCloseoutInSupabase(period);
+          if (!closeRes.ok) {
+            showSimpleToast(`ZIP Downloaded — Closeout Warning: ${closeRes.error}`, true);
+          } else {
+            showSimpleToast(`ZIP Ready & ${period} Closed Out (${packedImgs} photos + reminders cleared)`, false);
+          }
+        } else {
+          showSimpleToast(`Audit ZIP Ready (${entries.length} txns • ${packedImgs} photos + PDF)`, false);
+        }
       } catch (err) {
         console.error('[Export ZIP Error]', err);
         showSimpleToast(`Audit ZIP Error: ${err.message || err}`, true);
@@ -867,7 +1114,7 @@
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 class="text-sm font-extrabold text-white">Monthly Audit Binder &amp; Searchable PDF</h3>
-            <p class="text-[11px] text-slate-400">Pulls strictly by manually assigned Statement Month (ignoring transaction/post dates).</p>
+            <p class="text-[11px] text-slate-400">Pulls strictly by manually assigned Statement Month. Exporting a month's ZIP closes out reminders &amp; schedules 24h follow-ups.</p>
           </div>
           <span class="text-[11px] font-mono px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-emerald-400 font-bold">
             ${entries.length} txn${entries.length === 1 ? '' : 's'} • ${totals.withPhotos} photo${totals.withPhotos === 1 ? '' : 's'}
