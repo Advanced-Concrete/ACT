@@ -7,7 +7,7 @@
 //   4. Native Back Button & History Controller              [window.ACTBackNav]
 //   5. Global Non-Login Autofill Blocker                    [window.ACTNoAutofill]
 //   6. Per-User Menu Order & Startup Page                   [window.ACTNavPrefs]
-//   7. Persistent Missing Receipts Popup Alert              [window.ACTMissingReceiptAlert]
+//   7. Persistent Missing Receipts & 24h Post-Export Alerts [window.ACTMissingReceiptAlert]
 //   8. Unified Wireframe Drawer Icons
 // =========================================================================
 (function initACTUiShell() {
@@ -56,6 +56,20 @@
     const loginView = document.getElementById('loginScreen') || document.getElementById('viewLogin');
     const loginVisible = Boolean(loginView && !loginView.classList.contains('hidden'));
     return !loginVisible && Boolean(getActiveEmployeeId());
+  }
+
+  function formatMonthLabelSafe(ym) {
+    if (typeof formatStatementMonthLabel === 'function') {
+      return formatStatementMonthLabel(ym);
+    }
+    const clean = String(ym || '').trim();
+    const m = clean.match(/^(\d{4})-(0[1-9]|1[0-2])$/);
+    if (!m) return clean || 'Prior Month';
+    const names = [
+      'January', 'February', 'March', 'April', 'May', 'June',
+      'July', 'August', 'September', 'October', 'November', 'December'
+    ];
+    return `${names[parseInt(m[2], 10) - 1] || m[2]} ${m[1]}`;
   }
 
   function applyStandalonePlatformClasses() {
@@ -374,7 +388,9 @@
       html.act-ios-standalone #appModal,
       html.act-ios-standalone #bpDropboxModal,
       html.act-ios-standalone #bpCalloutModal,
-      html.act-ios-standalone #actMissingReceiptModal {
+      html.act-ios-standalone #actMissingReceiptModal,
+      html.act-ios-standalone #actCloseoutEmployeeAlertModal,
+      html.act-ios-standalone #actCloseoutAdminAlertModal {
         padding-top: calc(var(--act-safe-top) + 10px) !important;
       }
 
@@ -704,7 +720,7 @@
     }
   }
 
- function positionTopBarPopover() {
+  function positionTopBarPopover() {
     const pop = document.getElementById('actTbUserPopover');
     const btn = document.getElementById('actTbUserBtn');
     if (!pop) return;
@@ -822,33 +838,33 @@
 
     renderTopBarUserChip();
 
-   if (!tb.mounted) {
-  tb.mounted = true;
+    if (!tb.mounted) {
+      tb.mounted = true;
 
-  document.addEventListener('click', (e) => {
-    if (!tb.popoverOpen) return;
-    const pop = document.getElementById('actTbUserPopover');
-    const btn = document.getElementById('actTbUserBtn');
-    if (pop?.contains(e.target) || btn?.contains(e.target)) return;
-    closeTopBarPopover();
-  });
+      document.addEventListener('click', (e) => {
+        if (!tb.popoverOpen) return;
+        const pop = document.getElementById('actTbUserPopover');
+        const btn = document.getElementById('actTbUserBtn');
+        if (pop?.contains(e.target) || btn?.contains(e.target)) return;
+        closeTopBarPopover();
+      });
 
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && tb.popoverOpen) closeTopBarPopover();
-  });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && tb.popoverOpen) closeTopBarPopover();
+      });
 
-  window.addEventListener('online', renderTopBarUserChip);
-  window.addEventListener('offline', renderTopBarUserChip);
-  window.addEventListener('resize', () => {
-    if (tb.popoverOpen) positionTopBarPopover();
-  });
+      window.addEventListener('online', renderTopBarUserChip);
+      window.addEventListener('offline', renderTopBarUserChip);
+      window.addEventListener('resize', () => {
+        if (tb.popoverOpen) positionTopBarPopover();
+      });
 
-  if (tb.userTextEl) {
-    tb.observer = new MutationObserver(() => renderTopBarUserChip());
-    tb.observer.observe(tb.userTextEl, { childList: true, characterData: true, subtree: true });
-  }
+      if (tb.userTextEl) {
+        tb.observer = new MutationObserver(() => renderTopBarUserChip());
+        tb.observer.observe(tb.userTextEl, { childList: true, characterData: true, subtree: true });
+      }
 
-  setTimeout(() => window.dispatchEvent(new Event('resize')), 40);
+      setTimeout(() => window.dispatchEvent(new Event('resize')), 40);
     }
   }
 
@@ -941,7 +957,13 @@
 
   function classifyAction(btn) {
     if (!btn || btn.disabled) return null;
-    if (btn.closest('#actDoubleConfirmModal') || btn.closest('#appModal') || btn.closest('#actMissingReceiptModal')) {
+    if (
+      btn.closest('#actDoubleConfirmModal') ||
+      btn.closest('#appModal') ||
+      btn.closest('#actMissingReceiptModal') ||
+      btn.closest('#actCloseoutEmployeeAlertModal') ||
+      btn.closest('#actCloseoutAdminAlertModal')
+    ) {
       return null;
     }
 
@@ -955,14 +977,15 @@
       .trim()
       .toLowerCase();
 
-    if (/^(active|inactive|all)\s*\(\d+\)$/i.test(text)) return null;
+    if (/^(active|inactive|all|project|office \/ shop)\s*\(\d+\)$/i.test(text)) return null;
     if (/\b(filter|search|csv|import|export|setup|cloud|add|new|close|cancel)\b/.test(id)) return null;
-    if (/\b(filter|setjobfilter|search|csv|import|export|setup|addjob|createjob|addcostcode)\b/.test(oc)) return null;
-    if (/^\+?\s*(add|sage|cost codes csv|employees csv|cloud)/i.test(lowerText)) return null;
+    if (/\b(filter|setjobfilter|search|csv|import|export|setup|addjob|createjob|addcostcode|openjobeditor|opencostcodeeditor|common)\b/.test(oc)) return null;
+    if (/^\+?\s*(add|new|sage|cost codes csv|employees csv|cloud)/i.test(lowerText)) return null;
 
     if (/\b(re-?activate|make active|set active|restore|enable)\b/.test(hint) && !hint.includes('inactive')) {
       return null;
     }
+    if (lowerText === 'active') return null;
     if (/set(job|costcode|cc)active\([^)]*,\s*true\s*\)/.test(oc)) {
       return null;
     }
@@ -993,7 +1016,7 @@
     const isDeactivateByHandler =
       /(deactivate|archive|makeinactive|setinactive)(job|costcode|cost_code|cc)\b/.test(oc) ||
       /set(job|costcode|cc)active\([^)]*,\s*false\s*\)/.test(oc) ||
-      /toggle(job|costcode|cc)(active|status)\b/.test(oc);
+      /toggle(admin)?(job|costcode|cc)(active|status)\b/.test(oc);
 
     const isDeactivateByLabel =
       /\b(make inactive|set inactive|mark inactive|deactivate|archive|disable)\b/.test(hint) ||
@@ -1205,6 +1228,7 @@
   // 4. NATIVE BACK BUTTON & HISTORY CONTROLLER
   // =========================================================================
   const KNOWN_MODALS = [
+    'actDocsViewerModal',
     'actDoubleConfirmModal',
     'actCalcSettingsModal',
     'fullscreenZoomModal',
@@ -1214,7 +1238,6 @@
     'bpDropboxModal',
     'actPushAdminModal',
     'actDocsUploadModal',
-    'actDocsViewerModal',
     'actCalManageModal',
     'actCalEventModal',
     'appModal'
@@ -1231,6 +1254,12 @@
     'viewPmPortal',
     'viewCrew'
   ];
+
+  const MANDATORY_ALERT_IDS = new Set([
+    'actMissingReceiptModal',
+    'actCloseoutEmployeeAlertModal',
+    'actCloseoutAdminAlertModal'
+  ]);
 
   const nav = {
     depth: 0,
@@ -1284,7 +1313,7 @@
     const sideMenuEl = findSideMenuElement();
     const candidates = Array.from(document.querySelectorAll('body > div, body > section')).filter((el) => {
       if (PRIMARY_VIEW_IDS.includes(el.id)) return false;
-      if (el.id === 'actTbUserPopover' || el.id === 'actMissingReceiptModal') return false;
+      if (el.id === 'actTbUserPopover' || MANDATORY_ALERT_IDS.has(el.id)) return false;
       if (el === sideMenuEl || (sideMenuEl && el.contains(sideMenuEl))) return false;
       if (/toast|snackbar|backdrop|overlay/i.test(el.id) && !/modal/i.test(el.id)) return false;
       if (!isVisible(el)) return false;
@@ -1365,8 +1394,8 @@
       return isHomeFeature('menuFeatDocuments') ? 'home' : 'documents';
     }
     if (isVisible(document.getElementById('viewConstructionCalc'))) {
-  return isHomeFeature('menuFeatCalc') ? 'home' : 'calc';
-}
+      return isHomeFeature('menuFeatCalc') ? 'home' : 'calc';
+    }
     if (isVisible(document.getElementById('viewOtherModule'))) {
       return isHomeFeature('menuFeatForms') ? 'home' : 'other';
     }
@@ -1411,7 +1440,6 @@
   function restoreHomeView() {
     closeTopBarPopover();
 
-    // If user has a configured startup page, restore straight to it
     if (openConfiguredLandingPage({ isRestoreHome: true })) {
       return;
     }
@@ -1493,7 +1521,7 @@
   }
 
   function isCompletelyAtHome() {
-    if (isMissingReceiptModalOpen()) return false;
+    if (isAnyMandatoryReceiptAlertOpen()) return false;
     if (findTopOpenModal()) return false;
     if (tb.popoverOpen) return false;
     if (isSideMenuOpen()) return false;
@@ -1523,8 +1551,22 @@
       return;
     }
 
-    // Persistent Missing Receipts popup cannot be bypassed with Back button
-    if (isMissingReceiptModalOpen()) {
+    // If user opened their Credit Card Policy PDF from a mandatory alert, Back closes the PDF viewer first
+    const docsViewerEl = document.getElementById('actDocsViewerModal');
+    if (isVisible(docsViewerEl)) {
+      nav.depth = Number(event.state?.actDepth) || 0;
+      nav.isHandlingPop = true;
+      try {
+        closeModalElement(docsViewerEl);
+      } finally {
+        nav.isHandlingPop = false;
+        nav.lastSignature = computeLayerSignature();
+      }
+      return;
+    }
+
+    // Persistent Missing Receipts & 24h Post-Export popups cannot be bypassed with Back button
+    if (isAnyMandatoryReceiptAlertOpen()) {
       pushLayer('missing_receipts_lock', false);
       return;
     }
@@ -2036,7 +2078,6 @@
           btnMap.delete(id);
         }
       });
-      // Append any newly introduced features at the end
       btnMap.forEach((b) => ordered.push(b));
 
       const needsReorder =
@@ -2127,7 +2168,6 @@
       if (isAdmin) populateAdminLandingSelect();
       updateFeatureLandingBadges();
     } else if (wasEditing && getActiveEmployeeId()) {
-      // Exiting Edit mode saves current order so even locking in existing #1 works
       saveUserNavPrefs({ featureOrder: captureCurrentFeatureOrder() });
       updateFeatureLandingBadges();
     }
@@ -2337,7 +2377,6 @@
       return null;
     }
 
-    // Non-Admin: if they have saved a custom order on this device, top visible feature wins
     if (prefs && Array.isArray(prefs.featureOrder) && prefs.featureOrder.length > 0) {
       if (visibleFeats.length > 0) {
         return { type: 'feature', buttonId: visibleFeats[0].id };
@@ -2356,7 +2395,6 @@
     const prevHandling = nav.isHandlingPop;
     nav.isHandlingPop = true;
     try {
-      // Close any fullscreen overlays before switching
       if (buttonId !== 'menuFeatBlueprints') window.ACTBlueprints?.close?.();
       if (buttonId !== 'menuFeatCalendar') window.ACTCalendar?.close?.();
       if (buttonId !== 'menuFeatDocuments') window.ACTDocuments?.close?.();
@@ -2396,7 +2434,6 @@
     if (target.type === 'feature') {
       const ok = activateFeatureButtonById(target.buttonId);
       if (!ok && !options.isRetry) {
-        // Retry briefly in case a late-loading module button mounts right after login
         setTimeout(() => {
           applySavedFeatureOrder();
           activateFeatureButtonById(target.buttonId);
@@ -2409,18 +2446,35 @@
   }
 
   // =========================================================================
-  // 7. PERSISTENT MISSING RECEIPTS POPUP NOTIFICATION
+  // 7. PERSISTENT MISSING RECEIPTS & 24-HOUR POST-EXPORT CLOSEOUT ALERTS
   // =========================================================================
   const missingAlertState = {
     lastHiddenAt: 0,
     lastFilePickerAt: 0,
     lastRemoteRefreshAt: 0,
-    checkInFlight: false
+    checkInFlight: false,
+    queue: [],
+    sessionAckKeys: new Set()
   };
 
   function isMissingReceiptModalOpen() {
     const el = document.getElementById('actMissingReceiptModal');
     return Boolean(el && !el.classList.contains('hidden'));
+  }
+
+  function isAnyMandatoryReceiptAlertOpen() {
+    return (
+      isMissingReceiptModalOpen() ||
+      Boolean(document.getElementById('actCloseoutEmployeeAlertModal') && !document.getElementById('actCloseoutEmployeeAlertModal').classList.contains('hidden')) ||
+      Boolean(document.getElementById('actCloseoutAdminAlertModal') && !document.getElementById('actCloseoutAdminAlertModal').classList.contains('hidden'))
+    );
+  }
+
+  function hideAllMandatoryReceiptAlerts() {
+    document.getElementById('actMissingReceiptModal')?.classList.add('hidden');
+    document.getElementById('actCloseoutEmployeeAlertModal')?.classList.add('hidden');
+    document.getElementById('actCloseoutAdminAlertModal')?.classList.add('hidden');
+    missingAlertState.queue = [];
   }
 
   function getMissingReceiptsForCurrentUser() {
@@ -2440,8 +2494,11 @@
       myCards.map((c) => String(c.last_four || c.last4 || '').trim()).filter(Boolean)
     );
 
+    // Strictly excludes closed-month / dismissed discrepancies and reconciled rows
     const missing = lines.filter((l) => {
       if (!l || !l.is_statement_row) return false;
+      if (l.reconciled_with_statement === true) return false;
+      if (l.discrepancy_dismissed === true) return false;
       const hasImg = Boolean(l.receipt_image && String(l.receipt_image).trim().length > 0);
       if (hasImg) return false;
 
@@ -2464,6 +2521,128 @@
     if (isNaN(num)) return '$0.00';
     const sign = num < 0 ? '-' : '';
     return `${sign}$${Math.abs(num).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  }
+
+  async function acknowledgeCloseoutAlertRemote(statementMonth, scope) {
+    const sb = typeof supabaseClient !== 'undefined' ? supabaseClient : null;
+    const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+    if (!sb || !token || !isAppOnline()) return { ok: false };
+    try {
+      const { data, error } = await sb.rpc('act_acknowledge_closeout_alert', {
+        p_session_token: token,
+        p_statement_month: statementMonth,
+        p_scope: scope
+      });
+      if (error) return { ok: false, error: error.message };
+      return data || { ok: false };
+    } catch (err) {
+      return { ok: false, error: err?.message || 'Network error' };
+    }
+  }
+
+  async function fetchPendingCloseoutAlertsForUser() {
+    const sb = typeof supabaseClient !== 'undefined' ? supabaseClient : null;
+    const empId = getActiveEmployeeId();
+    if (!sb || !empId || !isAppOnline()) return [];
+
+    const nowIso = new Date().toISOString();
+    const alerts = [];
+
+    // 1. Employee 24-hour post-export alert (2 missing = diligent reminder; 3+ = consistent submission required)
+    try {
+      const { data: empRows, error: empErr } = await sb
+        .from('employee_monthly_missing_receipts')
+        .select('*')
+        .eq('employee_id', empId)
+        .eq('month_closed', true)
+        .gte('missing_count', 2)
+        .lte('notify_after', nowIso)
+        .is('employee_notified_at', null)
+        .order('statement_month', { ascending: false });
+
+      if (!empErr && Array.isArray(empRows)) {
+        empRows.forEach((row) => {
+          const ackKey = `emp::${empId}::${row.statement_month}`;
+          if (!missingAlertState.sessionAckKeys.has(ackKey)) {
+            alerts.push({ kind: 'closeout_employee', row, ackKey });
+          }
+        });
+      }
+    } catch (e) {}
+
+    // 2. Admin 24-hour post-export alert for any individuals missing 3+ receipts in a closed month
+    if (getEffectiveRole() === 'admin') {
+      try {
+        const { data: closeouts, error: closeErr } = await sb
+          .from('receipt_month_closeouts')
+          .select('*')
+          .lte('notify_after', nowIso)
+          .order('statement_month', { ascending: false });
+
+        if (!closeErr && Array.isArray(closeouts)) {
+          const unackedMonths = closeouts.filter((c) => {
+            const acked = Array.isArray(c.admin_acknowledged_ids)
+              ? c.admin_acknowledged_ids.map(String)
+              : [];
+            const ackKey = `admin::${empId}::${c.statement_month}`;
+            return !acked.includes(empId) && !missingAlertState.sessionAckKeys.has(ackKey);
+          });
+
+          if (unackedMonths.length > 0) {
+            const monthList = unackedMonths.map((c) => c.statement_month);
+            const { data: offenders, error: offErr } = await sb
+              .from('employee_monthly_missing_receipts')
+              .select('*')
+              .in('statement_month', monthList)
+              .gte('missing_count', 3)
+              .order('missing_count', { ascending: false })
+              .order('employee_name', { ascending: true });
+
+            if (!offErr && Array.isArray(offenders)) {
+              const byMonth = new Map();
+              offenders.forEach((r) => {
+                const arr = byMonth.get(r.statement_month) || [];
+                arr.push(r);
+                byMonth.set(r.statement_month, arr);
+              });
+
+              for (const closeout of unackedMonths) {
+                const list = byMonth.get(closeout.statement_month) || [];
+                const ackKey = `admin::${empId}::${closeout.statement_month}`;
+                if (list.length > 0) {
+                  alerts.push({
+                    kind: 'closeout_admin',
+                    closeout,
+                    employees: list,
+                    ackKey
+                  });
+                } else {
+                  // Nobody had 3+ missing receipts in this closed month; silently mark acknowledged
+                  missingAlertState.sessionAckKeys.add(ackKey);
+                  acknowledgeCloseoutAlertRemote(closeout.statement_month, 'admin').catch(() => {});
+                }
+              }
+            }
+          }
+        }
+      } catch (e) {}
+    }
+
+    return alerts;
+  }
+
+  function showNextQueuedAlert() {
+    if (!isUserSignedIn() || isAnyMandatoryReceiptAlertOpen()) return;
+    const next = missingAlertState.queue.shift();
+    if (!next) return;
+
+    if (next.kind === 'open_missing') {
+      showMissingReceiptModal(next.items);
+    } else if (next.kind === 'closeout_employee') {
+      showCloseoutEmployeeAlertModal(next.row, next.ackKey);
+    } else if (next.kind === 'closeout_admin') {
+      showCloseoutAdminAlertModal(next.closeout, next.employees, next.ackKey);
+    }
   }
 
   function ensureMissingReceiptModal() {
@@ -2507,13 +2686,14 @@
     `;
     document.body.appendChild(modal);
 
-    // Intentionally NO backdrop-click or Escape dismissal — requires explicit button tap
     document.getElementById('actMissingReceiptAckBtn').addEventListener('click', () => {
       modal.classList.add('hidden');
+      setTimeout(showNextQueuedAlert, 120);
     });
 
     document.getElementById('actMissingReceiptGoBtn').addEventListener('click', () => {
       modal.classList.add('hidden');
+      missingAlertState.queue = [];
       window.ACTBlueprints?.close?.();
       window.ACTCalendar?.close?.();
       window.ACTDocuments?.close?.();
@@ -2572,9 +2752,228 @@
     return true;
   }
 
+  function ensureCloseoutEmployeeAlertModal() {
+    let modal = document.getElementById('actCloseoutEmployeeAlertModal');
+    if (modal) return modal;
+
+    modal = document.createElement('div');
+    modal.id = 'actCloseoutEmployeeAlertModal';
+    modal.setAttribute('role', 'alertdialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.className =
+      'hidden fixed inset-0 z-[98] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-3';
+
+    modal.innerHTML = `
+      <div id="actCloseoutEmpCard" class="w-full max-w-md rounded-2xl bg-slate-900 border-2 border-amber-500/80 shadow-2xl overflow-hidden text-slate-100 flex flex-col max-h-[88dvh]">
+        <div id="actCloseoutEmpHeader" class="px-4 py-3.5 bg-amber-950/85 border-b border-amber-500/40 flex items-center justify-between gap-2 shrink-0">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <span id="actCloseoutEmpDot" class="w-2.5 h-2.5 rounded-full bg-amber-400 shrink-0"></span>
+            <h3 id="actCloseoutEmpTitle" class="text-sm font-extrabold text-amber-100 truncate">Monthly Statement Receipt Summary</h3>
+          </div>
+          <span id="actCloseoutEmpBadge" class="px-2 py-0.5 rounded-md bg-amber-500 text-slate-950 text-[11px] font-extrabold font-mono shrink-0">0 Missing</span>
+        </div>
+
+        <div class="p-4 space-y-3 overflow-y-auto custom-scroll min-h-0 flex-1 text-xs">
+          <p id="actCloseoutEmpMessage" class="text-slate-200 leading-relaxed font-medium"></p>
+          <div id="actCloseoutEmpItems" class="space-y-1.5"></div>
+        </div>
+
+        <div class="p-3.5 bg-slate-950/80 border-t border-slate-800 space-y-2 shrink-0">
+          <button id="actCloseoutEmpPolicyBtn" type="button"
+            class="w-full py-3 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-extrabold text-xs shadow transition">
+            📄 View My Signed Credit Card Policy
+          </button>
+          <button id="actCloseoutEmpAckBtn" type="button"
+            class="w-full py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-bold text-xs transition">
+            Acknowledge &amp; Dismiss
+          </button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(modal);
+    return modal;
+  }
+
+  function showCloseoutEmployeeAlertModal(row, ackKey) {
+    if (!row || !isUserSignedIn()) return;
+    const modal = ensureCloseoutEmployeeAlertModal();
+
+    const count = Number(row.missing_count) || 0;
+    const isThreePlus = count >= 3;
+    const monthLabel = formatMonthLabelSafe(row.statement_month);
+    const totalAmt = formatMissingAmt(row.missing_total || 0);
+    const items = Array.isArray(row.missing_items) ? row.missing_items : [];
+
+    const card = document.getElementById('actCloseoutEmpCard');
+    const header = document.getElementById('actCloseoutEmpHeader');
+    const dot = document.getElementById('actCloseoutEmpDot');
+    const title = document.getElementById('actCloseoutEmpTitle');
+    const badge = document.getElementById('actCloseoutEmpBadge');
+    const msgEl = document.getElementById('actCloseoutEmpMessage');
+    const listEl = document.getElementById('actCloseoutEmpItems');
+    const policyBtn = document.getElementById('actCloseoutEmpPolicyBtn');
+    const ackBtn = document.getElementById('actCloseoutEmpAckBtn');
+
+    if (isThreePlus) {
+      card.className = 'w-full max-w-md rounded-2xl bg-slate-900 border-2 border-red-500/85 shadow-2xl overflow-hidden text-slate-100 flex flex-col max-h-[88dvh]';
+      header.className = 'px-4 py-3.5 bg-red-950/90 border-b border-red-500/45 flex items-center justify-between gap-2 shrink-0';
+      dot.className = 'w-2.5 h-2.5 rounded-full bg-red-400 shrink-0';
+      title.className = 'text-sm font-extrabold text-red-100 truncate';
+      title.textContent = `${monthLabel} — Receipt Compliance Notice`;
+      badge.className = 'px-2 py-0.5 rounded-md bg-red-600 text-white text-[11px] font-extrabold font-mono shrink-0';
+      badge.textContent = `${count} Missing`;
+      msgEl.innerHTML = `
+        You were missing <strong class="text-red-300">${count} receipts</strong> (${esc(totalAmt)}) on the closed <strong>${esc(monthLabel)}</strong> credit card statement.
+        <br /><br />
+        <strong class="text-red-200">Receipts must be turned in consistently.</strong> Please review your signed Credit Card Policy below for company requirements.
+      `;
+    } else {
+      card.className = 'w-full max-w-md rounded-2xl bg-slate-900 border-2 border-amber-500/80 shadow-2xl overflow-hidden text-slate-100 flex flex-col max-h-[88dvh]';
+      header.className = 'px-4 py-3.5 bg-amber-950/85 border-b border-amber-500/40 flex items-center justify-between gap-2 shrink-0';
+      dot.className = 'w-2.5 h-2.5 rounded-full bg-amber-400 shrink-0';
+      title.className = 'text-sm font-extrabold text-amber-100 truncate';
+      title.textContent = `${monthLabel} — Missing Receipts Summary`;
+      badge.className = 'px-2 py-0.5 rounded-md bg-amber-500 text-slate-950 text-[11px] font-extrabold font-mono shrink-0';
+      badge.textContent = `${count} Missing`;
+      msgEl.innerHTML = `
+        You were missing <strong class="text-amber-300">${count} receipts</strong> (${esc(totalAmt)}) on the closed <strong>${esc(monthLabel)}</strong> credit card statement.
+        <br /><br />
+        Please be diligent in your receipt submission going forward. You can review your personal signed Credit Card Policy below.
+      `;
+    }
+
+    listEl.innerHTML = items
+      .map((it) => `
+        <div class="p-2 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between gap-2">
+          <div class="min-w-0 flex-1">
+            <div class="font-bold text-white truncate">${esc(it.vendor || 'Unknown Vendor')}</div>
+            <div class="text-[11px] text-slate-400 font-mono">${esc(it.date || 'No Date')}</div>
+          </div>
+          <div class="font-mono font-bold ${isThreePlus ? 'text-red-300' : 'text-amber-300'} text-xs shrink-0">${esc(formatMissingAmt(it.amount || 0))}</div>
+        </div>
+      `)
+      .join('');
+
+    policyBtn.onclick = async () => {
+      policyBtn.disabled = true;
+      const origTxt = policyBtn.textContent;
+      policyBtn.textContent = 'Opening Credit Card Policy...';
+      try {
+        if (window.ACTDocuments && typeof window.ACTDocuments.openEmployeeCreditCardPolicy === 'function') {
+          await window.ACTDocuments.openEmployeeCreditCardPolicy(getActiveEmployeeId());
+        } else if (typeof showSimpleToast === 'function') {
+          showSimpleToast('Open Company Docs from the menu to view your Credit Card Policy.', true);
+        }
+      } finally {
+        policyBtn.disabled = false;
+        policyBtn.textContent = origTxt;
+      }
+    };
+
+    ackBtn.disabled = false;
+    ackBtn.textContent = 'Acknowledge & Dismiss';
+    ackBtn.onclick = async () => {
+      ackBtn.disabled = true;
+      ackBtn.textContent = 'Saving...';
+      missingAlertState.sessionAckKeys.add(ackKey);
+      await acknowledgeCloseoutAlertRemote(row.statement_month, 'employee');
+      modal.classList.add('hidden');
+      setTimeout(showNextQueuedAlert, 120);
+    };
+
+    modal.classList.remove('hidden');
+  }
+
+  function ensureCloseoutAdminAlertModal() {
+    let modal = document.getElementById('actCloseoutAdminAlertModal');
+    if (modal) return modal;
+
+    modal = document.createElement('div');
+    modal.id = 'actCloseoutAdminAlertModal';
+    modal.setAttribute('role', 'alertdialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.className =
+      'hidden fixed inset-0 z-[98] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-3';
+
+    modal.innerHTML = `
+      <div class="w-full max-w-md rounded-2xl bg-slate-900 border-2 border-rose-500/85 shadow-2xl overflow-hidden text-slate-100 flex flex-col max-h-[88dvh]">
+        <div class="px-4 py-3.5 bg-rose-950/90 border-b border-rose-500/45 flex items-center justify-between gap-2 shrink-0">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <span class="w-2.5 h-2.5 rounded-full bg-rose-400 shrink-0"></span>
+            <h3 id="actCloseoutAdminTitle" class="text-sm font-extrabold text-rose-100 truncate">Admin Alert — 3+ Missing Receipts</h3>
+          </div>
+          <span id="actCloseoutAdminBadge" class="px-2 py-0.5 rounded-md bg-rose-600 text-white text-[11px] font-extrabold font-mono shrink-0">0</span>
+        </div>
+
+        <div class="p-4 space-y-3 overflow-y-auto custom-scroll min-h-0 flex-1 text-xs">
+          <p id="actCloseoutAdminLead" class="text-slate-200 leading-relaxed font-medium"></p>
+          <div id="actCloseoutAdminList" class="space-y-2"></div>
+        </div>
+
+        <div class="p-3.5 bg-slate-950/80 border-t border-slate-800 space-y-2 shrink-0">
+          <button id="actCloseoutAdminAckBtn" type="button"
+            class="w-full py-3 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-extrabold text-xs shadow transition">
+            Acknowledge Admin Notice
+          </button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(modal);
+    return modal;
+  }
+
+  function showCloseoutAdminAlertModal(closeout, employees, ackKey) {
+    if (!closeout || !Array.isArray(employees) || employees.length === 0 || !isUserSignedIn()) return;
+    const modal = ensureCloseoutAdminAlertModal();
+
+    const monthLabel = formatMonthLabelSafe(closeout.statement_month);
+    const title = document.getElementById('actCloseoutAdminTitle');
+    const badge = document.getElementById('actCloseoutAdminBadge');
+    const lead = document.getElementById('actCloseoutAdminLead');
+    const listEl = document.getElementById('actCloseoutAdminList');
+    const ackBtn = document.getElementById('actCloseoutAdminAckBtn');
+
+    if (title) title.textContent = `Admin Alert — ${monthLabel}`;
+    if (badge) badge.textContent = `${employees.length} Cardholder${employees.length === 1 ? '' : 's'}`;
+    if (lead) {
+      lead.innerHTML = `The following cardholder${employees.length === 1 ? '' : 's'} had <strong class="text-rose-300">3 or more missing receipts</strong> in the closed <strong>${esc(monthLabel)}</strong> monthly export:`;
+    }
+
+    if (listEl) {
+      listEl.innerHTML = employees
+        .map((e) => `
+          <div class="p-3 rounded-xl bg-slate-950 border border-rose-500/40 flex items-center justify-between gap-2">
+            <div class="min-w-0 flex-1">
+              <div class="font-bold text-white truncate">${esc(e.employee_name || e.employee_id)}</div>
+              <div class="text-[11px] text-slate-400 font-mono mt-0.5">
+                ${e.card_last_four ? `Card •••• ${esc(e.card_last_four)} • ` : ''}${Number(e.total_charges_count || 0)} total charges • ${esc(formatMissingAmt(e.missing_total || 0))} missing
+              </div>
+            </div>
+            <span class="px-2 py-1 rounded-lg bg-rose-600/25 border border-rose-500/50 text-rose-200 font-mono font-extrabold text-xs shrink-0">
+              ${Number(e.missing_count || 0)} Missing
+            </span>
+          </div>
+        `)
+        .join('');
+    }
+
+    ackBtn.disabled = false;
+    ackBtn.textContent = 'Acknowledge Admin Notice';
+    ackBtn.onclick = async () => {
+      ackBtn.disabled = true;
+      ackBtn.textContent = 'Saving...';
+      missingAlertState.sessionAckKeys.add(ackKey);
+      await acknowledgeCloseoutAlertRemote(closeout.statement_month, 'admin');
+      modal.classList.add('hidden');
+      setTimeout(showNextQueuedAlert, 120);
+    };
+
+    modal.classList.remove('hidden');
+  }
+
   async function checkMissingReceiptsOnOpen(reason = 'open') {
     if (missingAlertState.checkInFlight) return;
-    if (!isUserSignedIn()) return;
+    if (!isUserSignedIn() || isAnyMandatoryReceiptAlertOpen()) return;
 
     // Never interrupt an active receipt upload or camera return
     if (reason === 'resume') {
@@ -2589,7 +2988,6 @@
         await window._actBootReadyPromise.catch(() => {});
       }
 
-      // On app resume after >2 min, silently pull fresh statement lines so new office uploads appear
       if (
         reason === 'resume' &&
         isAppOnline() &&
@@ -2600,11 +2998,23 @@
         await window.pullFromSupabase(false).catch(() => {});
       }
 
-      if (!isUserSignedIn()) return;
+      if (!isUserSignedIn() || isAnyMandatoryReceiptAlertOpen()) return;
 
-      const missing = getMissingReceiptsForCurrentUser();
-      if (missing.length > 0) {
-        showMissingReceiptModal(missing);
+      const queue = [];
+
+      const openMissing = getMissingReceiptsForCurrentUser();
+      if (openMissing.length > 0) {
+        queue.push({ kind: 'open_missing', items: openMissing });
+      }
+
+      const closeoutAlerts = await fetchPendingCloseoutAlertsForUser();
+      if (closeoutAlerts.length > 0) {
+        queue.push(...closeoutAlerts);
+      }
+
+      if (queue.length > 0) {
+        missingAlertState.queue = queue;
+        showNextQueuedAlert();
       }
     } finally {
       missingAlertState.checkInFlight = false;
@@ -2612,7 +3022,6 @@
   }
 
   function installMissingReceiptTriggers() {
-    // Track camera/file input clicks so returning from taking a receipt photo doesn't re-pop the modal
     document.addEventListener(
       'click',
       (e) => {
@@ -2628,7 +3037,7 @@
         return;
       }
       if (document.visibilityState === 'visible') {
-        if (!isUserSignedIn() || isMissingReceiptModalOpen()) return;
+        if (!isUserSignedIn() || isAnyMandatoryReceiptAlertOpen()) return;
         const hiddenForMs = missingAlertState.lastHiddenAt ? Date.now() - missingAlertState.lastHiddenAt : 0;
         if (hiddenForMs >= 1500) {
           checkMissingReceiptsOnOpen('resume');
@@ -2771,7 +3180,8 @@
       window.logoutUser = function () {
         closeTopBarPopover();
         if (navPrefsState.editMode) setMenuEditMode(false);
-        document.getElementById('actMissingReceiptModal')?.classList.add('hidden');
+        hideAllMandatoryReceiptAlerts();
+        missingAlertState.sessionAckKeys.clear();
         nav.activeUserKey = '';
         nav.viewStack = [];
         nav.homeSnapshot = null;
