@@ -1588,6 +1588,7 @@
 
       closeModal();
       closeFullscreenZoom();
+      document.getElementById('actPushOptInBanner')?.remove();
       const userInp = document.getElementById('loginUsernameInput');
       const pwdInp = document.getElementById('loginPasswordInput');
       if (userInp) userInp.value = '';
@@ -2459,7 +2460,7 @@
       const t = document.getElementById('statusToast');
       if (!t) return;
       t.textContent = msg;
-      t.className = `fixed top-16 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 rounded-xl font-bold text-sm shadow-2xl transition-all ${isWarning ? 'bg-amber-500 text-slate-950' : 'bg-emerald-500 text-slate-950'}`;
+      t.className = `fixed top-16 left-1/2 -translate-x-1/2 z-[110] px-5 py-2.5 rounded-xl font-bold text-sm shadow-2xl transition-all ${isWarning ? 'bg-amber-500 text-slate-950' : 'bg-emerald-500 text-slate-950'}`;
       t.classList.remove('hidden');
       if (toastTimer) clearTimeout(toastTimer);
       toastTimer = setTimeout(() => t.classList.add('hidden'), 2400);
