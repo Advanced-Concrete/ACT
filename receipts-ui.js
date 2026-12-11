@@ -104,6 +104,16 @@
         event.preventDefault();
         event.stopPropagation();
       }
+      const unloaded = typeof window.getUnloadedArchivedMonths === 'function'
+        ? window.getUnloadedArchivedMonths()
+        : [];
+      if (unloaded.includes(folderKey)) {
+        reconcileFolderOpenState.set(folderKey, true);
+        if (typeof window.loadArchivedStatementMonth === 'function') {
+          window.loadArchivedStatementMonth(folderKey);
+        }
+        return;
+      }
       const currentlyOpen = reconcileFolderOpenState.get(folderKey) === true;
       reconcileFolderOpenState.set(folderKey, !currentlyOpen);
       window.renderReceiptsAdminView();
@@ -1863,6 +1873,41 @@
           </div>
         `;
       }).join('');
+
+      const unloadedArchive = typeof window.getUnloadedArchivedMonths === 'function'
+        ? window.getUnloadedArchivedMonths().filter(m => !groupMap.has(m))
+        : [];
+      if (unloadedArchive.length > 0) {
+        const loadingSet = window._actStatementArchive?.loadingMonths || new Set();
+        feedEl.innerHTML += unloadedArchive.map(mKey => {
+          const isLoading = loadingSet.has(mKey);
+          const mTitle = typeof formatStatementMonthLabel === 'function'
+            ? formatStatementMonthLabel(mKey)
+            : mKey;
+          return `
+            <div class="bg-slate-900/50 border border-slate-800/90 rounded-2xl overflow-hidden">
+              <button type="button" onclick="window.toggleReconcileFolder('${mKey}', event)" ${isLoading ? 'disabled' : ''}
+                class="w-full px-3.5 py-3 flex items-center justify-between gap-2 bg-slate-900/70 hover:bg-slate-800/80 text-left transition">
+                <div class="flex items-center gap-2.5 min-w-0">
+                  <svg class="w-4 h-4 text-slate-500 shrink-0" fill="none" stroke="currentColor" stroke-width="2.4" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/>
+                  </svg>
+                  <div class="min-w-0">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="text-xs sm:text-sm font-bold text-slate-200 truncate">${escCoreHtml(mTitle)}</span>
+                      <span class="text-[10px] font-mono text-slate-500">${escCoreHtml(mKey)}</span>
+                      <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 border border-slate-700 shrink-0">
+                        ${isLoading ? 'Loading...' : 'Archived • Tap to Load'}
+                      </span>
+                    </div>
+                    <div class="text-[11px] text-slate-500">Closed month — lazy-loaded on demand for fast startup</div>
+                  </div>
+                </div>
+              </button>
+            </div>
+          `;
+        }).join('');
+      }
     };
 
     // =========================================================================
