@@ -518,6 +518,17 @@
             global: {
               headers: {
                 'x-fieldops-code': FIELDOPS_SHOP_CODE
+              },
+              fetch: (input, init = {}) => {
+                const token = typeof window.getActSessionToken === 'function'
+                  ? window.getActSessionToken()
+                  : activeSessionToken;
+                if (!token) return window.fetch(input, init);
+                const headers = new Headers(
+                  init.headers || (input instanceof Request ? input.headers : undefined)
+                );
+                headers.set('x-act-session-token', token);
+                return window.fetch(input, { ...init, headers });
               }
             }
           });
