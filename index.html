@@ -1,2812 +1,1406 @@
-&lt;!DOCTYPE html&gt;
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>ACT</title>
+  <meta name="application-name" content="ACT" />
+  <meta name="apple-mobile-web-app-title" content="ACT" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="theme-color" content="#0f172a" />
+  <link rel="icon" type="image/png" href="ACT%20Master%20App%20Icon.png" />
+  <link rel="apple-touch-icon" href="ACT%20Master%20App%20Icon.png" />
+  <link rel="manifest" href="manifest.json" />
+  <script src="vendor/pdf.min.js"></script>
+  <script src="vendor/supabase.js"></script>
+  <script src="vendor/pdf-lib.min.js"></script>
 
-&lt;html lang=&quot;en&quot;&gt;
+  <link rel="stylesheet" href="tailwind.min.css?v=2026.12.11-3" />
+  <link rel="stylesheet" href="styles.css?v=2026.12.11-3" />
 
-&lt;head&gt;
-
-  &lt;meta charset=&quot;UTF-8&quot; /&gt;
-
-  &lt;meta name=&quot;viewport&quot; content=&quot;width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover&quot; /&gt;
-
-  &lt;title&gt;ACT&lt;/title&gt;
-
-  &lt;meta name=&quot;application-name&quot; content=&quot;ACT&quot; /&gt;
-
-  &lt;meta name=&quot;apple-mobile-web-app-title&quot; content=&quot;ACT&quot; /&gt;
-
-  &lt;meta name=&quot;apple-mobile-web-app-capable&quot; content=&quot;yes&quot; /&gt;
-
-  &lt;meta name=&quot;apple-mobile-web-app-status-bar-style&quot; content=&quot;black-translucent&quot; /&gt;
-
-  &lt;meta name=&quot;mobile-web-app-capable&quot; content=&quot;yes&quot; /&gt;
-
-  &lt;meta name=&quot;theme-color&quot; content=&quot;#0f172a&quot; /&gt;
-
-  &lt;link rel=&quot;icon&quot; type=&quot;image/png&quot; href=&quot;ACT%20Master%20App%20Icon.png&quot; /&gt;
-
-  &lt;link rel=&quot;apple-touch-icon&quot; href=&quot;ACT%20Master%20App%20Icon.png&quot; /&gt;
-
-  &lt;link rel=&quot;manifest&quot; href=&quot;manifest.json&quot; /&gt;
-
-  &lt;script src=&quot;vendor/pdf.min.js&quot;&gt;&lt;/script&gt;
-
-  &lt;script src=&quot;vendor/supabase.js&quot;&gt;&lt;/script&gt;
-
-  &lt;script src=&quot;vendor/pdf-lib.min.js&quot;&gt;&lt;/script&gt;
-
-
-
-  &lt;link rel=&quot;stylesheet&quot; href=&quot;tailwind.min.css?v=2026.12.11-3&quot; /&gt;
-
-  &lt;link rel=&quot;stylesheet&quot; href=&quot;styles.css?v=2026.12.11-3&quot; /&gt;
-
-
-
-  &lt;style&gt;
-
-    /* Responsive 5-Card Reconciler KPI Grid &amp; Single-Row Action Bar */
-
+  <style>
+    /* Responsive 5-Card Reconciler KPI Grid & Single-Row Action Bar */
     #reconcileKpiGrid {
-
       display: grid;
-
       grid-template-columns: repeat(2, minmax(0, 1fr));
-
       gap: 0.5rem;
-
     }
-
     #reconcileKpiGrid .act-kpi-matched {
-
       grid-column: 1 / -1;
-
       display: flex;
-
       flex-direction: row;
-
       align-items: center;
-
       justify-content: space-between;
-
       gap: 0.75rem;
-
     }
-
     #reconcileKpiGrid .act-kpi-matched .act-kpi-matched-meta {
-
       display: flex;
-
       flex-direction: column;
-
       min-width: 0;
-
     }
-
     #reconcileActionRow {
-
       display: grid;
-
       grid-template-columns: repeat(3, minmax(0, 1fr));
-
       gap: 0.5rem;
-
       width: 100%;
-
     }
-
     @media (min-width: 640px) {
-
       #reconcileActionRow {
-
         display: flex;
-
         flex-wrap: wrap;
-
         align-items: center;
-
         justify-content: flex-end;
-
         width: auto;
-
         margin-left: auto;
-
       }
-
     }
-
     @media (min-width: 900px) {
-
       #reconcileKpiGrid {
-
         grid-template-columns: repeat(5, minmax(0, 1fr));
-
         gap: 0.625rem;
-
       }
-
       #reconcileKpiGrid .act-kpi-matched {
-
         grid-column: auto;
-
         flex-direction: column;
-
         align-items: flex-start;
-
         justify-content: space-between;
-
         gap: 0.375rem;
-
       }
-
       #reconcileKpiGrid .act-kpi-matched .act-kpi-matched-meta {
-
         display: contents;
-
       }
-
       #reconcileKpiGrid .act-kpi-matched #kpiMatchedCount {
-
         order: 2;
-
       }
-
       #reconcileKpiGrid .act-kpi-matched #kpiMatchedDollars {
-
         order: 3;
-
       }
-
     }
+  </style>
 
-  &lt;/style&gt;
-
-
-
-  &lt;script&gt;
-
+  <script>
     try {
-
-      if (localStorage.getItem(&#39;act_theme_mode&#39;) === &#39;light&#39;) {
-
-        document.documentElement.classList.add(&#39;act-light&#39;);
-
-        const m = document.querySelector(&#39;meta[name=&quot;theme-color&quot;]&#39;);
-
-        if (m) m.setAttribute(&#39;content&#39;, &#39;#ffffff&#39;);
-
+      if (localStorage.getItem('act_theme_mode') === 'light') {
+        document.documentElement.classList.add('act-light');
+        const m = document.querySelector('meta[name="theme-color"]');
+        if (m) m.setAttribute('content', '#ffffff');
       }
-
     } catch (_) {}
+  </script>
+</head>
+<body class="min-h-screen selection:bg-emerald-500 selection:text-white">
 
-  &lt;/script&gt;
+  <!-- MINIMALIST STATUS TOAST -->
+  <div id="statusToast" class="fixed top-16 left-1/2 -translate-x-1/2 z-[110] hidden px-5 py-2.5 rounded-xl font-bold text-sm shadow-2xl transition-all"></div>
 
-&lt;/head&gt;
-
-&lt;body class=&quot;min-h-screen selection:bg-emerald-500 selection:text-white&quot;&gt;
-
-
-
-  &lt;!-- MINIMALIST STATUS TOAST --&gt;
-
-  &lt;div id=&quot;statusToast&quot; class=&quot;fixed top-16 left-1/2 -translate-x-1/2 z-[110] hidden px-5 py-2.5 rounded-xl font-bold text-sm shadow-2xl transition-all&quot;&gt;&lt;/div&gt;
-
-
-
-  &lt;!-- LOGIN SCREEN --&gt;
-
-  &lt;section id=&quot;loginScreen&quot; class=&quot;fixed inset-0 z-50 bg-slate-950 flex flex-col items-center justify-center p-4 overflow-y-auto&quot;&gt;
-
-    &lt;div class=&quot;w-full max-w-sm bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl space-y-5&quot;&gt;
-
-      &lt;div class=&quot;flex flex-col items-center text-center space-y-2&quot;&gt;
-
-        &lt;div class=&quot;w-28 h-28 mx-auto mb-2 overflow-hidden bg-transparent&quot;&gt;
-
-          &lt;img src=&quot;ACT%20Master%20App%20Icon.png&quot; alt=&quot;ACT&quot; class=&quot;w-full h-full object-contain drop-shadow-lg&quot; /&gt;
-
-        &lt;/div&gt;
-
-        &lt;div&gt;
-
-          &lt;h1 class=&quot;text-lg font-extrabold text-white tracking-tight&quot;&gt;ACT&lt;/h1&gt;
-
-          &lt;p class=&quot;text-xs text-slate-400&quot;&gt;Sign in with your username and password&lt;/p&gt;
-
-        &lt;/div&gt;
-
-      &lt;/div&gt;
-
-
+  <!-- LOGIN SCREEN -->
+  <section id="loginScreen" class="fixed inset-0 z-50 bg-slate-950 flex flex-col items-center justify-center p-4 overflow-y-auto">
+    <div class="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl space-y-5">
+      <div class="flex flex-col items-center text-center space-y-2">
+        <div class="w-28 h-28 mx-auto mb-2 overflow-hidden bg-transparent">
+          <img src="ACT%20Master%20App%20Icon.png" alt="ACT" class="w-full h-full object-contain drop-shadow-lg" />
+        </div>
+        <div>
+          <h1 class="text-lg font-extrabold text-white tracking-tight">ACT</h1>
+          <p class="text-xs text-slate-400">Sign in with your username and password</p>
+        </div>
+      </div>
 
       <form onsubmit="handleLoginSubmit(event)" class="space-y-4">
-
         <div>
-
           <label for="loginUsernameInput" class="block text-xs font-bold text-slate-300 mb-1.5">Username</label>
-
           <input
-
             type="text"
-
             id="loginUsernameInput"
-
             autocomplete="username"
-
             autocapitalize="none"
-
             autocorrect="off"
-
             spellcheck="false"
-
             placeholder="e.g. JD214"
-
             required
-
             class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-3 text-sm font-mono font-semibold text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
-
           />
-
         </div>
-
-
 
         <div>
-
           <div class="flex items-center justify-between mb-1.5">
-
             <label for="loginPasswordInput" class="text-xs font-bold text-slate-300">Password</label>
-
           </div>
-
           <div class="flex gap-2">
-
             <input
-
               type="password"
-
               id="loginPasswordInput"
-
               autocomplete="current-password"
-
               placeholder="Enter password"
-
               required
-
               class="flex-1 min-w-0 bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-3 text-sm font-semibold text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
-
             />
-
             <button
-
               type="button"
-
               id="btnToggleLoginPwdVis"
-
               onclick="toggleLoginPasswordVisibility()"
-
               class="px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-xs font-semibold shrink-0 transition"
-
             >
-
               Show
-
             </button>
-
           </div>
-
         </div>
-
-
 
         <div id="loginErrorMsg" class="hidden p-2.5 rounded-xl bg-red-950/90 border border-red-500/60 text-red-200 text-xs font-semibold text-center">
-
           Invalid username or password.
-
         </div>
-
-
 
         <label class="flex items-center justify-between gap-2 px-1 py-0.5 cursor-pointer select-none">
-
           <span class="flex items-center gap-2 text-xs font-semibold text-slate-300">
-
             <input type="checkbox" id="loginKeepSignedIn" checked class="w-4 h-4 accent-emerald-500 rounded cursor-pointer" />
-
             Keep me signed in on this device
-
           </span>
-
         </label>
 
-
-
         <button id="loginSubmitBtn" type="submit" class="w-full py-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] disabled:opacity-60 text-white font-bold text-xs shadow-lg shadow-emerald-600/20 transition cursor-pointer">
-
           Sign In
-
         </button>
-
       </form>
 
-
-
       <div id="loginRestoringMsg" class="hidden py-4 text-center space-y-2.5">
-
         <div class="w-6 h-6 mx-auto border-2 border-emerald-400 border-t-transparent rounded-full animate-spin"></div>
-
         <p class="text-xs font-semibold text-emerald-300">Signing you back in...</p>
-
       </div>
-
     </div>
+  </section>
 
-  &lt;/section&gt;
-
-
-
-  &lt;!-- TOP-LEFT SLIDE-OUT MENU DRAWER --&gt;
-
-  &lt;div id=&quot;sideMenuBackdrop&quot; onclick=&quot;closeSideMenu()&quot; class=&quot;fixed inset-0 z-50 hidden bg-black/70 backdrop-blur-sm transition-opacity&quot;&gt;&lt;/div&gt;
-
-  &lt;aside id=&quot;sideMenuDrawer&quot; class=&quot;fixed top-0 left-0 bottom-0 z-50 w-72 max-w-[85vw] bg-slate-900 border-r border-slate-800 shadow-2xl transform -translate-x-full transition-transform duration-200 ease-out flex flex-col justify-between&quot;&gt;
-
-    &lt;div class=&quot;p-4 space-y-5 overflow-y-auto custom-scroll&quot;&gt;
-
-      &lt;!-- Drawer Header --&gt;
-
-      &lt;div class=&quot;flex items-center justify-between border-b border-slate-800 pb-3&quot;&gt;
-
-        &lt;div class=&quot;flex items-center gap-2.5&quot;&gt;
-
-          &lt;div class=&quot;w-10 h-10 shrink-0 overflow-hidden bg-transparent&quot;&gt;
-
-            &lt;img src=&quot;ACT%20Master%20App%20Icon.png&quot; alt=&quot;ACT&quot; class=&quot;w-full h-full object-contain drop-shadow&quot; /&gt;
-
-          &lt;/div&gt;
-
-          &lt;div&gt;
-
-            &lt;h2 id=&quot;drawerUserName&quot; class=&quot;text-sm font-bold text-white leading-tight&quot;&gt;ACT&lt;/h2&gt;
-
-            &lt;p id=&quot;drawerUserRole&quot; class=&quot;text-[11px] text-emerald-400 font-semibold&quot;&gt;Crew Member&lt;/p&gt;
-
-          &lt;/div&gt;
-
-        &lt;/div&gt;
-
-        &lt;button onclick=&quot;closeSideMenu()&quot; class=&quot;p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white text-xs font-bold&quot;&gt;✕&lt;/button&gt;
-
-      &lt;/div&gt;
-
-
+  <!-- TOP-LEFT SLIDE-OUT MENU DRAWER -->
+  <div id="sideMenuBackdrop" onclick="closeSideMenu()" class="fixed inset-0 z-50 hidden bg-black/70 backdrop-blur-sm transition-opacity"></div>
+  <aside id="sideMenuDrawer" class="fixed top-0 left-0 bottom-0 z-50 w-72 max-w-[85vw] bg-slate-900 border-r border-slate-800 shadow-2xl transform -translate-x-full transition-transform duration-200 ease-out flex flex-col justify-between">
+    <div class="p-4 space-y-5 overflow-y-auto custom-scroll">
+      <!-- Drawer Header -->
+      <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+        <div class="flex items-center gap-2.5">
+          <div class="w-10 h-10 shrink-0 overflow-hidden bg-transparent">
+            <img src="ACT%20Master%20App%20Icon.png" alt="ACT" class="w-full h-full object-contain drop-shadow" />
+          </div>
+          <div>
+            <h2 id="drawerUserName" class="text-sm font-bold text-white leading-tight">ACT</h2>
+            <p id="drawerUserRole" class="text-[11px] text-emerald-400 font-semibold">Crew Member</p>
+          </div>
+        </div>
+        <button onclick="closeSideMenu()" class="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white text-xs font-bold">✕</button>
+      </div>
 
       <!-- Features / Modules List -->
-
       <div class="space-y-1">
-
         <p class="px-3 text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Features</p>
-
         <button id="menuFeatReceipts" onclick="selectMenuFeature('receipts')" class="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-bold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 transition">
-
           <span class="flex items-center gap-2.5">
-
             <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 14l6-6m-5.5.5h.01m4.99 5h.01M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16l3.5-2 3.5 2 3.5-2 3.5 2z"/></svg>
-
             Receipts &amp; Reconciler
-
           </span>
-
         </button>
-
-
 
         <button id="menuFeatBlueprints" onclick="selectMenuFeature('blueprints')" class="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-300 hover:bg-slate-800 hover:text-white transition">
-
           <span class="flex items-center gap-2.5">
-
             <svg class="w-4 h-4 text-sky-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 20l-5.447-2.724A1 1 0 013 16.382V5.618a1 1 0 011.447-.894L9 7m0 13l6-3m-6 3V7m6 10l4.553 2.276A1 1 0 0021 18.382V7.618a1 1 0 00-.553-.894L15 4m0 13V4m0 0L9 7"/></svg>
-
             Blueprints
-
           </span>
-
         </button>
-
-
 
         <button id="menuFeatMyPersonalCard" onclick="openMyPersonalCardView()" class="hidden w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-300 hover:bg-slate-800 hover:text-white transition">
-
           <span class="flex items-center gap-2.5">
-
             <svg class="w-4 h-4 text-emerald-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z"/></svg>
-
             <span id="menuMyCardLabel">My Personal Card</span>
-
           </span>
-
         </button>
-
-
 
         <button id="menuFeatForms" onclick="selectMenuFeature('forms')" class="hidden w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-300 hover:bg-slate-800 hover:text-white transition">
-
           <span class="flex items-center gap-2.5">
-
             <svg class="w-4 h-4 text-emerald-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/></svg>
-
             Field Forms (PDF)
-
           </span>
-
         </button>
-
-
 
         <button id="menuFeatTimecards" onclick="selectMenuFeature('timecards')" class="hidden w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-300 hover:bg-slate-800 hover:text-white transition">
-
           <span class="flex items-center gap-2.5">
-
             <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
-
             Time Cards
-
           </span>
-
         </button>
-
-
 
         <button id="menuFeatPmPortal" onclick="selectMenuFeature('pm_portal')" class="hidden w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-300 hover:bg-slate-800 hover:text-white transition">
-
           <span class="flex items-center gap-2.5">
-
             <svg class="w-4 h-4 text-indigo-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/></svg>
-
             PM Project Hub
-
           </span>
-
         </button>
-
       </div>
-
-
 
       <!-- Admin Pages -->
-
       <div id="drawerAdminSection" class="hidden space-y-1 border-t border-slate-800 pt-4">
-
         <p class="px-3 text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Admin Pages</p>
 
-
-
         <div id="adminCcReceiptsGroup" class="space-y-1">
-
           <button id="adminCcReceiptsToggleBtn" type="button" onclick="toggleAdminCcReceiptsMenu()" aria-expanded="false"
-
             class="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition">
-
             <span class="truncate text-left">Credit Card Receipts</span>
-
             <svg id="adminCcReceiptsChevron" class="w-3.5 h-3.5 shrink-0 opacity-75 transition-transform duration-200" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
-
               <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"/>
-
             </svg>
-
           </button>
-
           <div id="adminCcReceiptsSubmenu" class="hidden pl-2.5 ml-3 border-l border-slate-700/70 space-y-1">
-
             <button id="navAdmin_batch_receipts" onclick="openAdminPage('batch_receipts')" class="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition">
-
               Batch Upload Receipts
-
             </button>
-
             <button id="navAdmin_statement_csv" onclick="openAdminPage('statement_csv')" class="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition">
-
               Upload Statement CSV
-
             </button>
-
             <button id="navAdmin_reconcile" onclick="openAdminPage('reconcile')" class="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition">
-
               Statement Reconciler
-
             </button>
-
             <button id="navAdmin_export_csv" onclick="openAdminPage('export_csv')" class="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition">
-
               Export Sage / CSV
-
             </button>
-
           </div>
-
         </div>
-
-
 
         <button id="navAdmin_employees" onclick="openAdminPage('employees')" class="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition">
-
           Employees &amp; Cards
-
         </button>
-
         <button id="navAdmin_jobs" onclick="openAdminPage('jobs')" class="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition">
-
           Jobs &amp; Cost Codes
-
         </button>
-
-
 
         <div id="drawerOptionsSection" class="hidden space-y-1">
-
           <button id="adminCloudToolsToggleBtn" type="button" onclick="toggleAdminCloudToolsMenu()" aria-expanded="false"
-
             class="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition">
-
             <span class="truncate text-left">Cloud, Sage &amp; OCR Tools</span>
-
             <svg id="adminCloudToolsChevron" class="w-3.5 h-3.5 shrink-0 opacity-75 transition-transform duration-200" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
-
               <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"/>
-
             </svg>
-
           </button>
-
           <div id="adminCloudToolsSubmenu" class="hidden pl-2.5 ml-3 border-l border-slate-700/70 space-y-1">
-
             <button id="navAdmin_supabase_sage" onclick="openAdminPage('supabase_sage')" class="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition">
-
               <span>Supabase &amp; Sage Sync</span>
-
               <span id="drawerSbStatus" class="text-[10px] text-amber-400 font-mono">Local</span>
-
             </button>
-
             <button id="navAdmin_dropbox_setup" onclick="openAdminPage('dropbox_setup')" class="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition">
-
               <span>Dropbox Blueprints Setup</span>
-
               <span id="drawerDbxBpStatus" class="text-[10px] text-amber-400 font-mono">Setup</span>
-
             </button>
-
             <button id="navAdmin_ocr_key" onclick="openAdminPage('ocr_key')" class="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left text-slate-300 hover:bg-slate-800 hover:text-white transition">
-
               <span>OCR Proxy Status</span>
-
               <span id="drawerKeyStatus" class="text-[10px] text-emerald-400 font-mono font-bold">Proxy</span>
-
             </button>
-
           </div>
-
         </div>
-
       </div>
-
     </div>
-
-
 
     <!-- Drawer Footer -->
-
     <div class="p-4 border-t border-slate-800 space-y-2">
-
       <button onclick="openChangePasswordModal(false)" class="w-full py-2 px-3 rounded-xl bg-slate-950 hover:bg-slate-800 text-slate-300 hover:text-white border border-slate-700 font-semibold text-xs transition">
-
         Change Password
-
       </button>
-
       <button onclick="closeSideMenu(); logoutUser();" class="w-full py-2.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 font-bold text-xs transition">
-
         Switch User / Log Out
-
       </button>
-
     </div>
+  </aside>
 
-  &lt;/aside&gt;
-
-
-
-  &lt;!-- CLEAN SINGLE-ROW TOP BAR --&gt;
-
-  &lt;header class=&quot;sticky top-0 z-40 bg-slate-900/95 backdrop-blur border-b border-slate-800 px-3 py-2.5&quot;&gt;
-
-    &lt;div class=&quot;max-w-5xl mx-auto flex items-center justify-between gap-2&quot;&gt;
-
-      &lt;div class=&quot;flex items-center gap-2.5 min-w-0&quot;&gt;
-
-        &lt;button onclick=&quot;openSideMenu()&quot; aria-label=&quot;Open Menu&quot; class=&quot;p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 shadow-sm active:scale-95 transition flex items-center gap-1.5 shrink-0&quot;&gt;
-
-          &lt;svg class=&quot;w-5 h-5 text-emerald-400&quot; fill=&quot;none&quot; stroke=&quot;currentColor&quot; stroke-width=&quot;2.2&quot; viewBox=&quot;0 0 24 24&quot;&gt;
-
-            &lt;path stroke-linecap=&quot;round&quot; stroke-linejoin=&quot;round&quot; d=&quot;M4 6h16M4 12h16M4 18h16&quot; /&gt;
-
-          &lt;/svg&gt;
-
-          &lt;span class=&quot;text-xs font-bold pr-0.5&quot;&gt;Menu&lt;/span&gt;
-
-        &lt;/button&gt;
-
-        &lt;span id=&quot;topBarPageTitle&quot; class=&quot;text-xs font-bold text-slate-300 truncate&quot;&gt;Receipts&lt;/span&gt;
-
-      &lt;/div&gt;
-
-
+  <!-- CLEAN SINGLE-ROW TOP BAR -->
+  <header class="sticky top-0 z-40 bg-slate-900/95 backdrop-blur border-b border-slate-800 px-3 py-2.5">
+    <div class="max-w-5xl mx-auto flex items-center justify-between gap-2">
+      <div class="flex items-center gap-2.5 min-w-0">
+        <button onclick="openSideMenu()" aria-label="Open Menu" class="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 shadow-sm active:scale-95 transition flex items-center gap-1.5 shrink-0">
+          <svg class="w-5 h-5 text-emerald-400" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h16" />
+          </svg>
+          <span class="text-xs font-bold pr-0.5">Menu</span>
+        </button>
+        <span id="topBarPageTitle" class="text-xs font-bold text-slate-300 truncate">Receipts</span>
+      </div>
 
       <div class="flex items-center gap-2 shrink-0">
-
         <div class="flex items-center gap-2 bg-slate-800/90 border border-slate-700 rounded-xl px-3 py-1.5">
-
           <span id="topBarStatusDot" class="w-2 h-2 rounded-full bg-emerald-400"></span>
-
           <span id="topBarUserName" class="text-xs font-bold text-white">Not Signed In</span>
-
         </div>
-
         <button onclick="logoutUser()" title="Switch User / Log Out" class="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-300 hover:text-white border border-slate-700 text-xs font-bold transition">
-
           Switch User
-
         </button>
-
       </div>
-
     </div>
+  </header>
 
-  &lt;/header&gt;
-
-
-
-  &lt;!-- MAIN WORKSPACE --&gt;
-
-  &lt;main class=&quot;max-w-5xl mx-auto px-3 pt-3 pb-8&quot;&gt;
-
-
+  <!-- MAIN WORKSPACE -->
+  <main class="max-w-5xl mx-auto px-3 pt-3 pb-8">
 
     <!-- FIELD FORMS MODULE (CREW FILLER + ADMIN TEMPLATE MAPPER) -->
-
     <section id="viewOtherModule" class="hidden space-y-4">
-
       <div id="otherModulePlaceholderCard" class="hidden max-w-md mx-auto bg-slate-800 border border-slate-700 rounded-2xl p-6 text-center space-y-3">
-
         <div class="w-14 h-14 mx-auto overflow-hidden bg-transparent">
-
           <img src="ACT%20Master%20App%20Icon.png" alt="ACT" class="w-full h-full object-contain drop-shadow" />
-
         </div>
-
         <h2 id="otherModuleTitle" class="text-base font-bold text-white">Module</h2>
-
         <p class="text-xs text-slate-400 leading-relaxed">Select an option from the top-left menu to return to your workspace.</p>
-
         <button onclick="selectMenuFeature('receipts')" class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition">
-
           Return to Receipts &amp; Reconciler
-
         </button>
-
       </div>
 
-
-
       <!-- ACTIVE FIELD FORMS WORKSPACE -->
-
       <div id="fieldFormsWorkspace" class="space-y-4">
-
         <div class="flex flex-wrap items-center justify-between gap-2 bg-slate-800 border border-slate-700 rounded-2xl p-3.5">
-
           <div>
-
             <h1 class="text-sm font-bold text-white">Field Forms &amp; PDF Signer</h1>
-
             <p class="text-[11px] text-slate-400">Select a form to fill out, sign, and email a completed PDF copy.</p>
-
           </div>
-
           <div class="flex items-center gap-2">
-
             <button onclick="showFormsSubView('list')" id="btnFormsListTab" class="px-3 py-1.5 rounded-xl bg-emerald-600 text-white font-bold text-xs shadow">
-
               Available Forms
-
             </button>
-
             <button onclick="showFormsSubView('admin_builder')" id="btnFormsAdminTab" class="hidden px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-700 text-indigo-300 border border-indigo-500/40 font-bold text-xs">
-
               + Upload / Map PDF Template
-
             </button>
-
           </div>
-
         </div>
-
-
 
         <!-- SUBVIEW 1: SELECT A PDF FORM LIST + RECENT SUBMISSIONS -->
-
         <div id="formsSubView_list" class="grid grid-cols-1 md:grid-cols-2 gap-4">
-
           <div class="bg-slate-800 border border-slate-700 rounded-2xl p-4 space-y-3">
-
             <div class="flex items-center justify-between">
-
               <h2 class="text-xs font-bold uppercase tracking-wider text-emerald-400">Select a PDF Form to Fill Out</h2>
-
               <button onclick="loadFormTemplatesFromSupabase()" class="text-[11px] text-slate-400 hover:text-white">↻ Refresh</button>
-
             </div>
-
             <div id="availableFormsList" class="space-y-2"></div>
-
           </div>
-
-
 
           <div class="bg-slate-800 border border-slate-700 rounded-2xl p-4 space-y-3">
-
             <h2 class="text-xs font-bold uppercase tracking-wider text-slate-400">Recently Completed PDFs</h2>
-
             <div id="completedFormsList" class="space-y-2 max-h-96 overflow-y-auto custom-scroll"></div>
-
           </div>
-
         </div>
 
-
-
         <!-- SUBVIEW 2: USER FORM FILLER, SIGNATURE PAD & EMAIL SENDER -->
-
         <div id="formsSubView_filler" class="hidden max-w-xl mx-auto bg-slate-800 border border-slate-700 rounded-2xl p-5 space-y-4">
-
           <div class="flex items-center justify-between border-b border-slate-700 pb-3">
-
             <div>
-
               <span class="text-[10px] font-bold uppercase tracking-wider text-emerald-400">Filling PDF Copy</span>
-
               <h2 id="fillerFormTitle" class="text-base font-bold text-white">--</h2>
-
             </div>
-
             <button onclick="showFormsSubView('list')" class="px-3 py-1.5 rounded-xl bg-slate-900 text-slate-300 hover:text-white text-xs font-bold border border-slate-700">
-
               ← Back
-
             </button>
-
           </div>
-
-
 
           <div id="fillerDynamicInputs" class="space-y-3.5"></div>
 
-
-
           <div class="p-3.5 rounded-xl bg-slate-900 border border-slate-700 space-y-2">
-
             <label class="block text-xs font-bold text-emerald-300">Email Completed PDF To:</label>
-
             <input type="email" id="fillerRecipientEmail" placeholder="recipient@company.com" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-emerald-500" />
-
             <p class="text-[11px] text-slate-400">Generates a flattened PDF copy with your inputs and signatures stamped directly onto the form.</p>
-
           </div>
-
-
 
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2">
-
             <button type="button" id="btnGenerateAndEmailPdf" onclick="generateAndSendFilledPdf('share_or_email')" class="py-3.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-lg transition cursor-pointer">
-
               ✉ Complete &amp; Email PDF
-
             </button>
-
             <button type="button" onclick="generateAndSendFilledPdf('download_only')" class="py-3.5 px-4 rounded-xl bg-slate-700 hover:bg-slate-600 text-white font-bold text-xs border border-slate-600 transition cursor-pointer">
-
               ⬇ Save &amp; Download PDF Copy
-
             </button>
-
           </div>
-
         </div>
 
-
-
         <!-- SUBVIEW 3: ADMIN PDF TEMPLATE UPLOADER & VISUAL/AI FIELD MAPPER -->
-
         <div id="formsSubView_admin_builder" class="hidden grid grid-cols-1 lg:grid-cols-12 gap-4">
-
           <div class="lg:col-span-5 bg-slate-800 border border-slate-700 rounded-2xl p-4 space-y-4 h-fit">
-
             <div class="flex items-center justify-between border-b border-slate-700 pb-2.5">
-
               <h2 class="text-sm font-bold text-white">1. Upload Blank PDF &amp; Configure</h2>
-
               <button onclick="resetTemplateBuilder()" class="text-[11px] text-slate-400 hover:text-white">Reset</button>
-
             </div>
-
-
 
             <div class="space-y-3">
-
               <div>
-
                 <label class="block text-xs font-bold text-slate-300 mb-1">Select Blank PDF File</label>
-
                 <input type="file" id="adminPdfTemplateFile" accept="application/pdf" onchange="handleAdminTemplatePdfUpload(event)" class="w-full text-xs text-slate-300 file:mr-3 file:py-2 file:px-3 file:rounded-xl file:border-0 file:text-xs file:font-bold file:bg-indigo-600 file:text-white hover:file:bg-indigo-500 cursor-pointer" />
-
               </div>
 
-
-
               <div>
-
                 <label class="block text-xs font-bold text-slate-300 mb-1">Form Name / Title</label>
-
                 <input type="text" id="adminTemplateTitle" placeholder="e.g. Daily Pre-Pour Checklist" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-semibold" />
-
               </div>
-
-
 
               <div>
-
                 <label class="block text-xs font-bold text-slate-300 mb-1">Default Email Recipient (Optional)</label>
-
                 <input type="email" id="adminTemplateEmail" placeholder="office@company.com" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono" />
-
               </div>
-
             </div>
-
-
 
             <div class="border-t border-slate-700 pt-3 space-y-2.5">
-
               <div class="flex items-center justify-between">
-
                 <span class="text-xs font-bold text-emerald-400">2. Map Form Inputs</span>
-
                 <span id="builderFieldCountBadge" class="text-[11px] text-slate-400 font-mono">0 fields</span>
-
               </div>
-
               <p class="text-[11px] text-slate-400 leading-relaxed">
-
                 Click <strong>✨ AI Auto-Detect Inputs</strong> to scan the current page for blank lines/boxes, OR <strong>tap directly on the PDF preview</strong> on the right to drop a field pin where text or a signature should be stamped.
-
               </p>
-
               <button type="button" id="btnAiScanFormFields" onclick="aiAutoDetectPdfFormFields()" class="w-full py-2.5 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow transition">
-
                 ✨ AI Auto-Detect Inputs on This Page
-
               </button>
-
             </div>
-
-
 
             <div id="adminMappedFieldsList" class="space-y-2 max-h-80 overflow-y-auto custom-scroll pr-1"></div>
 
-
-
             <button type="button" id="btnSaveFormTemplate" onclick="saveAdminPdfTemplate()" class="w-full py-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-lg transition">
-
               💾 Save &amp; Publish PDF Template
-
             </button>
-
           </div>
-
-
 
           <div class="lg:col-span-7 bg-slate-800 border border-slate-700 rounded-2xl p-4 space-y-3">
-
             <div class="flex flex-wrap items-center justify-between gap-2">
-
               <div>
-
                 <span class="text-xs font-bold text-slate-200">Interactive PDF Mapper</span>
-
                 <p class="text-[11px] text-emerald-400">Tap empty space to add a field • Drag any pin to move its exact placement</p>
-
               </div>
-
-
 
               <div class="flex items-center gap-1.5">
-
                 <button type="button" onclick="adjustBuilderZoom(-0.25)" class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-700 text-white text-xs font-bold border border-slate-700">−</button>
-
                 <span id="builderZoomIndicator" onclick="resetBuilderZoom()" class="cursor-pointer text-xs font-mono font-bold text-emerald-400 min-w-[46px] text-center" title="Click to reset zoom">100%</span>
-
                 <button type="button" onclick="adjustBuilderZoom(0.25)" class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-700 text-white text-xs font-bold border border-slate-700">+</button>
 
-
-
                 <span class="text-slate-600 px-1">|</span>
-
                 <button type="button" onclick="changeBuilderPdfPage(-1)" class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-700 text-white text-xs font-bold border border-slate-700">◀</button>
-
                 <span id="builderPageIndicator" class="text-xs font-mono text-slate-300">P. 1/1</span>
-
                 <button type="button" onclick="changeBuilderPdfPage(1)" class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-700 text-white text-xs font-bold border border-slate-700">▶</button>
-
               </div>
-
             </div>
-
-
 
             <div id="pdfBuilderViewport" class="relative w-full bg-slate-950 border border-slate-700 rounded-xl overflow-auto custom-scroll max-h-[75vh] min-h-[440px] p-2">
-
               <div id="pdfCanvasWrapper" class="relative inline-block select-none origin-top-left">
-
                 <canvas id="pdfBuilderCanvas" onclick="handlePdfCanvasTap(event)" class="block cursor-crosshair"></canvas>
-
                 <div id="pdfOverlayPinsContainer" class="absolute inset-0 pointer-events-none"></div>
-
               </div>
-
             </div>
-
           </div>
-
         </div>
-
       </div>
-
     </section>
-
-
 
     <!-- PROJECT MANAGER PORTAL (Dynamically rendered by pm-hub-roles.js) -->
-
     <section id="viewPmPortal" class="hidden space-y-4"></section>
 
-
-
     <!-- CREW VIEW: SINGLE OR MULTI-RECEIPT CAPTURE & BLIND OCR -->
-
     <section id="viewCrew" class="max-w-md mx-auto space-y-4">
-
       <div class="bg-slate-800 border border-slate-700 rounded-2xl p-4 flex items-center justify-between">
-
         <div>
-
           <p class="text-xs text-slate-400">Employee</p>
-
           <h1 id="crewHeaderName" class="text-base font-bold text-white">--</h1>
-
         </div>
-
         <div class="text-right">
-
           <p class="text-xs text-slate-400">Card</p>
-
           <span id="crewHeaderCard" class="font-mono text-sm font-bold text-emerald-400">•••• ----</span>
-
         </div>
-
       </div>
-
-
 
       <!-- Missing Receipt Alert -->
-
       <div id="crewMissingAlert" class="hidden bg-red-950/80 border border-red-500/50 rounded-2xl p-3.5">
-
         <p class="text-xs font-bold text-red-300 uppercase">Missing Receipt Needed</p>
-
         <div id="crewMissingText" class="text-xs text-red-100 mt-1.5 space-y-1.5"></div>
-
       </div>
-
-
 
       <!-- Receipt Capture Card -->
-
       <div class="bg-slate-800 border border-slate-700 rounded-2xl p-4 space-y-4">
-
         <input type="file" id="cameraInput" accept="image/*" capture="environment" class="hidden" onchange="handleCrewSingleFile(event)" />
-
         <input type="file" id="singleFileInput" accept="image/*,application/pdf,.heic,.heif" class="hidden" onchange="handleCrewSingleFile(event)" />
 
-
-
         <div id="captureButtonsGrid" class="grid grid-cols-2 gap-3">
-
           <button type="button" onclick="document.getElementById('cameraInput').click()" class="flex flex-col items-center justify-center gap-1.5 py-4 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white font-bold text-xs shadow transition">
-
             <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-
               <path stroke-linecap="round" stroke-linejoin="round" d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z"/>
-
               <path stroke-linecap="round" stroke-linejoin="round" d="M15 13a3 3 0 11-6 0 3 3 0 016 0z"/>
-
             </svg>
-
             <span>Take Picture</span>
-
           </button>
-
-
 
           <button type="button" onclick="document.getElementById('singleFileInput').click()" class="flex flex-col items-center justify-center gap-1.5 py-4 px-3 rounded-xl bg-slate-700 hover:bg-slate-600 active:scale-[0.99] text-slate-100 font-bold text-xs border border-slate-600 transition">
-
             <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-
               <path stroke-linecap="round" stroke-linejoin="round" d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13"/>
-
             </svg>
-
             <span>Choose Receipt</span>
-
           </button>
-
         </div>
-
-
 
         <!-- Inspection & OCR Verification Box -->
-
         <div id="crewInspectionBox" class="hidden bg-slate-900 border border-slate-700 rounded-xl p-3 space-y-3">
-
           <div class="flex items-center justify-between gap-2">
-
             <span id="ocrStatusBadge" class="px-2.5 py-0.5 rounded text-[11px] font-bold bg-indigo-500/20 text-indigo-300 truncate">Scanning...</span>
-
             <div class="flex items-center gap-1.5 shrink-0">
-
               <button type="button" onclick="retryCurrentReceiptOcr()" class="px-2 py-1 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 font-semibold text-xs border border-indigo-500/40">Rescan</button>
-
               <button type="button" onclick="resetCrewFormInputs()" class="px-2 py-1 rounded-lg bg-red-950/60 hover:bg-red-900/70 text-red-300 font-semibold text-xs border border-red-500/30">Retake</button>
-
             </div>
-
           </div>
-
-
 
           <div id="crewStagedReceiptsContainer" class="space-y-4"></div>
-
         </div>
-
-
 
         <div class="space-y-3 pt-1">
-
           <div>
-
             <label class="block text-xs font-semibold text-slate-300 mb-1">Job Name <span class="text-emerald-400">(Required for Reconciliation)</span></label>
-
             <select id="crewJobSelect" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-3 text-xs text-white focus:outline-none focus:border-emerald-500"></select>
-
           </div>
-
-
 
           <div>
-
             <label class="block text-xs font-semibold text-slate-300 mb-1">Cost Code <span class="text-emerald-400">(Required for Reconciliation)</span></label>
-
             <select id="crewCostCodeSelect" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-3 text-xs text-white focus:outline-none focus:border-emerald-500"></select>
-
           </div>
-
-
 
           <button type="button" id="submitReceiptBtn" onclick="submitCrewReceipt()" disabled class="w-full py-4 rounded-xl bg-slate-700 text-slate-400 font-bold text-sm transition cursor-not-allowed">
-
             Take Picture to Submit
-
           </button>
-
         </div>
-
       </div>
-
-
 
       <!-- Crew History List -->
-
       <div class="bg-slate-800 border border-slate-700 rounded-2xl p-4 space-y-2.5">
-
         <div class="flex items-center justify-between">
-
           <h2 class="text-xs font-bold uppercase tracking-wider text-slate-400">My Uploaded Receipts</h2>
-
           <span class="text-[11px] text-slate-400">Tap item to inspect or edit</span>
-
         </div>
-
         <div id="crewHistoryList" class="space-y-2"></div>
-
       </div>
-
     </section>
 
-
-
     <!-- =================================================================== -->
-
     <!-- ADMIN DEDICATED PAGES                                               -->
-
     <!-- =================================================================== -->
-
     <section id="viewAdmin" class="hidden space-y-3">
 
-
-
       <!-- STALE / FAILED SAGE SYNC ALERT BANNER (ADMIN ONLY) -->
-
       <div id="adminSageStaleBanner" class="hidden"></div>
 
-
-
       <!-- PAGE 1: STATEMENT RECONCILER -->
-
       <div id="adminPage_reconcile" class="space-y-3">
-
         <!-- Responsive 5-Card KPI Grid (Mobile: Matched bar + 2x2 | Wide: 5-col row) -->
-
         <div id="reconcileKpiGrid">
-
           <button id="kpiCard_matched" type="button" onclick="setAdminFilter('matched')" class="act-kpi-matched text-left bg-slate-800 hover:bg-slate-700/80 border border-emerald-500/40 rounded-xl px-3 py-2.5 min-w-0 overflow-hidden transition">
-
             <div class="act-kpi-matched-meta">
-
               <span class="text-[11px] font-bold text-emerald-300 leading-tight truncate">Matched / Complete</span>
-
               <p id="kpiMatchedDollars" class="text-[11px] text-emerald-300/90 font-mono font-semibold mt-0.5 truncate">$0.00</p>
-
             </div>
-
             <p id="kpiMatchedCount" class="text-xl sm:text-2xl font-extrabold text-emerald-400 leading-none shrink-0">0</p>
-
           </button>
-
-
 
           <button id="kpiCard_unlinked_ready" type="button" onclick="setAdminFilter('unlinked_ready')" class="text-left bg-slate-800 hover:bg-slate-700/80 border border-amber-500/50 rounded-xl px-3 py-2.5 min-w-0 overflow-hidden flex flex-col justify-between gap-1.5 transition">
-
             <span class="text-[11px] font-bold text-amber-300 leading-tight truncate">Filled / Unlinked</span>
-
             <div class="flex items-baseline justify-between gap-1.5 min-w-0">
-
               <p id="kpiUnlinkedReadyCount" class="text-lg sm:text-xl font-extrabold text-amber-300 leading-none shrink-0">0</p>
-
               <p id="kpiUnlinkedReadyDollars" class="text-[11px] text-amber-200 font-mono font-semibold truncate">$0.00</p>
-
             </div>
-
           </button>
-
-
 
           <button id="kpiCard_linked_missing" type="button" onclick="setAdminFilter('linked_missing')" class="text-left bg-slate-800 hover:bg-slate-700/80 border border-sky-500/40 rounded-xl px-3 py-2.5 min-w-0 overflow-hidden flex flex-col justify-between gap-1.5 transition">
-
             <span class="text-[11px] font-bold text-sky-300 leading-tight truncate">Linked / Missing</span>
-
             <div class="flex items-baseline justify-between gap-1.5 min-w-0">
-
               <p id="kpiLinkedMissingCount" class="text-lg sm:text-xl font-extrabold text-sky-400 leading-none shrink-0">0</p>
-
               <p id="kpiLinkedMissingDollars" class="text-[11px] text-sky-300 font-mono font-semibold truncate">$0.00</p>
-
             </div>
-
           </button>
-
-
 
           <button id="kpiCard_missing" type="button" onclick="setAdminFilter('missing')" class="text-left bg-slate-800 hover:bg-slate-700/80 border border-red-500/40 rounded-xl px-3 py-2.5 min-w-0 overflow-hidden flex flex-col justify-between gap-1.5 transition">
-
             <span class="text-[11px] font-bold text-red-300 leading-tight truncate">Unmatched Stmts</span>
-
             <div class="flex items-baseline justify-between gap-1.5 min-w-0">
-
               <p id="kpiMissingCount" class="text-lg sm:text-xl font-extrabold text-red-400 leading-none shrink-0">0</p>
-
               <p id="kpiMissingDollars" class="text-[11px] text-red-300 font-mono font-semibold truncate">$0.00</p>
-
             </div>
-
           </button>
-
-
 
           <button id="kpiCard_unmatched_image" type="button" onclick="setAdminFilter('unmatched_image')" class="text-left bg-slate-800 hover:bg-slate-700/80 border border-indigo-500/40 rounded-xl px-3 py-2.5 min-w-0 overflow-hidden flex flex-col justify-between gap-1.5 transition">
-
             <span class="text-[11px] font-bold text-indigo-300 leading-tight truncate">Unmatched Images</span>
-
             <div class="flex items-baseline justify-between gap-1.5 min-w-0">
-
               <p id="kpiUnmatchedImgCount" class="text-lg sm:text-xl font-extrabold text-indigo-400 leading-none shrink-0">0</p>
-
               <p id="kpiUnmatchedImgDollars" class="text-[11px] text-indigo-300 font-mono font-semibold truncate">$0.00</p>
-
             </div>
-
           </button>
-
         </div>
-
-
 
         <!-- Active Filter Chip + Single-Row Action Bar -->
-
         <div class="flex flex-wrap items-center justify-between gap-2">
-
           <button id="adminActiveFilterChip" type="button" onclick="setAdminFilter('all')"
-
             class="hidden w-full sm:w-auto px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-500 text-white shadow transition text-center">
-
             Filtered • ✕ Show All
-
           </button>
 
-
-
           <div id="reconcileActionRow">
-
             <button type="button" onclick="pullFromSupabase(true)"
-
               class="h-9 px-2.5 sm:px-3 rounded-lg text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition truncate">
-
               ☁ Sync
-
             </button>
-
             <button id="btnRematchOpenReceipts" type="button" onclick="reconcileOpenReceiptsNow()"
-
               class="h-9 px-2.5 sm:px-3 rounded-lg text-xs font-bold bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/40 transition truncate">
-
               ⚡ Re-Match
-
             </button>
-
             <button id="btnRescanAllReceipts" type="button" onclick="rescanAndReconcileAllReceipts()"
-
               class="h-9 px-2.5 sm:px-3 rounded-lg text-xs font-bold bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/40 transition truncate">
-
               ↻ Rescan
-
             </button>
-
           </div>
-
         </div>
-
-
 
         <div id="reconcileRescanProgress" class="hidden p-3 rounded-xl bg-indigo-950/80 border border-indigo-500/50 text-xs text-indigo-200 font-semibold"></div>
 
-
-
         <div id="reconcileFeedContainer" class="space-y-2"></div>
-
       </div>
 
-
-
       <!-- PAGE 2: EMPLOYEES & CARDS (SAGE-SYNCED ROSTER) -->
-
       <div id="adminPage_employees" class="hidden max-w-xl mx-auto space-y-4">
-
         <div class="bg-slate-800 border border-slate-700 rounded-2xl p-5 space-y-4">
-
           <div class="flex items-start justify-between gap-2">
-
             <div>
-
               <h2 class="text-base font-bold text-white">Employees, Cards &amp; Access</h2>
-
               <p class="text-xs text-slate-400 mt-0.5">
-
                 Synced automatically from Sage 300 CRE every 15 minutes. Tap <strong>Edit</strong> to customize display names, user levels, 4-digit credit cards, active status, or reset a login password.
-
               </p>
-
             </div>
-
             <button type="button" onclick="pullFromSupabase(true)" class="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-700 text-emerald-400 border border-emerald-500/30 font-bold text-[11px] shrink-0 transition">
-
               ↻ Refresh
-
             </button>
-
           </div>
-
-
 
           <div id="adminEmpFilterPills" class="flex flex-wrap items-center gap-1.5"></div>
 
-
-
           <input
-
             type="text"
-
             id="adminEmpSearchInput"
-
             placeholder="Search by name, username, role, Sage ID, or card #..."
-
             oninput="handleAdminEmpSearchInput(this.value)"
-
             class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500"
-
           />
 
-
-
           <div class="space-y-2">
-
             <div class="flex items-center justify-between">
-
               <span class="text-xs font-bold text-slate-300">Employee Roster</span>
-
               <span id="rosterSummaryBadge" class="text-[11px] text-slate-400 font-semibold"></span>
-
             </div>
-
             <div class="max-h-[28rem] overflow-y-auto custom-scroll">
-
               <table class="w-full text-left border-collapse text-xs">
-
                 <thead>
-
                   <tr class="border-b border-slate-700 text-slate-400 uppercase text-[10px]">
-
                     <th class="py-2 px-2">Employee &amp; Username</th>
-
                     <th class="py-2 px-1.5">Card #</th>
-
                     <th class="py-2 px-1.5">Kiosk PIN</th>
-
                     <th class="py-2 px-2 text-right">Action</th>
-
                   </tr>
-
                 </thead>
-
                 <tbody id="rosterTableBody" class="divide-y divide-slate-700/60"></tbody>
-
               </table>
-
             </div>
-
           </div>
-
         </div>
-
       </div>
-
-
 
       <!-- PAGE 3: JOBS & COST CODES (SAGE-SYNCED + IN-APP MANAGEMENT) -->
-
       <div id="adminPage_jobs" class="hidden max-w-xl mx-auto space-y-4">
-
         <div class="bg-slate-800 border border-slate-700 rounded-2xl p-5 space-y-5">
-
           <div class="flex items-center justify-between gap-2">
-
             <div>
-
               <h2 class="text-base font-bold text-white">Jobs &amp; Cost Codes</h2>
-
               <p class="text-xs text-slate-400 mt-0.5">
-
                 Synced from Sage 300 CRE with protected in-app overrides. Create or edit jobs &amp; cost codes, toggle Active/Common status, or assign specific cost codes per job.
-
               </p>
-
             </div>
-
             <button onclick="openAdminPage('supabase_sage')" class="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-700 text-emerald-400 border border-emerald-500/30 font-bold text-[11px] shrink-0">
-
               ☁ Sync Status
-
             </button>
-
           </div>
-
-
 
           <div class="space-y-2.5">
-
             <div class="flex items-center justify-between gap-2">
-
               <h3 class="text-xs font-bold uppercase tracking-wider text-slate-300">Jobs</h3>
-
               <button type="button" onclick="openJobEditorModal(null)"
-
                 class="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] shadow transition">
-
                 + New Job
-
               </button>
-
             </div>
-
             <div id="adminJobsFilterToolbar" class="space-y-2 pt-1">
-
               <div class="flex flex-wrap items-center justify-between gap-1.5">
-
                 <div id="adminJobsFilterPills" class="flex flex-wrap items-center gap-1"></div>
-
               </div>
-
               <input
-
                 type="text"
-
                 id="adminJobsSearchInput"
-
                 placeholder="Search jobs by name, number, or PM..."
-
                 oninput="handleAdminJobSearchInput(this.value)"
-
                 class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
-
               />
-
             </div>
-
             <div id="adminJobsList" class="space-y-1.5 max-h-80 overflow-y-auto custom-scroll pt-1"></div>
-
           </div>
-
-
 
           <div class="border-t border-slate-700 pt-4 space-y-2.5">
-
             <div class="flex items-center justify-between gap-2">
-
               <div>
-
                 <h3 class="text-xs font-bold uppercase tracking-wider text-slate-300">Cost Codes</h3>
-
                 <span id="adminCostCodesCountBadge" class="text-[11px] font-mono text-emerald-400"></span>
-
               </div>
-
               <button type="button" onclick="openCostCodeEditorModal(null)"
-
                 class="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-[11px] shadow transition">
-
                 + New Cost Code
-
               </button>
-
             </div>
-
             <div class="space-y-2 pt-1">
-
               <div id="adminCostCodesFilterPills" class="flex flex-wrap items-center gap-1"></div>
-
               <input
-
                 type="text"
-
                 id="adminCostCodesSearchInput"
-
                 placeholder="Search cost codes by number or description..."
-
                 oninput="handleAdminCostCodeSearchInput(this.value)"
-
                 class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
-
               />
-
             </div>
-
             <div id="adminCostCodesList" class="space-y-1.5 max-h-80 overflow-y-auto custom-scroll pt-1"></div>
-
           </div>
-
         </div>
-
       </div>
-
-
 
       <!-- PAGE 4: UPLOAD STATEMENT CSV -->
-
       <div id="adminPage_statement_csv" class="hidden max-w-md mx-auto">
-
         <div class="bg-slate-800 border border-slate-700 rounded-2xl p-5 space-y-4">
-
           <div>
-
             <h2 class="text-base font-bold text-white">Upload Credit Card Statement (CSV)</h2>
-
             <p class="text-xs text-slate-400 mt-1">Assign the statement's billing month and year first. Every imported line is tagged with that month for reconciler folders and monthly exports.</p>
-
           </div>
-
-
 
           <div class="p-3.5 rounded-xl bg-slate-900 border border-slate-700 space-y-2.5">
-
             <label class="block text-xs font-bold text-emerald-300">Assigned Statement Month &amp; Year <span class="text-red-400">*</span></label>
-
             <div class="grid grid-cols-2 gap-2">
-
               <select id="statementUploadMonthSelect"
-
                 class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-semibold focus:outline-none focus:border-emerald-500">
-
                 <option value="">-- Select Month --</option>
-
                 <option value="01">January</option>
-
                 <option value="02">February</option>
-
                 <option value="03">March</option>
-
                 <option value="04">April</option>
-
                 <option value="05">May</option>
-
                 <option value="06">June</option>
-
                 <option value="07">July</option>
-
                 <option value="08">August</option>
-
                 <option value="09">September</option>
-
                 <option value="10">October</option>
-
                 <option value="11">November</option>
-
                 <option value="12">December</option>
-
               </select>
-
               <select id="statementUploadYearSelect"
-
                 class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-mono font-bold focus:outline-none focus:border-emerald-500">
-
               </select>
-
             </div>
-
             <p class="text-[11px] text-slate-400">Monthly CSV, Audit PDF, and ZIP exports filter strictly by this assigned statement month instead of transaction dates.</p>
-
           </div>
-
-
 
           <input type="file" id="statementFileDrop" accept="*" multiple class="hidden" onchange="handleStatementImport(event)" />
-
           <button type="button" onclick="triggerStatementCsvUpload()" class="w-full py-4 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow transition">
-
             Select Statement CSV File
-
           </button>
-
         </div>
-
       </div>
-
-
 
       <!-- PAGE 5: BATCH UPLOAD RECEIPTS -->
-
       <div id="adminPage_batch_receipts" class="hidden max-w-md mx-auto">
-
         <div class="bg-slate-800 border border-slate-700 rounded-2xl p-5 space-y-4">
-
           <div>
-
             <h2 class="text-base font-bold text-white">Batch Upload Receipts</h2>
-
             <p class="text-xs text-slate-400 mt-1">Scans each receipt image completely blind using OCR (splitting multi-receipt photos automatically), uploads photos to Supabase Storage if connected, and reconciles against statement lines.</p>
-
           </div>
-
           <input type="file" id="adminMultiFilesInput" accept="image/*,application/pdf,.heic,.heif" multiple class="hidden" onchange="handleReceiptBatchImport(event)" />
-
           <input type="file" id="adminFolderInput" webkitdirectory directory multiple class="hidden" onchange="handleReceiptBatchImport(event)" />
 
-
-
           <div class="grid grid-cols-2 gap-3">
-
             <button type="button" onclick="document.getElementById('adminMultiFilesInput').click()" class="py-4 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition">
-
               Select Multiple Files
-
             </button>
-
             <button type="button" onclick="document.getElementById('adminFolderInput').click()" class="py-4 px-3 rounded-xl bg-slate-700 hover:bg-slate-600 text-white font-bold text-xs border border-slate-600 shadow transition">
-
               Select Entire Folder
-
             </button>
-
           </div>
-
           <div id="importBatchStatus" class="text-xs text-emerald-400 font-semibold leading-relaxed"></div>
-
         </div>
-
       </div>
-
-
 
       <!-- PAGE 6: SUPABASE & SAGE 300 CRE AUTOMATIC SYNC -->
-
       <div id="adminPage_supabase_sage" class="hidden max-w-xl mx-auto space-y-4">
-
         <div class="bg-slate-800 border border-slate-700 rounded-2xl p-5 space-y-5">
-
           <div class="flex items-center justify-between">
-
             <div>
-
               <h2 class="text-base font-bold text-white">Supabase Cloud Database &amp; Storage</h2>
-
               <p class="text-xs text-slate-400 mt-0.5">Connect your Supabase project to sync employees, cards, Sage jobs, cost codes, and receipt images across all field devices with automatic IndexedDB offline fallback.</p>
-
             </div>
-
             <span id="supabaseConnBadge" class="text-[11px] font-mono px-2.5 py-1 rounded-lg bg-slate-900 text-amber-400 shrink-0">Local Mode</span>
-
           </div>
-
-
 
           <div class="space-y-3">
-
             <div>
-
               <label class="block text-xs font-semibold text-slate-300 mb-1">Supabase Project URL</label>
-
               <input type="text" id="sbUrlInput" placeholder="https://xyzcompany.supabase.co" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-emerald-500" />
-
             </div>
-
             <div>
-
               <label class="block text-xs font-semibold text-slate-300 mb-1">Supabase Publishable Key</label>
-
               <div class="flex gap-2">
-
                 <input type="password" id="sbKeyInput" placeholder="sb_publishable_..." class="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-emerald-500" />
-
                 <button type="button" onclick="toggleSbKeyVisibility()" id="btnToggleSbKeyVis" class="px-3 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-700 text-slate-300 border border-slate-700 text-xs font-semibold">Show</button>
-
               </div>
-
             </div>
-
-
 
             <div class="grid grid-cols-3 gap-2 pt-1">
-
               <button type="button" onclick="saveSupabaseCredentials()" class="col-span-2 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition">
-
                 Connect &amp; Sync Supabase
-
               </button>
-
               <button type="button" onclick="pullFromSupabase(true)" class="py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow transition">
-
                 ↻ Force Pull
-
               </button>
-
             </div>
-
             <div id="sbDiagnosticResult" class="text-xs"></div>
-
           </div>
-
-
 
           <div class="border-t border-slate-700 pt-5 space-y-2.5">
-
             <div class="flex items-center justify-between gap-2">
-
               <h3 class="text-sm font-bold text-emerald-400">Sage 300 CRE Automated Office Sync</h3>
-
               <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-900 text-slate-300 border border-slate-700">Every 15 min</span>
-
             </div>
-
             <p class="text-xs text-slate-400">
-
               Employees, active/closed jobs, and standard cost codes push automatically from the office PC into Supabase. Display nicknames, card assignments, custom roles, and in-app overrides stay preserved across syncs.
-
             </p>
-
             <div class="p-3 rounded-xl bg-slate-900 border border-slate-700 flex items-center justify-between gap-2">
-
               <div id="sageSyncStatusText" class="text-xs text-amber-300 font-semibold">Checking Sage sync status...</div>
-
               <button type="button" onclick="pullFromSupabase(true)" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-bold shrink-0">
-
                 Refresh
-
               </button>
-
             </div>
-
           </div>
-
         </div>
-
       </div>
-
-
 
       <!-- PAGE 7: SERVER-SIDE GEMINI OCR PROXY -->
-
       <div id="adminPage_ocr_key" class="hidden max-w-md mx-auto">
-
         <div class="bg-slate-800 border border-slate-700 rounded-2xl p-5 space-y-4">
-
           <div>
-
             <h2 class="text-base font-bold text-white">Server-Side Gemini OCR Proxy</h2>
-
             <p class="text-xs text-slate-400 mt-1">Verify live connectivity to the server-managed gemini-proxy Edge Function.</p>
-
           </div>
-
           <div class="p-3 rounded-xl bg-slate-900 border border-slate-700 flex items-center justify-between gap-2 text-xs">
-
             <span class="text-slate-400 shrink-0">Current Status:</span>
-
             <code id="pageKeyStatusText" class="text-emerald-300 font-mono font-bold text-right">Server-Managed Proxy Active (gemini-proxy)</code>
-
           </div>
-
           <div id="ocrProxyNoticeBox" class="p-3 rounded-xl bg-slate-950/80 border border-slate-800 text-xs text-slate-300 space-y-2.5">
-
             <div class="font-bold text-emerald-300">API Key Protected on Server</div>
-
             <p class="text-[11px] text-slate-400">
-
               Receipt OCR and PDF form mapping route through the <span class="font-mono text-sky-300">gemini-proxy</span> Supabase Edge Function.
-
               No Google API key is stored in the browser or on crew devices.
-
             </p>
-
             <p class="text-[11px] text-slate-400">
-
               To rotate keys or change AI models, update <span class="font-mono text-slate-200">GEMINI_API_KEY</span> or
-
               <span class="font-mono text-slate-200">GEMINI_OCR_MODELS</span> in <strong>Supabase Dashboard → Edge Functions → Secrets</strong>.
-
             </p>
-
             <button type="button" id="btnTestOcrProxy" onclick="testActiveKeyConnection()"
-
               class="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition">
-
               Test Server OCR Connection
-
             </button>
-
           </div>
-
           <div id="keyDiagnosticResult" class="text-xs"></div>
-
         </div>
-
       </div>
 
-
-
       <!-- PAGE 8: EXPORT MONTHLY AUDIT BINDER & SAGE CSV (mounted by receipts-export.js) -->
-
       <div id="adminPage_export_csv" class="hidden max-w-xl mx-auto"></div>
 
-
-
       <!-- PAGE 9: ADMIN DROPBOX BLUEPRINTS SETUP & GEMINI CALLOUT SCANNER -->
-
       <div id="adminPage_dropbox_setup" class="hidden max-w-xl mx-auto space-y-4">
-
         <div class="bg-slate-800 border border-slate-700 rounded-2xl p-5 space-y-4">
-
           <div class="flex items-start justify-between gap-2">
-
             <div>
-
               <h2 class="text-base font-bold text-white">Dropbox Blueprints Connection</h2>
-
               <p class="text-xs text-slate-400 mt-0.5">
-
                 Server-proxied read-only Dropbox connection locked strictly to
-
                 <code id="bpAdminLockedRootLabel" class="text-emerald-300 font-mono">/Current Jobs</code>.
-
               </p>
-
             </div>
-
             <span id="bpAdminConnBadge" class="text-[11px] font-mono px-2.5 py-1 rounded-lg bg-slate-900 text-amber-400 shrink-0">Not Connected</span>
-
           </div>
-
-
 
           <p id="bpAdminStatusInfo" class="text-[11px] text-slate-300 bg-slate-900/80 border border-slate-700 rounded-xl p-3"></p>
 
-
-
           <div id="bpAdminErrorBanner" class="hidden p-3 rounded-xl bg-red-950 border border-red-500 text-red-200 text-xs font-mono break-words"></div>
 
-
-
           <div>
-
             <label for="bpAdminClientIdInput" class="block text-xs font-bold text-slate-300 mb-1">Dropbox App Key (Client ID)</label>
-
             <input id="bpAdminClientIdInput" type="text" placeholder="Enter Dropbox App Key"
-
               class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-emerald-500" />
-
           </div>
-
-
 
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-
             <div class="p-3.5 rounded-xl bg-slate-900 border border-sky-500/40 space-y-2.5">
-
               <div class="flex items-center justify-between">
-
                 <span class="text-xs font-bold text-white">1. Direct Code Flow</span>
-
                 <span class="text-[10px] font-mono text-sky-300">Recommended</span>
-
               </div>
-
               <button id="bpAdminStartDirectAuthBtn" type="button"
-
                 class="w-full py-2 px-3 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs transition">
-
                 Step 1: Open Dropbox &amp; Get Code
-
               </button>
-
               <div class="flex items-center gap-1.5">
-
                 <input id="bpAdminDirectCodeInput" type="text" placeholder="Step 2: Paste code..."
-
                   class="flex-1 min-w-0 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-white font-mono focus:outline-none focus:border-emerald-500" />
-
                 <button id="bpAdminCompleteDirectBtn" type="button"
-
                   class="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shrink-0">
-
                   Connect
-
                 </button>
-
               </div>
-
             </div>
-
-
 
             <div class="p-3.5 rounded-xl bg-slate-900 border border-slate-700 space-y-2.5">
-
               <div class="flex items-center justify-between">
-
                 <span class="text-xs font-bold text-white">2. Hosted Redirect Flow</span>
-
                 <span class="text-[10px] font-mono text-slate-400">GitHub Pages</span>
-
               </div>
-
               <div class="flex items-center gap-1">
-
                 <input id="bpAdminRedirectUriInput" type="text" readonly
-
                   class="flex-1 min-w-0 bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-[10px] text-slate-300 font-mono" />
-
                 <button id="bpAdminCopyRedirectUriBtn" type="button"
-
                   class="px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white text-[10px] font-bold shrink-0">Copy</button>
-
               </div>
-
               <button id="bpAdminStartRedirectBtn" type="button"
-
                 class="w-full py-2 px-3 rounded-xl bg-slate-700 hover:bg-slate-600 text-white font-bold text-xs transition">
-
                 Authorize via Redirect URI
-
               </button>
-
             </div>
-
           </div>
-
-
 
           <!-- Blueprint Callout Auto-Scan & Gemini AI Settings -->
-
           <div class="p-3.5 rounded-xl bg-slate-900/90 border border-indigo-500/40 space-y-3">
-
             <div class="flex items-center justify-between gap-2">
-
               <div>
-
                 <div class="text-xs font-bold text-indigo-300">Blueprint Callout AI Scanner Settings</div>
-
                 <div class="text-[11px] text-slate-400 mt-0.5">
-
                   Synced across all devices via Supabase. Receipt OCR routes through the server-managed gemini-proxy waterfall.
-
                 </div>
-
               </div>
-
               <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 shrink-0">Admin Only</span>
-
             </div>
-
-
 
             <label class="flex items-start justify-between gap-3 p-2.5 rounded-lg bg-slate-950/70 border border-slate-800 cursor-pointer">
-
               <div class="min-w-0">
-
                 <div class="text-xs font-bold text-white">Auto-Scan Callout Links on First Open (All Users)</div>
-
                 <div class="text-[11px] text-slate-400 mt-0.5">
-
                   Automatically runs once per drawing page when opened for the first time by any user (Admin, PM, Supervisor, or Crew). Manual Re-Scan remains Admin-only.
-
                 </div>
-
               </div>
-
               <input id="bpAdminAutoScanToggle" type="checkbox" checked class="mt-0.5 w-4 h-4 accent-indigo-500 rounded shrink-0 cursor-pointer" />
-
             </label>
 
-
-
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-
               <div>
-
                 <label for="bpAdminGeminiModelSelect" class="block text-[11px] font-bold text-slate-300 mb-1">
-
                   Blueprint Callout Gemini Model
-
                 </label>
-
                 <select id="bpAdminGeminiModelSelect"
-
                   class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-semibold focus:outline-none focus:border-indigo-500">
-
                   <option value="auto">Auto (Gemini 4 Best Available)</option>
-
                   <option value="gemini-4-neon">Gemini 4 Neon (Flagship / Paid)</option>
-
                   <option value="gemini-4-carbon">Gemini 4 Carbon (High Reasoning / Paid)</option>
-
                   <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Fast &amp; Accurate)</option>
-
                   <option value="gemini-4-argon">Gemini 4 Argon (High Throughput)</option>
-
                   <option value="gemini-3.1-pro-preview">Gemini 3.1 Pro</option>
-
                   <option value="gemini-2.5-pro">Gemini 2.5 Pro</option>
-
                   <option value="gemini-3.8-flash">Gemini 3.8 Flash</option>
-
                 </select>
-
               </div>
-
-
 
               <div>
-
                 <label for="bpAdminScanModeSelect" class="block text-[11px] font-bold text-slate-300 mb-1">
-
                   Callout Detection Engine Mode
-
                 </label>
-
                 <select id="bpAdminScanModeSelect"
-
                   class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-semibold focus:outline-none focus:border-indigo-500">
-
                   <option value="combined">Vector + Gemini Vision (Highest Accuracy)</option>
-
                   <option value="hybrid">Vector First, Vision Fallback (Fastest)</option>
-
                   <option value="vision_only">Gemini Vision Only (All Tiles)</option>
-
                 </select>
-
               </div>
-
             </div>
-
           </div>
-
-
 
           <div class="flex items-center justify-between gap-2 pt-2 border-t border-slate-700">
-
             <button type="button" onclick="selectMenuFeature('blueprints')"
-
               class="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs transition">
-
               Open Blueprints Viewer
-
             </button>
-
             <button id="bpAdminDisconnectBtn" type="button"
-
               class="hidden px-3.5 py-2 rounded-xl bg-red-950/70 hover:bg-red-900 text-red-300 border border-red-500/40 font-bold text-xs transition">
-
               Disconnect Dropbox (Server)
-
             </button>
-
           </div>
-
         </div>
-
       </div>
-
     </section>
+  </main>
 
-  &lt;/main&gt;
+  <!-- MODAL FOR RECEIPT & OCR INSPECTION -->
+  <div id="appModal" class="fixed inset-0 z-[70] hidden bg-black/85 backdrop-blur-sm flex items-center justify-center p-3">
+    <div class="bg-slate-900 border border-slate-700 rounded-2xl max-w-xl w-full p-4 shadow-2xl space-y-3 max-h-[92vh] flex flex-col">
+      <div class="flex items-center justify-between border-b border-slate-800 pb-2.5 shrink-0">
+        <h3 id="modalTitle" class="text-sm font-bold text-white">Inspection</h3>
+        <button onclick="closeModal()" class="text-slate-400 hover:text-white text-sm font-bold px-2.5 py-1 rounded-lg bg-slate-800">✕ Close</button>
+      </div>
+      <div id="modalBody" class="text-xs text-slate-300 space-y-3 overflow-y-auto custom-scroll pr-1"></div>
+    </div>
+  </div>
 
-
-
-  &lt;!-- MODAL FOR RECEIPT &amp; OCR INSPECTION --&gt;
-
-  &lt;div id=&quot;appModal&quot; class=&quot;fixed inset-0 z-[70] hidden bg-black/85 backdrop-blur-sm flex items-center justify-center p-3&quot;&gt;
-
-    &lt;div class=&quot;bg-slate-900 border border-slate-700 rounded-2xl max-w-xl w-full p-4 shadow-2xl space-y-3 max-h-[92vh] flex flex-col&quot;&gt;
-
-      &lt;div class=&quot;flex items-center justify-between border-b border-slate-800 pb-2.5 shrink-0&quot;&gt;
-
-        &lt;h3 id=&quot;modalTitle&quot; class=&quot;text-sm font-bold text-white&quot;&gt;Inspection&lt;/h3&gt;
-
-        &lt;button onclick=&quot;closeModal()&quot; class=&quot;text-slate-400 hover:text-white text-sm font-bold px-2.5 py-1 rounded-lg bg-slate-800&quot;&gt;✕ Close&lt;/button&gt;
-
-      &lt;/div&gt;
-
-      &lt;div id=&quot;modalBody&quot; class=&quot;text-xs text-slate-300 space-y-3 overflow-y-auto custom-scroll pr-1&quot;&gt;&lt;/div&gt;
-
-    &lt;/div&gt;
-
-  &lt;/div&gt;
-
-
-
-  &lt;!-- FULL-SCREEN INTERACTIVE PINCH/DRAG ZOOM IMAGE VIEWER --&gt;
-
-  &lt;div id=&quot;fullscreenZoomModal&quot; class=&quot;fixed inset-0 z-[100] hidden bg-black/95 flex flex-col justify-between&quot;&gt;
-
-    &lt;div class=&quot;flex items-center justify-between px-4 py-3 bg-slate-900/90 border-b border-slate-800 z-10&quot;&gt;
-
-      &lt;div class=&quot;flex items-center gap-2&quot;&gt;
-
-        &lt;button onclick=&quot;adjustFullscreenZoom(-0.5)&quot; class=&quot;px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs border border-slate-700&quot;&gt;−&lt;/button&gt;
-
-        &lt;span id=&quot;zoomLevelIndicator&quot; class=&quot;text-xs font-mono font-bold text-emerald-400 min-w-[48px] text-center&quot;&gt;100%&lt;/span&gt;
-
-        &lt;button onclick=&quot;adjustFullscreenZoom(0.5)&quot; class=&quot;px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs border border-slate-700&quot;&gt;+&lt;/button&gt;
-
-        &lt;button onclick=&quot;resetFullscreenZoom()&quot; class=&quot;px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-xs border border-slate-700&quot;&gt;Reset&lt;/button&gt;
-
-      &lt;/div&gt;
-
-      &lt;button onclick=&quot;closeFullscreenZoom()&quot; class=&quot;px-3.5 py-1.5 rounded-xl bg-red-600 hover:bg-red-500 text-white font-bold text-xs shadow&quot;&gt;✕ Close&lt;/button&gt;
-
-    &lt;/div&gt;
-
-
+  <!-- FULL-SCREEN INTERACTIVE PINCH/DRAG ZOOM IMAGE VIEWER -->
+  <div id="fullscreenZoomModal" class="fixed inset-0 z-[100] hidden bg-black/95 flex flex-col justify-between">
+    <div class="flex items-center justify-between px-4 py-3 bg-slate-900/90 border-b border-slate-800 z-10">
+      <div class="flex items-center gap-2">
+        <button onclick="adjustFullscreenZoom(-0.5)" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs border border-slate-700">−</button>
+        <span id="zoomLevelIndicator" class="text-xs font-mono font-bold text-emerald-400 min-w-[48px] text-center">100%</span>
+        <button onclick="adjustFullscreenZoom(0.5)" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs border border-slate-700">+</button>
+        <button onclick="resetFullscreenZoom()" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-xs border border-slate-700">Reset</button>
+      </div>
+      <button onclick="closeFullscreenZoom()" class="px-3.5 py-1.5 rounded-xl bg-red-600 hover:bg-red-500 text-white font-bold text-xs shadow">✕ Close</button>
+    </div>
 
     <div id="zoomViewport" class="zoom-Viewport relative flex-1 overflow-hidden flex items-center justify-center">
-
       <img id="fullscreenZoomImg" src="" alt="Full Screen Zoomable Receipt" draggable="false" class="max-w-none max-h-none select-none transition-transform duration-75 ease-out origin-center" />
-
     </div>
-
-
 
     <div class="px-4 py-2.5 bg-slate-900/90 border-t border-slate-800 text-center text-[11px] text-slate-400">
-
       Pinch or use + / − buttons to zoom • Drag to pan • Double-tap to toggle zoom
-
     </div>
+  </div>
 
-  &lt;/div&gt;
-
-
-
-  &lt;!-- =================================================================== --&gt;
-
-  &lt;!-- FULL-BLEED BLUEPRINTS VIEWER (BELOW ACT STICKY HEADER)              --&gt;
-
-  &lt;!-- =================================================================== --&gt;
-
-  &lt;section id=&quot;viewBlueprints&quot; class=&quot;hidden fixed inset-x-0 bottom-0 z-30 flex flex-col bg-slate-200 text-slate-900&quot;&gt;
-
-    &lt;!-- Blueprints Action Toolbar --&gt;
-
-    &lt;div class=&quot;bg-slate-900 text-white border-b border-slate-800 px-2.5 py-1.5 sm:px-3 sm:py-2 flex flex-wrap lg:flex-nowrap items-center justify-between gap-1.5 sm:gap-2 shrink-0 shadow-md&quot;&gt;
-
-      &lt;!-- Left: Active Drawing Pill + Multi-Page Steppers --&gt;
-
-      &lt;div class=&quot;flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 lg:flex-initial&quot;&gt;
-
-        &lt;button id=&quot;bpActiveSheetPillBtn&quot; type=&quot;button&quot; title=&quot;Open Dropbox Browser to Switch Drawing&quot;
-
-          class=&quot;flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800/95 hover:bg-slate-700 border border-slate-700 text-left min-w-0 flex-1 lg:max-w-sm transition&quot;&gt;
-
-          &lt;span id=&quot;bpActiveSetSourceTag&quot; class=&quot;text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 shrink-0&quot;&gt;PDF&lt;/span&gt;
-
-          &lt;span id=&quot;bpActiveSheetPillText&quot; class=&quot;text-xs font-mono font-bold text-amber-300 truncate&quot;&gt;Select Blueprint...&lt;/span&gt;
-
-          &lt;svg class=&quot;w-3.5 h-3.5 text-slate-400 shrink-0 ml-auto&quot; viewBox=&quot;0 0 24 24&quot; fill=&quot;none&quot; stroke=&quot;currentColor&quot; stroke-width=&quot;2.2&quot;&gt;
-
-            &lt;polyline points=&quot;6 9 12 15 18 9&quot;&gt;&lt;/polyline&gt;
-
-          &lt;/svg&gt;
-
-        &lt;/button&gt;
-
-
+  <!-- =================================================================== -->
+  <!-- FULL-BLEED BLUEPRINTS VIEWER (BELOW ACT STICKY HEADER)              -->
+  <!-- =================================================================== -->
+  <section id="viewBlueprints" class="hidden fixed inset-x-0 bottom-0 z-30 flex flex-col bg-slate-200 text-slate-900">
+    <!-- Blueprints Action Toolbar -->
+    <div class="bg-slate-900 text-white border-b border-slate-800 px-2.5 py-1.5 sm:px-3 sm:py-2 flex flex-wrap lg:flex-nowrap items-center justify-between gap-1.5 sm:gap-2 shrink-0 shadow-md">
+      <!-- Left: Active Drawing Pill + Multi-Page Steppers -->
+      <div class="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 lg:flex-initial">
+        <button id="bpActiveSheetPillBtn" type="button" title="Open Dropbox Browser to Switch Drawing"
+          class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800/95 hover:bg-slate-700 border border-slate-700 text-left min-w-0 flex-1 lg:max-w-sm transition">
+          <span id="bpActiveSetSourceTag" class="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 shrink-0">PDF</span>
+          <span id="bpActiveSheetPillText" class="text-xs font-mono font-bold text-amber-300 truncate">Select Blueprint...</span>
+          <svg class="w-3.5 h-3.5 text-slate-400 shrink-0 ml-auto" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+            <polyline points="6 9 12 15 18 9"></polyline>
+          </svg>
+        </button>
 
         <div id="bpMultiPageStepperWrap" class="hidden items-center bg-slate-800 border border-slate-700 rounded-lg p-0.5 shrink-0">
-
           <button id="bpPrevPageBtn" type="button" title="Previous Page" class="p-1 rounded hover:bg-slate-700 text-slate-300 transition">
-
             <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="15 18 9 12 15 6"></polyline></svg>
-
           </button>
-
           <span id="bpMultiPageIndicatorText" class="font-mono text-[10px] font-bold text-slate-200 px-1.5">1/1</span>
-
           <button id="bpNextPageBtn" type="button" title="Next Page" class="p-1 rounded hover:bg-slate-700 text-slate-300 transition">
-
             <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="9 18 15 12 9 6"></polyline></svg>
-
           </button>
-
         </div>
-
       </div>
-
-
 
       <!-- Right: Zoom, Admin Re-Scan, Add/Edit Callout Link, Offline Toggle, Dropbox Browser -->
-
       <div class="flex items-center justify-between lg:justify-end gap-1.5 w-full lg:w-auto overflow-x-auto">
-
         <div class="flex items-center bg-slate-800 border border-slate-700 rounded-lg p-0.5 shrink-0">
-
           <button id="bpZoomOutBtn" type="button" title="Zoom Out" class="p-1.5 rounded hover:bg-slate-700 text-slate-200 transition">
-
             <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-
           </button>
-
           <span id="bpZoomPercentLabel" class="font-mono text-[11px] font-bold text-sky-300 px-2 py-1 min-w-[50px] text-center">100%</span>
-
           <button id="bpZoomInBtn" type="button" title="Zoom In" class="p-1.5 rounded hover:bg-slate-700 text-slate-200 transition">
-
             <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-
           </button>
-
           <div class="h-4 w-px bg-slate-700 mx-0.5"></div>
-
           <button id="bpZoomFitBtn" type="button" title="Fit Entire Sheet" class="px-2 py-1 rounded hover:bg-slate-700 text-[11px] font-semibold text-slate-200 transition">Fit</button>
-
         </div>
-
-
 
         <button id="bpRescanPageBtn" type="button" title="Admin Only: Scan or Re-Scan this page for callouts linking to sibling PDFs in the same folder"
-
           class="hidden flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-indigo-950/90 hover:bg-indigo-900 text-indigo-200 border border-indigo-500/50 transition shrink-0 disabled:opacity-45">
-
           <svg class="w-3.5 h-3.5 text-indigo-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-
             <path d="M3 7V5a2 2 0 0 1 2-2h2"></path>
-
             <path d="M17 3h2a2 2 0 0 1 2 2v2"></path>
-
             <path d="M21 17v2a2 2 0 0 1-2 2h-2"></path>
-
             <path d="M7 21H5a2 2 0 0 1-2-2v-2"></path>
-
             <line x1="7" y1="12" x2="17" y2="12"></line>
-
           </svg>
-
           <span id="bpRescanPageLabel">Re-Scan Links</span>
-
         </button>
-
-
 
         <button id="bpToggleAddLinkBtn" type="button" title="Draw a new callout link, or tap an existing link to edit or delete it"
-
           class="hidden flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 transition shrink-0">
-
           <svg class="w-3.5 h-3.5 text-amber-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-
             <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
-
             <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
-
           </svg>
-
           <span>Add or Edit Callout Link</span>
-
         </button>
-
-
 
         <button id="bpSaveOfflineBtn" type="button" title="Make or Remove Active Blueprint Available Offline on This Device"
-
           class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 transition shrink-0">
-
           <svg class="w-3.5 h-3.5 text-emerald-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-
             <polyline points="7 10 12 15 17 10"></polyline>
-
             <line x1="12" y1="15" x2="12" y2="3"></line>
-
           </svg>
-
           <span id="bpSaveOfflineLabel">Available Offline</span>
-
           <span id="bpOfflineBadgePill" class="hidden text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-slate-700 text-slate-300 border border-slate-600">OFF</span>
-
         </button>
-
-
 
         <button id="bpOpenDropboxModalBtn" type="button" title="Browse Dropbox Blueprints &amp; Offline Library"
-
           class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-sky-600 hover:bg-sky-500 text-white shadow-sm transition shrink-0">
-
           <span id="bpStatusDot" class="w-2 h-2 rounded-full bg-amber-300 shrink-0"></span>
-
           <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-
             <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"></path>
-
           </svg>
-
           <span>Dropbox Browser</span>
-
         </button>
-
       </div>
-
     </div>
-
-
 
     <!-- Interactive Blueprint Canvas Viewport -->
-
     <div id="bpCanvasViewport" class="flex-1 min-h-0 relative overflow-hidden bp-grid-bg cursor-grab">
-
       <button id="bpBackHistoryPillBtn" type="button"
-
         class="hidden absolute top-3 left-3 z-20 items-center gap-2 px-3.5 py-2 rounded-full bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold shadow-2xl border-2 border-slate-900 transition">
-
         <svg class="w-4 h-4 text-slate-950 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6">
-
           <line x1="19" y1="12" x2="5" y2="12"></line>
-
           <polyline points="12 19 5 12 12 5"></polyline>
-
         </svg>
-
         <span id="bpBackHistoryPillText">← Back to Sheet</span>
-
       </button>
 
-
-
       <div id="bpAddLinkBanner"
-
         class="hidden absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3.5 py-2 rounded-xl bg-amber-500 text-slate-950 text-xs font-bold shadow-xl max-w-[92vw]">
-
         <span class="truncate">Drag or tap to add a link, or tap an existing link to edit or delete it</span>
-
         <button id="bpCancelAddLinkBannerBtn" type="button" class="ml-1 px-2 py-0.5 rounded bg-slate-900 text-white text-[10px] font-mono shrink-0">Done</button>
-
       </div>
-
-
 
       <div id="bpPdfBusyIndicator"
-
         class="hidden absolute bottom-3 left-3 z-20 flex items-center gap-2 px-3.5 py-2 rounded-xl bg-slate-900/95 text-white text-xs font-semibold shadow-xl border border-slate-700">
-
         <div class="w-3.5 h-3.5 border-2 border-sky-400 border-t-transparent rounded-full animate-spin shrink-0"></div>
-
         <span id="bpPdfBusyText">Loading PDF sheet...</span>
-
       </div>
-
-
 
       <div id="bpDrawingStage" class="hidden absolute top-0 left-0 origin-top-left bg-white shadow-2xl ring-1 ring-slate-900/20">
-
         <canvas id="bpPdfBaseCanvas" class="block pointer-events-none"></canvas>
-
         <canvas id="bpPdfDetailCanvas" class="absolute top-0 left-0 block pointer-events-none hidden"></canvas>
-
         <div id="bpCalloutOverlayLayer" class="absolute inset-0 overflow-hidden pointer-events-none"></div>
-
         <div id="bpCalloutRubberband" class="bp-callout-rubberband hidden"></div>
-
       </div>
-
-
 
       <div id="bpEmptyViewportState" class="absolute inset-0 flex items-center justify-center p-4 pointer-events-none">
-
         <div class="pointer-events-auto bg-slate-900/95 text-white border border-slate-700 rounded-2xl p-5 max-w-sm w-full text-center shadow-2xl space-y-3">
-
           <div class="text-sm font-bold">No Drawing Open</div>
-
           <p class="text-xs text-slate-300">Open a blueprint from Dropbox or your offline device library to begin viewing sheets.</p>
-
           <button id="bpEmptyOpenDropboxBtn" type="button"
-
             class="w-full py-2 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold transition">
-
             Open Dropbox Browser
-
           </button>
-
         </div>
-
       </div>
-
     </div>
+  </section>
 
-  &lt;/section&gt;
-
-
-
-  &lt;!-- BLUEPRINTS MODAL 1: CREATE / EDIT CALLOUT LINK (ADMIN / PM / SUPERVISOR) --&gt;
-
-  &lt;div id=&quot;bpCalloutModal&quot; class=&quot;hidden fixed inset-0 z-[65] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4 text-slate-900&quot;&gt;
-
-    &lt;div class=&quot;bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-2xl overflow-hidden flex flex-col max-h-[92vh]&quot;&gt;
-
-      &lt;div class=&quot;px-4 py-3 bg-slate-900 text-white flex items-center justify-between shrink-0&quot;&gt;
-
-        &lt;div class=&quot;min-w-0&quot;&gt;
-
-          &lt;h3 id=&quot;bpCalloutModalTitle&quot; class=&quot;font-bold text-sm truncate&quot;&gt;Create Callout Link&lt;/h3&gt;
-
-          &lt;p id=&quot;bpCalloutModalSourceSubtitle&quot; class=&quot;text-[11px] text-slate-400 font-mono truncate&quot;&gt;Source Drawing&lt;/p&gt;
-
-        &lt;/div&gt;
-
-        &lt;button id=&quot;bpCloseCalloutModalBtn&quot; type=&quot;button&quot; class=&quot;text-slate-400 hover:text-white p-1 rounded-lg&quot;&gt;✕&lt;/button&gt;
-
-      &lt;/div&gt;
-
-
+  <!-- BLUEPRINTS MODAL 1: CREATE / EDIT CALLOUT LINK (ADMIN / PM / SUPERVISOR) -->
+  <div id="bpCalloutModal" class="hidden fixed inset-0 z-[65] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4 text-slate-900">
+    <div class="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-2xl overflow-hidden flex flex-col max-h-[92vh]">
+      <div class="px-4 py-3 bg-slate-900 text-white flex items-center justify-between shrink-0">
+        <div class="min-w-0">
+          <h3 id="bpCalloutModalTitle" class="font-bold text-sm truncate">Create Callout Link</h3>
+          <p id="bpCalloutModalSourceSubtitle" class="text-[11px] text-slate-400 font-mono truncate">Source Drawing</p>
+        </div>
+        <button id="bpCloseCalloutModalBtn" type="button" class="text-slate-400 hover:text-white p-1 rounded-lg">✕</button>
+      </div>
 
       <div class="p-4 grid grid-cols-1 md:grid-cols-12 gap-4 text-xs overflow-y-auto">
-
         <div class="md:col-span-7 space-y-3 flex flex-col min-h-0">
-
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-
             <div>
-
               <label for="bpCalloutLabelInput" class="block font-bold text-slate-800 mb-1">
-
                 Callout Label <span class="font-normal text-slate-500">(Auto-matches)</span>
-
               </label>
-
               <input id="bpCalloutLabelInput" type="text" placeholder="e.g., 3/S2.0"
-
                 class="w-full px-3 py-2 text-xs font-mono font-bold border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-sky-500" />
-
             </div>
-
             <div>
-
               <label for="bpCalloutDetailTitleInput" class="block font-bold text-slate-800 mb-1">Detail Description</label>
-
               <input id="bpCalloutDetailTitleInput" type="text" placeholder="e.g., Wall Footing Section"
-
                 class="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-sky-500" />
-
             </div>
-
           </div>
-
-
 
           <div id="bpSmartMatchBanner" class="hidden px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-900 text-[11px] flex items-center justify-between gap-2">
-
             <span id="bpSmartMatchBannerText" class="font-semibold truncate">Auto-matched target</span>
-
             <span class="font-mono text-[10px] uppercase px-1.5 py-0.5 rounded bg-emerald-200 text-emerald-950 font-bold shrink-0">Matched</span>
-
           </div>
-
-
 
           <div class="flex-1 flex flex-col min-h-0">
-
             <div class="flex items-center justify-between mb-1 gap-2">
-
               <label class="font-bold text-slate-800">Target Drawing PDF</label>
-
               <div class="flex items-center gap-1.5 shrink-0">
-
                 <button id="bpCalloutFolderUpBtn" type="button" class="hidden px-2 py-0.5 rounded-lg bg-sky-100 hover:bg-sky-200 text-sky-900 text-[11px] font-bold">↑ Up Folder</button>
-
                 <button id="bpCalloutFolderRootBtn" type="button" class="hidden px-2 py-0.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold">Other Folder</button>
-
               </div>
-
             </div>
-
-
 
             <div class="px-2.5 py-1.5 bg-slate-100 border-t border-x border-slate-300 rounded-t-xl flex items-center justify-between gap-2">
-
               <div class="flex items-center gap-1.5 min-w-0">
-
                 <span class="text-amber-600 text-xs shrink-0">📁</span>
-
                 <span id="bpCalloutFolderPathLabel" class="font-mono text-[11px] font-semibold text-slate-700 truncate">/Current Jobs</span>
-
               </div>
-
               <button id="bpCalloutFolderResetToCurrentBtn" type="button" class="hidden text-[10px] font-bold text-sky-700 hover:text-sky-900 shrink-0 underline">Current File's Folder</button>
-
             </div>
-
-
 
             <input id="bpTargetSearchInput" type="text" placeholder="Filter PDFs or subfolders..."
-
               class="w-full px-3 py-1.5 text-xs bg-slate-50 border border-slate-300 focus:outline-none focus:ring-2 focus:ring-sky-500" />
 
-
-
             <div id="bpCalloutTargetListContainer"
-
               class="max-h-56 overflow-y-auto border-x border-b border-slate-300 rounded-b-xl divide-y divide-slate-100 bg-white"></div>
-
           </div>
-
         </div>
-
-
 
         <div class="md:col-span-5 flex flex-col space-y-3">
-
           <div class="grid grid-cols-2 gap-2.5">
-
             <div>
-
               <label for="bpCalloutTargetPageInput" class="block font-bold text-slate-800 mb-1">Target Page #</label>
-
               <input id="bpCalloutTargetPageInput" type="number" min="1" max="999" value="1"
-
                 class="w-full px-3 py-1.5 text-xs font-mono font-bold border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-sky-500" />
-
             </div>
-
             <div>
-
               <label class="block font-bold text-slate-800 mb-1">Hotspot Color</label>
-
               <div class="grid grid-cols-3 gap-1">
-
                 <button type="button" data-badge-color="blue" class="bp-callout-color-choice py-1.5 px-1 rounded-lg border-2 border-slate-900 bg-slate-900 text-white font-bold text-[10px]">Blue</button>
-
                 <button type="button" data-badge-color="amber" class="bp-callout-color-choice py-1.5 px-1 rounded-lg border border-slate-300 bg-white text-slate-700 font-bold text-[10px]">Amber</button>
-
                 <button type="button" data-badge-color="emerald" class="bp-callout-color-choice py-1.5 px-1 rounded-lg border border-slate-300 bg-white text-slate-700 font-bold text-[10px]">Green</button>
-
               </div>
-
             </div>
-
           </div>
-
-
 
           <div class="p-3 rounded-xl bg-slate-100 border border-slate-300">
-
             <div class="text-[10px] font-bold uppercase text-slate-500">Selected Target Destination</div>
-
             <div id="bpSelectedTargetSummaryText" class="text-xs font-mono font-bold text-slate-900 truncate mt-1">None selected</div>
-
             <div id="bpSelectedTargetFolderText" class="text-[10px] font-mono text-slate-500 truncate mt-0.5"></div>
-
           </div>
-
         </div>
-
       </div>
-
-
 
       <div class="px-4 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-2 shrink-0">
-
         <button id="bpDeleteCalloutBtn" type="button" class="hidden px-3 py-1.5 rounded-xl text-xs font-bold bg-rose-100 hover:bg-rose-200 text-rose-800 border border-rose-300 transition">Delete Link</button>
-
         <div class="flex items-center gap-2 ml-auto">
-
           <button id="bpCancelCalloutModalBtn" type="button" class="px-3 py-1.5 rounded-xl text-xs font-semibold text-slate-700 hover:bg-slate-200 transition">Cancel</button>
-
           <button id="bpSaveCalloutModalBtn" type="button" class="px-4 py-1.5 rounded-xl text-xs font-bold bg-sky-600 hover:bg-sky-500 text-white shadow-sm transition">Save Callout Link</button>
-
         </div>
-
       </div>
-
     </div>
+  </div>
 
-  &lt;/div&gt;
-
-
-
-  &lt;!-- BLUEPRINTS MODAL 2: DROPBOX BROWSER &amp; OFFLINE LIBRARY --&gt;
-
-  &lt;div id=&quot;bpDropboxModal&quot; class=&quot;hidden fixed inset-0 z-[65] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4 text-slate-900&quot;&gt;
-
-    &lt;div class=&quot;bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-3xl overflow-hidden flex flex-col max-h-[92vh]&quot;&gt;
-
-      &lt;div class=&quot;px-4 py-3 bg-slate-900 text-white flex items-center justify-between gap-2 shrink-0&quot;&gt;
-
-        &lt;div class=&quot;flex items-center gap-2 min-w-0&quot;&gt;
-
-          &lt;span id=&quot;bpModalDbxStatusDot&quot; class=&quot;w-2.5 h-2.5 rounded-full bg-amber-400 shrink-0&quot;&gt;&lt;/span&gt;
-
-          &lt;div class=&quot;min-w-0&quot;&gt;
-
-            &lt;h3 class=&quot;font-bold text-sm truncate&quot;&gt;Dropbox Blueprints &amp;amp; Project Folders&lt;/h3&gt;
-
-            &lt;p class=&quot;text-[11px] text-slate-400 truncate&quot; id=&quot;bpModalDbxAccountSubtitle&quot;&gt;Checking connection...&lt;/p&gt;
-
-          &lt;/div&gt;
-
-        &lt;/div&gt;
-
-
+  <!-- BLUEPRINTS MODAL 2: DROPBOX BROWSER & OFFLINE LIBRARY -->
+  <div id="bpDropboxModal" class="hidden fixed inset-0 z-[65] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4 text-slate-900">
+    <div class="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-3xl overflow-hidden flex flex-col max-h-[92vh]">
+      <div class="px-4 py-3 bg-slate-900 text-white flex items-center justify-between gap-2 shrink-0">
+        <div class="flex items-center gap-2 min-w-0">
+          <span id="bpModalDbxStatusDot" class="w-2.5 h-2.5 rounded-full bg-amber-400 shrink-0"></span>
+          <div class="min-w-0">
+            <h3 class="font-bold text-sm truncate">Dropbox Blueprints &amp; Project Folders</h3>
+            <p class="text-[11px] text-slate-400 truncate" id="bpModalDbxAccountSubtitle">Checking connection...</p>
+          </div>
+        </div>
 
         <div class="flex items-center gap-1.5 shrink-0">
-
           <button id="bpOpenLocalPdfPickerBtn" type="button"
-
             class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-amber-300 border border-slate-700 transition">
-
             Local PDF(s)
-
           </button>
-
           <input id="bpLocalPdfInput" type="file" accept="application/pdf" multiple class="hidden" />
 
-
-
           <button id="bpOpenAdminSetupShortcutBtn" type="button"
-
             class="hidden px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-sky-300 border border-slate-700 transition">
-
             Admin Setup
-
           </button>
 
-
-
           <button id="bpCloseDropboxModalBtn" type="button" class="p-1.5 rounded-lg text-slate-400 hover:text-white">✕</button>
-
         </div>
-
       </div>
-
-
 
       <div class="px-4 pt-2.5 bg-slate-100 border-b border-slate-200 flex items-center gap-1.5 shrink-0">
-
         <button id="bpModalTabDropboxBtn" type="button"
-
           class="px-3 py-1.5 rounded-t-lg text-xs font-bold bg-white text-slate-900 border-t border-x border-slate-200">
-
           Dropbox Browser
-
         </button>
-
         <button id="bpModalTabOfflineBtn" type="button"
-
           class="px-3 py-1.5 rounded-t-lg text-xs font-semibold text-slate-600 hover:text-slate-900">
-
           Offline Saved PDFs (<span id="bpModalOfflineCount">0</span>)
-
         </button>
-
       </div>
-
-
 
       <div id="bpModalPanelDropbox" class="flex-1 flex flex-col min-h-0 overflow-hidden">
-
         <div id="bpDbxBreadcrumbBar" class="px-3 py-2 bg-white border-b border-slate-200 flex items-center gap-1 text-xs font-semibold overflow-x-auto shrink-0"></div>
-
         <div id="bpDbxEntriesContainer" class="flex-1 overflow-y-auto p-3 space-y-2 bg-slate-50"></div>
-
       </div>
 
-
-
       <div id="bpModalPanelOffline" class="hidden flex-1 overflow-y-auto p-3 space-y-2 bg-slate-50"></div>
-
     </div>
+  </div>
 
-  &lt;/div&gt;
-
-
-
-  &lt;!-- ACT Application Modules (Unified release tag — matches APP_VERSION in sw.js) --&gt;
-
-  &lt;span id=&quot;kpiTotalCards&quot; class=&quot;hidden&quot;&gt;&lt;/span&gt;
-
-  &lt;script src=&quot;error-logger.js?v=2026.12.11-3&quot;&gt;&lt;/script&gt;
-
-  &lt;script src=&quot;app-core.js?v=2026.12.11-3&quot;&gt;&lt;/script&gt;
-
-  &lt;script src=&quot;receipts-engine.js?v=2026.12.11-3&quot;&gt;&lt;/script&gt;
-
-  &lt;script src=&quot;receipts-ui.js?v=2026.12.11-3&quot;&gt;&lt;/script&gt;
-
-  &lt;script src=&quot;receipts-export.js?v=2026.12.11-3&quot;&gt;&lt;/script&gt;
-
-  &lt;script src=&quot;pdf-forms.js?v=2026.12.11-3&quot;&gt;&lt;/script&gt;
-
-  &lt;script src=&quot;pm-hub-roles.js?v=2026.12.11-3&quot;&gt;&lt;/script&gt;
-
-  &lt;script src=&quot;blueprints.js?v=2026.12.11-3&quot;&gt;&lt;/script&gt;
-
-  &lt;script src=&quot;blueprint-measure.js?v=2026.12.11-3&quot;&gt;&lt;/script&gt;
-
-  &lt;script src=&quot;session-persist.js?v=2026.12.11-3&quot;&gt;&lt;/script&gt;
-
-  &lt;script src=&quot;push-notify.js?v=2026.12.11-3&quot;&gt;&lt;/script&gt;
-
-  &lt;script src=&quot;calendar.js?v=2026.12.11-3&quot;&gt;&lt;/script&gt;
-
-  &lt;script src=&quot;documents.js?v=2026.12.11-3&quot;&gt;&lt;/script&gt;
-
-  &lt;script src=&quot;calc.js?v=2026.12.11-3&quot;&gt;&lt;/script&gt;
-
-  &lt;script src=&quot;timekeeping-engine.js?v=2026.12.11-3&quot;&gt;&lt;/script&gt;
-
-  &lt;script src=&quot;timekeeping-ui.js?v=2026.12.11-3&quot;&gt;&lt;/script&gt;
-
-  &lt;script src=&quot;ui-shell.js?v=2026.12.11-3&quot;&gt;&lt;/script&gt;
-
-  &lt;script&gt;
-
-    if (&#39;serviceWorker&#39; in navigator) {
-
-      window.addEventListener(&#39;load&#39;, () =&gt; {
-
+  <!-- ACT Application Modules (Unified release tag — matches APP_VERSION in sw.js) -->
+  <span id="kpiTotalCards" class="hidden"></span>
+  <script src="error-logger.js?v=2026.12.11-3"></script>
+  <script src="app-core.js?v=2026.12.11-3"></script>
+  <script src="receipts-engine.js?v=2026.12.11-3"></script>
+  <script src="receipts-ui.js?v=2026.12.11-3"></script>
+  <script src="receipts-export.js?v=2026.12.11-3"></script>
+  <script src="pdf-forms.js?v=2026.12.11-3"></script>
+  <script src="pm-hub-roles.js?v=2026.12.11-3"></script>
+  <script src="blueprints.js?v=2026.12.11-3"></script>
+  <script src="blueprint-measure.js?v=2026.12.11-3"></script>
+  <script src="session-persist.js?v=2026.12.11-3"></script>
+  <script src="push-notify.js?v=2026.12.11-3"></script>
+  <script src="calendar.js?v=2026.12.11-3"></script>
+  <script src="documents.js?v=2026.12.11-3"></script>
+  <script src="calc.js?v=2026.12.11-3"></script>
+  <script src="timekeeping-engine.js?v=2026.12.11-3"></script>
+  <script src="timekeeping-ui.js?v=2026.12.11-3"></script>
+  <script src="ui-shell.js?v=2026.12.11-3"></script>
+  <script>
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
         const hadController = Boolean(navigator.serviceWorker.controller);
-
         let lastSwCheckAt = Date.now();
-
         let updateBannerShown = false;
 
-
-
         function showAppUpdateBanner() {
-
-          if (updateBannerShown || document.getElementById(&#39;actSwUpdatePill&#39;)) return;
-
+          if (updateBannerShown || document.getElementById('actSwUpdatePill')) return;
           updateBannerShown = true;
-
-          document.getElementById(&#39;actPushOptInBanner&#39;)?.remove();
-
-          const btn = document.createElement(&#39;button&#39;);
-
-          btn.id = &#39;actSwUpdatePill&#39;;
-
-          btn.type = &#39;button&#39;;
-
-          btn.textContent = &#39;Update Ready — Tap to Refresh&#39;;
-
-          btn.className = &#39;fixed bottom-20 left-1/2 -translate-x-1/2 z-[95] px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs shadow-2xl border border-emerald-300 transition&#39;;
-
-          btn.onclick = () =&gt; window.location.reload();
-
+          document.getElementById('actPushOptInBanner')?.remove();
+          const btn = document.createElement('button');
+          btn.id = 'actSwUpdatePill';
+          btn.type = 'button';
+          btn.textContent = 'Update Ready — Tap to Refresh';
+          btn.className = 'fixed bottom-20 left-1/2 -translate-x-1/2 z-[95] px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs shadow-2xl border border-emerald-300 transition';
+          btn.onclick = () => window.location.reload();
           document.body.appendChild(btn);
-
         }
 
-
-
-        navigator.serviceWorker.addEventListener(&#39;controllerchange&#39;, () =&gt; {
-
+        navigator.serviceWorker.addEventListener('controllerchange', () => {
           if (!hadController) return;
-
           showAppUpdateBanner();
-
         });
 
-
-
         navigator.serviceWorker
-
-          .register(&#39;./sw.js&#39;, { scope: &#39;./&#39;, updateViaCache: &#39;none&#39; })
-
-          .then((reg) =&gt; {
-
-            document.addEventListener(&#39;visibilitychange&#39;, () =&gt; {
-
-              if (document.visibilityState !== &#39;visible&#39;) return;
-
-              if (Date.now() - lastSwCheckAt &lt; 15 * 60 * 1000) return;
-
+          .register('./sw.js', { scope: './', updateViaCache: 'none' })
+          .then((reg) => {
+            document.addEventListener('visibilitychange', () => {
+              if (document.visibilityState !== 'visible') return;
+              if (Date.now() - lastSwCheckAt < 15 * 60 * 1000) return;
               lastSwCheckAt = Date.now();
-
-              reg.update().catch(() =&gt; {});
-
+              reg.update().catch(() => {});
             });
-
           })
-
-          .catch(() =&gt; {});
-
+          .catch(() => {});
       });
-
     }
+  </script>
 
-  &lt;/script&gt;
-
-
-
-&lt;/body&gt;
-
-&lt;/html&gt;
-
+</body>
+</html>
