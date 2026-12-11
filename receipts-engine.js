@@ -390,8 +390,12 @@
 
       receiptsLivePullInFlight = true;
       try {
+        const activeFilter = typeof window.buildActiveStatementLinesFilter === 'function'
+          ? window.buildActiveStatementLinesFilter()
+          : null;
         const { data, error } = typeof window.fetchAllSupabaseRows === 'function'
           ? await window.fetchAllSupabaseRows('statement_lines', {
+              filter: activeFilter,
               orders: [{ column: 'post_date', ascending: false, nullsFirst: false }]
             })
           : await supabaseClient
