@@ -1,26 +1,27 @@
 // =========================================================================
-// ACT Service Worker — Unified Release Cache + Web Push
+// ACT Service Worker — Unified Release Cache + Web Push (Hardened)
 // To ship a new release:
-//   1. Bump APP_VERSION below (e.g. '2026.12.08-6' -> '2026.12.09-1')
+//   1. Bump APP_VERSION below (e.g. '2026.12.11-5' -> '2026.12.11-6')
 //   2. Find & Replace that same ?v= string in index.html
 //
 // Caching strategy:
-//   - ./vendor/*  : Cache-First (immutable pinned libs; zero re-downloads)
-//   - App Shell   : Versioned cache per release, precaches all 19 CSS/JS
-//                   modules atomically, deletes prior release cache on
-//                   activate so phones never mix mismatched file versions
+//   - ./vendor/*  : Cache-First (immutable pinned libs; skipped if already cached)
+//                   Heavy HEIC decoders (heic-to.js, heic2any.min.js) are NOT
+//                   eagerly precached — cached automatically on first use.
+//   - App Shell   : Atomic versioned cache per release; if any core file fails
+//                   to download on weak signal, install aborts cleanly so the
+//                   prior working offline cache stays intact.
 //   - Cross-origin (Supabase, Dropbox, Gemini): Passed straight through
 // =========================================================================
 
-const APP_VERSION = '2026.12.11-5';
+const APP_VERSION = '2026.12.11-6';
 const VENDOR_CACHE = 'act-vendor-v1';
 const SHELL_CACHE = `act-shell-${APP_VERSION}`;
 const ACTIVE_CACHES = [VENDOR_CACHE, SHELL_CACHE];
 
+// Core vendor libs needed on boot (HEIC decoders are lazy-cached on first use)
 const VENDOR_FILES = [
   'vendor/supabase.js',
-  'vendor/heic-to.js',
-  'vendor/heic2any.min.js',
   'vendor/pdf.min.js',
   'vendor/pdf.worker.min.js',
   'vendor/pdf-lib.min.js',
@@ -63,25 +64,42 @@ function resolveScopeUrls(paths) {
   return paths.map((p) => new URL(p, scope).href);
 }
 
-async function safePrecache(cacheName, urls) {
+// Cache immutable vendor libs only if not already cached (prevents 6.6 MB re-downloads per release)
+async function precacheMissingVendorFiles(cacheName, urls) {
   const cache = await caches.open(cacheName);
   await Promise.allSettled(
     urls.map(async (url) => {
-      try {
-        const res = await fetch(url, { cache: 'no-cache' });
-        if (res && res.status === 200) {
-          await cache.put(url, res.clone());
-        }
-      } catch (_) {}
+      const existing = await cache.match(url, { ignoreSearch: true });
+      if (existing) return;
+      const res = await fetch(url, { cache: 'no-cache' });
+      if (res && res.status === 200) {
+        await cache.put(url, res.clone());
+      }
     })
   );
+}
+
+// Strict atomic shell precache: aborts install if any core file fails so old offline cache is never wiped
+async function atomicPrecacheShell(cacheName, urls) {
+  const cache = await caches.open(cacheName);
+  const results = await Promise.all(
+    urls.map(async (url) => {
+      const res = await fetch(url, { cache: 'no-cache' });
+      if (!res || res.status !== 200) {
+        throw new Error(`Failed to precache ${url} (HTTP ${res ? res.status : 'network'})`);
+      }
+      await cache.put(url, res.clone());
+      return true;
+    })
+  );
+  return results;
 }
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     Promise.all([
-      safePrecache(VENDOR_CACHE, resolveScopeUrls(VENDOR_FILES)),
-      safePrecache(SHELL_CACHE, resolveScopeUrls(SHELL_PRECACHE_FILES))
+      precacheMissingVendorFiles(VENDOR_CACHE, resolveScopeUrls(VENDOR_FILES)),
+      atomicPrecacheShell(SHELL_CACHE, resolveScopeUrls(SHELL_PRECACHE_FILES))
     ]).then(() => self.skipWaiting())
   );
 });
@@ -125,7 +143,7 @@ self.addEventListener('fetch', (event) => {
   const scopeUrl = self.registration.scope || self.location.origin + '/';
   const vendorPrefix = new URL('vendor/', scopeUrl).pathname;
 
-  // 1. Pinned /vendor/ libraries: Cache-First
+  // 1. Pinned /vendor/ libraries: Cache-First (including lazy-loaded HEIC decoders)
   if (url.pathname.startsWith(vendorPrefix)) {
     event.respondWith(
       caches.open(VENDOR_CACHE).then(async (cache) => {
