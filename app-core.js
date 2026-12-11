@@ -902,6 +902,86 @@
       }
     }
 
+    // =========================================================================
+    // PHASE 4: STATEMENT ARCHIVE SCALING (BOOT OPEN + RECENT 2 CLOSED MONTHS)
+    // =========================================================================
+    const KEEP_RECENT_CLOSED_MONTHS = 2;
+    window._actStatementArchive = {
+      closedMonths: [],
+      archivedMonths: [],
+      loadedMonths: new Set(),
+      loadingMonths: new Set()
+    };
+
+    window.getUnloadedArchivedMonths = function getUnloadedArchivedMonths() {
+      const arch = window._actStatementArchive;
+      if (!arch || !Array.isArray(arch.archivedMonths)) return [];
+      return arch.archivedMonths.filter(m => !arch.loadedMonths.has(m));
+    };
+
+    window.buildActiveStatementLinesFilter = function buildActiveStatementLinesFilter() {
+      const unloaded = window.getUnloadedArchivedMonths().filter(m => /^\d{4}-\d{2}$/.test(m));
+      if (unloaded.length === 0) return null;
+      return (q) => q.or(`statement_month.is.null,statement_month.not.in.(${unloaded.join(',')})`);
+    };
+
+    window.loadArchivedStatementMonth = async function loadArchivedStatementMonth(monthKey) {
+      const cleanMonth = String(monthKey || '').trim();
+      if (!/^\d{4}-\d{2}$/.test(cleanMonth)) return false;
+      const arch = window._actStatementArchive;
+      if (arch.loadedMonths.has(cleanMonth)) return true;
+      if (arch.loadingMonths.has(cleanMonth)) return false;
+      if (!supabaseClient || !isOnline) {
+        showSimpleToast('Offline — connect to load archived statement month.', true);
+        return false;
+      }
+
+      arch.loadingMonths.add(cleanMonth);
+      renderAll();
+
+      try {
+        const { data, error } = await fetchAllSupabaseRows('statement_lines', {
+          filter: (q) => q.eq('statement_month', cleanMonth),
+          orders: [{ column: 'post_date', ascending: false, nullsFirst: false }]
+        });
+        if (error) throw error;
+
+        const fetched = (Array.isArray(data) ? data : []).map(row => ({
+          ...row,
+          amount: row.amount !== null && row.amount !== undefined ? Number(row.amount) : null,
+          ocr_amount: row.ocr_amount !== null && row.ocr_amount !== undefined ? Number(row.ocr_amount) : null,
+          equipment_number: row.equipment_number ? String(row.equipment_number).trim() : null
+        }));
+
+        const byId = new Map((state.statementLines || []).map(l => [String(l.id), l]));
+        fetched.forEach(row => byId.set(String(row.id), row));
+        state.statementLines = Array.from(byId.values());
+
+        if (typeof window.postLoadReceiptsCleanup === 'function') {
+          window.postLoadReceiptsCleanup(state);
+        }
+
+        arch.loadedMonths.add(cleanMonth);
+        await persistStateToIndexedDb();
+        return true;
+      } catch (err) {
+        console.warn('[Archive] Failed to load month:', cleanMonth, err);
+        showSimpleToast(`Failed to load ${cleanMonth}: ${err?.message || 'Network error'}`, true);
+        return false;
+      } finally {
+        arch.loadingMonths.delete(cleanMonth);
+        renderAll();
+      }
+    };
+
+    window.loadAllArchivedStatementMonths = async function loadAllArchivedStatementMonths() {
+      const remaining = window.getUnloadedArchivedMonths();
+      for (const m of remaining) {
+        await window.loadArchivedStatementMonth(m);
+      }
+      return true;
+    };
+
     async function loadStateFromDB() {
       let localState = getDefaultRosterState();
       try {
@@ -915,7 +995,7 @@
 
       if (initSupabaseClient() && isOnline) {
         try {
-          const [empRes, cardRes, jobRes, ccRes, stmtRes, syncRes] = await Promise.all([
+          const [empRes, cardRes, jobRes, ccRes, closeoutRes, syncRes] = await Promise.all([
             fetchAllSupabaseRows('employees', {
               select: window.SAFE_EMPLOYEE_COLUMNS,
               orders: [{ column: 'full_name', ascending: true }]
@@ -929,11 +1009,29 @@
             fetchAllSupabaseRows('cost_codes', {
               orders: [{ column: 'sage_cost_code', ascending: true, nullsFirst: false }, { column: 'name', ascending: true }]
             }),
-            fetchAllSupabaseRows('statement_lines', {
-              orders: [{ column: 'post_date', ascending: false, nullsFirst: false }]
-            }),
+            supabaseClient
+              .from('receipt_month_closeouts')
+              .select('statement_month')
+              .order('statement_month', { ascending: false }),
             supabaseClient.from('sync_status').select('id, last_run_at, ok, message').eq('id', 'sage').maybeSingle()
           ]);
+
+          const closedMonths = (!closeoutRes.error && Array.isArray(closeoutRes.data))
+            ? Array.from(new Set(
+                closeoutRes.data
+                  .map(r => String(r.statement_month || '').trim())
+                  .filter(m => /^\d{4}-\d{2}$/.test(m))
+              )).sort((a, b) => b.localeCompare(a))
+            : [];
+
+          window._actStatementArchive.closedMonths = closedMonths;
+          window._actStatementArchive.archivedMonths = closedMonths.slice(KEEP_RECENT_CLOSED_MONTHS);
+
+          const stmtFilter = window.buildActiveStatementLinesFilter();
+          const stmtRes = await fetchAllSupabaseRows('statement_lines', {
+            filter: stmtFilter,
+            orders: [{ column: 'post_date', ascending: false, nullsFirst: false }]
+          });
 
           if (!empRes.error && Array.isArray(empRes.data)) {
             localState.employees = empRes.data.map(stripSensitiveEmployeeFields);
