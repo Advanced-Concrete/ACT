@@ -258,26 +258,23 @@
     if (docState.isOpen) renderDocumentsBody();
 
     try {
-      let query = sb
-        .from(DOCS_TABLE)
-        .select('*')
-        .order('category', { ascending: true })
-        .order('title', { ascending: true });
-
-      const admin = isAdminUser();
-      const myEmpId = getActiveEmployeeId();
-      if (!admin) {
-        if (myEmpId) {
-          query = query.or(`employee_id.is.null,employee_id.eq.${myEmpId}`);
-        } else {
-          query = query.is('employee_id', null);
-        }
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      if (!token) {
+        docState.docs = [];
+        docState.errorMsg = 'Sign in to view company documents.';
+        return docState.docs;
       }
 
-      const { data, error } = await query;
+      const { data, error } = await sb.rpc('act_list_company_documents', {
+        p_session_token: token
+      });
       if (error) throw error;
+      if (!data || data.ok !== true) {
+        throw new Error(data?.error || 'Could not load documents.');
+      }
 
-      docState.docs = filterDocsForCurrentUser(data);
+      const rows = Array.isArray(data.documents) ? data.documents : [];
+      docState.docs = filterDocsForCurrentUser(rows);
       saveJSON(cacheKey, docState.docs);
     } catch (err) {
       docState.errorMsg = err.message || 'Could not load documents.';
@@ -378,19 +375,30 @@
       updated_at: nowIso
     };
 
-    const { error: dbErr } = await sb.from(DOCS_TABLE).upsert(record);
-    if (dbErr) {
+    const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+    if (!token) {
       if (newlyUploadedPath) {
         sb.storage.from(STORAGE_BUCKET).remove([newlyUploadedPath]).catch(() => {});
       }
-      throw new Error(`Database save failed: ${dbErr.message}`);
+      throw new Error('Session expired — sign in again to save documents.');
+    }
+
+    const { data: rpcData, error: dbErr } = await sb.rpc('act_upsert_company_document', {
+      p_session_token: token,
+      p_payload: record
+    });
+    if (dbErr || !rpcData || rpcData.ok !== true) {
+      if (newlyUploadedPath) {
+        sb.storage.from(STORAGE_BUCKET).remove([newlyUploadedPath]).catch(() => {});
+      }
+      throw new Error(`Database save failed: ${dbErr?.message || rpcData?.error || 'Permission denied.'}`);
     }
 
     if (oldStoragePathToReplace && oldStoragePathToReplace !== storagePath) {
       sb.storage.from(STORAGE_BUCKET).remove([oldStoragePathToReplace]).catch(() => {});
     }
 
-    return record;
+    return rpcData.document || record;
   }
 
   async function deleteDocumentById(docId) {
@@ -416,11 +424,21 @@
     }
 
     try {
-      const { error: dbErr } = await sb.from(DOCS_TABLE).delete().eq('id', docId);
-      if (dbErr) throw dbErr;
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      if (!token) throw new Error('Session expired — sign in again to delete documents.');
 
-      if (target.storage_path) {
-        await sb.storage.from(STORAGE_BUCKET).remove([target.storage_path]).catch(() => {});
+      const { data: rpcData, error: dbErr } = await sb.rpc('act_delete_company_document', {
+        p_session_token: token,
+        p_doc_id: docId
+      });
+      if (dbErr) throw dbErr;
+      if (!rpcData || rpcData.ok !== true) {
+        throw new Error(rpcData?.error || 'Delete denied.');
+      }
+
+      const pathToRemove = rpcData.storage_path || target.storage_path;
+      if (pathToRemove) {
+        await sb.storage.from(STORAGE_BUCKET).remove([pathToRemove]).catch(() => {});
       }
 
       docState.docs = docState.docs.filter((d) => d.id !== docId);
