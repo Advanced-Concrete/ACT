@@ -174,40 +174,6 @@
     // =========================================================================
     // 1. SORTING, CURRENCY, ROSTER CARD & STATEMENT HYDRATION HELPERS
     // =========================================================================
-    function sortJobsAlphabetically(jobsList) {
-      return [...(jobsList || [])].sort((a, b) =>
-        String(a?.name || '').trim().localeCompare(
-          String(b?.name || '').trim(),
-          undefined,
-          { numeric: true, sensitivity: 'base' }
-        )
-      );
-    }
-
-    function sortCostCodesNumerically(codesList) {
-      return [...(codesList || [])].sort((a, b) => {
-        const aKey = String(a?.sage_cost_code || a?.name || '').trim();
-        const bKey = String(b?.sage_cost_code || b?.name || '').trim();
-        const aNum = aKey.match(/^(\d+(?:\.\d+)?)/);
-        const bNum = bKey.match(/^(\d+(?:\.\d+)?)/);
-        if (aNum && bNum) {
-          const diff = parseFloat(aNum[1]) - parseFloat(bNum[1]);
-          if (diff !== 0) return diff;
-        } else if (aNum && !bNum) {
-          return -1;
-        } else if (!aNum && bNum) {
-          return 1;
-        }
-        const cmp = aKey.localeCompare(bKey, undefined, { numeric: true, sensitivity: 'base' });
-        if (cmp !== 0) return cmp;
-        return String(a?.name || '').trim().localeCompare(
-          String(b?.name || '').trim(),
-          undefined,
-          { numeric: true, sensitivity: 'base' }
-        );
-      });
-    }
-
     // Charge/Debit = positive ($23.58); Refund/Credit = negative (-$23.58)
     function formatSignedCurrency(val) {
       if (val === null || val === undefined || isNaN(Number(val))) return '';
