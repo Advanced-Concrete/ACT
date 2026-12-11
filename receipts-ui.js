@@ -42,17 +42,6 @@
       return `${code} — ${name}`;
     }
 
-    function sortReceiptCostCodes(list) {
-      if (typeof window.sortCostCodesNumeric === 'function') {
-        return window.sortCostCodesNumeric(list);
-      }
-      return [...(list || [])].sort((a, b) => {
-        const ca = String(a?.sage_cost_code || a?.name || '');
-        const cb = String(b?.sage_cost_code || b?.name || '');
-        return ca.localeCompare(cb, undefined, { numeric: true, sensitivity: 'base' });
-      });
-    }
-
     function buildReceiptsLookupMaps() {
       const cardByLast4 = new Map();
       (state.cards || []).forEach(c => {
