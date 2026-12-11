@@ -956,7 +956,7 @@ function renderAvailableFormsList() {
           <div class="text-[11px] text-slate-400 truncate">${escapeFormHtml(s.submitted_by || 'Crew')} • ${dateStr} ${s.job_name ? `• ${escapeFormHtml(s.job_name)}` : ''}</div>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
-          ${s.filled_pdf_url ? `<a href="${s.filled_pdf_url}" target="_blank" rel="noopener" class="px-2.5 py-1.5 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-bold text-[11px]">View PDF</a>` : ''}
+          ${s.filled_pdf_url ? `<button type="button" onclick="openPrivateFormPdf(event, '${escapeFormHtml(s.filled_pdf_url)}')" class="px-2.5 py-1.5 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-bold text-[11px]">View PDF</button>` : ''}
           <button onclick="promptDeleteFormItem('submission', '${s.id}')" title="Delete Completed Form" class="px-2.5 py-1.5 rounded-lg bg-red-950/60 hover:bg-red-900 text-red-300 border border-red-500/30 font-bold text-[11px]">
             ✕
           </button>
@@ -1168,7 +1168,10 @@ async function openEditFormTemplate(templateId) {
   showSimpleToast('Loading PDF for Pin Editing...', false);
 
   try {
-    builderPdfBytes = await fetch(tpl.pdf_url).then(r => r.arrayBuffer());
+    const resolvedTplUrl = typeof window.actResolvePrivateStorageUrl === 'function'
+      ? await window.actResolvePrivateStorageUrl(tpl.pdf_url)
+      : tpl.pdf_url;
+    builderPdfBytes = await fetch(resolvedTplUrl).then(r => r.arrayBuffer());
     if (window.pdfjsLib) {
       builderPdfDoc = await window.pdfjsLib.getDocument({ data: builderPdfBytes.slice(0) }).promise;
       builderTotalPages = builderPdfDoc.numPages;
@@ -1915,7 +1918,10 @@ async function generateAndSendFilledPdf(mode) {
     : 'Stamping & Saving PDF...';
 
   try {
-    const existingPdfBytes = await fetch(activeFillerTemplate.pdf_url).then(r => r.arrayBuffer());
+    const resolvedFillerUrl = typeof window.actResolvePrivateStorageUrl === 'function'
+      ? await window.actResolvePrivateStorageUrl(activeFillerTemplate.pdf_url)
+      : activeFillerTemplate.pdf_url;
+    const existingPdfBytes = await fetch(resolvedFillerUrl).then(r => r.arrayBuffer());
     const pdfDoc = await window.PDFLib.PDFDocument.load(existingPdfBytes);
     const font = await pdfDoc.embedFont(window.PDFLib.StandardFonts.HelveticaBold);
     const pages = pdfDoc.getPages();
@@ -2125,3 +2131,22 @@ window.addEventListener('DOMContentLoaded', () => {
   ensureDraftsLoaded();
   setTimeout(loadEmailWebhookFromSupabase, 700);
 });
+
+window.openPrivateFormPdf = async function openPrivateFormPdf(event, rawUrl) {
+  if (event && typeof event.preventDefault === 'function') event.preventDefault();
+  if (!rawUrl) return;
+  const tab = window.open('about:blank', '_blank', 'noopener');
+  try {
+    const resolved = typeof window.actResolvePrivateStorageUrl === 'function'
+      ? await window.actResolvePrivateStorageUrl(rawUrl)
+      : rawUrl;
+    if (tab && !tab.closed) {
+      tab.location.href = resolved;
+    } else {
+      window.open(resolved, '_blank', 'noopener');
+    }
+  } catch (e) {
+    if (tab && !tab.closed) tab.close();
+    if (typeof showSimpleToast === 'function') showSimpleToast('Could not open PDF', true);
+  }
+};
