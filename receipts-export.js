@@ -97,13 +97,28 @@
         }
       }
 
-      const periods = Array.from(counts.entries())
-        .sort((a, b) => b[0].localeCompare(a[0]))
-        .map(([ym, count]) => ({
+      const unloadedArchive = typeof window.getUnloadedArchivedMonths === 'function'
+        ? window.getUnloadedArchivedMonths()
+        : [];
+      const allMonthKeys = Array.from(new Set([...counts.keys(), ...unloadedArchive]))
+        .sort((a, b) => b.localeCompare(a));
+
+      const periods = allMonthKeys.map((ym) => {
+        if (counts.has(ym)) {
+          const count = counts.get(ym);
+          return {
+            value: ym,
+            label: `${formatExportPeriodDisplay(ym)} — ${count} record${count === 1 ? '' : 's'}`,
+            count
+          };
+        }
+        return {
           value: ym,
-          label: `${formatExportPeriodDisplay(ym)} — ${count} record${count === 1 ? '' : 's'}`,
-          count
-        }));
+          label: `${formatExportPeriodDisplay(ym)} — Archived (Loads on Select)`,
+          count: 0,
+          archived: true
+        };
+      });
 
       if (unlinkedCount > 0) {
         periods.push({
@@ -1080,7 +1095,17 @@
     // =========================================================================
     window.handleExportPeriodChange = function handleExportPeriodChange(val) {
       selectedExportPeriod = val || 'ALL';
+      const unloaded = typeof window.getUnloadedArchivedMonths === 'function'
+        ? window.getUnloadedArchivedMonths()
+        : [];
       window.renderReceiptsExportControls();
+      if (unloaded.includes(selectedExportPeriod) && typeof window.loadArchivedStatementMonth === 'function') {
+        setExportProgress(`Loading archived ${formatExportPeriodDisplay(selectedExportPeriod)} records...`);
+        window.loadArchivedStatementMonth(selectedExportPeriod).finally(() => {
+          setExportProgress('');
+          window.renderReceiptsExportControls();
+        });
+      }
     };
 
     window.handleExportScopeChange = function handleExportScopeChange(val) {
