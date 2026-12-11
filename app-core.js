@@ -10,9 +10,7 @@
 // and receipts-export.js.
 // =========================================================================
 
-    const STRICT_OCR_MODEL = 'gemini-4-hydrogen';
     const FIELDOPS_SHOP_CODE = '@dvc0ncr3te!';
-    const GEMINI_PROXY_SENTINEL = '__SERVER_GEMINI_PROXY__';
 
     // Explicit safe column list for `employees` (NEVER queries pin, pin_hash, password_hash, ssn_last4)
     window.SAFE_EMPLOYEE_COLUMNS = [
@@ -119,11 +117,6 @@
       localStorage.removeItem('fieldops_roles_pm_meta');
     } catch (e) {}
 
-    // Compatibility shim: returns a non-secret sentinel when the server proxy is configured
-    function getCleanApiKey() {
-      return (_sbActiveUrl && _sbActiveKey) ? GEMINI_PROXY_SENTINEL : '';
-    }
-
     function getGeminiProxyUrl() {
       if (!_sbActiveUrl) return '';
       return `${_sbActiveUrl.replace(/\/+$/, '')}/functions/v1/gemini-proxy`;
@@ -183,7 +176,7 @@
             return {
               ok: true,
               data: data.data,
-              model: data.model || STRICT_OCR_MODEL
+              model: data.model || 'Server Configured'
             };
           }
 
@@ -451,7 +444,7 @@
         contents: [{ role: 'user', parts: [{ text: 'Return JSON: {"ok":true}' }] }]
       }, { strictHydrogen: true });
       out.innerHTML = res.ok
-        ? `<div class="p-3 rounded-xl bg-emerald-950 border border-emerald-500 text-emerald-200 font-semibold">✓ Server OCR Proxy Verified &amp; Ready! (Model: ${escCoreHtml(res.model || STRICT_OCR_MODEL)})</div>`
+        ? `<div class="p-3 rounded-xl bg-emerald-950 border border-emerald-500 text-emerald-200 font-semibold">✓ Server OCR Proxy Verified &amp; Ready! (Model: ${escCoreHtml(res.model || 'Server Configured')})</div>`
         : `<div class="p-3 rounded-xl bg-red-950 border border-red-500 text-red-200">Error: ${escCoreHtml(res.errorReason)}</div>`;
     }
 
@@ -960,13 +953,6 @@
       } catch (e) {
         return imageStr;
       }
-    }
-
-    async function deleteSupabaseRecord(table, id) {
-      if (!supabaseClient || !isOnline || !id) return;
-      try {
-        await supabaseClient.from(table).delete().eq('id', id);
-      } catch (e) {}
     }
 
     function mapStatementLineForSupabase(s) {
@@ -1671,8 +1657,6 @@
     // =========================================================================
     // AUTHENTICATION (USERNAME + PASSWORD) & CHANGE PASSWORD
     // =========================================================================
-    function populateLoginUserDropdown() {}
-
     function setLoginFormError(msg) {
       const errEl = document.getElementById('loginErrorMsg');
       if (!errEl) return;
