@@ -852,9 +852,15 @@
         if (item.receipt_image && /^data:image\/(jpeg|jpg|png|webp);base64,/i.test(item.receipt_image)) {
           item.receipt_image = await ensureReceiptUploadedToStorage(item.id, item.receipt_image);
         }
-        await supabaseClient
-          .from('statement_lines')
-          .upsert(mapStatementLineForSupabase(item));
+        const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+        if (!token) return;
+        const { data: rpcRes, error: rpcErr } = await supabaseClient.rpc('act_upsert_statement_lines', {
+          p_session_token: token,
+          p_rows: [mapStatementLineForSupabase(item)]
+        });
+        if (rpcErr || (rpcRes && rpcRes.ok === false)) {
+          console.warn('Single receipt sync warning:', rpcErr || rpcRes?.error);
+        }
       } catch (err) {
         console.warn('Single receipt sync warning:', err);
       }
@@ -997,16 +1003,24 @@
       if (!supabaseClient || !isOnline) return;
 
       try {
-        if (state.cards.length) {
-          await upsertSupabaseInChunks(
-            'cards',
-            state.cards.map(c => ({
+        if (state.cards.length && currentRole === 'admin') {
+          const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+          if (token) {
+            const payload = state.cards.map(c => ({
               id: c.id,
               last_four: c.last_four,
               assigned_employee_id: c.assigned_employee_id
-            })),
-            100
-          );
+            }));
+            for (let i = 0; i < payload.length; i += 100) {
+              const { data: rpcRes, error: rpcErr } = await supabaseClient.rpc('act_upsert_cards', {
+                p_session_token: token,
+                p_cards: payload.slice(i, i + 100)
+              });
+              if (rpcErr || (rpcRes && rpcRes.ok === false)) {
+                console.warn('Supabase cards sync warning:', rpcErr || rpcRes?.error);
+              }
+            }
+          }
         }
       } catch (err) {
         console.warn('Supabase cards background sync warning:', err);
@@ -1935,7 +1949,13 @@
       if (!newCard4) {
         if (card) {
           state.cards = state.cards.filter(c => c.id !== card.id);
-          await deleteSupabaseRecord('cards', card.id);
+          const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+          if (token && supabaseClient && isOnline) {
+            await supabaseClient.rpc('act_delete_card', {
+              p_session_token: token,
+              p_card_id: card.id
+            });
+          }
         }
       } else {
         if (card) {
@@ -1957,12 +1977,17 @@
         }
       }
 
-      if (touchedStmtLines.length > 0) {
-        await upsertSupabaseInChunks(
-          'statement_lines',
-          touchedStmtLines.map(mapStatementLineForSupabase),
-          50
-        );
+      if (touchedStmtLines.length > 0 && supabaseClient && isOnline) {
+        const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+        if (token) {
+          const mapped = touchedStmtLines.map(mapStatementLineForSupabase);
+          for (let i = 0; i < mapped.length; i += 50) {
+            await supabaseClient.rpc('act_upsert_statement_lines', {
+              p_session_token: token,
+              p_rows: mapped.slice(i, i + 50)
+            });
+          }
+        }
       }
 
       await saveState();
