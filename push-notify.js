@@ -396,6 +396,7 @@
   function renderOptInBanner(support) {
     if (sessionStorage.getItem(BANNER_DISMISS_KEY) === '1') return;
     if (document.getElementById('actPushOptInBanner')) return;
+    if (document.getElementById('actSwUpdatePill')) return;
 
     const banner = document.createElement('div');
     banner.id = 'actPushOptInBanner';
@@ -1479,6 +1480,16 @@
       const obs = new MutationObserver(() => checkSessionTransition());
       obs.observe(loginEl, { attributes: true, attributeFilter: ['class', 'style'] });
     }
+    if (typeof window.logoutUser === 'function' && !window.logoutUser._actPushWrapped) {
+      const origLogout = window.logoutUser;
+      const wrappedLogout = function () {
+        removeOptInBanner();
+        closeAdminPushModal();
+        return origLogout.apply(this, arguments);
+      };
+      wrappedLogout._actPushWrapped = true;
+      window.logoutUser = wrappedLogout;
+    }
     badgeRefreshTimer = window.setInterval(checkSessionTransition, 1200);
   }
 
@@ -1486,7 +1497,8 @@
     enable: enablePushOnThisDevice,
     disable: disablePushOnThisDevice,
     openAdminModal: openAdminPushModal,
-    refresh: refreshPushUiState
+    refresh: refreshPushUiState,
+    dismissBanner: removeOptInBanner
   };
 
   if (document.readyState === 'loading') {
