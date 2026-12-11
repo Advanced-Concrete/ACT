@@ -1817,6 +1817,54 @@
     return { hasVectorText: items.length >= 15, detections };
   }
 
+  function tryRecoverPartialCalloutsJson(rawText) {
+    const cleaned = String(rawText || '').replace(/```json|```/gi, '').trim();
+    if (!cleaned) return null;
+    try {
+      const direct = JSON.parse(cleaned.match(/\{[\s\S]*\}/)?.[0] || cleaned);
+      if (direct && typeof direct === 'object') return direct;
+    } catch {}
+
+    // Partial recovery if MAX_TOKENS truncated the trailing array bracket
+    const arrStart = cleaned.indexOf('"callouts"');
+    if (arrStart < 0) return null;
+    const bracketIdx = cleaned.indexOf('[', arrStart);
+    if (bracketIdx < 0) return null;
+    const slice = cleaned.slice(bracketIdx + 1);
+    const recovered = [];
+    let depth = 0;
+    let inStr = false;
+    let escaped = false;
+    let objStart = -1;
+
+    for (let i = 0; i < slice.length; i++) {
+      const ch = slice[i];
+      if (inStr) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') {
+        inStr = true;
+      } else if (ch === '{') {
+        if (depth === 0) objStart = i;
+        depth++;
+      } else if (ch === '}') {
+        depth--;
+        if (depth === 0 && objStart >= 0) {
+          try {
+            const parsedObj = JSON.parse(slice.slice(objStart, i + 1));
+            if (parsedObj && typeof parsedObj === 'object') recovered.push(parsedObj);
+          } catch {}
+          objStart = -1;
+        }
+      }
+    }
+
+    return recovered.length > 0 ? { callouts: recovered, _partialRecovered: true } : null;
+  }
+
   async function scanPageGeminiVisionTiled(page, siblingIndex, onProgress) {
     if (typeof callGeminiWithFallback !== 'function') {
       return {
@@ -1833,9 +1881,16 @@
       codes: extractSheetCodesFromFilename(doc.name).map((c) => c.replace(/^NUM:/, ''))
     }));
 
+    const isCoarseMobile = Boolean(
+      (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
+      window.innerWidth <= 900
+    );
     const unscaled = page.getViewport({ scale: 1 });
-    const maxDim = 2800;
-    const renderScale = Math.min(2.5, maxDim / Math.max(unscaled.width, unscaled.height));
+    const aspectRatio = unscaled.width / Math.max(1, unscaled.height);
+    const isDenseSheet = aspectRatio >= 1.32 || unscaled.width >= 1800 || siblingCatalog.length >= 12;
+
+    const maxDim = isCoarseMobile ? 2800 : (isDenseSheet ? 3400 : 3000);
+    const renderScale = Math.min(2.6, maxDim / Math.max(unscaled.width, unscaled.height));
     const vp = page.getViewport({ scale: Math.max(1, renderScale) });
 
     const fullCanvas = document.createElement('canvas');
@@ -1845,18 +1900,34 @@
     await page.render({ canvasContext: fullCtx, viewport: vp }).promise;
 
     const overlap = 0.08;
-    const tiles = [
-      { name: 'Top-Left',     x0: 0,               y0: 0,               x1: 0.5 + overlap / 2, y1: 0.5 + overlap / 2 },
-      { name: 'Top-Right',    x0: 0.5 - overlap / 2, y0: 0,             x1: 1,                 y1: 0.5 + overlap / 2 },
-      { name: 'Bottom-Left',  x0: 0,               y0: 0.5 - overlap / 2, x1: 0.5 + overlap / 2, y1: 1 },
-      { name: 'Bottom-Right', x0: 0.5 - overlap / 2, y0: 0.5 - overlap / 2, x1: 1,               y1: 1 }
-    ];
+    const cols = isDenseSheet ? 3 : 2;
+    const rows = 2;
+    const tiles = [];
+    const rowLabels = ['Top', 'Bottom'];
+    const colLabels = cols === 3 ? ['Left', 'Center', 'Right'] : ['Left', 'Right'];
+
+    for (let r = 0; r < rows; r++) {
+      const y0 = r === 0 ? 0 : Math.max(0, (r / rows) - overlap / 2);
+      const y1 = r === rows - 1 ? 1 : Math.min(1, ((r + 1) / rows) + overlap / 2);
+      for (let c = 0; c < cols; c++) {
+        const x0 = c === 0 ? 0 : Math.max(0, (c / cols) - overlap / 2);
+        const x1 = c === cols - 1 ? 1 : Math.min(1, ((c + 1) / cols) + overlap / 2);
+        tiles.push({
+          name: `${rowLabels[r]}-${colLabels[c]}`,
+          x0,
+          y0,
+          x1,
+          y1,
+          depth: 0
+        });
+      }
+    }
 
     const catalogText = siblingCatalog
       .map((s) => `- "${s.filename}" (sheet codes: ${s.codes.join(', ') || 'filename match'})`)
       .join('\n');
 
-    const promptText = `You are an expert construction blueprint callout detector inspecting a quadrant of an architectural, structural, or civil drawing.
+    const promptText = `You are an expert construction blueprint callout detector inspecting a cropped section of an architectural, structural, or civil drawing.
 Locate EVERY detail callout bubble, section cut bubble, elevation marker, enlarged plan callout, or sheet reference note (e.g. "3/S2.0", stacked circle with "3" over "S2.0", "SEE SHEET S2.1") that points to one of the sibling PDF drawings in the same folder listed below.
 
 VALID TARGET DRAWINGS IN THIS FOLDER (ONLY return callouts that match one of these exact filenames):
@@ -1867,90 +1938,17 @@ STRICT RULES:
 2. Only return callouts whose referenced sheet number matches one of the valid target drawings listed above. Do NOT invent filenames.
 3. For each callout, provide a tight bounding box [ymin, xmin, ymax, xmax] scaled 0 to 1000 relative to THIS image crop, centered directly on the callout bubble or reference text.
 4. Keep detail_title short (e.g., "Wall Footing Section") or empty string if none is printed nearby.
-5. Return ONLY JSON matching the response schema (empty "callouts" array if none are present in this quadrant).`;
+5. Return ONLY JSON matching the response schema (empty "callouts" array if none are present in this crop).`;
 
     const detections = [];
     const failedTiles = [];
     let completedTiles = 0;
+    let totalPlannedTiles = tiles.length;
     let succeededTiles = 0;
     let modelUsed = '';
     let lastErrorReason = '';
 
-    const scanSingleTile = async (tile) => {
-      const sx = Math.floor(tile.x0 * fullCanvas.width);
-      const sy = Math.floor(tile.y0 * fullCanvas.height);
-      const sw = Math.max(100, Math.floor((tile.x1 - tile.x0) * fullCanvas.width));
-      const sh = Math.max(100, Math.floor((tile.y1 - tile.y0) * fullCanvas.height));
-
-      const tileCanvas = document.createElement('canvas');
-      tileCanvas.width = sw;
-      tileCanvas.height = sh;
-      tileCanvas.getContext('2d', { alpha: false }).drawImage(fullCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
-      const b64 = tileCanvas.toDataURL('image/jpeg', 0.86).split(',')[1];
-      releaseBpCanvas(tileCanvas);
-
-      const contents = [
-        {
-          role: 'user',
-          parts: [
-            { text: promptText },
-            { inlineData: { mimeType: 'image/jpeg', data: b64 } }
-          ]
-        }
-      ];
-
-      let parsed = null;
-      let tileErr = '';
-
-      for (let attempt = 0; attempt < 2; attempt++) {
-        if (attempt > 0) {
-          if (typeof onProgress === 'function') {
-            onProgress(completedTiles, tiles.length, modelUsed, `retrying ${tile.name}`);
-          }
-          await new Promise((r) => setTimeout(r, 1200 + Math.round(Math.random() * 400)));
-        }
-
-        const res = await callGeminiForBlueprints(contents);
-        if (!res.ok) {
-          tileErr = res.errorReason || 'Gemini Vision scan failed.';
-          continue;
-        }
-
-        if (res.modelUsed) modelUsed = res.modelUsed;
-
-        const rawText = (res.data?.candidates?.[0]?.content?.parts || [])
-          .filter((p) => !p.thought && p.text)
-          .map((p) => p.text)
-          .join('\n');
-        const cleaned = rawText.replace(/```json|```/gi, '').trim();
-
-        try {
-          const obj = JSON.parse(cleaned.match(/\{[\s\S]*\}/)?.[0] || cleaned);
-          if (obj && typeof obj === 'object') {
-            parsed = obj;
-            break;
-          }
-          tileErr = 'Empty JSON response from Vision model.';
-        } catch {
-          tileErr = 'Malformed or truncated JSON response.';
-        }
-      }
-
-      completedTiles += 1;
-      if (typeof onProgress === 'function') {
-        onProgress(completedTiles, tiles.length, modelUsed, '');
-      }
-
-      if (!parsed) {
-        lastErrorReason = tileErr || 'Gemini Vision scan failed.';
-        failedTiles.push({ name: tile.name, reason: lastErrorReason });
-        console.warn(`[Blueprints] ${tile.name} tile failed after retry:`, lastErrorReason);
-        return;
-      }
-
-      succeededTiles += 1;
-
-      const callouts = Array.isArray(parsed.callouts) ? parsed.callouts : [];
+    const extractCalloutsFromTile = (callouts, tile) => {
       for (const c of callouts) {
         if (!Array.isArray(c.box_2d) || c.box_2d.length !== 4) continue;
         const [rawY1, rawX1, rawY2, rawX2] = c.box_2d.map(Number);
@@ -1990,10 +1988,106 @@ STRICT RULES:
       }
     };
 
+    const scanSingleTile = async (tile) => {
+      const sx = Math.floor(tile.x0 * fullCanvas.width);
+      const sy = Math.floor(tile.y0 * fullCanvas.height);
+      const sw = Math.max(100, Math.floor((tile.x1 - tile.x0) * fullCanvas.width));
+      const sh = Math.max(100, Math.floor((tile.y1 - tile.y0) * fullCanvas.height));
+
+      const tileCanvas = document.createElement('canvas');
+      tileCanvas.width = sw;
+      tileCanvas.height = sh;
+      tileCanvas.getContext('2d', { alpha: false }).drawImage(fullCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+      const b64 = tileCanvas.toDataURL('image/jpeg', 0.88).split(',')[1];
+      releaseBpCanvas(tileCanvas);
+
+      const contents = [
+        {
+          role: 'user',
+          parts: [
+            { text: promptText },
+            { inlineData: { mimeType: 'image/jpeg', data: b64 } }
+          ]
+        }
+      ];
+
+      let parsed = null;
+      let tileErr = '';
+      let hitTokenCap = false;
+
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt > 0) {
+          if (typeof onProgress === 'function') {
+            onProgress(completedTiles, totalPlannedTiles, modelUsed, `retrying ${tile.name}`);
+          }
+          const backoffMs = (attempt === 1 ? 1200 : 2600) + Math.round(Math.random() * 450);
+          await new Promise((r) => setTimeout(r, backoffMs));
+        }
+
+        const res = await callGeminiForBlueprints(contents);
+        if (!res.ok) {
+          tileErr = res.errorReason || 'Gemini Vision scan failed.';
+          continue;
+        }
+
+        if (res.modelUsed) modelUsed = res.modelUsed;
+        const finishReason = String(res.data?.candidates?.[0]?.finishReason || '');
+        if (finishReason === 'MAX_TOKENS') hitTokenCap = true;
+
+        const rawText = (res.data?.candidates?.[0]?.content?.parts || [])
+          .filter((p) => !p.thought && p.text)
+          .map((p) => p.text)
+          .join('\n');
+
+        const recovered = tryRecoverPartialCalloutsJson(rawText);
+        if (recovered && typeof recovered === 'object') {
+          parsed = recovered;
+          if (recovered._partialRecovered) hitTokenCap = true;
+          break;
+        }
+        tileErr = hitTokenCap ? 'Dense tile hit output token limit.' : 'Malformed or truncated JSON response.';
+      }
+
+      // If a dense tile hit MAX_TOKENS on depth 0, split it into two overlapping sub-tiles to capture every callout
+      if (hitTokenCap && tile.depth === 0) {
+        const midX = (tile.x0 + tile.x1) / 2;
+        const subOverlap = (tile.x1 - tile.x0) * 0.08;
+        const subA = { name: `${tile.name} (A)`, x0: tile.x0, y0: tile.y0, x1: Math.min(tile.x1, midX + subOverlap), y1: tile.y1, depth: 1 };
+        const subB = { name: `${tile.name} (B)`, x0: Math.max(tile.x0, midX - subOverlap), y0: tile.y0, x1: tile.x1, y1: tile.y1, depth: 1 };
+        totalPlannedTiles += 1;
+        if (typeof onProgress === 'function') {
+          onProgress(completedTiles, totalPlannedTiles, modelUsed, `splitting dense ${tile.name}`);
+        }
+        await scanSingleTile(subA);
+        await scanSingleTile(subB);
+        return;
+      }
+
+      completedTiles += 1;
+      if (typeof onProgress === 'function') {
+        onProgress(completedTiles, totalPlannedTiles, modelUsed, '');
+      }
+
+      if (!parsed) {
+        lastErrorReason = tileErr || 'Gemini Vision scan failed.';
+        failedTiles.push({ name: tile.name, reason: lastErrorReason });
+        console.warn(`[Blueprints] ${tile.name} tile failed after retries:`, lastErrorReason);
+        return;
+      }
+
+      succeededTiles += 1;
+      const callouts = Array.isArray(parsed.callouts) ? parsed.callouts : [];
+      extractCalloutsFromTile(callouts, tile);
+    };
+
     try {
-      await Promise.all([scanSingleTile(tiles[0]), scanSingleTile(tiles[1])]);
-      await new Promise((r) => setTimeout(r, 450));
-      await Promise.all([scanSingleTile(tiles[2]), scanSingleTile(tiles[3])]);
+      for (let i = 0; i < tiles.length; i += 2) {
+        const pair = tiles.slice(i, i + 2);
+        await Promise.all(pair.map((t) => scanSingleTile(t)));
+        if (i + 2 < tiles.length) {
+          await new Promise((r) => setTimeout(r, 350));
+        }
+      }
     } finally {
       releaseBpCanvas(fullCanvas);
     }
@@ -2248,14 +2342,64 @@ STRICT RULES:
   // -----------------------------------------------------------------------
   // 8. PDF LOADING, RENDERING & VIEWPORT INTERACTION
   // -----------------------------------------------------------------------
+  function isMobileBlueprintViewport() {
+    return Boolean(
+      (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
+      window.innerWidth <= 900
+    );
+  }
+
+  function touchLruMap(map, key, value) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+  }
+
+  function evictPdfMemoryCaches(keepDocId = null) {
+    const mobile = isMobileBlueprintViewport();
+    const maxProxies = mobile ? 3 : 6;
+    const maxBlobs = mobile ? 4 : 8;
+    const activeId = keepDocId || bpState.activeDoc?.docId || null;
+
+    while (bpState.pdfProxies.size > maxProxies) {
+      let victimKey = null;
+      for (const k of bpState.pdfProxies.keys()) {
+        if (k !== activeId) {
+          victimKey = k;
+          break;
+        }
+      }
+      if (!victimKey) break;
+      const oldProxy = bpState.pdfProxies.get(victimKey);
+      bpState.pdfProxies.delete(victimKey);
+      try {
+        oldProxy?.destroy?.();
+      } catch {}
+    }
+
+    while (bpState.memoryBlobs.size > maxBlobs) {
+      let victimKey = null;
+      for (const k of bpState.memoryBlobs.keys()) {
+        if (k !== activeId) {
+          victimKey = k;
+          break;
+        }
+      }
+      if (!victimKey) break;
+      bpState.memoryBlobs.delete(victimKey);
+    }
+  }
+
   async function getDocumentBuffer(docMeta) {
     if (!docMeta || !docMeta.docId) return null;
     if (bpState.memoryBlobs.has(docMeta.docId)) {
-      return bpState.memoryBlobs.get(docMeta.docId);
+      const existing = bpState.memoryBlobs.get(docMeta.docId);
+      touchLruMap(bpState.memoryBlobs, docMeta.docId, existing);
+      return existing;
     }
     const cached = await ProDrawOfflineDB.getBlob(docMeta.docId);
     if (cached) {
-      bpState.memoryBlobs.set(docMeta.docId, cached);
+      touchLruMap(bpState.memoryBlobs, docMeta.docId, cached);
+      evictPdfMemoryCaches(docMeta.docId);
       return cached;
     }
     if (docMeta.source === 'dropbox' && docMeta.dropboxPath) {
@@ -2263,7 +2407,8 @@ STRICT RULES:
         throw new Error(`"${docMeta.name}" is not saved offline on this device.`);
       }
       const buf = await DropboxProxy.downloadFile(docMeta.dropboxPath);
-      bpState.memoryBlobs.set(docMeta.docId, buf);
+      touchLruMap(bpState.memoryBlobs, docMeta.docId, buf);
+      evictPdfMemoryCaches(docMeta.docId);
       return buf;
     }
     throw new Error(`Unable to load PDF binary for "${docMeta.name}".`);
@@ -2271,7 +2416,9 @@ STRICT RULES:
 
   async function getOrLoadPdfProxy(docId) {
     if (bpState.pdfProxies.has(docId)) {
-      return bpState.pdfProxies.get(docId);
+      const existing = bpState.pdfProxies.get(docId);
+      touchLruMap(bpState.pdfProxies, docId, existing);
+      return existing;
     }
     const meta = bpState.projectFiles.get(docId) || bpState.offlineSets.get(docId);
     if (!meta) throw new Error('Drawing metadata not found.');
@@ -2283,7 +2430,8 @@ STRICT RULES:
     const loadingTask = window.pdfjsLib.getDocument({ data: buf.slice(0) });
     const proxy = await loadingTask.promise;
     meta.numPages = proxy.numPages || 1;
-    bpState.pdfProxies.set(docId, proxy);
+    touchLruMap(bpState.pdfProxies, docId, proxy);
+    evictPdfMemoryCaches(docId);
     return proxy;
   }
 
@@ -2301,6 +2449,16 @@ STRICT RULES:
         panX: bpState.panX,
         panY: bpState.panY
       });
+    }
+
+    if (bpState.activeDetailRenderTask) {
+      try { bpState.activeDetailRenderTask.cancel(); } catch {}
+      bpState.activeDetailRenderTask = null;
+    }
+    const detailCanvas = document.getElementById('bpPdfDetailCanvas');
+    if (detailCanvas) {
+      detailCanvas.classList.add('hidden');
+      releaseBpCanvas(detailCanvas);
     }
 
     const busy = document.getElementById('bpPdfBusyIndicator');
@@ -2341,13 +2499,21 @@ STRICT RULES:
     if (!bpState.activeDoc) {
       stage?.classList.add('hidden');
       emptyEl?.classList.remove('hidden');
+      if (detailCanvas) releaseBpCanvas(detailCanvas);
       updateViewerHeaderBar();
       return;
     }
 
     stage?.classList.remove('hidden');
     emptyEl?.classList.add('hidden');
-    detailCanvas?.classList.add('hidden');
+    if (detailCanvas) {
+      detailCanvas.classList.add('hidden');
+      releaseBpCanvas(detailCanvas);
+    }
+    if (bpState.activeDetailRenderTask) {
+      try { bpState.activeDetailRenderTask.cancel(); } catch {}
+      bpState.activeDetailRenderTask = null;
+    }
 
     const serial = ++bpState.renderSerial;
     const proxy = await getOrLoadPdfProxy(bpState.activeDoc.docId);
@@ -2363,16 +2529,24 @@ STRICT RULES:
     stage.style.width = `${bpState.stageW}px`;
     stage.style.height = `${bpState.stageH}px`;
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const maxSide = 4096;
-    const targetScale = Math.min(
-      dpr * bpState.qualityMultiplier * 1.5,
-      maxSide / Math.max(bpState.stageW, bpState.stageH)
-    );
-    const vp = page.getViewport({ scale: Math.max(1, targetScale) });
+    if (shouldFit) fitViewport('page');
+    else applyStageTransform();
 
-    baseCanvas.width = Math.floor(vp.width);
-    baseCanvas.height = Math.floor(vp.height);
+    const mobile = isMobileBlueprintViewport();
+    const dpr = Math.min(window.devicePixelRatio || 1, mobile ? 1.5 : 2);
+    const maxSide = mobile ? 2048 : 3072;
+    const maxPixels = mobile ? 4200000 : 9500000;
+    const sideCapScale = maxSide / Math.max(1, Math.max(bpState.stageW, bpState.stageH));
+    const pixelCapScale = Math.sqrt(maxPixels / Math.max(1, bpState.stageW * bpState.stageH));
+    const targetScale = Math.min(
+      dpr * bpState.qualityMultiplier * (mobile ? 1.25 : 1.5),
+      sideCapScale,
+      pixelCapScale
+    );
+    const vp = page.getViewport({ scale: Math.max(0.75, targetScale) });
+
+    baseCanvas.width = Math.max(1, Math.floor(vp.width));
+    baseCanvas.height = Math.max(1, Math.floor(vp.height));
     baseCanvas.style.width = `${bpState.stageW}px`;
     baseCanvas.style.height = `${bpState.stageH}px`;
 
@@ -2389,10 +2563,11 @@ STRICT RULES:
     } catch (err) {
       if (err?.name !== 'RenderingCancelledException') throw err;
       return;
+    } finally {
+      if (bpState.activeBaseRenderTask === renderTask) {
+        bpState.activeBaseRenderTask = null;
+      }
     }
-
-    if (shouldFit) fitViewport('page');
-    else applyStageTransform();
 
     renderCalloutOverlays();
     window.ACTBlueprintMeasure?.onPageRendered?.();
@@ -2403,10 +2578,15 @@ STRICT RULES:
   function scheduleViewportDetailRender() {
     clearTimeout(bpState.detailDebounceTimer);
     if (!bpState.activeDoc || bpState.zoom <= 1.05 || !bpState.isOpen) {
-      document.getElementById('bpPdfDetailCanvas')?.classList.add('hidden');
+      const dc = document.getElementById('bpPdfDetailCanvas');
+      if (dc) {
+        dc.classList.add('hidden');
+        releaseBpCanvas(dc);
+      }
       return;
     }
-    bpState.detailDebounceTimer = setTimeout(() => renderViewportDetailOverlay(), 140);
+    const delay = isMobileBlueprintViewport() ? 180 : 120;
+    bpState.detailDebounceTimer = setTimeout(() => renderViewportDetailOverlay(), delay);
   }
 
   async function renderViewportDetailOverlay() {
@@ -2415,6 +2595,11 @@ STRICT RULES:
     const detailCanvas = document.getElementById('bpPdfDetailCanvas');
     if (!viewport || !detailCanvas) return;
 
+    if (bpState.activeDetailRenderTask) {
+      try { bpState.activeDetailRenderTask.cancel(); } catch {}
+      bpState.activeDetailRenderTask = null;
+    }
+
     const serial = ++bpState.detailRenderSerial;
     const proxy = await getOrLoadPdfProxy(bpState.activeDoc.docId);
     const page = await proxy.getPage(bpState.activePage);
@@ -2422,7 +2607,8 @@ STRICT RULES:
 
     const vw = viewport.clientWidth;
     const vh = viewport.clientHeight;
-    const margin = 0.2;
+    const mobile = isMobileBlueprintViewport();
+    const margin = mobile ? 0.15 : 0.2;
 
     const leftStage = Math.max(0, (-bpState.panX / bpState.zoom) - (vw / bpState.zoom) * margin);
     const topStage = Math.max(0, (-bpState.panY / bpState.zoom) - (vh / bpState.zoom) * margin);
@@ -2433,8 +2619,14 @@ STRICT RULES:
     const cropH = bottomStage - topStage;
     if (cropW <= 10 || cropH <= 10) return;
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const effScale = Math.min(bpState.zoom * dpr * bpState.qualityMultiplier, 4096 / Math.max(cropW, cropH));
+    const dpr = Math.min(window.devicePixelRatio || 1, mobile ? 1.75 : 2);
+    const maxSide = mobile ? 2400 : 3600;
+    const maxPixels = mobile ? 5000000 : 12000000;
+    const effScale = Math.min(
+      bpState.zoom * dpr * bpState.qualityMultiplier,
+      maxSide / Math.max(cropW, cropH),
+      Math.sqrt(maxPixels / Math.max(1, cropW * cropH))
+    );
     const outW = Math.floor(cropW * effScale);
     const outH = Math.floor(cropH * effScale);
     if (outW <= 0 || outH <= 0) return;
@@ -2449,8 +2641,10 @@ STRICT RULES:
       offsetY: -topStage * effScale
     });
 
+    const task = page.render({ canvasContext: offscreen.getContext('2d', { alpha: false }), viewport: vp });
+    bpState.activeDetailRenderTask = task;
+
     try {
-      const task = page.render({ canvasContext: offscreen.getContext('2d', { alpha: false }), viewport: vp });
       await task.promise;
       if (serial !== bpState.detailRenderSerial) return;
 
@@ -2465,6 +2659,9 @@ STRICT RULES:
     } catch {
       return;
     } finally {
+      if (bpState.activeDetailRenderTask === task) {
+        bpState.activeDetailRenderTask = null;
+      }
       releaseBpCanvas(offscreen);
     }
   }
