@@ -753,13 +753,21 @@
           discrepancy_dismiss_note: null
         };
 
-    const { error } = await client
-      .from('statement_lines')
-      .update(patch)
-      .eq('id', lineId);
+    const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+    if (!token) {
+      notifyToast('Session expired — sign in again to update discrepancies.', true);
+      return;
+    }
 
-    if (error) {
-      notifyToast(`Failed to update discrepancy: ${error.message}`, true);
+    const { data: rpcRes, error } = await client.rpc('act_set_statement_line_discrepancy', {
+      p_session_token: token,
+      p_line_id: lineId,
+      p_dismissed: Boolean(dismissed),
+      p_note: dismissed ? (note || null) : null
+    });
+
+    if (error || !rpcRes || rpcRes.ok !== true) {
+      notifyToast(`Failed to update discrepancy: ${error?.message || rpcRes?.error || 'Permission denied.'}`, true);
       return;
     }
 
