@@ -1864,6 +1864,9 @@
       if (!target || target.nodeType !== 1) return;
       unlockManagedInput(target);
 
+      const labelControl = target.closest?.('label')?.control;
+      if (labelControl) unlockManagedInput(labelControl);
+
       const submitTrigger = target.closest?.('button[type="submit"], input[type="submit"]');
       if (submitTrigger) unlockManagedFormForSubmit(submitTrigger);
     };
