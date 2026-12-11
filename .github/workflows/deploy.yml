@@ -25,9 +25,21 @@ jobs:
         run: |
           curl -fsSL https://github.com/tailwindlabs/tailwindcss/releases/download/v3.4.19/tailwindcss-linux-x64 -o /tmp/tailwindcss
           chmod +x /tmp/tailwindcss
+          /tmp/tailwindcss --help >/dev/null
 
       - name: Compile minified Tailwind CSS
         run: /tmp/tailwindcss -c ./tailwind.config.js -i ./tailwind.input.css -o ./tailwind.min.css --minify
+
+      - name: Stage public runtime assets only (exclude maintenance.md & build configs)
+        run: |
+          mkdir -p _site
+          cp index.html manifest.json sw.js styles.css tailwind.min.css _site/
+          cp *.js _site/
+          rm -f _site/tailwind.config.js
+          cp -r vendor _site/
+          cp "ACT Master App Icon.png" _site/
+          [ -f icon-192.png ] && cp icon-192.png _site/ || true
+          [ -f icon-512.png ] && cp icon-512.png _site/ || true
 
       - name: Setup Pages
         uses: actions/configure-pages@v6
@@ -35,7 +47,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v5
         with:
-          path: '.'
+          path: './_site'
 
   deploy:
     needs: build
