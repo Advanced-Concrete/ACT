@@ -869,6 +869,9 @@
         if (typeof persistStateToIndexedDb === 'function') await persistStateToIndexedDb();
         if (typeof broadcastReceiptsChange === 'function') broadcastReceiptsChange();
         if (typeof renderAll === 'function') renderAll();
+        if (typeof window.loadMonthlyMissingReceiptHistory === 'function') {
+          window.loadMonthlyMissingReceiptHistory(true).catch(() => {});
+        }
 
         return { ok: true, result: data };
       } catch (err) {
@@ -1093,7 +1096,7 @@
       if (!panel) {
         panel = document.createElement('div');
         panel.id = 'receiptsAuditExportPanel';
-        panel.className = 'bg-slate-800 border border-slate-700 rounded-2xl p-4 sm:p-5 space-y-4 mt-4';
+        panel.className = 'bg-slate-800 border border-slate-700 rounded-2xl p-4 sm:p-5 space-y-4';
         exportPage.appendChild(panel);
       }
 
@@ -1169,6 +1172,233 @@
           </button>
         </div>
       `;
+    };
+
+    // =========================================================================
+    // ADMIN MONTHLY MISSING-RECEIPT HISTORY VIEW (employee_monthly_missing_receipts)
+    // =========================================================================
+    let missingHistoryRows = [];
+    let missingHistoryLoaded = false;
+    let missingHistoryLoading = false;
+    let missingHistoryError = '';
+    let missingHistoryMonthFilter = 'ALL';
+    let missingHistoryMinMissing = 1;
+
+    window.handleMissingHistoryMonthChange = function handleMissingHistoryMonthChange(val) {
+      missingHistoryMonthFilter = val || 'ALL';
+      window.renderMonthlyMissingReceiptHistory();
+    };
+
+    window.handleMissingHistoryThresholdChange = function handleMissingHistoryThresholdChange(val) {
+      missingHistoryMinMissing = Math.max(0, parseInt(val, 10) || 0);
+      window.renderMonthlyMissingReceiptHistory();
+    };
+
+    window.loadMonthlyMissingReceiptHistory = async function loadMonthlyMissingReceiptHistory(force = false) {
+      if (missingHistoryLoading) return;
+      if (missingHistoryLoaded && !force) {
+        window.renderMonthlyMissingReceiptHistory();
+        return;
+      }
+
+      if (typeof supabaseClient === 'undefined' || !supabaseClient || !isOnline) {
+        missingHistoryError = 'Offline — connect to load closed-month missing receipt history.';
+        window.renderMonthlyMissingReceiptHistory();
+        return;
+      }
+
+      missingHistoryLoading = true;
+      missingHistoryError = '';
+      window.renderMonthlyMissingReceiptHistory();
+
+      try {
+        const { data, error } = await supabaseClient
+          .from('employee_monthly_missing_receipts')
+          .select('statement_month, employee_id, employee_name, card_last_four, total_charges_count, missing_count, missing_total, month_closed, notify_after, employee_notified_at')
+          .order('statement_month', { ascending: false })
+          .order('missing_count', { ascending: false })
+          .order('employee_name', { ascending: true });
+
+        if (error) {
+          missingHistoryError = error.message || 'Unable to load missing-receipt history.';
+        } else {
+          missingHistoryRows = Array.isArray(data) ? data : [];
+          missingHistoryLoaded = true;
+        }
+      } catch (err) {
+        missingHistoryError = err?.message || 'Network error loading missing-receipt history.';
+      } finally {
+        missingHistoryLoading = false;
+        window.renderMonthlyMissingReceiptHistory();
+      }
+    };
+
+    window.renderMonthlyMissingReceiptHistory = function renderMonthlyMissingReceiptHistory() {
+      const exportPage = document.getElementById('adminPage_export_csv');
+      if (!exportPage) return;
+
+      let histPanel = document.getElementById('receiptsMissingHistoryPanel');
+      if (!histPanel) {
+        histPanel = document.createElement('div');
+        histPanel.id = 'receiptsMissingHistoryPanel';
+        histPanel.className = 'bg-slate-800 border border-slate-700 rounded-2xl p-4 sm:p-5 space-y-4 mt-4';
+        exportPage.appendChild(histPanel);
+      }
+
+      const allMonths = Array.from(
+        new Set(missingHistoryRows.map(r => String(r.statement_month || '').trim()).filter(Boolean))
+      ).sort((a, b) => b.localeCompare(a));
+
+      if (missingHistoryMonthFilter !== 'ALL' && !allMonths.includes(missingHistoryMonthFilter)) {
+        missingHistoryMonthFilter = 'ALL';
+      }
+
+      const filtered = missingHistoryRows.filter(r => {
+        if (missingHistoryMonthFilter !== 'ALL' && String(r.statement_month || '') !== missingHistoryMonthFilter) {
+          return false;
+        }
+        return Number(r.missing_count || 0) >= missingHistoryMinMissing;
+      });
+
+      const totalMissingCount = filtered.reduce((acc, r) => acc + Number(r.missing_count || 0), 0);
+      const totalMissingDollars = filtered.reduce((acc, r) => acc + Number(r.missing_total || 0), 0);
+      const alertTierCount = filtered.filter(r => Number(r.missing_count || 0) >= 3).length;
+
+      const monthOpts = `<option value="ALL" ${missingHistoryMonthFilter === 'ALL' ? 'selected' : ''}>All Closed Months (${allMonths.length})</option>` +
+        allMonths.map(m => `<option value="${escCoreHtml(m)}" ${missingHistoryMonthFilter === m ? 'selected' : ''}>${escCoreHtml(formatExportPeriodDisplay(m))}</option>`).join('');
+
+      let bodyHtml = '';
+      if (missingHistoryLoading && !missingHistoryLoaded) {
+        bodyHtml = `<div class="p-4 rounded-xl bg-slate-950/70 border border-slate-800 text-center text-xs text-slate-400">Loading monthly missing-receipt history...</div>`;
+      } else if (missingHistoryError) {
+        bodyHtml = `<div class="p-3.5 rounded-xl bg-amber-950/40 border border-amber-500/40 text-xs text-amber-200">${escCoreHtml(missingHistoryError)}</div>`;
+      } else if (missingHistoryRows.length === 0) {
+        bodyHtml = `<div class="p-4 rounded-xl bg-slate-950/70 border border-slate-800 text-center text-xs text-slate-400">No closed statement months recorded yet. Export a specific month's Audit ZIP above to snapshot missing-receipt history.</div>`;
+      } else if (filtered.length === 0) {
+        bodyHtml = `<div class="p-4 rounded-xl bg-slate-950/70 border border-slate-800 text-center text-xs text-slate-400">No cardholders match the selected month and threshold filter.</div>`;
+      } else {
+        const grouped = new Map();
+        filtered.forEach(r => {
+          const key = String(r.statement_month || 'UNASSIGNED');
+          if (!grouped.has(key)) grouped.set(key, []);
+          grouped.get(key).push(r);
+        });
+
+        bodyHtml = Array.from(grouped.entries()).map(([monthKey, rows]) => {
+          const mCount = rows.reduce((s, r) => s + Number(r.missing_count || 0), 0);
+          const mDollars = rows.reduce((s, r) => s + Number(r.missing_total || 0), 0);
+          const mAlerts = rows.filter(r => Number(r.missing_count || 0) >= 3).length;
+
+          const rowsHtml = rows.map(r => {
+            const cnt = Number(r.missing_count || 0);
+            const totalCharges = Number(r.total_charges_count || 0);
+            const amt = Number(r.missing_total || 0);
+            const badgeCls = cnt >= 3
+              ? 'bg-rose-600/25 border-rose-500/50 text-rose-200'
+              : cnt === 2
+                ? 'bg-amber-600/25 border-amber-500/50 text-amber-200'
+                : cnt === 1
+                  ? 'bg-slate-800 border-slate-600 text-slate-200'
+                  : 'bg-emerald-600/20 border-emerald-500/40 text-emerald-300';
+            const notifiedBadge = r.employee_notified_at
+              ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">Notified</span>`
+              : (cnt >= 2
+                  ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">Pending</span>`
+                  : '');
+
+            return `
+              <div class="p-2.5 rounded-xl bg-slate-950/80 border border-slate-800 flex items-center justify-between gap-2">
+                <div class="min-w-0 flex-1">
+                  <div class="flex items-center gap-1.5 flex-wrap">
+                    <span class="text-xs font-bold text-white truncate">${escCoreHtml(r.employee_name || r.employee_id || 'Unknown')}</span>
+                    ${r.card_last_four ? `<span class="text-[10px] font-mono text-slate-400">•••• ${escCoreHtml(r.card_last_four)}</span>` : ''}
+                    ${notifiedBadge}
+                  </div>
+                  <div class="text-[11px] font-mono text-slate-400 mt-0.5">
+                    ${cnt} of ${totalCharges} charge${totalCharges === 1 ? '' : 's'} missing • ${formatCurrencyKpi(amt)}
+                  </div>
+                </div>
+                <span class="px-2 py-1 rounded-lg border font-mono font-extrabold text-[11px] shrink-0 ${badgeCls}">
+                  ${cnt} Missing
+                </span>
+              </div>
+            `;
+          }).join('');
+
+          return `
+            <div class="rounded-xl bg-slate-900/80 border border-slate-700/80 p-3 space-y-2">
+              <div class="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-slate-800">
+                <div class="flex items-center gap-2">
+                  <span class="text-xs font-extrabold text-white">${escCoreHtml(formatExportPeriodDisplay(monthKey))}</span>
+                  ${mAlerts > 0 ? `<span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/40">${mAlerts} Alert${mAlerts === 1 ? '' : 's'} (3+)</span>` : ''}
+                </div>
+                <span class="text-[11px] font-mono font-bold text-amber-300">
+                  ${mCount} missing • ${formatCurrencyKpi(mDollars)}
+                </span>
+              </div>
+              <div class="space-y-1.5">${rowsHtml}</div>
+            </div>
+          `;
+        }).join('');
+      }
+
+      histPanel.innerHTML = `
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 class="text-sm font-extrabold text-white">Monthly Missing-Receipt History</h3>
+            <p class="text-[11px] text-slate-400">Closed-month snapshots per cardholder from <code class="text-slate-300">employee_monthly_missing_receipts</code>.</p>
+          </div>
+          <button type="button" onclick="loadMonthlyMissingReceiptHistory(true)" ${missingHistoryLoading ? 'disabled' : ''}
+            class="px-3 py-1.5 rounded-xl bg-slate-700 hover:bg-slate-600 text-white font-bold text-[11px] border border-slate-600 transition shrink-0">
+            ${missingHistoryLoading ? 'Refreshing...' : '↻ Refresh'}
+          </button>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+          <div>
+            <label class="block text-[11px] font-bold text-slate-300 mb-1">Closed Statement Month</label>
+            <select onchange="handleMissingHistoryMonthChange(this.value)" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-semibold">
+              ${monthOpts}
+            </select>
+          </div>
+          <div>
+            <label class="block text-[11px] font-bold text-slate-300 mb-1">Cardholder Filter</label>
+            <select onchange="handleMissingHistoryThresholdChange(this.value)" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-semibold">
+              <option value="0" ${missingHistoryMinMissing === 0 ? 'selected' : ''}>All Cardholders (0+ Missing)</option>
+              <option value="1" ${missingHistoryMinMissing === 1 ? 'selected' : ''}>1+ Missing Receipts</option>
+              <option value="2" ${missingHistoryMinMissing === 2 ? 'selected' : ''}>2+ Reminder Tier</option>
+              <option value="3" ${missingHistoryMinMissing === 3 ? 'selected' : ''}>3+ Admin Alert Tier</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-3 gap-2 text-center bg-slate-950/70 border border-slate-800 rounded-xl p-2.5">
+          <div>
+            <div class="text-[10px] font-bold uppercase text-slate-400">Missing Txns</div>
+            <div class="text-xs sm:text-sm font-mono font-bold text-amber-300">${totalMissingCount}</div>
+          </div>
+          <div>
+            <div class="text-[10px] font-bold uppercase text-slate-400">Missing Total</div>
+            <div class="text-xs sm:text-sm font-mono font-bold text-white">${formatCurrencyKpi(totalMissingDollars)}</div>
+          </div>
+          <div>
+            <div class="text-[10px] font-bold uppercase text-slate-400">3+ Alerts</div>
+            <div class="text-xs sm:text-sm font-mono font-bold text-rose-300">${alertTierCount}</div>
+          </div>
+        </div>
+
+        <div class="space-y-3">${bodyHtml}</div>
+      `;
+    };
+
+    // Hook renderReceiptsExportControls so the history panel mounts & lazy-loads automatically
+    const _origRenderReceiptsExportControls = window.renderReceiptsExportControls;
+    window.renderReceiptsExportControls = function renderReceiptsExportControlsWithHistory() {
+      _origRenderReceiptsExportControls();
+      window.renderMonthlyMissingReceiptHistory();
+      if (!missingHistoryLoaded && !missingHistoryLoading && typeof supabaseClient !== 'undefined' && supabaseClient && isOnline) {
+        window.loadMonthlyMissingReceiptHistory(false).catch(() => {});
+      }
     };
 
     if (typeof state !== 'undefined' && Array.isArray(state.statementLines)) {
