@@ -985,9 +985,7 @@
     const isPW = Boolean(job && job.is_prevailing_wage);
     const wcList = isPW ? E().getWorkClassificationsForJob(activeJobId) : [];
     const costCodes = isNotListed ? [] : E().getCostCodesForJob(activeJobId);
-    const activeCcId = (!isNotListed && selectedCcId && costCodes.some((c) => c.id === selectedCcId))
-      ? selectedCcId
-      : (costCodes[0]?.id || '');
+    const activeCcId = (!isNotListed && selectedCcId) ? selectedCcId : '';
     const defaultWc = selectedWcId || E().getActiveEmployee()?.default_work_class_id || '';
 
     return `
@@ -1039,7 +1037,12 @@
             <select id="${prefix}CostCode"
               class="w-full h-10 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white focus:outline-none focus:border-sky-500">
               ${costCodes.length
-                ? costCodes.map((c) => `<option value="${esc(c.id)}" ${c.id === activeCcId ? 'selected' : ''}>${esc(formatCcLabel(c))}</option>`).join('')
+                ? (typeof window.buildGroupedCostCodeOptionsHtml === 'function'
+                    ? window.buildGroupedCostCodeOptionsHtml(costCodes, activeCcId, {
+                        emptyLabel: `-- Select Cost Code (${costCodes.length} available) --`
+                      })
+                    : `<option value="">-- Select Cost Code (${costCodes.length} available) --</option>` +
+                      costCodes.map((c) => `<option value="${esc(c.id)}" ${c.id === activeCcId ? 'selected' : ''}>${esc(formatCcLabel(c))}</option>`).join(''))
                 : `<option value="">No cost codes synced yet</option>`}
             </select>
           `}
