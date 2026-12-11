@@ -2641,6 +2641,7 @@
             syncToolbarEmptyState();
           } else {
             closeToolsPopover();
+            if (mState.fullscreen) setFullscreen(false);
           }
         });
         mState.viewObserver.observe(viewEl, { attributes: true, attributeFilter: ['class'] });
