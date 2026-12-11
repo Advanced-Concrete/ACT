@@ -525,18 +525,31 @@
 
       if (!supabaseClient || !isOnline) return;
 
-      // 3. Delete merged/removed rows in chunks of 50
+      const sessionToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      if (!sessionToken) {
+        console.warn('Skipping statement_lines cloud sync: no active session token.');
+        broadcastReceiptsChange();
+        return;
+      }
+
+      // 3. Delete merged/removed rows in chunks of 50 via session-verified RPC
       if (cleanDeleted.length > 0) {
         if (onStatus) onStatus(`Syncing ${uniqueTouched.length} record(s) to cloud...`);
         for (let i = 0; i < cleanDeleted.length; i += 50) {
           const slice = cleanDeleted.slice(i, i + 50);
           try {
-            await supabaseClient.from('statement_lines').delete().in('id', slice);
+            const { data: delRes, error: delErr } = await supabaseClient.rpc('act_delete_statement_lines', {
+              p_session_token: sessionToken,
+              p_ids: slice
+            });
+            if (delErr || (delRes && delRes.ok === false)) {
+              console.warn('Batch statement_lines delete warning:', delErr || delRes?.error);
+            }
           } catch (e) {}
         }
       }
 
-      // 4. Upsert ONLY touched statement_lines in chunks of 50
+      // 4. Upsert ONLY touched statement_lines in chunks of 50 via session-verified RPC
       if (uniqueTouched.length > 0) {
         if (onStatus) onStatus(`Saving ${uniqueTouched.length} record(s) to Supabase...`);
         const mapped = uniqueTouched.map(item => ({
@@ -547,7 +560,13 @@
         for (let i = 0; i < mapped.length; i += 50) {
           const slice = mapped.slice(i, i + 50);
           try {
-            await supabaseClient.from('statement_lines').upsert(slice);
+            const { data: upRes, error: upErr } = await supabaseClient.rpc('act_upsert_statement_lines', {
+              p_session_token: sessionToken,
+              p_rows: slice
+            });
+            if (upErr || (upRes && upRes.ok === false)) {
+              console.warn('Batch statement_lines upsert warning:', upErr || upRes?.error);
+            }
           } catch (err) {
             console.warn('Batch statement_lines upsert warning:', err);
           }
