@@ -17,8 +17,8 @@
   <script src="vendor/supabase.js"></script>
   <script src="vendor/pdf-lib.min.js"></script>
 
-  <link rel="stylesheet" href="tailwind.min.css?v=2026.12.10-4" />
-  <link rel="stylesheet" href="styles.css?v=2026.12.10-4" />
+  <link rel="stylesheet" href="tailwind.min.css?v=2026.12.10-5" />
+  <link rel="stylesheet" href="styles.css?v=2026.12.10-5" />
 
   <style>
     /* Responsive 5-Card Reconciler KPI Grid & Single-Row Action Bar */
@@ -696,7 +696,7 @@
         </div>
       </div>
 
-    <!-- PAGE 3: JOBS & COST CODES (SAGE-SYNCED + IN-APP MANAGEMENT) -->
+      <!-- PAGE 3: JOBS & COST CODES (SAGE-SYNCED + IN-APP MANAGEMENT) -->
       <div id="adminPage_jobs" class="hidden max-w-xl mx-auto space-y-4">
         <div class="bg-slate-800 border border-slate-700 rounded-2xl p-5 space-y-5">
           <div class="flex items-center justify-between gap-2">
@@ -864,7 +864,7 @@
               <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-900 text-slate-300 border border-slate-700">Every 15 min</span>
             </div>
             <p class="text-xs text-slate-400">
-              Employees, active/closed jobs, and the 39 standard cost codes push automatically from the office PC into Supabase. Display nicknames, card assignments, and custom roles stay preserved across syncs.
+              Employees, active/closed jobs, and standard cost codes push automatically from the office PC into Supabase. Display nicknames, card assignments, custom roles, and in-app overrides stay preserved across syncs.
             </p>
             <div class="p-3 rounded-xl bg-slate-900 border border-slate-700 flex items-center justify-between gap-2">
               <div id="sageSyncStatusText" class="text-xs text-amber-300 font-semibold">Checking Sage sync status...</div>
@@ -911,7 +911,7 @@
         <div class="bg-slate-800 border border-slate-700 rounded-2xl p-5 space-y-4">
           <div>
             <h2 class="text-base font-bold text-white">Export Sage &amp; Reconciled CSV</h2>
-            <p class="text-xs text-slate-400 mt-1">Download all statement and receipt records formatted with Date, Card Last 4, Sage Employee ID, Employee Name, Vendor, Amount, Sage Job #, Job Name, Sage Cost Code, and Receipt Image URL.</p>
+            <p class="text-xs text-slate-400 mt-1">Download statement and receipt records formatted with Date, Card Last 4, Employee, Vendor, Amount, Status, Sage Job #, Job Name, Sage Cost Code, Cost Code, Equipment Number, and Statement Month.</p>
           </div>
           <div class="p-3.5 rounded-xl bg-slate-900 border border-slate-700 flex items-center justify-between text-xs">
             <span class="text-slate-400">Total Records Ready for Export</span>
@@ -1357,23 +1357,23 @@
 
   <!-- ACT Application Modules (Unified release tag — matches APP_VERSION in sw.js) -->
   <span id="kpiTotalCards" class="hidden"></span>
-  <script src="error-logger.js?v=2026.12.10-4"></script>
-  <script src="app-core.js?v=2026.12.10-4"></script>
-  <script src="receipts-engine.js?v=2026.12.10-4"></script>
-  <script src="receipts-ui.js?v=2026.12.10-4"></script>
-  <script src="receipts-export.js?v=2026.12.10-4"></script>
-  <script src="pdf-forms.js?v=2026.12.10-4"></script>
-  <script src="pm-hub-roles.js?v=2026.12.10-4"></script>
-  <script src="blueprints.js?v=2026.12.10-4"></script>
-  <script src="blueprint-measure.js?v=2026.12.10-4"></script>
-  <script src="session-persist.js?v=2026.12.10-4"></script>
-  <script src="push-notify.js?v=2026.12.10-4"></script>
-  <script src="calendar.js?v=2026.12.10-4"></script>
-  <script src="documents.js?v=2026.12.10-4"></script>
-  <script src="calc.js?v=2026.12.10-4"></script>
-  <script src="timekeeping-engine.js?v=2026.12.10-4"></script>
-  <script src="timekeeping-ui.js?v=2026.12.10-4"></script>
-  <script src="ui-shell.js?v=2026.12.10-4"></script>
+  <script src="error-logger.js?v=2026.12.10-5"></script>
+  <script src="app-core.js?v=2026.12.10-5"></script>
+  <script src="receipts-engine.js?v=2026.12.10-5"></script>
+  <script src="receipts-ui.js?v=2026.12.10-5"></script>
+  <script src="receipts-export.js?v=2026.12.10-5"></script>
+  <script src="pdf-forms.js?v=2026.12.10-5"></script>
+  <script src="pm-hub-roles.js?v=2026.12.10-5"></script>
+  <script src="blueprints.js?v=2026.12.10-5"></script>
+  <script src="blueprint-measure.js?v=2026.12.10-5"></script>
+  <script src="session-persist.js?v=2026.12.10-5"></script>
+  <script src="push-notify.js?v=2026.12.10-5"></script>
+  <script src="calendar.js?v=2026.12.10-5"></script>
+  <script src="documents.js?v=2026.12.10-5"></script>
+  <script src="calc.js?v=2026.12.10-5"></script>
+  <script src="timekeeping-engine.js?v=2026.12.10-5"></script>
+  <script src="timekeeping-ui.js?v=2026.12.10-5"></script>
+  <script src="ui-shell.js?v=2026.12.10-5"></script>
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
