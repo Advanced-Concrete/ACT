@@ -436,7 +436,10 @@
     async function fetchReceiptBytesForExport(imgSrc) {
       if (!imgSrc) return null;
       try {
-        const resp = await fetch(imgSrc);
+        const resolvedUrl = typeof window.actResolvePrivateStorageUrl === 'function'
+          ? await window.actResolvePrivateStorageUrl(imgSrc)
+          : imgSrc;
+        const resp = await fetch(resolvedUrl);
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const buf = await resp.arrayBuffer();
         const bytes = new Uint8Array(buf);
@@ -444,7 +447,7 @@
         if (fmt === 'jpg' || fmt === 'png') {
           return { bytes, format: fmt };
         }
-        return await rasterizeImageUrlToJpegBytes(imgSrc);
+        return await rasterizeImageUrlToJpegBytes(resolvedUrl);
       } catch (e) {
         try {
           return await rasterizeImageUrlToJpegBytes(imgSrc);
