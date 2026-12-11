@@ -159,13 +159,6 @@
     }
   }
 
-  function getAdminEmployeeId() {
-    if (typeof activeCrewEmployeeId !== 'undefined' && activeCrewEmployeeId) {
-      return activeCrewEmployeeId;
-    }
-    return isAdminUser() ? 'ADMIN' : '';
-  }
-
   function getActiveUserDisplayName() {
     try {
       if (
