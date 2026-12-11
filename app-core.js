@@ -211,12 +211,108 @@
     // =========================================================================
     let zoomState = { scale: 1, x: 0, y: 0, isDragging: false, startX: 0, startY: 0, initialPinchDist: null, initialScale: 1, lastTap: 0 };
 
+    // =========================================================================
+    // PRIVATE STORAGE SIGNED-URL RESOLVER (receipts, forms, daily-log-photos, time-punch-photos)
+    // Automatically upgrades stored bucket URLs into short-lived authenticated signed URLs
+    // and re-signs transparently if a cached URL expires on long-lived tabs.
+    // =========================================================================
+    const PRIVATE_STORAGE_BUCKETS = new Set([
+      'receipts',
+      'forms',
+      'daily-log-photos',
+      'time-punch-photos'
+    ]);
+    const _privateSignedUrlCache = new Map();
+    const _privateSignedUrlInFlight = new Map();
+
+    function parsePrivateStorageTarget(rawUrl) {
+      if (typeof rawUrl !== 'string') return null;
+      const trimmed = rawUrl.trim();
+      if (!trimmed || trimmed.startsWith('data:') || trimmed.startsWith('blob:')) return null;
+      const m = trimmed.match(/\/storage\/v1\/object\/(?:public|sign|authenticated)\/([^/?#]+)\/([^?#]+)/);
+      if (!m) return null;
+      const bucket = decodeURIComponent(m[1]);
+      if (!PRIVATE_STORAGE_BUCKETS.has(bucket)) return null;
+      const path = decodeURIComponent(m[2]);
+      return { bucket, path, cacheKey: `${bucket}/${path}` };
+    }
+
+    window.actClearPrivateStorageUrlCache = function actClearPrivateStorageUrlCache() {
+      _privateSignedUrlCache.clear();
+      _privateSignedUrlInFlight.clear();
+    };
+
+    window.actResolvePrivateStorageUrl = async function actResolvePrivateStorageUrl(rawUrl, ttlSeconds = 3600) {
+      const target = parsePrivateStorageTarget(rawUrl);
+      if (!target) return rawUrl;
+
+      const now = Date.now();
+      const cached = _privateSignedUrlCache.get(target.cacheKey);
+      if (cached && cached.expiresAt > now + 120000) {
+        return cached.signedUrl;
+      }
+
+      if (_privateSignedUrlInFlight.has(target.cacheKey)) {
+        return _privateSignedUrlInFlight.get(target.cacheKey);
+      }
+
+      const promise = (async () => {
+        try {
+          if (!initSupabaseClient() || !supabaseClient) return rawUrl;
+          const { data, error } = await supabaseClient.storage
+            .from(target.bucket)
+            .createSignedUrl(target.path, ttlSeconds);
+          if (!error && data && data.signedUrl) {
+            _privateSignedUrlCache.set(target.cacheKey, {
+              signedUrl: data.signedUrl,
+              expiresAt: Date.now() + ttlSeconds * 1000
+            });
+            return data.signedUrl;
+          }
+        } catch (_) {}
+        return rawUrl;
+      })().finally(() => {
+        _privateSignedUrlInFlight.delete(target.cacheKey);
+      });
+
+      _privateSignedUrlInFlight.set(target.cacheKey, promise);
+      return promise;
+    };
+
+    // Automatic capture-phase upgrade for any <img> pointing to a private bucket (or expired signed URL)
+    if (typeof document !== 'undefined' && !window._actPrivateImgErrorHookInstalled) {
+      window._actPrivateImgErrorHookInstalled = true;
+      document.addEventListener('error', (event) => {
+        const el = event && event.target;
+        if (!el || el.tagName !== 'IMG') return;
+        const rawSrc = el.getAttribute('src') || el.src || '';
+        const target = parsePrivateStorageTarget(rawSrc);
+        if (!target) return;
+        if (el.dataset.actSignedKey === target.cacheKey) return;
+        el.dataset.actSignedKey = target.cacheKey;
+        // Evict stale entry if an existing signed URL expired
+        if (rawSrc.includes('/object/sign/')) {
+          _privateSignedUrlCache.delete(target.cacheKey);
+        }
+        window.actResolvePrivateStorageUrl(rawSrc).then((signedUrl) => {
+          if (signedUrl && signedUrl !== rawSrc) {
+            el.src = signedUrl;
+          }
+        }).catch(() => {});
+      }, true);
+    }
+
     function openFullscreenZoom(imgSrc) {
       if (!imgSrc) return;
       const modal = document.getElementById('fullscreenZoomModal');
       const img = document.getElementById('fullscreenZoomImg');
-      img.src = imgSrc;
       modal.classList.remove('hidden');
+      const applySrc = (resolved) => { img.src = resolved || imgSrc; };
+      if (parsePrivateStorageTarget(imgSrc)) {
+        window.actResolvePrivateStorageUrl(imgSrc).then(applySrc).catch(() => applySrc(imgSrc));
+      } else {
+        applySrc(imgSrc);
+      }
       img.onload = () => {
         const vp = document.getElementById('zoomViewport');
         const vw = vp.clientWidth || window.innerWidth;
@@ -505,6 +601,9 @@
     async function clearLocalUserDataOnLogout() {
       // Reset in-memory application state and archive pointers immediately
       state = getDefaultRosterState();
+      if (typeof window.actClearPrivateStorageUrlCache === 'function') {
+        window.actClearPrivateStorageUrlCache();
+      }
       if (window._actStatementArchive) {
         window._actStatementArchive.closedMonths = [];
         window._actStatementArchive.archivedMonths = [];
