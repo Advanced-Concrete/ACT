@@ -502,6 +502,53 @@
       } catch (e) {}
     }
 
+    async function clearLocalUserDataOnLogout() {
+      // Reset in-memory application state and archive pointers immediately
+      state = getDefaultRosterState();
+      if (window._actStatementArchive) {
+        window._actStatementArchive.closedMonths = [];
+        window._actStatementArchive.archivedMonths = [];
+        if (window._actStatementArchive.loadedMonths && typeof window._actStatementArchive.loadedMonths.clear === 'function') {
+          window._actStatementArchive.loadedMonths.clear();
+        }
+      }
+      if (typeof stagedReceiptsList !== 'undefined' && Array.isArray(stagedReceiptsList)) {
+        stagedReceiptsList.length = 0;
+      }
+
+      // Clear main IndexedDB cache so shared devices/kiosks retain zero prior-user data
+      try {
+        const db = await openDatabase();
+        await new Promise((resolve) => {
+          const tx = db.transaction(STORE_NAME, 'readwrite');
+          tx.objectStore(STORE_NAME).clear();
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        });
+      } catch (_) {}
+
+      // Clear all user/company localStorage caches while preserving device-only preferences
+      const SAFE_DEVICE_KEYS = new Set([
+        'act_theme_mode',
+        'fieldops_sb_url',
+        'fieldops_sb_key'
+      ]);
+      try {
+        const keysToRemove = [];
+        for (let i = 0; i < window.localStorage.length; i++) {
+          const k = window.localStorage.key(i);
+          if (k && !SAFE_DEVICE_KEYS.has(k)) keysToRemove.push(k);
+        }
+        keysToRemove.forEach((k) => {
+          try { window.localStorage.removeItem(k); } catch (_) {}
+        });
+      } catch (_) {}
+
+      try {
+        window.dispatchEvent(new CustomEvent('act:logout'));
+      } catch (_) {}
+    }
+
     function initSupabaseClient() {
       const DEFAULT_SB_URL = "https://vvrhtbhpzkvslwqrhsam.supabase.co";
       const DEFAULT_SB_KEY = "sb_publishable_RnNFl0h-qmZOqoSFJgvO8w_kmzbv9zk";
@@ -529,12 +576,7 @@
                 const token = typeof window.getActSessionToken === 'function'
                   ? window.getActSessionToken()
                   : activeSessionToken;
-                const reqUrl = typeof input === 'string'
-                  ? input
-                  : (input instanceof Request ? input.url : String(input || ''));
-                if (!token || reqUrl.includes('/functions/v1/')) {
-                  return window.fetch(input, init);
-                }
+                if (!token) return window.fetch(input, init);
                 const headers = new Headers(
                   init.headers || (input instanceof Request ? input.headers : undefined)
                 );
@@ -1004,7 +1046,11 @@
         });
       } catch (e) {}
 
-      if (initSupabaseClient() && isOnline) {
+      const activeToken = typeof window.getActSessionToken === 'function'
+        ? window.getActSessionToken()
+        : activeSessionToken;
+
+      if (activeToken && initSupabaseClient() && isOnline) {
         try {
           const [empRes, cardRes, jobRes, ccRes, closeoutRes, syncRes] = await Promise.all([
             fetchAllSupabaseRows('employees', {
@@ -1565,6 +1611,25 @@
       window.setActSessionToken(sessionToken);
       activeCrewEmployeeId = cleanEmp.id;
 
+      if (!options.offlineFallback && isOnline && initSupabaseClient()) {
+        try {
+          state = await loadStateFromDB();
+          await persistStateToIndexedDb();
+          const postIdx = state.employees.findIndex(e => e.id === cleanEmp.id);
+          if (postIdx >= 0) {
+            state.employees[postIdx] = { ...state.employees[postIdx], ...cleanEmp };
+          } else {
+            state.employees.push(cleanEmp);
+          }
+          if (typeof window.flushOfflineReceiptsQueue === 'function') {
+            window.flushOfflineReceiptsQueue(false).catch(() => {});
+          }
+          renderAll();
+        } catch (syncErr) {
+          console.warn('Authenticated sync warning:', syncErr);
+        }
+      }
+
       const effRole = resolveCoreEmployeeRole(cleanEmp);
       const hasCard = employeeHasAssignedCard(cleanEmp.id);
       const roleEl = document.getElementById('drawerUserRole');
@@ -1728,6 +1793,9 @@
       if (userInp) userInp.value = '';
       if (pwdInp) pwdInp.value = '';
       setLoginFormError('');
+      clearLocalUserDataOnLogout().finally(() => {
+        try { renderAll(); } catch (_) {}
+      });
       document.getElementById('loginScreen')?.classList.remove('hidden');
       if (typeof resetCrewFormInputs === 'function') resetCrewFormInputs();
     }
@@ -3263,7 +3331,7 @@
 
     window._actBootReadyPromise = Promise.resolve().then(async () => {
       state = await loadStateFromDB();
-      if (isOnline && typeof window.flushOfflineReceiptsQueue === 'function') {
+      if (isOnline && window.getActSessionToken() && typeof window.flushOfflineReceiptsQueue === 'function') {
         await window.flushOfflineReceiptsQueue(false);
       }
       installReceiptsAccessGuard();
