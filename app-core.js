@@ -2959,16 +2959,197 @@
       }).join('') || `<p class="text-xs text-slate-500 py-3 text-center">No cost codes match this filter.</p>`;
     }
 
+
+    // =========================================================================
+    // ADMIN STORAGE ORPHAN AUDIT (receipts & company-documents buckets)
+    // =========================================================================
+    let storageOrphanAuditState = {
+      loading: false,
+      purging: false,
+      error: '',
+      summary: null,
+      orphans: [],
+      lastScannedAt: null
+    };
+
+    function formatOrphanBytes(bytes) {
+      const n = Number(bytes || 0);
+      if (n < 1024) return `${n} B`;
+      if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+      return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+    }
+
+    window.renderStorageOrphanAuditCard = function renderStorageOrphanAuditCard() {
+      const host = document.getElementById('adminPage_supabase_sage');
+      if (!host) return;
+
+      let card = document.getElementById('actStorageOrphanAuditCard');
+      if (!card) {
+        card = document.createElement('div');
+        card.id = 'actStorageOrphanAuditCard';
+        card.className = 'bg-slate-800 border border-slate-700 rounded-2xl p-5 space-y-4';
+        host.appendChild(card);
+      }
+
+      const st = storageOrphanAuditState;
+      const sum = st.summary;
+      const totalOrphans = sum ? (Number(sum.receipts_orphans || 0) + Number(sum.docs_orphans || 0)) : 0;
+      const totalOrphanBytes = sum ? (Number(sum.receipts_orphan_bytes || 0) + Number(sum.docs_orphan_bytes || 0)) : 0;
+
+      let resultHtml = '';
+      if (st.error) {
+        resultHtml = `<div class="p-3 rounded-xl bg-amber-950/50 border border-amber-500/40 text-xs text-amber-200">${escCoreHtml(st.error)}</div>`;
+      } else if (sum) {
+        const listHtml = st.orphans.length > 0
+          ? `<div class="max-h-56 overflow-y-auto space-y-1.5 pr-1">` +
+            st.orphans.map(o => `
+              <div class="p-2 rounded-lg bg-slate-950/80 border border-slate-800 flex items-center justify-between gap-2 text-[11px]">
+                <div class="min-w-0 flex-1">
+                  <span class="px-1.5 py-0.5 rounded font-mono text-[10px] font-bold mr-1.5 ${
+                    o.bucket_id === 'receipts'
+                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                      : 'bg-indigo-500/15 text-indigo-300 border border-indigo-500/30'
+                  }">${escCoreHtml(o.bucket_id)}</span>
+                  <span class="font-mono text-slate-200 break-all">${escCoreHtml(o.name)}</span>
+                </div>
+                <span class="font-mono text-slate-400 shrink-0">${escCoreHtml(formatOrphanBytes(o.size_bytes))}</span>
+              </div>
+            `).join('') +
+            `</div>`
+          : `<div class="p-3 rounded-xl bg-emerald-950/40 border border-emerald-500/30 text-xs text-emerald-300 font-semibold text-center">No orphaned files found (60+ min age threshold). Both buckets are clean.</div>`;
+
+        resultHtml = `
+          <div class="grid grid-cols-2 gap-2.5 text-xs">
+            <div class="p-3 rounded-xl bg-slate-950/70 border border-slate-800">
+              <div class="text-[10px] font-bold uppercase text-slate-400">receipts Bucket</div>
+              <div class="text-sm font-mono font-bold text-white mt-0.5">${Number(sum.receipts_orphans || 0)} orphan${Number(sum.receipts_orphans || 0) === 1 ? '' : 's'}</div>
+              <div class="text-[11px] font-mono text-slate-400">${Number(sum.receipts_total || 0)} total • ${escCoreHtml(formatOrphanBytes(sum.receipts_orphan_bytes))}</div>
+            </div>
+            <div class="p-3 rounded-xl bg-slate-950/70 border border-slate-800">
+              <div class="text-[10px] font-bold uppercase text-slate-400">company-documents</div>
+              <div class="text-sm font-mono font-bold text-white mt-0.5">${Number(sum.docs_orphans || 0)} orphan${Number(sum.docs_orphans || 0) === 1 ? '' : 's'}</div>
+              <div class="text-[11px] font-mono text-slate-400">${Number(sum.docs_total || 0)} total • ${escCoreHtml(formatOrphanBytes(sum.docs_orphan_bytes))}</div>
+            </div>
+          </div>
+          ${listHtml}
+        `;
+      }
+
+      card.innerHTML = `
+        <div class="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h2 class="text-base font-bold text-white">Storage Orphan Audit</h2>
+            <p class="text-xs text-slate-400 mt-0.5">Finds unreferenced files (60+ min old) in <code class="text-slate-300">receipts</code> and <code class="text-slate-300">company-documents</code> Storage buckets.</p>
+          </div>
+          ${st.lastScannedAt ? `<span class="text-[10px] font-mono text-slate-400">Scanned ${escCoreHtml(st.lastScannedAt)}</span>` : ''}
+        </div>
+        <div class="flex flex-wrap gap-2">
+          <button type="button" onclick="runStorageOrphanAudit()" ${st.loading || st.purging ? 'disabled' : ''}
+            class="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow transition">
+            ${st.loading ? 'Scanning...' : 'Scan Storage Orphans (Dry Run)'}
+          </button>
+          ${totalOrphans > 0 ? `
+            <button type="button" onclick="purgeStorageOrphans()" ${st.loading || st.purging ? 'disabled' : ''}
+              class="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs shadow transition">
+              ${st.purging ? 'Purging...' : `Purge ${st.orphans.length} Orphan${st.orphans.length === 1 ? '' : 's'} (${escCoreHtml(formatOrphanBytes(totalOrphanBytes))})`}
+            </button>
+          ` : ''}
+        </div>
+        ${resultHtml}
+      `;
+    };
+
+    window.runStorageOrphanAudit = async function runStorageOrphanAudit() {
+      if (currentRole !== 'admin') {
+        showSimpleToast('Only Administrators can run Storage Orphan Audit.', true);
+        return;
+      }
+      if (!supabaseClient || !isOnline) {
+        storageOrphanAuditState.error = 'Must be online to scan Supabase Storage.';
+        window.renderStorageOrphanAuditCard();
+        return;
+      }
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      if (!token) {
+        storageOrphanAuditState.error = 'Session expired — sign in again.';
+        window.renderStorageOrphanAuditCard();
+        return;
+      }
+
+      storageOrphanAuditState.loading = true;
+      storageOrphanAuditState.error = '';
+      window.renderStorageOrphanAuditCard();
+
+      try {
+        const { data, error } = await supabaseClient.rpc('act_audit_storage_orphans', {
+          p_session_token: token,
+          p_min_age_minutes: 60
+        });
+        if (error) throw error;
+        if (!data || data.ok !== true) throw new Error(data?.error || 'Audit denied.');
+
+        storageOrphanAuditState.summary = data.summary || null;
+        storageOrphanAuditState.orphans = Array.isArray(data.orphans) ? data.orphans : [];
+        storageOrphanAuditState.lastScannedAt = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      } catch (err) {
+        storageOrphanAuditState.error = err?.message || 'Storage orphan audit failed.';
+      } finally {
+        storageOrphanAuditState.loading = false;
+        window.renderStorageOrphanAuditCard();
+      }
+    };
+
+    window.purgeStorageOrphans = async function purgeStorageOrphans() {
+      if (currentRole !== 'admin') return;
+      const list = storageOrphanAuditState.orphans || [];
+      if (!list.length || !supabaseClient || !isOnline) return;
+
+      if (!confirm(`Permanently delete ${list.length} orphaned file(s) from Supabase Storage? This cannot be undone.`)) {
+        return;
+      }
+
+      storageOrphanAuditState.purging = true;
+      storageOrphanAuditState.error = '';
+      window.renderStorageOrphanAuditCard();
+
+      try {
+        const byBucket = { receipts: [], 'company-documents': [] };
+        list.forEach(o => {
+          if (byBucket[o.bucket_id] && o.name) byBucket[o.bucket_id].push(o.name);
+        });
+
+        let removed = 0;
+        for (const [bucket, paths] of Object.entries(byBucket)) {
+          for (let i = 0; i < paths.length; i += 50) {
+            const slice = paths.slice(i, i + 50);
+            const { error } = await supabaseClient.storage.from(bucket).remove(slice);
+            if (error) throw new Error(`${bucket}: ${error.message}`);
+            removed += slice.length;
+          }
+        }
+
+        showSimpleToast(`Purged ${removed} orphaned storage file(s).`, false);
+        storageOrphanAuditState.purging = false;
+        await window.runStorageOrphanAudit();
+      } catch (err) {
+        storageOrphanAuditState.purging = false;
+        storageOrphanAuditState.error = err?.message || 'Storage purge failed.';
+        window.renderStorageOrphanAuditCard();
+      }
+    };
+
     // Initialize Supabase synchronously for downstream modules, then boot data after receipt modules load
     initSupabaseClient();
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', () => {
         installReceiptsAccessGuard();
         syncSideMenuLabels();
+        window.renderStorageOrphanAuditCard();
       });
     } else {
       installReceiptsAccessGuard();
       syncSideMenuLabels();
+      window.renderStorageOrphanAuditCard();
     }
 
     window._actBootReadyPromise = Promise.resolve().then(async () => {
