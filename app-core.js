@@ -529,7 +529,12 @@
                 const token = typeof window.getActSessionToken === 'function'
                   ? window.getActSessionToken()
                   : activeSessionToken;
-                if (!token) return window.fetch(input, init);
+                const reqUrl = typeof input === 'string'
+                  ? input
+                  : (input instanceof Request ? input.url : String(input || ''));
+                if (!token || reqUrl.includes('/functions/v1/')) {
+                  return window.fetch(input, init);
+                }
                 const headers = new Headers(
                   init.headers || (input instanceof Request ? input.headers : undefined)
                 );
