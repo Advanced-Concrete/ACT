@@ -149,10 +149,20 @@
           cleanPayload.generationConfig = { ...cleanPayload.generationConfig };
         }
 
+        const preferredModel = (options && (options.preferredModel || options.model))
+          ? String(options.preferredModel || options.model).trim()
+          : undefined;
         const proxyUrl = getGeminiProxyUrl();
-        const timeoutMs = strictHydrogen ? 30000 : 45000;
+        const timeoutMs = strictHydrogen ? 30000 : 60000;
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+        const reqBody = {
+          payload: cleanPayload,
+          strictHydrogen,
+          sessionToken
+        };
+        if (preferredModel) reqBody.preferredModel = preferredModel;
 
         try {
           const resp = await fetch(proxyUrl, {
@@ -163,11 +173,7 @@
               'x-fieldops-code': FIELDOPS_SHOP_CODE,
               'x-act-session': sessionToken
             },
-            body: JSON.stringify({
-              payload: cleanPayload,
-              strictHydrogen,
-              sessionToken
-            }),
+            body: JSON.stringify(reqBody),
             signal: controller.signal
           });
           clearTimeout(timer);
