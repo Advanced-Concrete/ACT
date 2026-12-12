@@ -1553,4 +1553,17 @@
   } else {
     boot();
   }
+
+  window.addEventListener('act:logout', () => {
+    try {
+      docState.docs = [];
+      docState.editingDocId = null;
+      docState.errorMsg = '';
+      docState.searchQuery = '';
+      if (Array.isArray(docState.activeObjectUrls)) {
+        docState.activeObjectUrls.forEach((u) => { try { URL.revokeObjectURL(u); } catch (_) {} });
+        docState.activeObjectUrls = [];
+      }
+    } catch (_) {}
+  });
 })();
