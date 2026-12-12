@@ -324,7 +324,8 @@
     }
 
     function getPeriodFileTag(period = selectedExportPeriod, scope = selectedExportScope) {
-      const pTag = period === 'ALL' ? `All_${new Date().toISOString().slice(0, 10)}` : period;
+      const localToday = typeof window.getLocalIsoDate === 'function' ? window.getLocalIsoDate() : new Date().toLocaleDateString('en-CA');
+      const pTag = period === 'ALL' ? `All_${localToday}` : period;
       return scope === 'complete' ? `${pTag}_CompleteOnly` : pTag;
     }
 
@@ -358,19 +359,21 @@
         'Statement_Month'
       ];
 
+      const csvText = (val) => `"${String(val ?? '').replace(/[\r\n]+/g, ' ').trim().replace(/"/g, '""')}"`;
+
       const rows = entries.map(e => [
-        e.fields.date || 'MISSING',
-        e.fields.last4 || 'MISSING',
-        `"${e.emp ? e.emp.full_name.replace(/"/g, '""') : ''}"`,
-        `"${(e.fields.vendor || 'MISSING').replace(/"/g, '""')}"`,
+        csvText(e.fields.date || 'MISSING'),
+        csvText(e.fields.last4 || 'MISSING'),
+        csvText(e.emp ? e.emp.full_name : ''),
+        csvText(e.fields.vendor || 'MISSING'),
         e.amtNum !== null ? e.amtNum.toFixed(2) : 'MISSING',
-        e.exportStatus,
-        `"${String(e.sageJobNum || '').replace(/"/g, '""')}"`,
-        `"${e.job ? e.job.name.replace(/"/g, '""') : 'MISSING'}"`,
-        `"${String(e.sageCcNum || '').replace(/"/g, '""')}"`,
-        `"${e.cc ? e.cc.name.replace(/"/g, '""') : 'MISSING'}"`,
-        `"${String(e.equipmentNumber || '').replace(/"/g, '""')}"`,
-        e.statementMonth || ''
+        csvText(e.exportStatus || ''),
+        csvText(e.sageJobNum || ''),
+        csvText(e.job ? e.job.name : 'MISSING'),
+        csvText(e.sageCcNum || ''),
+        csvText(e.cc ? e.cc.name : 'MISSING'),
+        csvText(e.equipmentNumber || ''),
+        csvText(e.statementMonth || '')
       ].join(','));
 
       return [headers.join(','), ...rows].join('\n');
@@ -439,7 +442,7 @@
         const resolvedUrl = typeof window.actResolvePrivateStorageUrl === 'function'
           ? await window.actResolvePrivateStorageUrl(imgSrc)
           : imgSrc;
-        const resp = await fetch(resolvedUrl);
+        const resp = typeof window.fetchWithTimeout === 'function' ? await window.fetchWithTimeout(resolvedUrl, {}, 30000) : await fetch(resolvedUrl);
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const buf = await resp.arrayBuffer();
         const bytes = new Uint8Array(buf);
@@ -1240,12 +1243,23 @@
       window.renderMonthlyMissingReceiptHistory();
 
       try {
-        const { data, error } = await supabaseClient
-          .from('employee_monthly_missing_receipts')
-          .select('statement_month, employee_id, employee_name, card_last_four, total_charges_count, missing_count, missing_total, month_closed, notify_after, employee_notified_at')
-          .order('statement_month', { ascending: false })
-          .order('missing_count', { ascending: false })
-          .order('employee_name', { ascending: true });
+        const { data, error } = typeof window.fetchAllSupabaseRows === 'function'
+          ? await window.fetchAllSupabaseRows('employee_monthly_missing_receipts', {
+              select: 'statement_month, employee_id, employee_name, card_last_four, total_charges_count, missing_count, missing_total, month_closed, notify_after, employee_notified_at',
+              tieBreakerColumn: null,
+              orders: [
+                { column: 'statement_month', ascending: false },
+                { column: 'missing_count', ascending: false },
+                { column: 'employee_name', ascending: true },
+                { column: 'employee_id', ascending: true }
+              ]
+            })
+          : await supabaseClient
+              .from('employee_monthly_missing_receipts')
+              .select('statement_month, employee_id, employee_name, card_last_four, total_charges_count, missing_count, missing_total, month_closed, notify_after, employee_notified_at')
+              .order('statement_month', { ascending: false })
+              .order('missing_count', { ascending: false })
+              .order('employee_name', { ascending: true });
 
         if (error) {
           missingHistoryError = error.message || 'Unable to load missing-receipt history.';
