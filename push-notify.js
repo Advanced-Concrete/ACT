@@ -436,7 +436,7 @@
     const closeBtn = document.getElementById('actPushBannerClose');
     if (closeBtn) {
       closeBtn.onclick = () => {
-        sessionStorage.setItem(BANNER_DISMISS_KEY, '1');
+        try { sessionStorage.setItem(BANNER_DISMISS_KEY, '1'); } catch (_) {}
         removeOptInBanner();
       };
     }
@@ -1498,7 +1498,10 @@
       wrappedLogout._actPushWrapped = true;
       window.logoutUser = wrappedLogout;
     }
-    badgeRefreshTimer = window.setInterval(checkSessionTransition, 1200);
+    badgeRefreshTimer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      checkSessionTransition();
+    }, 5000);
   }
 
   window.ACTPush = {
