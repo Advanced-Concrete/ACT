@@ -500,7 +500,8 @@
         document.getElementById('viewTimekeeping')?.classList.add('hidden');
       }
 
-      const allowCrewForms = localStorage.getItem('fieldops_allow_crew_forms') === 'true';
+      let allowCrewForms = false;
+      try { allowCrewForms = localStorage.getItem('fieldops_allow_crew_forms') === 'true'; } catch (_) {}
       const formsBtn = document.getElementById('menuFeatForms');
       if (formsBtn) {
         formsBtn.classList.toggle('hidden', !(isAdmin || isPm || isSupervisor || allowCrewForms));
