@@ -1,3 +1,4 @@
+```javascript
 // =========================================================================
 // ACT MASTER - BLUEPRINTS MODULE (blueprints.js)
 // Zero-conflict drop-in PDF blueprint & cross-sheet callout viewer
@@ -1518,7 +1519,7 @@
       proxyOpts.model = pref;
     }
 
-    const buildPayload = ({ includeSchema, includeThinkingCap }) => {
+    const buildPayload = ({ includeSchema, thinkingMode }) => {
       const generationConfig = {
         temperature: 0,
         responseMimeType: 'application/json',
@@ -1527,7 +1528,11 @@
       if (includeSchema) {
         generationConfig.responseSchema = CALLOUT_RESPONSE_SCHEMA;
       }
-      if (includeThinkingCap) {
+      // Gemini 4 (Hydrogen/Carbon/Neon) uses thinkingLevel ('LOW'|'MEDIUM'|'HIGH'|'XHIGH')
+      // and rejects thinkingBudget with HTTP 400; older 3.x/2.5 models use thinkingBudget: 0.
+      if (thinkingMode === 'level_low') {
+        generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
+      } else if (thinkingMode === 'budget_zero') {
         generationConfig.thinkingConfig = { thinkingBudget: 0 };
       }
       return { contents, generationConfig };
@@ -1535,20 +1540,27 @@
 
     try {
       let res = await callGeminiWithFallback(
-        buildPayload({ includeSchema: true, includeThinkingCap: true }),
+        buildPayload({ includeSchema: true, thinkingMode: 'level_low' }),
         proxyOpts
       );
 
-      if (!res?.ok && /thinking|budget|400|invalid/i.test(String(res?.errorReason || ''))) {
+      if (!res?.ok && /thinking|level|budget|400|invalid/i.test(String(res?.errorReason || ''))) {
         res = await callGeminiWithFallback(
-          buildPayload({ includeSchema: true, includeThinkingCap: false }),
+          buildPayload({ includeSchema: true, thinkingMode: 'budget_zero' }),
+          proxyOpts
+        );
+      }
+
+      if (!res?.ok && /thinking|level|budget|400|invalid/i.test(String(res?.errorReason || ''))) {
+        res = await callGeminiWithFallback(
+          buildPayload({ includeSchema: true, thinkingMode: 'none' }),
           proxyOpts
         );
       }
 
       if (!res?.ok && /schema|400|invalid/i.test(String(res?.errorReason || ''))) {
         res = await callGeminiWithFallback(
-          buildPayload({ includeSchema: false, includeThinkingCap: false }),
+          buildPayload({ includeSchema: false, thinkingMode: 'none' }),
           proxyOpts
         );
       }
@@ -4766,3 +4778,4 @@ STRICT RULES:
     })
     .catch((err) => console.error('ACT Blueprints init error:', err));
 })();
+```
