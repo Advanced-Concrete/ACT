@@ -889,7 +889,7 @@
         });
       } catch (e) {
         try {
-          const resp = await fetch(imgSrc);
+          const resp = typeof window.fetchWithTimeout === 'function' ? await window.fetchWithTimeout(imgSrc, {}, 30000) : await fetch(imgSrc);
           const blob = await resp.blob();
           const jpegBlob = await window.actConvertHeicToJpegBlob(blob, 0.90);
           const masterCanvas = await decodeBlobToCanvas(jpegBlob, 2200);
