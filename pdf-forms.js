@@ -840,7 +840,8 @@ window.saveEmailWebhookUrl = async function(sendTest) {
   }
 
   try {
-    const res = await fetch(val, {
+    const fetchFn = typeof window.fetchWithTimeout === 'function' ? window.fetchWithTimeout : fetch;
+    const res = await fetchFn(val, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       body: JSON.stringify({
@@ -1171,7 +1172,8 @@ async function openEditFormTemplate(templateId) {
     const resolvedTplUrl = typeof window.actResolvePrivateStorageUrl === 'function'
       ? await window.actResolvePrivateStorageUrl(tpl.pdf_url)
       : tpl.pdf_url;
-    builderPdfBytes = await fetch(resolvedTplUrl).then(r => r.arrayBuffer());
+    const fetchTpl = typeof window.fetchWithTimeout === 'function' ? window.fetchWithTimeout : fetch;
+    builderPdfBytes = await fetchTpl(resolvedTplUrl, {}, 45000).then(r => r.arrayBuffer());
     if (window.pdfjsLib) {
       builderPdfDoc = await window.pdfjsLib.getDocument({ data: builderPdfBytes.slice(0) }).promise;
       builderTotalPages = builderPdfDoc.numPages;
@@ -1696,7 +1698,7 @@ function openFormFiller(templateId) {
 
   const emp = state.employees.find(e => e.id === activeCrewEmployeeId);
   const currentEmpName = emp ? emp.full_name : (currentRole === 'admin' ? 'Administrator' : '');
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = typeof window.getLocalIsoDate === 'function' ? window.getLocalIsoDate() : new Date().toLocaleDateString('en-CA');
   const nlId = getPdfNotListedJobId();
 
   const jobOptions =
@@ -1921,7 +1923,8 @@ async function generateAndSendFilledPdf(mode) {
     const resolvedFillerUrl = typeof window.actResolvePrivateStorageUrl === 'function'
       ? await window.actResolvePrivateStorageUrl(activeFillerTemplate.pdf_url)
       : activeFillerTemplate.pdf_url;
-    const existingPdfBytes = await fetch(resolvedFillerUrl).then(r => r.arrayBuffer());
+    const fetchFiller = typeof window.fetchWithTimeout === 'function' ? window.fetchWithTimeout : fetch;
+    const existingPdfBytes = await fetchFiller(resolvedFillerUrl, {}, 45000).then(r => r.arrayBuffer());
     const pdfDoc = await window.PDFLib.PDFDocument.load(existingPdfBytes);
     const font = await pdfDoc.embedFont(window.PDFLib.StandardFonts.HelveticaBold);
     const pages = pdfDoc.getPages();
@@ -1998,7 +2001,8 @@ async function generateAndSendFilledPdf(mode) {
 
     const pdfBytes = await pdfDoc.save();
     const pdfBlob = new Blob([pdfBytes], { type: 'application/pdf' });
-    const safeFileName = `${activeFillerTemplate.title.replace(/[^a-zA-Z0-9_-]/g, '_')}_${new Date().toISOString().slice(0, 10)}.pdf`;
+    const localDateStamp = typeof window.getLocalIsoDate === 'function' ? window.getLocalIsoDate() : new Date().toLocaleDateString('en-CA');
+    const safeFileName = `${activeFillerTemplate.title.replace(/[^a-zA-Z0-9_-]/g, '_')}_${localDateStamp}.pdf`;
 
     const subId = 'sub_' + Date.now();
     let publicPdfUrl = null;
@@ -2065,7 +2069,8 @@ async function generateAndSendFilledPdf(mode) {
         </div>
       `;
 
-      const response = await fetch(actEmailWebhookUrl, {
+      const fetchMail = typeof window.fetchWithTimeout === 'function' ? window.fetchWithTimeout : fetch;
+      const response = await fetchMail(actEmailWebhookUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: JSON.stringify({
@@ -2150,3 +2155,33 @@ window.openPrivateFormPdf = async function openPrivateFormPdf(event, rawUrl) {
     if (typeof showSimpleToast === 'function') showSimpleToast('Could not open PDF', true);
   }
 };
+
+// Selective logout cleanup: clear in-memory and local personal form drafts on shared devices
+if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
+  window._actPdfFormsLogoutHookInstalled = true;
+  window.addEventListener('act:logout', () => {
+    try {
+      formDraftsCache = [];
+      formDraftsReadyPromise = null;
+      if (typeof draftState === 'object' && draftState) {
+        draftState.activeTemplateId = null;
+        draftState.activeDraftId = null;
+        draftState.pendingResumeDraftId = null;
+        draftState.initialSnapshotJson = '';
+      }
+      if (typeof indexedDB !== 'undefined') {
+        const req = indexedDB.open(DRAFTS_IDB_NAME, 1);
+        req.onsuccess = () => {
+          try {
+            const db = req.result;
+            if (db.objectStoreNames.contains(DRAFTS_IDB_STORE)) {
+              const tx = db.transaction(DRAFTS_IDB_STORE, 'readwrite');
+              tx.objectStore(DRAFTS_IDB_STORE).clear();
+            }
+            db.close();
+          } catch (_) {}
+        };
+      }
+    } catch (_) {}
+  });
+}
