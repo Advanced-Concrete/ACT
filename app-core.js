@@ -84,8 +84,43 @@
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
+
+    window.getLocalIsoDate = function getLocalIsoDate(dateObj = new Date()) {
+      const d = dateObj instanceof Date && !Number.isNaN(dateObj.getTime()) ? dateObj : new Date();
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      return `${y}-${m}-${day}`;
+    };
+
+    window.fetchWithTimeout = async function fetchWithTimeout(url, options = {}, timeoutMs = 30000) {
+      if (typeof AbortController === 'undefined' || !timeoutMs || timeoutMs <= 0) {
+        return fetch(url, options);
+      }
+      const controller = new AbortController();
+      const externalSignal = options && options.signal;
+      let onExternalAbort = null;
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          controller.abort();
+        } else {
+          onExternalAbort = () => controller.abort();
+          externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+      }
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        return await fetch(url, { ...options, signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+        if (externalSignal && onExternalAbort) {
+          try { externalSignal.removeEventListener('abort', onExternalAbort); } catch (_) {}
+        }
+      }
+    };
 
     function escCoreJsArg(str) {
       return String(str ?? '')
@@ -213,7 +248,8 @@
       'receipts',
       'forms',
       'daily-log-photos',
-      'time-punch-photos'
+      'time-punch-photos',
+      'company-documents'
     ]);
     const _privateSignedUrlCache = new Map();
     const _privateSignedUrlInFlight = new Map();
@@ -281,8 +317,11 @@
         const rawSrc = el.getAttribute('src') || el.src || '';
         const target = parsePrivateStorageTarget(rawSrc);
         if (!target) return;
-        if (el.dataset.actSignedKey === target.cacheKey) return;
+        const lastSignedAt = Number(el.dataset.actSignedAt || 0);
+        const isExpiredSignedRetry = rawSrc.includes('/object/sign/') && (Date.now() - lastSignedAt > 30000);
+        if (el.dataset.actSignedKey === target.cacheKey && !isExpiredSignedRetry) return;
         el.dataset.actSignedKey = target.cacheKey;
+        el.dataset.actSignedAt = String(Date.now());
         // Evict stale entry if an existing signed URL expired
         if (rawSrc.includes('/object/sign/')) {
           _privateSignedUrlCache.delete(target.cacheKey);
@@ -718,15 +757,16 @@
 
         if (applyFilter) query = applyFilter(query);
 
-        let hasIdOrder = false;
+        const tieCol = options.tieBreakerColumn === undefined ? 'id' : options.tieBreakerColumn;
+        let hasTieOrder = !tieCol;
         for (const ord of orders) {
-          if (ord.column === 'id') hasIdOrder = true;
+          if (tieCol && ord.column === tieCol) hasTieOrder = true;
           const ordOpts = { ascending: ord.ascending !== false };
           if (typeof ord.nullsFirst === 'boolean') ordOpts.nullsFirst = ord.nullsFirst;
           query = query.order(ord.column, ordOpts);
         }
-        if (!hasIdOrder) {
-          query = query.order('id', { ascending: true });
+        if (!hasTieOrder && tieCol) {
+          query = query.order(tieCol, { ascending: true });
         }
 
         const { data, error, count } = await query.range(from, from + pageSize - 1);
@@ -2923,7 +2963,8 @@
         }
       }
 
-      const allowCrewForms = localStorage.getItem('fieldops_allow_crew_forms') === 'true';
+      let allowCrewForms = false;
+      try { allowCrewForms = localStorage.getItem('fieldops_allow_crew_forms') === 'true'; } catch (_) {}
       const formsBtn = document.getElementById('menuFeatForms');
       if (formsBtn) formsBtn.classList.toggle('hidden', !(canSeePmAndForms || allowCrewForms));
 
