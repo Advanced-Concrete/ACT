@@ -688,7 +688,7 @@
       try {
         const linkRes = await invokeDropboxProxy({ action: 'get_temp_link', path: target });
         if (linkRes?.link) {
-          const cdnRes = await fetch(linkRes.link);
+          const cdnRes = typeof window.fetchWithTimeout === 'function' ? await window.fetchWithTimeout(linkRes.link, {}, 90000) : await fetch(linkRes.link);
           if (cdnRes.ok) {
             return await cdnRes.arrayBuffer();
           }
