@@ -1608,4 +1608,15 @@
   } else {
     boot();
   }
+
+  window.addEventListener('act:logout', () => {
+    try {
+      calState.calendars = [];
+      calState.events = [];
+      calState.warnings = [];
+      calState.syncedAt = null;
+      calState.loadedRangeKey = '';
+      calState.loading = false;
+    } catch (_) {}
+  });
 })();
