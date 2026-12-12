@@ -14,7 +14,7 @@
 //   - Cross-origin (Supabase, Dropbox, Gemini): Passed straight through
 // =========================================================================
 
-const APP_VERSION = '2026.12.11-12';
+const APP_VERSION = '2026.12.12-1';
 const VENDOR_CACHE = 'act-vendor-v1';
 const SHELL_CACHE = `act-shell-${APP_VERSION}`;
 const ACTIVE_CACHES = [VENDOR_CACHE, SHELL_CACHE];
@@ -32,7 +32,8 @@ const STATIC_SHELL_FILES = [
   '',
   'index.html',
   'manifest.json',
-  'ACT%20Master%20App%20Icon.png'
+  'icon-192.png',
+  'icon-512.png'
 ];
 
 const VERSIONED_APP_FILES = [
@@ -100,7 +101,7 @@ self.addEventListener('install', (event) => {
     Promise.all([
       precacheMissingVendorFiles(VENDOR_CACHE, resolveScopeUrls(VENDOR_FILES)),
       atomicPrecacheShell(SHELL_CACHE, resolveScopeUrls(SHELL_PRECACHE_FILES))
-    ]).then(() => self.skipWaiting())
+    ])
   );
 });
 
@@ -160,15 +161,54 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 2. App Shell (HTML, CSS, JS, icons): Network-First with Versioned Offline Fallback
+  // 2. Versioned App Shell Assets (?v=APP_VERSION) & Static Icons: Cache-First (zero stall on weak LTE)
+  const isVersionedAsset = url.searchParams.get('v') === APP_VERSION;
+  const isStaticIcon =
+    url.pathname.endsWith('/icon-192.png') ||
+    url.pathname.endsWith('/icon-512.png') ||
+    url.pathname.endsWith('/manifest.json');
+
+  if (isVersionedAsset || isStaticIcon) {
+    event.respondWith(
+      caches.open(SHELL_CACHE).then(async (cache) => {
+        const cached = await cache.match(req);
+        if (cached) return cached;
+
+        try {
+          const netRes = await fetch(req);
+          if (netRes && netRes.status === 200 && netRes.type === 'basic') {
+            cache.put(req, netRes.clone()).catch(() => {});
+          }
+          return netRes;
+        } catch (_) {
+          const loose = await cache.match(req, { ignoreSearch: true });
+          if (loose) return loose;
+          return new Response('Offline — resource not cached yet.', {
+            status: 503,
+            statusText: 'Offline',
+            headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+          });
+        }
+      })
+    );
+    return;
+  }
+
+  // 3. HTML / Navigation & Other Same-Origin Shell Requests: Network-First with 3.5s Timeout Fallback
   const isNavOrHtml =
     req.mode === 'navigate' ||
     url.pathname.endsWith('/') ||
     url.pathname.endsWith('/index.html');
 
   event.respondWith(
-    fetch(req, isNavOrHtml ? { cache: 'no-cache' } : undefined)
-      .then((netRes) => {
+    (async () => {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 3500) : null;
+      try {
+        const fetchOpts = isNavOrHtml ? { cache: 'no-cache' } : {};
+        if (controller) fetchOpts.signal = controller.signal;
+        const netRes = await fetch(req, fetchOpts);
+        if (timer) clearTimeout(timer);
         if (netRes && netRes.status === 200 && netRes.type === 'basic') {
           const copy = netRes.clone();
           caches
@@ -177,8 +217,8 @@ self.addEventListener('fetch', (event) => {
             .catch(() => {});
         }
         return netRes;
-      })
-      .catch(async () => {
+      } catch (_) {
+        if (timer) clearTimeout(timer);
         const cache = await caches.open(SHELL_CACHE);
         const exact = await cache.match(req);
         if (exact) return exact;
@@ -198,7 +238,8 @@ self.addEventListener('fetch', (event) => {
           statusText: 'Offline',
           headers: { 'Content-Type': 'text/plain; charset=utf-8' }
         });
-      })
+      }
+    })()
   );
 });
 
@@ -216,7 +257,7 @@ self.addEventListener('push', (event) => {
   }
 
   const scopeUrl = self.registration.scope || './';
-  const iconUrl = new URL('ACT%20Master%20App%20Icon.png', scopeUrl).href;
+  const iconUrl = new URL('icon-192.png', scopeUrl).href;
 
   const title = payload.title || 'ACT';
   const options = {
