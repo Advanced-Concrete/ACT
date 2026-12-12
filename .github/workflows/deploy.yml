@@ -27,6 +27,37 @@ jobs:
           chmod +x /tmp/tailwindcss
           /tmp/tailwindcss --help >/dev/null
 
+      - name: Run JS syntax & SW/HTML version-parity guardrails
+        run: |
+          node << 'EOF'
+          const fs = require("fs");
+          const { execFileSync } = require("child_process");
+          const jsFiles = fs.readdirSync(".").filter(f => f.endsWith(".js") && f !== "tailwind.config.js");
+          for (const f of jsFiles) {
+            execFileSync("node", ["--check", f], { stdio: "inherit" });
+          }
+          const six = ["app-core.js", "receipts-engine.js", "receipts-ui.js", "receipts-export.js", "pdf-forms.js", "pm-hub-roles.js"];
+          const combo = six.map(f => fs.readFileSync(f, "utf8")).join("\n;\n");
+          fs.writeFileSync("/tmp/_act_combo_check.js", combo);
+          execFileSync("node", ["--check", "/tmp/_act_combo_check.js"], { stdio: "inherit" });
+
+          const sw = fs.readFileSync("sw.js", "utf8");
+          const html = fs.readFileSync("index.html", "utf8");
+          const verMatch = sw.match(/APP_VERSION\s*=\s*['"]([^'"]+)['"]/);
+          if (!verMatch) throw new Error("APP_VERSION missing in sw.js");
+          const ver = verMatch[1];
+          const listMatch = sw.match(/VERSIONED_APP_FILES\s*=\s*\[([\s\S]*?)\]/);
+          const swFiles = [...listMatch[1].matchAll(/['"]([^'"]+)['"]/g)].map(m => m[1]);
+          const htmlRefs = [...html.matchAll(/(?:src|href)=['"]([^'"?]+)\?v=([^'"]+)['"]/g)];
+          const mismatches = htmlRefs.filter(m => m[2] !== ver);
+          if (mismatches.length) throw new Error("Version mismatch in index.html: " + JSON.stringify(mismatches.map(m => m[0])));
+          const htmlSet = new Set(htmlRefs.map(m => m[1]));
+          const swSet = new Set(swFiles);
+          for (const f of swSet) if (!htmlSet.has(f)) throw new Error("In sw.js but missing ?v= in index.html: " + f);
+          for (const f of htmlSet) if (!swSet.has(f)) throw new Error("In index.html ?v= but missing in sw.js: " + f);
+          console.log("Guardrails passed: " + jsFiles.length + " JS files + " + swFiles.length + " versioned assets synced at " + ver);
+          EOF
+
       - name: Compile minified Tailwind CSS
         run: /tmp/tailwindcss -c ./tailwind.config.js -i ./tailwind.input.css -o ./tailwind.min.css --minify
 
