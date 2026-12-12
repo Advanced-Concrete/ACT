@@ -950,10 +950,23 @@
 
   function getYearsOfService(hireDateStr, refDate = new Date()) {
     if (!hireDateStr) return 0;
-    const hd = new Date(`${hireDateStr}T00:00:00`);
-    if (Number.isNaN(hd.getTime())) return 0;
-    const diffMs = refDate.getTime() - hd.getTime();
-    return Math.max(0, +(diffMs / (365.25 * 24 * 3600 * 1000)).toFixed(2));
+    const parts = String(hireDateStr).split('-').map(Number);
+    if (parts.length !== 3 || parts.some(Number.isNaN)) return 0;
+    const [hy, hm, hdDay] = parts;
+    const hireDate = new Date(hy, hm - 1, hdDay);
+    const today = new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate());
+    if (Number.isNaN(hireDate.getTime()) || today < hireDate) return 0;
+
+    let fullYears = today.getFullYear() - hireDate.getFullYear();
+    const annivThisYear = new Date(today.getFullYear(), hm - 1, hdDay);
+    if (today < annivThisYear) fullYears -= 1;
+    fullYears = Math.max(0, fullYears);
+
+    const lastAnniv = new Date(hireDate.getFullYear() + fullYears, hm - 1, hdDay);
+    const nextAnniv = new Date(hireDate.getFullYear() + fullYears + 1, hm - 1, hdDay);
+    const spanMs = Math.max(1, nextAnniv.getTime() - lastAnniv.getTime());
+    const frac = Math.max(0, Math.min(0.99, Math.floor(((today.getTime() - lastAnniv.getTime()) / spanMs) * 100) / 100));
+    return +(fullYears + frac).toFixed(2);
   }
 
   function getNextAnniversary(hireDateStr, refDate = new Date()) {
@@ -1621,14 +1634,14 @@
               const res = await window.actUpdateEmployee(op.empId, op.patch);
               if (!res.ok) err = new Error(res.error || 'Employee update RPC failed');
             } else {
-              ({ error: err } = await sb.from('employees').update(op.patch).eq('id', op.empId));
+              err = new Error('Employee update RPC helper unavailable');
             }
           } else if (op.type === 'UPDATE_JOB') {
             if (typeof window.actUpdateJob === 'function') {
               const res = await window.actUpdateJob(op.jobId, op.patch);
               if (!res.ok) err = new Error(res.error || 'Job update RPC failed');
             } else {
-              ({ error: err } = await sb.from('jobs').update(op.patch).eq('id', op.jobId));
+              err = new Error('Job update RPC helper unavailable');
             }
           } else if (op.type === 'UPSERT_WORK_CLASS') {
             ({ error: err } = await sb.from('work_classifications').upsert({
@@ -2925,6 +2938,33 @@
   window.addEventListener('online', () => {
     flushOutbox({ silent: false }).then(() => syncFromSupabase({ includeAll: false }));
     subscribeRealtime();
+  });
+
+  window.addEventListener('act:logout', () => {
+    try {
+      const hasPendingOutbox = Array.isArray(tkState.outbox) && tkState.outbox.length > 0;
+      tkState.initialized = false;
+      tkState.lastSyncedAt = null;
+      tkState.activeClocks = {};
+      tkState.timeEntries = [];
+      tkState.dailyLogs = [];
+      tkState.supervisorCrews = {};
+      tkState.auditLogs = [];
+      notify();
+      // Preserve IndexedDB cache if unsynced offline punches are still queued in outbox
+      if (!hasPendingOutbox && typeof indexedDB !== 'undefined') {
+        const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+        req.onsuccess = () => {
+          try {
+            const db = req.result;
+            Array.from(db.objectStoreNames).forEach((storeName) => {
+              try { db.transaction(storeName, 'readwrite').objectStore(storeName).clear(); } catch (_) {}
+            });
+            db.close();
+          } catch (_) {}
+        };
+      }
+    } catch (_) {}
   });
 
   setInterval(() => {
