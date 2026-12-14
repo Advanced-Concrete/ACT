@@ -64,6 +64,7 @@
     tcFilterEmp: 'ALL',
     tcFilterJob: 'ALL',
     tcFilterStatus: 'ALL',
+    tcExceptionsOnly: false,
     expandedTcId: null,
 
     // PTO, Field Log, Kiosk & Setup
@@ -239,6 +240,7 @@
     if (status === 'Approved') return 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40';
     if (status === 'Signed') return 'bg-sky-500/20 text-sky-300 border-sky-500/40';
     if (status === 'Requested') return 'bg-violet-500/20 text-violet-300 border-violet-500/40';
+    if (status === 'Needs Review') return 'bg-rose-500/20 text-rose-300 border-rose-500/50';
     return 'bg-amber-500/20 text-amber-300 border-amber-500/40';
   }
 
@@ -1122,11 +1124,13 @@
     const r = roleInfo();
     const pending = E().state.outbox.length;
     const pendingReqs = r.isLead && E().getPendingPtoRequests ? E().getPendingPtoRequests().length : 0;
+    const exCount = r.isLead && E().getWeekExceptionsSummary ? E().getWeekExceptionsSummary(ui.weekOffset).totalExceptions : 0;
+    const tcBadge = pendingReqs + exCount;
 
     const labels = {
       clock: r.isCrew ? 'My Hours' : 'Clock',
       crew: 'Crew',
-      timecards: r.isCrew ? 'My Cards' : `Timecards${pendingReqs ? ` (${pendingReqs})` : ''}`,
+      timecards: r.isCrew ? 'My Cards' : `Timecards${tcBadge ? ` (${tcBadge})` : ''}`,
       pto: 'PTO',
       fieldlog: 'Field Log',
       kiosk: 'Kiosk',
@@ -1188,7 +1192,26 @@
     else if (tab === 'kiosk') html = viewKiosk();
     else if (tab === 'setup') html = viewSetup();
 
-    wrap.innerHTML = `<div class="max-w-5xl mx-auto space-y-4">${html}</div>`;
+    const pendingCount = Array.isArray(E()?.state?.outbox) ? E().state.outbox.length : 0;
+    const onlineNow = Boolean(E()?.isOnline?.());
+    const unsyncedBannerHtml = pendingCount > 0 ? `
+      <div class="rounded-2xl bg-amber-500/15 border border-amber-500/50 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div class="min-w-0">
+          <div class="font-extrabold text-amber-200">
+            ${onlineNow ? '☁️' : '📴'} ${pendingCount} Unsynced Punch Update${pendingCount === 1 ? '' : 's'} Stored Safely on This Device
+          </div>
+          <div class="text-[11px] text-amber-200/80">
+            ${onlineNow ? 'Connection detected — tap Sync Now to upload immediately.' : 'Offline mode active. Keep this app installed; punches will auto-sync when Wi-Fi or hotspot reconnects.'}
+          </div>
+        </div>
+        <button type="button" data-tk-act="sync-now"
+          class="h-8 px-3.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-[11px] shrink-0 transition">
+          Sync Now
+        </button>
+      </div>
+    ` : '';
+
+    wrap.innerHTML = `<div class="max-w-5xl mx-auto space-y-4">${unsyncedBannerHtml}${html}</div>`;
 
     if (tab === 'pto') renderPtoListOnly();
     if (tab === 'setup') {
@@ -1505,12 +1528,15 @@
     const customJobs = E().getCustomJobsFromHistory ? E().getCustomJobsFromHistory() : [];
     const filterJobs = [...E().getJobs(true), ...customJobs];
     const pendingRequests = r.isLead && E().getPendingPtoRequests ? E().getPendingPtoRequests() : [];
+    const exSummary = E().getWeekExceptionsSummary ? E().getWeekExceptionsSummary(ui.weekOffset) : null;
+    const overlapMap = exSummary ? exSummary.entryOverlapMap : new Map();
 
     const filtered = weekEntries.filter((te) => {
       if (r.isCrew) return te.employeeId === user?.id;
       if (ui.tcFilterEmp !== 'ALL' && te.employeeId !== ui.tcFilterEmp) return false;
       if (ui.tcFilterJob !== 'ALL' && te.jobId !== ui.tcFilterJob) return false;
       if (ui.tcFilterStatus !== 'ALL' && te.status !== ui.tcFilterStatus) return false;
+      if (ui.tcExceptionsOnly && exSummary && !exSummary.flaggedEntryIds.has(te.id)) return false;
       return true;
     });
 
@@ -1589,8 +1615,110 @@
       </div>
     ` : '';
 
+    const exceptionsAlertCard = (r.isLead && exSummary && (
+      exSummary.duplicateActiveClocks.length > 0 ||
+      exSummary.overlappingPairs.length > 0 ||
+      exSummary.conflictCopies.length > 0 ||
+      exSummary.lateQuarantines.length > 0 ||
+      exSummary.forgottenClocks.length > 0
+    )) ? `
+      <div class="rounded-2xl bg-slate-900 border border-rose-500/60 overflow-hidden">
+        <div class="px-4 py-2.5 bg-rose-500/15 border-b border-rose-500/30 flex flex-wrap items-center justify-between gap-2">
+          <span class="text-xs font-extrabold text-rose-200">
+            ⚠ Timecard Exceptions &amp; Overlaps (${exSummary.blockingCount} Blocking Payroll · ${exSummary.forgottenClocks.length} Long/Forgotten Clock${exSummary.forgottenClocks.length === 1 ? '' : 's'})
+          </span>
+          <span class="text-[10px] font-semibold text-rose-200/80">Resolve overlaps &amp; conflicts before approving or exporting</span>
+        </div>
+        <div class="divide-y divide-slate-800 text-xs">
+          ${exSummary.duplicateActiveClocks.map((dup) => {
+            const emp = E().findEmployee(dup.employeeId);
+            return `
+              <div class="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 bg-rose-950/20">
+                <div>
+                  <span class="px-1.5 py-0.5 rounded bg-rose-500/25 text-rose-200 text-[10px] font-extrabold mr-1.5">2+ ACTIVE CLOCKS</span>
+                  <strong class="text-white">${esc(emp ? emp.full_name : dup.employeeId)}</strong>
+                  <span class="text-slate-300">is clocked in on ${dup.clocks.length} devices simultaneously.</span>
+                </div>
+                <button type="button" data-tk-act="open-dup-clock-modal" data-emp-id="${esc(dup.employeeId)}"
+                  class="h-8 px-3 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-extrabold shrink-0">
+                  Resolve Clocks
+                </button>
+              </div>
+            `;
+          }).join('')}
+          ${exSummary.overlappingPairs.map((pair) => {
+            const emp = E().findEmployee(pair.employeeId);
+            const jobA = E().findJob(pair.entryA.jobId);
+            const jobB = E().findJob(pair.entryB.jobId);
+            return `
+              <div class="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div class="min-w-0">
+                  <span class="px-1.5 py-0.5 rounded bg-rose-500/25 text-rose-200 text-[10px] font-extrabold mr-1.5">OVERLAP (${pair.overlapMin}m)</span>
+                  <strong class="text-white">${esc(emp ? emp.full_name : pair.employeeId)}</strong>
+                  <span class="text-slate-400">on ${esc(pair.date)}:</span>
+                  <span class="font-mono text-sky-300">${esc(pair.entryA.startTime)}–${esc(pair.entryA.endTime)}</span>
+                  <span class="text-slate-400">(${esc(jobA ? jobA.name : pair.entryA.jobId)})</span>
+                  <span class="text-rose-300 font-bold">vs</span>
+                  <span class="font-mono text-sky-300">${esc(pair.entryB.startTime)}–${esc(pair.entryB.endTime)}</span>
+                  <span class="text-slate-400">(${esc(jobB ? jobB.name : pair.entryB.jobId)})</span>
+                </div>
+                <button type="button" data-tk-act="open-overlap-modal" data-pair-id="${esc(pair.id)}"
+                  class="h-8 px-3 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-extrabold shrink-0">
+                  Resolve Overlap
+                </button>
+              </div>
+            `;
+          }).join('')}
+          ${[...exSummary.conflictCopies, ...exSummary.lateQuarantines].filter((v, i, a) => a.findIndex(x => x.id === v.id) === i).map((te) => {
+            const emp = E().findEmployee(te.employeeId);
+            const label = te.lateSubmissionFlag ? 'LATE LOCKED-PERIOD' : 'OFFLINE CONFLICT COPY';
+            return `
+              <div class="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div class="min-w-0">
+                  <span class="px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-200 text-[10px] font-extrabold mr-1.5">${label}</span>
+                  <strong class="text-white">${esc(emp ? emp.full_name : te.employeeId)}</strong>
+                  <span class="text-slate-400">${esc(te.date)} · ${esc(te.startTime)}–${esc(te.endTime)}</span>
+                  ${te.conflictReason ? `<span class="text-amber-300 text-[11px] block mt-0.5">${esc(te.conflictReason)}</span>` : ''}
+                </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <button type="button" data-tk-act="resolve-conflict" data-id="${esc(te.id)}" data-mode="approve_copy"
+                    class="h-8 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold">
+                    Keep &amp; Clear Flag
+                  </button>
+                  <button type="button" data-tk-act="resolve-conflict" data-id="${esc(te.id)}" data-mode="dismiss"
+                    class="h-8 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-rose-300 text-[11px] font-bold">
+                    Dismiss Copy
+                  </button>
+                </div>
+              </div>
+            `;
+          }).join('')}
+          ${exSummary.forgottenClocks.map((ac) => {
+            const emp = E().findEmployee(ac.employeeId);
+            const job = E().findJob(ac.jobId);
+            const hrs = E().getActiveClockHours(ac);
+            return `
+              <div class="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 bg-amber-950/20">
+                <div class="min-w-0">
+                  <span class="px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-200 text-[10px] font-extrabold mr-1.5">OPEN &gt;12H / OVERNIGHT</span>
+                  <strong class="text-white">${esc(emp ? emp.full_name : ac.employeeId)}</strong>
+                  <span class="text-slate-300">still clocked in on ${esc(job ? job.name : ac.jobId)} (${hrs.toFixed(1)}h elapsed).</span>
+                </div>
+                <button type="button" data-tk-tab="crew"
+                  class="h-8 px-3 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 text-[11px] font-bold shrink-0">
+                  Go to Crew Tab
+                </button>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    ` : '';
+
     return `
       ${renderWeekBar(weekBarRight)}
+
+      ${exceptionsAlertCard}
 
       ${pendingReqCard}
 
@@ -1626,8 +1754,18 @@
             </select>
             <select id="tkTcStatus" class="h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white">
               <option value="ALL">All Statuses</option>
-              ${['Requested', 'Draft', 'Signed', 'Approved', 'Locked'].map((st) => `<option value="${st}" ${ui.tcFilterStatus === st ? 'selected' : ''}>${st}</option>`).join('')}
+              ${['Needs Review', 'Requested', 'Draft', 'Signed', 'Approved', 'Locked'].map((st) => `<option value="${st}" ${ui.tcFilterStatus === st ? 'selected' : ''}>${st}</option>`).join('')}
             </select>
+            <button type="button" data-tk-act="toggle-exceptions-only"
+              class="h-9 px-3 rounded-xl text-xs font-extrabold border transition ${
+                ui.tcExceptionsOnly
+                  ? 'bg-rose-600 text-white border-rose-400'
+                  : (exSummary && exSummary.flaggedEntryIds.size > 0
+                    ? 'bg-rose-500/15 text-rose-200 border-rose-500/40 hover:bg-rose-500/25'
+                    : 'bg-slate-950 text-slate-300 border-slate-700 hover:bg-slate-800')
+              }">
+              ⚠ Exceptions Only (${exSummary ? exSummary.flaggedEntryIds.size : 0})
+            </button>
           </div>
           <div class="flex flex-wrap items-center gap-1.5">
             <button type="button" data-tk-act="open-manual-entry" class="h-9 px-3 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-extrabold">+ Add Time / PTO</button>
@@ -1654,12 +1792,19 @@
                 const hrs = E().calcEntryHours(te);
                 const open = ui.expandedTcId === te.id;
                 const punchPhotos = E().normalizePunchPhotos ? E().normalizePunchPhotos(te.punchPhotos) : [];
+                const exBadges = E().getEntryExceptionBadges ? E().getEntryExceptionBadges(te, overlapMap) : [];
+                const exBadgeHtml = exBadges.length > 0
+                  ? `<div class="flex flex-wrap gap-1 mt-0.5">${exBadges.map((b) => `<span class="px-1.5 py-0.5 rounded text-[9px] font-extrabold ${b.severity === 'danger' ? 'bg-rose-500/25 text-rose-200 border border-rose-500/40' : 'bg-amber-500/20 text-amber-200 border border-amber-500/40'}">${esc(b.label)}</span>`).join('')}</div>`
+                  : '';
 
                 return `
                   <div class="${open ? 'bg-slate-800/35' : ''}">
                     <button type="button" data-tk-act="toggle-tc-row" data-id="${esc(te.id)}"
                       class="w-full grid grid-cols-12 items-center px-4 py-3 text-left text-xs hover:bg-slate-800/50 transition">
-                      <div class="col-span-4 font-bold text-white truncate pr-2">${esc(emp ? emp.full_name : te.employeeId)}</div>
+                      <div class="col-span-4 font-bold text-white truncate pr-2">
+                        <div class="truncate">${esc(emp ? emp.full_name : te.employeeId)}</div>
+                        ${exBadgeHtml}
+                      </div>
                       <div class="col-span-5 text-slate-300 truncate pr-2">
                         ${te.payId === 'PTO'
                           ? `<span class="text-emerald-400 font-bold">PTO</span>${te.status === 'Requested' ? ' <span class="text-violet-300 text-[10px] font-bold">(Requested)</span>' : ''}`
@@ -1685,6 +1830,16 @@
                             </div>
                           ` : ''}
                           ${te.notes ? `<div class="col-span-2 sm:col-span-4"><span class="text-slate-500 block">Notes</span><span class="text-slate-300">${esc(te.notes)}</span></div>` : ''}
+                          ${(te.gpsIn || te.gpsOut || te.deviceId || te.geofenceFlag || te.clockDriftFlag || te.overlapOverrideNote) ? `
+                            <div class="col-span-2 sm:col-span-4 flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-slate-400 pt-0.5">
+                              ${te.gpsIn ? `<span>GPS In: <strong class="font-mono text-slate-300">${esc(te.gpsIn.lat)}, ${esc(te.gpsIn.lng)}</strong></span>` : ''}
+                              ${te.gpsOut ? `<span>GPS Out: <strong class="font-mono text-slate-300">${esc(te.gpsOut.lat)}, ${esc(te.gpsOut.lng)}</strong></span>` : ''}
+                              ${te.deviceId ? `<span>Device: <strong class="font-mono text-slate-300">${esc(te.deviceId)}</strong></span>` : ''}
+                              ${te.geofenceFlag ? `<span class="text-amber-300 font-bold">⚠ ${esc(te.geofenceFlag)}</span>` : ''}
+                              ${te.clockDriftFlag ? `<span class="text-amber-300 font-bold">⏱ ${esc(te.clockDriftFlag)}</span>` : ''}
+                              ${te.overlapOverrideNote ? `<span class="text-sky-300">Override: ${esc(te.overlapOverrideNote)}</span>` : ''}
+                            </div>
+                          ` : ''}
                           ${r.isAdmin && punchPhotos.length > 0 ? `
                             <div class="col-span-2 sm:col-span-4 space-y-1.5 pt-1">
                               <span class="text-slate-500 block">Verification Photos (${punchPhotos.length})</span>
@@ -1728,6 +1883,15 @@
           <div class="col-span-9 text-right pr-2 text-slate-400">Week Total (${filtered.filter((t) => t.status !== 'Requested').length} confirmed)</div>
           <div class="col-span-3 text-right font-mono">${totalHrs.toFixed(2)}h</div>
         </div>
+        ${!E().state.loadedOlderEntries ? `
+          <div class="px-4 py-2 bg-slate-950/40 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+            <span>Showing last 180 days (plus all open clocks &amp; unresolved conflicts).</span>
+            <button type="button" data-tk-act="load-older-entries"
+              class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-bold">
+              Load Older Archive
+            </button>
+          </div>
+        ` : ''}
       </div>
     `;
   }
@@ -3085,6 +3249,132 @@
     };
   }
 
+
+  function openOverlapResolutionModal(pairId) {
+    const diag = E().detectTimeConflictsAndOverlaps(ui.weekOffset);
+    const pair = diag.overlappingPairs.find((p) => p.id === pairId);
+    if (!pair) return toast('Overlap already resolved.', false);
+    const emp = E().findEmployee(pair.employeeId);
+    const jobA = E().findJob(pair.entryA.jobId);
+    const jobB = E().findJob(pair.entryB.jobId);
+    const hrsA = E().calcEntryHours(pair.entryA).toFixed(2);
+    const hrsB = E().calcEntryHours(pair.entryB).toFixed(2);
+    const canTrim = pair.entryA.startTime < pair.entryB.startTime && pair.entryA.endTime > pair.entryB.startTime;
+
+    openModal({
+      title: `Resolve Overlap — ${emp ? emp.full_name : pair.employeeId} (${pair.date})`,
+      borderCls: 'border border-rose-500/60',
+      bodyHtml: `
+        <div class="space-y-3 text-xs">
+          <p class="text-slate-300">These two submitted timecards overlap by <strong class="text-rose-300">${pair.overlapMin} minutes</strong>. Choose how to resolve before approving payroll:</p>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div class="p-3 rounded-xl bg-slate-950 border border-sky-500/40 space-y-1">
+              <div class="text-[10px] font-extrabold uppercase text-sky-400">Shift A</div>
+              <div class="font-bold text-white">${esc(jobA ? jobA.name : pair.entryA.jobId)}</div>
+              <div class="font-mono text-sky-300">${esc(pair.entryA.startTime)}–${esc(pair.entryA.endTime)} (${hrsA}h)</div>
+              <div class="text-[10px] text-slate-400">Status: ${esc(pair.entryA.status)}${pair.entryA.deviceId ? ` · ${esc(pair.entryA.deviceId)}` : ''}</div>
+              ${pair.entryA.notes ? `<div class="text-[11px] text-slate-300">${esc(pair.entryA.notes)}</div>` : ''}
+            </div>
+            <div class="p-3 rounded-xl bg-slate-950 border border-amber-500/40 space-y-1">
+              <div class="text-[10px] font-extrabold uppercase text-amber-400">Shift B</div>
+              <div class="font-bold text-white">${esc(jobB ? jobB.name : pair.entryB.jobId)}</div>
+              <div class="font-mono text-amber-300">${esc(pair.entryB.startTime)}–${esc(pair.entryB.endTime)} (${hrsB}h)</div>
+              <div class="text-[10px] text-slate-400">Status: ${esc(pair.entryB.status)}${pair.entryB.deviceId ? ` · ${esc(pair.entryB.deviceId)}` : ''}</div>
+              ${pair.entryB.notes ? `<div class="text-[11px] text-slate-300">${esc(pair.entryB.notes)}</div>` : ''}
+            </div>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+            <button id="tkOvKeepA" type="button" class="h-9 px-3 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-extrabold">Keep Shift A (Drop B)</button>
+            <button id="tkOvKeepB" type="button" class="h-9 px-3 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-extrabold">Keep Shift B (Drop A)</button>
+            <button id="tkOvTrim" type="button" ${canTrim ? '' : 'disabled'} class="h-9 px-3 rounded-xl ${canTrim ? 'bg-emerald-600 hover:bg-emerald-500 text-white' : 'bg-slate-800 text-slate-500 cursor-not-allowed'} font-extrabold">Auto-Trim A → ${esc(pair.entryB.startTime)}</button>
+          </div>
+          <div class="border-t border-slate-800 pt-3 space-y-2">
+            <label class="block text-[11px] font-bold text-slate-300">Or Allow Both (Supervisor Override — Audit Logged)</label>
+            <div class="flex gap-2">
+              <input id="tkOvNote" type="text" placeholder="Required reason (e.g., dual-equipment credit)..." class="flex-1 h-9 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white" />
+              <button id="tkOvAllowBoth" type="button" class="h-9 px-3.5 rounded-xl bg-slate-700 hover:bg-slate-600 text-white font-bold shrink-0">Override</button>
+            </div>
+          </div>
+        </div>
+      `,
+      footerHtml: `<button id="tkOvClose" type="button" class="h-9 px-4 rounded-xl bg-slate-800 text-xs font-bold text-slate-300">Cancel</button>`
+    });
+
+    document.getElementById('tkOvClose').onclick = closeModal;
+    document.getElementById('tkOvKeepA').onclick = async () => {
+      const res = await E().resolveOverlapKeepEntry(pair.entryA.id, pair.entryB.id, 'Kept Shift A');
+      if (!res.ok) return toast(res.error, true);
+      closeModal(); toast('Overlap resolved — kept Shift A.', false);
+    };
+    document.getElementById('tkOvKeepB').onclick = async () => {
+      const res = await E().resolveOverlapKeepEntry(pair.entryB.id, pair.entryA.id, 'Kept Shift B');
+      if (!res.ok) return toast(res.error, true);
+      closeModal(); toast('Overlap resolved — kept Shift B.', false);
+    };
+    const trimBtn = document.getElementById('tkOvTrim');
+    if (trimBtn && canTrim) {
+      trimBtn.onclick = async () => {
+        const res = await E().resolveOverlapAutoTrim(pair.entryA.id, pair.entryB.id, 'Auto-trimmed Shift A to Shift B start');
+        if (!res.ok) return toast(res.error, true);
+        closeModal(); toast('Overlap resolved — trimmed Shift A.', false);
+      };
+    }
+    document.getElementById('tkOvAllowBoth').onclick = async () => {
+      const note = document.getElementById('tkOvNote')?.value?.trim() || '';
+      if (!note) return toast('Enter a reason before overriding an overlap.', true);
+      const res = await E().resolveOverlapOverride(pair.entryA.id, pair.entryB.id, note);
+      if (!res.ok) return toast(res.error, true);
+      closeModal(); toast('Overlap override logged.', false);
+    };
+  }
+
+  function openDupClockResolutionModal(empId) {
+    const clocks = E().getActiveClocksForEmployee ? E().getActiveClocksForEmployee(empId) : [];
+    if (clocks.length < 2) return toast('Duplicate active clock already resolved.', false);
+    const emp = E().findEmployee(empId);
+    openModal({
+      title: `Resolve Simultaneous Clocks — ${emp ? emp.full_name : empId}`,
+      borderCls: 'border border-rose-500/60',
+      bodyHtml: `
+        <div class="space-y-3 text-xs">
+          <p class="text-slate-300">This employee was clocked in on <strong>${clocks.length} devices</strong> while offline. Pick the valid active clock to keep (others will be dropped and logged):</p>
+          <div class="space-y-2">
+            ${clocks.map((c, idx) => {
+              const job = E().findJob(c.jobId);
+              const started = c.clockInIso ? new Date(c.clockInIso).toLocaleString() : '';
+              return `
+                <div class="p-3 rounded-xl bg-slate-950 border border-slate-700 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div class="font-bold text-white">Clock #${idx + 1}: ${esc(job ? job.name : c.jobId)}</div>
+                    <div class="text-[11px] text-sky-300 font-mono">Started ${esc(started)}</div>
+                    <div class="text-[10px] text-slate-400">Device: ${esc(c.deviceId || 'Unknown')} · Entry ID: ${esc(c.entryId)}</div>
+                  </div>
+                  <button type="button" data-keep-clock-id="${esc(c.entryId)}" class="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold">
+                    Keep This Clock
+                  </button>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      `,
+      footerHtml: `<button id="tkDupClose" type="button" class="h-9 px-4 rounded-xl bg-slate-800 text-xs font-bold text-slate-300">Cancel</button>`
+    });
+    document.getElementById('tkDupClose').onclick = closeModal;
+    document.querySelectorAll('[data-keep-clock-id]').forEach((b) => {
+      b.onclick = async () => {
+        const keepId = b.getAttribute('data-keep-clock-id');
+        for (const c of clocks) {
+          if (c.entryId !== keepId) {
+            await E().resolveDuplicateActiveClock(keepId, c.entryId, 'Kept valid simultaneous clock');
+          }
+        }
+        closeModal();
+        toast('Duplicate active clock resolved.', false);
+      };
+    });
+  }
+
   function openWorkClassModal(existing = null) {
     const scope = ui.wcScopeJobId || 'STANDARD';
     const isEdit = Boolean(existing);
@@ -3824,10 +4114,45 @@
       toast(`Exported ${n} prevailing wage line(s) to .CSV`, false);
       return;
     }
+    if (act === 'toggle-exceptions-only') {
+      ui.tcExceptionsOnly = !ui.tcExceptionsOnly;
+      renderBody();
+      return;
+    }
+
+    if (act === 'open-overlap-modal' && r.isLead) {
+      openOverlapResolutionModal(btn.getAttribute('data-pair-id'));
+      return;
+    }
+
+    if (act === 'open-dup-clock-modal' && r.isLead) {
+      openDupClockResolutionModal(btn.getAttribute('data-emp-id'));
+      return;
+    }
+
+    if (act === 'resolve-conflict' && r.isLead) {
+      const id = btn.getAttribute('data-id');
+      const mode = btn.getAttribute('data-mode') || 'approve_copy';
+      const res = await E().resolveConflictEntry(id, mode, `Supervisor action: ${mode}`);
+      if (!res.ok) toast(res.error, true);
+      else toast(mode === 'dismiss' ? 'Conflict copy dismissed.' : 'Conflict flag cleared.', false);
+      return;
+    }
+
+    if (act === 'load-older-entries') {
+      btn.disabled = true;
+      btn.textContent = 'Loading...';
+      await E().loadOlderTimeEntries();
+      renderBody();
+      return;
+    }
+
     if (act === 'sync-now') {
+      btn.disabled = true;
       await E().flushOutbox({ silent: false });
       await E().syncFromSupabase({ includeAll: true });
       toast('Timekeeping synced.', false);
+      btn.disabled = false;
       renderBody();
     }
   }
