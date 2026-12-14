@@ -385,6 +385,20 @@
     }
   }, 60000);
 
+  // Multi-tab desktop sync: if another tab signs out, immediately sign out this tab too
+  window.addEventListener('storage', (e) => {
+    if (e.key !== SESSION_STORAGE_KEY) return;
+    if (!e.newValue && !loggedOutManually) {
+      loggedOutManually = true;
+      if (typeof window.logoutUser === 'function') {
+        window.logoutUser();
+      }
+      if (typeof showSimpleToast === 'function') {
+        showSimpleToast('Signed out in another tab.', false);
+      }
+    }
+  });
+
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => tryAutoRestore());
   } else {
