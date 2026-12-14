@@ -330,6 +330,15 @@
       }
     }
 
+    window.addEventListener('act:logout', () => {
+      try { clearTimeout(receiptsLivePullTimer); } catch (_) {}
+      receiptsLivePullTimer = null;
+      if (receiptsBroadcastChannel && supabaseClient && typeof supabaseClient.removeChannel === 'function') {
+        try { supabaseClient.removeChannel(receiptsBroadcastChannel); } catch (_) {}
+      }
+      receiptsBroadcastChannel = null;
+    });
+
     function broadcastReceiptsChange() {
       lastLocalReceiptWriteAt = Date.now();
       if (!receiptsBroadcastChannel || !isOnline) return;
