@@ -209,17 +209,17 @@
     const json = sub.toJSON();
     if (!json || !json.endpoint || !json.keys) return;
 
-    await client.from('push_subscriptions').upsert(
-      {
+    const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+    await client.rpc('act_upsert_push_subscription', {
+      p_session_token: token,
+      p_sub: {
         employee_id: session.employeeId,
         endpoint: json.endpoint,
         p256dh: json.keys.p256dh,
         auth: json.keys.auth,
-        device_label: getDeviceLabel(),
-        updated_at: new Date().toISOString()
-      },
-      { onConflict: 'endpoint' }
-    );
+        device_label: getDeviceLabel()
+      }
+    });
   }
 
   async function enablePushOnThisDevice() {
@@ -279,18 +279,19 @@
         throw new Error('Browser returned an incomplete push subscription.');
       }
 
-      const { error: upErr } = await client.from('push_subscriptions').upsert(
-        {
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      const { data: upData, error: upErr } = await client.rpc('act_upsert_push_subscription', {
+        p_session_token: token,
+        p_sub: {
           employee_id: session.employeeId,
           endpoint: json.endpoint,
           p256dh: json.keys.p256dh,
           auth: json.keys.auth,
-          device_label: getDeviceLabel(),
-          updated_at: new Date().toISOString()
-        },
-        { onConflict: 'endpoint' }
-      );
+          device_label: getDeviceLabel()
+        }
+      });
       if (upErr) throw upErr;
+      if (upData && upData.ok === false) throw new Error(upData.error || 'Could not register push subscription.');
 
       notifyToast('Notifications enabled on this device!', false);
       await refreshPushUiState();
@@ -311,7 +312,11 @@
         const endpoint = sub.endpoint;
         await sub.unsubscribe();
         if (client && endpoint) {
-          await client.from('push_subscriptions').delete().eq('endpoint', endpoint);
+          const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+          await client.rpc('act_delete_push_subscription', {
+            p_session_token: token,
+            p_endpoint: endpoint
+          });
         }
       }
       notifyToast('Notifications turned off for this device.', false);
@@ -1204,12 +1209,13 @@
       autoBtn.onclick = async () => {
         const nextVal = !(adminDataCache.settings.auto_remind_enabled !== false);
         autoBtn.disabled = true;
-        const { error } = await client
-          .from('push_settings')
-          .update({ auto_remind_enabled: nextVal, updated_at: new Date().toISOString() })
-          .eq('id', 'default');
-        if (error) {
-          notifyToast(`Failed to update auto setting: ${error.message}`, true);
+        const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+        const { data: psData, error } = await client.rpc('act_update_push_settings', {
+          p_session_token: token,
+          p_patch: { id: 'default', auto_remind_enabled: nextVal }
+        });
+        if (error || (psData && psData.ok === false)) {
+          notifyToast(`Failed to update auto setting: ${error?.message || psData?.error || 'Unauthorized'}`, true);
           autoBtn.disabled = false;
           return;
         }
@@ -1245,12 +1251,13 @@
     if (cancelCsvBtn && client) {
       cancelCsvBtn.onclick = async () => {
         if (!confirm('Cancel the queued 24-hour post-CSV alert? (Weekly Monday 8 AM reminders will still run.)')) return;
-        const { error } = await client
-          .from('push_settings')
-          .update({ pending_csv_alert_at: null, updated_at: new Date().toISOString() })
-          .eq('id', 'default');
-        if (error) {
-          notifyToast(`Failed to cancel timer: ${error.message}`, true);
+        const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+        const { data: psData, error } = await client.rpc('act_update_push_settings', {
+          p_session_token: token,
+          p_patch: { id: 'default', pending_csv_alert_at: null }
+        });
+        if (error || (psData && psData.ok === false)) {
+          notifyToast(`Failed to cancel timer: ${error?.message || psData?.error || 'Unauthorized'}`, true);
           return;
         }
         notifyToast('24-hour post-CSV alert cancelled.', false);
@@ -1284,12 +1291,13 @@
     if (cancelFollowupBtn && client) {
       cancelFollowupBtn.onclick = async () => {
         if (!confirm('Cancel the queued 48-hour follow-up alert?')) return;
-        const { error } = await client
-          .from('push_settings')
-          .update({ pending_followup_alert_at: null, updated_at: new Date().toISOString() })
-          .eq('id', 'default');
-        if (error) {
-          notifyToast(`Failed to cancel follow-up: ${error.message}`, true);
+        const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+        const { data: psData, error } = await client.rpc('act_update_push_settings', {
+          p_session_token: token,
+          p_patch: { id: 'default', pending_followup_alert_at: null }
+        });
+        if (error || (psData && psData.ok === false)) {
+          notifyToast(`Failed to cancel follow-up: ${error?.message || psData?.error || 'Unauthorized'}`, true);
           return;
         }
         notifyToast('48-hour follow-up alert cancelled.', false);
