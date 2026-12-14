@@ -484,6 +484,9 @@
     const replaceInList = (list) =>
       normalizePunchPhotos(list).map((p) => (byId.has(p.id) ? byId.get(p.id) : p));
 
+    if (entryId && tkState.activeClocksByEntry[entryId]) {
+      tkState.activeClocksByEntry[entryId].punchPhotos = replaceInList(tkState.activeClocksByEntry[entryId].punchPhotos);
+    }
     if (empId && tkState.activeClocks[empId] && tkState.activeClocks[empId].entryId === entryId) {
       tkState.activeClocks[empId].punchPhotos = replaceInList(tkState.activeClocks[empId].punchPhotos);
     }
@@ -570,20 +573,63 @@
   // =========================================================================
   // 3. ENGINE STATE & LISTENERS
   // =========================================================================
+  const DEVICE_ID_KEY = 'act_device_id';
+  const DEFAULT_BOOT_WINDOW_DAYS = 180;
+  const MAX_SHIFT_HOURS_FLAG = 12;
+  const CLOCK_DRIFT_FLAG_MS = 5 * 60 * 1000;
+
+  function getDeviceId() {
+    try {
+      let id = window.localStorage.getItem(DEVICE_ID_KEY);
+      if (!id) {
+        id = 'DEV-' + Math.random().toString(36).slice(2, 8).toUpperCase() + '-' + Date.now().toString(36).slice(-4).toUpperCase();
+        window.localStorage.setItem(DEVICE_ID_KEY, id);
+      }
+      return id;
+    } catch {
+      return 'DEV-SESSION';
+    }
+  }
+
+  function getSessionToken() {
+    return typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+  }
+
   const tkState = {
     initialized: false,
     syncing: false,
     lastSyncedAt: null,
     kioskLocked: false,
+    loadedOlderEntries: false,
+    bootWindowDays: DEFAULT_BOOT_WINDOW_DAYS,
     rules: JSON.parse(JSON.stringify(DEFAULT_RULES)),
     workClassifications: JSON.parse(JSON.stringify(DEFAULT_WORK_CLASSES)),
-    activeClocks: {},      // { [employeeId]: activeClockObj }
-    timeEntries: [],       // newest first
-    dailyLogs: [],         // newest first
-    supervisorCrews: {},   // { [supervisorId]: [empId, ...] }
-    auditLogs: [],         // newest first
-    outbox: []             // queued offline mutations
+    activeClocks: {},        // { [employeeId]: latest activeClockObj } (UI compat view)
+    activeClocksByEntry: {}, // { [entryId]: activeClockObj } (never-overwrite source of truth)
+    timeEntries: [],         // newest first
+    dailyLogs: [],           // newest first
+    supervisorCrews: {},     // { [supervisorId]: [empId, ...] }
+    auditLogs: [],           // newest first
+    outbox: []               // queued offline mutations
   };
+
+  function rebuildActiveClocksView() {
+    const byEmp = {};
+    Object.values(tkState.activeClocksByEntry || {}).forEach((ac) => {
+      if (!ac || !ac.employeeId) return;
+      const prev = byEmp[ac.employeeId];
+      if (!prev || String(ac.clockInIso || '') >= String(prev.clockInIso || '')) {
+        byEmp[ac.employeeId] = ac;
+      }
+    });
+    tkState.activeClocks = byEmp;
+  }
+
+  function getActiveClocksForEmployee(empId) {
+    return Object.values(tkState.activeClocksByEntry || {})
+      .filter((ac) => ac && ac.employeeId === empId)
+      .sort((a, b) => String(a.clockInIso || '').localeCompare(String(b.clockInIso || '')));
+  }
 
   const listeners = new Set();
   let realtimeChannel = null;
@@ -602,6 +648,7 @@
       rules: tkState.rules,
       workClassifications: tkState.workClassifications,
       activeClocks: tkState.activeClocks,
+      activeClocksByEntry: tkState.activeClocksByEntry,
       timeEntries: tkState.timeEntries,
       dailyLogs: tkState.dailyLogs,
       supervisorCrews: tkState.supervisorCrews,
@@ -1451,6 +1498,53 @@
     return { data: collected, error: null };
   }
 
+  function haversineMeters(lat1, lng1, lat2, lng2) {
+    const R = 6371000;
+    const toRad = (d) => (d * Math.PI) / 180;
+    const dLat = toRad(lat2 - lat1);
+    const dLng = toRad(lng2 - lng1);
+    const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+    return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  }
+
+  function computeSoftGeofenceFlag(job, gpsIn, gpsOut) {
+    if (!job) return '';
+    const jLat = Number(job.lat ?? job.latitude ?? job.site_lat);
+    const jLng = Number(job.lng ?? job.longitude ?? job.site_lng);
+    if (!Number.isFinite(jLat) || !Number.isFinite(jLng) || (jLat === 0 && jLng === 0)) return '';
+    const radiusM = Number(job.geofence_radius_m || job.geofenceRadiusM || 500);
+    const flags = [];
+    if (gpsIn && Number.isFinite(Number(gpsIn.lat)) && Number.isFinite(Number(gpsIn.lng))) {
+      const dist = Math.round(haversineMeters(jLat, jLng, Number(gpsIn.lat), Number(gpsIn.lng)));
+      if (dist > radiusM) flags.push(`Clock-in ${dist}m off-site`);
+    }
+    if (gpsOut && Number.isFinite(Number(gpsOut.lat)) && Number.isFinite(Number(gpsOut.lng))) {
+      const dist = Math.round(haversineMeters(jLat, jLng, Number(gpsOut.lat), Number(gpsOut.lng)));
+      if (dist > radiusM) flags.push(`Clock-out ${dist}m off-site`);
+    }
+    return flags.join(' · ');
+  }
+
+  function computeClockDriftFlag(deviceIso, serverIso) {
+    if (!deviceIso || !serverIso) return '';
+    const dMs = new Date(deviceIso).getTime();
+    const sMs = new Date(serverIso).getTime();
+    if (!Number.isFinite(dMs) || !Number.isFinite(sMs)) return '';
+    const diffMs = dMs - sMs;
+    if (Math.abs(diffMs) <= CLOCK_DRIFT_FLAG_MS) return '';
+    const mins = Math.round(Math.abs(diffMs) / 60000);
+    return diffMs > 0 ? `Future device clock (+${mins}m)` : `Slow device clock (-${mins}m)`;
+  }
+
+  function isLongOrForgottenClock(ac) {
+    if (!ac || !ac.clockInIso) return false;
+    const hrs = getActiveClockHours(ac);
+    if (hrs >= MAX_SHIFT_HOURS_FLAG) return true;
+    const startDate = formatIsoDateLocal(new Date(ac.clockInIso));
+    const todayDate = formatIsoDateLocal(new Date());
+    return Boolean(startDate && todayDate && startDate < todayDate);
+  }
+
   function toDbTimeEntry(te) {
     return {
       id: te.id,
@@ -1469,15 +1563,27 @@
       injury_reported: Boolean(te.injuryReported),
       injury_notes: te.injuryNotes || '',
       gps_in: te.gpsIn || null,
+      gps_out: te.gpsOut || null,
       notes: te.notes || '',
       punch_photos: normalizePunchPhotos(te.punchPhotos),
       version: Number(te.version) || 1,
       idempotency_key: te.idempotencyKey || te.id,
+      device_id: te.deviceId || getDeviceId(),
+      device_timestamp: te.deviceTimestamp || new Date().toISOString(),
+      conflict_of_id: te.conflictOfId || null,
+      conflict_reason: te.conflictReason || null,
+      late_submission_flag: Boolean(te.lateSubmissionFlag),
+      geofence_flag: te.geofenceFlag || null,
+      clock_drift_flag: te.clockDriftFlag || null,
+      overlap_override_note: te.overlapOverrideNote || null,
       updated_at: new Date().toISOString()
     };
   }
 
   function fromDbTimeEntry(r) {
+    const deviceTs = r.device_timestamp || null;
+    const serverTs = r.server_received_at || null;
+    const driftFlag = r.clock_drift_flag || computeClockDriftFlag(deviceTs, serverTs);
     return {
       id: r.id,
       employeeId: r.employee_id,
@@ -1495,10 +1601,20 @@
       injuryReported: Boolean(r.injury_reported),
       injuryNotes: r.injury_notes || '',
       gpsIn: r.gps_in || null,
+      gpsOut: r.gps_out || null,
       notes: r.notes || '',
       punchPhotos: normalizePunchPhotos(r.punch_photos),
       version: Number(r.version) || 1,
       idempotencyKey: r.idempotency_key || r.id,
+      deviceId: r.device_id || '',
+      deviceTimestamp: deviceTs,
+      serverReceivedAt: serverTs,
+      conflictOfId: r.conflict_of_id || '',
+      conflictReason: r.conflict_reason || '',
+      lateSubmissionFlag: Boolean(r.late_submission_flag),
+      geofenceFlag: r.geofence_flag || '',
+      clockDriftFlag: driftFlag || '',
+      overlapOverrideNote: r.overlap_override_note || '',
       syncStatus: 'synced'
     };
   }
@@ -1517,6 +1633,8 @@
       current_break_paid: Boolean(ac.currentBreakPaid),
       gps_in: ac.gpsIn || null,
       punch_photos: normalizePunchPhotos(ac.punchPhotos),
+      device_id: ac.deviceId || getDeviceId(),
+      device_timestamp: ac.deviceTimestamp || ac.clockInIso || new Date().toISOString(),
       updated_at: new Date().toISOString()
     };
   }
@@ -1534,7 +1652,10 @@
       currentBreakStart: r.current_break_start || null,
       currentBreakPaid: Boolean(r.current_break_paid),
       gpsIn: r.gps_in || null,
-      punchPhotos: normalizePunchPhotos(r.punch_photos)
+      punchPhotos: normalizePunchPhotos(r.punch_photos),
+      deviceId: r.device_id || '',
+      deviceTimestamp: r.device_timestamp || null,
+      serverReceivedAt: r.server_received_at || null
     };
   }
 
@@ -1542,44 +1663,140 @@
     if (flushInFlight || !isAppOnline() || tkState.outbox.length === 0) return { ok: true, flushed: 0 };
     const sb = getSupabase();
     if (!sb) return { ok: false, flushed: 0 };
+    const token = getSessionToken();
+    if (!token) return { ok: false, flushed: 0 };
 
     flushInFlight = true;
     let flushed = 0;
-    const remaining = [];
+    let needsRefreshAfterFlush = false;
+    const snapshot = tkState.outbox.slice();
+    const succeededOpIds = new Set();
+    const followUpOps = [];
+
+    const checkRpc = (res, fallbackMsg) => {
+      if (res.error) return res.error;
+      if (res.data && res.data.ok === false) return new Error(res.data.error || fallbackMsg);
+      return null;
+    };
 
     try {
-      for (let i = 0; i < tkState.outbox.length; i++) {
-        const op = tkState.outbox[i];
+      for (let i = 0; i < snapshot.length; i++) {
+        const op = snapshot[i];
         try {
           let err = null;
+
           if (op.type === 'UPSERT_ACTIVE_CLOCK') {
-            const uploadedPunchPhotos = await uploadPunchPhotosToStorage(
-              sb,
-              op.clock.entryId || op.clock.employeeId,
-              op.clock.punchPhotos
-            );
-            op.clock.punchPhotos = uploadedPunchPhotos;
-            syncUploadedPunchPhotosIntoLocalState(op.clock.entryId, op.clock.employeeId, uploadedPunchPhotos);
-
-            ({ error: err } = await sb.from('active_clocks').upsert(toDbActiveClock(op.clock), { onConflict: 'employee_id' }));
+            const allPhotos = normalizePunchPhotos(op.clock.punchPhotos);
+            const hasInlinePhotos = allPhotos.some((p) => typeof p.url === 'string' && p.url.startsWith('data:'));
+            const lightClock = hasInlinePhotos
+              ? { ...op.clock, punchPhotos: allPhotos.filter((p) => !String(p.url || '').startsWith('data:')) }
+              : op.clock;
+            const res = await sb.rpc('act_upsert_active_clock', {
+              p_session_token: token,
+              p_clock: toDbActiveClock(lightClock)
+            });
+            err = checkRpc(res, 'Active clock sync failed');
+            if (!err && hasInlinePhotos) {
+              followUpOps.push({
+                opId: makeId('OP'),
+                idempotencyKey: makeId('IDEM'),
+                createdAt: new Date().toISOString(),
+                type: 'UPLOAD_PUNCH_PHOTOS',
+                target: 'active_clock',
+                entryId: op.clock.entryId,
+                employeeId: op.clock.employeeId,
+                punchPhotos: allPhotos
+              });
+            }
           } else if (op.type === 'DELETE_ACTIVE_CLOCK') {
-            ({ error: err } = await sb.from('active_clocks').delete().eq('employee_id', op.employeeId));
+            const res = await sb.rpc('act_delete_active_clock', {
+              p_session_token: token,
+              p_entry_id: op.entryId || null,
+              p_employee_id: op.entryId ? null : (op.employeeId || null)
+            });
+            err = checkRpc(res, 'Delete active clock failed');
           } else if (op.type === 'UPSERT_TIME_ENTRY') {
+            const allPhotos = normalizePunchPhotos(op.entry.punchPhotos);
+            const hasInlinePhotos = allPhotos.some((p) => typeof p.url === 'string' && p.url.startsWith('data:'));
+            const lightEntry = hasInlinePhotos
+              ? { ...op.entry, punchPhotos: allPhotos.filter((p) => !String(p.url || '').startsWith('data:')) }
+              : op.entry;
+            const res = await sb.rpc('act_upsert_time_entry', {
+              p_session_token: token,
+              p_entry: toDbTimeEntry(lightEntry),
+              p_expected_version: op.expectedVersion != null ? Number(op.expectedVersion) : null
+            });
+            err = checkRpc(res, 'Time entry sync failed');
+            if (!err) {
+              const resolution = res.data?.resolution || 'saved';
+              const local = tkState.timeEntries.find((t) => t.id === op.entry.id);
+              if (local) {
+                local.syncStatus = 'synced';
+                if (typeof res.data?.version === 'number') local.version = res.data.version;
+                if (res.data?.server_received_at) {
+                  local.serverReceivedAt = res.data.server_received_at;
+                  const drift = computeClockDriftFlag(local.deviceTimestamp, res.data.server_received_at);
+                  if (drift) local.clockDriftFlag = drift;
+                }
+              }
+              if (resolution === 'conflict_copy') {
+                needsRefreshAfterFlush = true;
+                notify('Offline edit conflicted with a newer save — preserved as a Conflict Copy for Supervisor review.', true);
+              } else if (resolution === 'quarantined') {
+                needsRefreshAfterFlush = true;
+                notify('Late offline punch targeted a Locked pay period — quarantined for Admin review without altering locked payroll.', true);
+              }
+              if (hasInlinePhotos) {
+                followUpOps.push({
+                  opId: makeId('OP'),
+                  idempotencyKey: makeId('IDEM'),
+                  createdAt: new Date().toISOString(),
+                  type: 'UPLOAD_PUNCH_PHOTOS',
+                  target: 'time_entry',
+                  entryId: op.entry.id,
+                  employeeId: op.entry.employeeId,
+                  punchPhotos: allPhotos
+                });
+              }
+            }
+          } else if (op.type === 'UPLOAD_PUNCH_PHOTOS') {
             const uploadedPunchPhotos = await uploadPunchPhotosToStorage(
               sb,
-              op.entry.id,
-              op.entry.punchPhotos
+              op.entryId || op.employeeId,
+              op.punchPhotos
             );
-            op.entry.punchPhotos = uploadedPunchPhotos;
-            syncUploadedPunchPhotosIntoLocalState(op.entry.id, op.entry.employeeId, uploadedPunchPhotos);
-
-            ({ error: err } = await sb.from('time_entries').upsert(toDbTimeEntry(op.entry), { onConflict: 'id' }));
-            if (!err) {
-              const local = tkState.timeEntries.find((t) => t.id === op.entry.id);
-              if (local) local.syncStatus = 'synced';
+            syncUploadedPunchPhotosIntoLocalState(op.entryId, op.employeeId, uploadedPunchPhotos);
+            const stillHasInline = uploadedPunchPhotos.some((p) => String(p.url || '').startsWith('data:'));
+            if (stillHasInline) {
+              err = new Error('Punch photo upload deferred');
+            } else if (op.target === 'active_clock') {
+              const curClock = tkState.activeClocksByEntry[op.entryId];
+              if (curClock) {
+                curClock.punchPhotos = uploadedPunchPhotos;
+                const res = await sb.rpc('act_upsert_active_clock', {
+                  p_session_token: token,
+                  p_clock: toDbActiveClock(curClock)
+                });
+                err = checkRpc(res, 'Active clock photo patch failed');
+              }
+            } else if (op.target === 'time_entry') {
+              const curEntry = tkState.timeEntries.find((t) => t.id === op.entryId);
+              if (curEntry) {
+                curEntry.punchPhotos = uploadedPunchPhotos;
+                const res = await sb.rpc('act_upsert_time_entry', {
+                  p_session_token: token,
+                  p_entry: toDbTimeEntry(curEntry),
+                  p_expected_version: null
+                });
+                err = checkRpc(res, 'Time entry photo patch failed');
+              }
             }
           } else if (op.type === 'DELETE_TIME_ENTRY') {
-            ({ error: err } = await sb.from('time_entries').delete().eq('id', op.entryId));
+            const res = await sb.rpc('act_delete_time_entry', {
+              p_session_token: token,
+              p_entry_id: op.entryId
+            });
+            err = checkRpc(res, 'Delete time entry failed');
             if (!err && Array.isArray(op.storagePaths) && op.storagePaths.length > 0) {
               try {
                 await sb.storage.from(PUNCH_PHOTO_BUCKET).remove(op.storagePaths);
@@ -1594,20 +1811,29 @@
             const localLog = tkState.dailyLogs.find((dl) => dl.id === op.log.id);
             if (localLog) localLog.photos = uploadedPhotos;
 
-            ({ error: err } = await sb.from('daily_logs').upsert({
-              id: op.log.id,
-              log_date: op.log.date,
-              job_id: op.log.jobId,
-              author_id: op.log.authorId || null,
-              author: op.log.author,
-              weather: op.log.weather || '',
-              crew_count: Number(op.log.crewCount) || 1,
-              concrete_yards: Number(op.log.concreteYards) || 0,
-              notes: op.log.notes || '',
-              photos: uploadedPhotos
-            }, { onConflict: 'id' }));
+            const res = await sb.rpc('act_upsert_daily_log', {
+              p_session_token: token,
+              p_log: {
+                id: op.log.id,
+                log_date: op.log.date,
+                job_id: op.log.jobId,
+                author_id: op.log.authorId || null,
+                author: op.log.author,
+                weather: op.log.weather || '',
+                crew_count: Number(op.log.crewCount) || 1,
+                concrete_yards: Number(op.log.concreteYards) || 0,
+                notes: op.log.notes || '',
+                photos: uploadedPhotos,
+                created_at: op.log.createdAt || new Date().toISOString()
+              }
+            });
+            err = checkRpc(res, 'Daily log sync failed');
           } else if (op.type === 'DELETE_DAILY_LOG') {
-            ({ error: err } = await sb.from('daily_logs').delete().eq('id', op.logId));
+            const res = await sb.rpc('act_delete_daily_log', {
+              p_session_token: token,
+              p_log_id: op.logId
+            });
+            err = checkRpc(res, 'Delete daily log failed');
             if (!err && Array.isArray(op.storagePaths) && op.storagePaths.length > 0) {
               try {
                 await sb.storage.from(DAILY_LOG_PHOTO_BUCKET).remove(op.storagePaths);
@@ -1624,11 +1850,12 @@
               }
             }
           } else if (op.type === 'UPSERT_SUPERVISOR_CREW') {
-            ({ error: err } = await sb.from('supervisor_crews').upsert({
-              supervisor_id: op.supervisorId,
-              member_ids: op.memberIds,
-              updated_at: new Date().toISOString()
-            }, { onConflict: 'supervisor_id' }));
+            const res = await sb.rpc('act_upsert_supervisor_crew', {
+              p_session_token: token,
+              p_supervisor_id: op.supervisorId,
+              p_member_ids: op.memberIds
+            });
+            err = checkRpc(res, 'Supervisor crew sync failed');
           } else if (op.type === 'UPDATE_EMPLOYEE') {
             if (typeof window.actUpdateEmployee === 'function') {
               const res = await window.actUpdateEmployee(op.empId, op.patch);
@@ -1644,40 +1871,58 @@
               err = new Error('Job update RPC helper unavailable');
             }
           } else if (op.type === 'UPSERT_WORK_CLASS') {
-            ({ error: err } = await sb.from('work_classifications').upsert({
-              id: op.wc.id,
-              code: op.wc.code,
-              name: op.wc.name,
-              updated_at: new Date().toISOString()
-            }, { onConflict: 'id' }));
+            const res = await sb.rpc('act_upsert_work_class', {
+              p_session_token: token,
+              p_wc: { id: op.wc.id, code: op.wc.code, name: op.wc.name }
+            });
+            err = checkRpc(res, 'Work classification sync failed');
           } else if (op.type === 'DELETE_WORK_CLASS') {
-            ({ error: err } = await sb.from('work_classifications').delete().eq('id', op.wcId));
+            const res = await sb.rpc('act_delete_work_class', {
+              p_session_token: token,
+              p_id: op.wcId
+            });
+            err = checkRpc(res, 'Delete work classification failed');
           } else if (op.type === 'UPSERT_RULES') {
-            ({ error: err } = await sb.from('app_settings').upsert({
-              id: RULES_SETTINGS_ID,
-              ocr_api_key: JSON.stringify(op.rules),
-              updated_at: new Date().toISOString()
-            }, { onConflict: 'id' }));
+            const res = await sb.rpc('act_upsert_app_setting', {
+              p_session_token: token,
+              p_id: RULES_SETTINGS_ID,
+              p_ocr_api_key: JSON.stringify(op.rules)
+            });
+            err = checkRpc(res, 'Timekeeping rules sync failed');
           } else if (op.type === 'UPSERT_AUDIT') {
-            ({ error: err } = await sb.from('time_audit_logs').upsert(op.row, { onConflict: 'id' }));
+            const res = await sb.rpc('act_insert_time_audit_log', {
+              p_session_token: token,
+              p_row: op.row
+            });
+            err = checkRpc(res, 'Audit log sync failed');
           }
 
           if (err) throw err;
+          succeededOpIds.add(op.opId);
           flushed += 1;
         } catch (opErr) {
           console.warn('[Timekeeping] Outbox op deferred:', op.type, opErr?.message || opErr);
-          remaining.push(op);
         }
       }
 
-      tkState.outbox = remaining;
-      if (flushed > 0) {
+      // Race-safe removal: only strip succeeded opIds so punches added mid-flush are never dropped
+      tkState.outbox = tkState.outbox
+        .filter((o) => !succeededOpIds.has(o.opId))
+        .concat(followUpOps);
+
+      if (flushed > 0 || followUpOps.length > 0) {
         tkState.lastSyncedAt = new Date().toISOString();
         await persistLocal();
         emitChange();
-        if (!silent) notify(`Synced ${flushed} queued time update(s)`, false);
+        if (!silent && flushed > 0) notify(`Synced ${flushed} queued time update(s)`, false);
       }
-      return { ok: remaining.length === 0, flushed };
+      if (needsRefreshAfterFlush) {
+        setTimeout(() => syncFromSupabase({ includeAll: false }), 250);
+      }
+      if (followUpOps.length > 0) {
+        setTimeout(() => flushOutbox({ silent: true }), 400);
+      }
+      return { ok: tkState.outbox.length === 0, flushed };
     } finally {
       flushInFlight = false;
     }
@@ -1702,10 +1947,15 @@
           .filter((o) => o.type === 'DELETE_TIME_ENTRY' && o.entryId)
           .map((o) => o.entryId)
       );
-      const pendingClockEmps = new Set(
+      const pendingUpsertClockIds = new Set(
         tkState.outbox
-          .filter((o) => o.type === 'UPSERT_ACTIVE_CLOCK' || o.type === 'DELETE_ACTIVE_CLOCK')
-          .map((o) => o.employeeId || o.clock?.employeeId)
+          .filter((o) => o.type === 'UPSERT_ACTIVE_CLOCK' && o.clock?.entryId)
+          .map((o) => o.clock.entryId)
+      );
+      const pendingDeletedClockIds = new Set(
+        tkState.outbox
+          .filter((o) => o.type === 'DELETE_ACTIVE_CLOCK' && o.entryId)
+          .map((o) => o.entryId)
       );
       const pendingLogIds = new Set(
         tkState.outbox
@@ -1718,13 +1968,20 @@
           .map((o) => o.logId)
       );
 
+      const cutoffDate = new Date();
+      cutoffDate.setDate(cutoffDate.getDate() - (tkState.bootWindowDays || DEFAULT_BOOT_WINDOW_DAYS));
+      const cutoffIso = formatIsoDateLocal(cutoffDate);
+
       const calls = [
         fetchAllTkRows(sb, 'active_clocks', {
-          keyCol: 'employee_id',
-          orders: [{ column: 'employee_id', ascending: true }]
+          keyCol: 'entry_id',
+          orders: [{ column: 'entry_id', ascending: true }]
         }),
         fetchAllTkRows(sb, 'time_entries', {
           keyCol: 'id',
+          filter: tkState.loadedOlderEntries
+            ? null
+            : (q) => q.or(`work_date.gte.${cutoffIso},status.eq.Needs Review,conflict_of_id.not.is.null,late_submission_flag.eq.true`),
           orders: [
             { column: 'work_date', ascending: false, nullsFirst: false },
             { column: 'start_time', ascending: false, nullsFirst: false }
@@ -1757,15 +2014,18 @@
       const [clocksRes, entriesRes, wcRes, logsRes, crewsRes, rulesRes] = results;
 
       if (!clocksRes.error && Array.isArray(clocksRes.data)) {
-        const nextClocks = {};
+        const nextByEntry = {};
         clocksRes.data.forEach((r) => {
-          nextClocks[r.employee_id] = fromDbActiveClock(r);
+          if (!r.entry_id || pendingDeletedClockIds.has(r.entry_id)) return;
+          nextByEntry[r.entry_id] = fromDbActiveClock(r);
         });
-        pendingClockEmps.forEach((eid) => {
-          if (tkState.activeClocks[eid]) nextClocks[eid] = tkState.activeClocks[eid];
-          else delete nextClocks[eid];
+        pendingUpsertClockIds.forEach((entryId) => {
+          if (tkState.activeClocksByEntry[entryId]) {
+            nextByEntry[entryId] = tkState.activeClocksByEntry[entryId];
+          }
         });
-        tkState.activeClocks = nextClocks;
+        tkState.activeClocksByEntry = nextByEntry;
+        rebuildActiveClocksView();
       }
 
       if (!entriesRes.error && Array.isArray(entriesRes.data)) {
@@ -1925,9 +2185,12 @@
       currentBreakStart: null,
       currentBreakPaid: false,
       gpsIn: gps,
-      punchPhotos
+      punchPhotos,
+      deviceId: getDeviceId(),
+      deviceTimestamp: new Date().toISOString()
     };
-    tkState.activeClocks[empId] = clockObj;
+    tkState.activeClocksByEntry[clockObj.entryId] = clockObj;
+    rebuildActiveClocksView();
     queueOutboxOp({ type: 'UPSERT_ACTIVE_CLOCK', clock: { ...clockObj, punchPhotos: [...punchPhotos] } });
     recordAudit(
       empId,
@@ -2077,6 +2340,9 @@
     const unpaidBreakMin = closedBreaks.filter((b) => !b.paid).reduce((s, b) => s + (Number(b.minutes) || 0), 0);
     const paidBreakMin = closedBreaks.filter((b) => b.paid).reduce((s, b) => s + (Number(b.minutes) || 0), 0);
     const punchPhotos = normalizePunchPhotos(ac.punchPhotos);
+    const gpsOut = isBackdated ? null : await captureGpsNonBlocking();
+    const jobObj = findJob(ac.jobId);
+    const geofenceFlag = computeSoftGeofenceFlag(jobObj, ac.gpsIn || null, gpsOut);
 
     const entry = {
       id: ac.entryId || makeId('TE'),
@@ -2095,19 +2361,26 @@
       injuryReported: Boolean(injuryReported),
       injuryNotes: injuryNotes || '',
       gpsIn: ac.gpsIn || null,
+      gpsOut,
       notes: notes || (injuryReported ? `INJURY REPORTED: ${injuryNotes}` : ''),
       punchPhotos,
       version: 1,
       idempotencyKey: makeId('IDEM'),
+      deviceId: getDeviceId(),
+      deviceTimestamp: new Date().toISOString(),
+      geofenceFlag,
       syncStatus: isAppOnline() ? 'synced' : 'pending'
     };
 
     tkState.timeEntries.unshift(entry);
     sortTimeEntriesInPlace();
-    delete tkState.activeClocks[empId];
+    if (ac.entryId && tkState.activeClocksByEntry[ac.entryId]) {
+      delete tkState.activeClocksByEntry[ac.entryId];
+    }
+    rebuildActiveClocksView();
 
-    queueOutboxOp({ type: 'UPSERT_TIME_ENTRY', entry: { ...entry, punchPhotos: [...punchPhotos] } });
-    queueOutboxOp({ type: 'DELETE_ACTIVE_CLOCK', employeeId: empId });
+    queueOutboxOp({ type: 'UPSERT_TIME_ENTRY', entry: { ...entry, punchPhotos: [...punchPhotos] }, expectedVersion: null });
+    queueOutboxOp({ type: 'DELETE_ACTIVE_CLOCK', entryId: ac.entryId || null, employeeId: empId });
     recordAudit(
       entry.id,
       isBackdated ? 'CLOCK_OUT_AT' : 'CLOCK_OUT',
@@ -2421,6 +2694,7 @@
       }
     }
 
+    const prevVersion = Number(entry.version) || 1;
     Object.assign(entry, {
       employeeId: nextEmpId,
       date: nextDate,
@@ -2432,7 +2706,9 @@
       workClassId: nextWcId,
       costCodeId: nextPay === 'PTO' ? '' : (nextCcId || ''),
       notes: updates.notes != null ? String(updates.notes).trim() : entry.notes,
-      version: (Number(entry.version) || 1) + 1,
+      version: prevVersion + 1,
+      deviceId: getDeviceId(),
+      deviceTimestamp: new Date().toISOString(),
       syncStatus: isAppOnline() ? 'synced' : 'pending'
     });
 
@@ -2442,7 +2718,8 @@
     );
     queueOutboxOp({
       type: 'UPSERT_TIME_ENTRY',
-      entry: { ...entry, punchPhotos: normalizePunchPhotos(entry.punchPhotos) }
+      entry: { ...entry, punchPhotos: normalizePunchPhotos(entry.punchPhotos) },
+      expectedVersion: prevVersion
     });
     recordAudit(entry.id, 'EDIT', `Edited timecard: ${reason || 'Adjusted hours'}`);
     await persistLocal();
@@ -2454,6 +2731,13 @@
   async function setEntryStatus(entryId, nextStatus) {
     const entry = tkState.timeEntries.find((t) => t.id === entryId);
     if (!entry) return false;
+    if (nextStatus === 'Approved' || nextStatus === 'Locked') {
+      const diag = detectTimeConflictsAndOverlaps(null);
+      if (diag.entryOverlapMap.has(entry.id) || (entry.conflictOfId && entry.status === 'Needs Review') || (entry.lateSubmissionFlag && entry.status === 'Needs Review')) {
+        notify('Resolve overlaps or conflict flags on this timecard before approving or locking.', true);
+        return false;
+      }
+    }
     if (entry.status === 'Requested' && nextStatus === 'Approved') {
       const res = await approvePtoRequest(entryId);
       if (!res.ok) {
@@ -2462,15 +2746,17 @@
       }
       return true;
     }
+    const prevVersion = Number(entry.version) || 1;
     entry.status = nextStatus;
     if (nextStatus === 'Signed') entry.signedByEmp = true;
-    entry.version = (Number(entry.version) || 1) + 1;
+    entry.version = prevVersion + 1;
     tkState.outbox = tkState.outbox.filter(
       (o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === entry.id)
     );
     queueOutboxOp({
       type: 'UPSERT_TIME_ENTRY',
-      entry: { ...entry, punchPhotos: normalizePunchPhotos(entry.punchPhotos) }
+      entry: { ...entry, punchPhotos: normalizePunchPhotos(entry.punchPhotos) },
+      expectedVersion: prevVersion
     });
     recordAudit(entry.id, nextStatus.toUpperCase(), `Timecard marked ${nextStatus}`);
     await persistLocal();
@@ -2481,17 +2767,26 @@
 
   async function bulkAdvanceStatus(weekOffset, fromStatus, toStatus) {
     if (!canManageCrewTime()) return 0;
+    if (toStatus === 'Approved' || toStatus === 'Locked') {
+      const diag = detectTimeConflictsAndOverlaps(weekOffset);
+      if (diag.blockingCount > 0) {
+        notify(`Resolve ${diag.blockingCount} overlap/conflict exception(s) before advancing this week to ${toStatus}.`, true);
+        return 0;
+      }
+    }
     const targets = getEntriesForWeek(weekOffset).filter((te) => te.status === fromStatus);
     if (targets.length === 0) return 0;
     targets.forEach((te) => {
+      const prevVersion = Number(te.version) || 1;
       te.status = toStatus;
-      te.version = (Number(te.version) || 1) + 1;
+      te.version = prevVersion + 1;
       tkState.outbox = tkState.outbox.filter(
         (o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === te.id)
       );
       queueOutboxOp({
         type: 'UPSERT_TIME_ENTRY',
-        entry: { ...te, punchPhotos: normalizePunchPhotos(te.punchPhotos) }
+        entry: { ...te, punchPhotos: normalizePunchPhotos(te.punchPhotos) },
+        expectedVersion: prevVersion
       });
     });
     recordAudit('BULK', toStatus.toUpperCase(), `Bulk moved ${targets.length} entries to ${toStatus}`);
@@ -2801,7 +3096,267 @@
     return String(str || '').replace(/,/g, ';').replace(/\r?\n/g, ' ').trim();
   }
 
+
+  // =========================================================================
+  // 10B. OVERLAP DETECTOR, BUSYBUSY EXCEPTIONS & SUPERVISOR RESOLUTION
+  // =========================================================================
+  function getEntryMinuteRange(te) {
+    if (!te || te.payId === 'PTO') return null;
+    const s = parseTimeToMinutes(te.startTime);
+    let e = parseTimeToMinutes(te.endTime);
+    if (!Number.isFinite(s) || !Number.isFinite(e)) return null;
+    if (e <= s) e += 1440; // overnight shift
+    return { startMin: s, endMin: e };
+  }
+
+  function detectTimeConflictsAndOverlaps(weekOffset = null) {
+    const entries = weekOffset === null ? tkState.timeEntries : getEntriesForWeek(weekOffset);
+    const byEmpDate = new Map();
+    const entryOverlapMap = new Map();
+    const overlappingPairs = [];
+    const conflictCopies = [];
+    const lateQuarantines = [];
+
+    entries.forEach((te) => {
+      if (te.conflictOfId && te.status === 'Needs Review') conflictCopies.push(te);
+      if (te.lateSubmissionFlag && te.status === 'Needs Review') lateQuarantines.push(te);
+      if (te.payId === 'PTO' || te.status === 'Requested') return;
+      const key = `${te.employeeId}__${te.date}`;
+      if (!byEmpDate.has(key)) byEmpDate.set(key, []);
+      byEmpDate.get(key).push(te);
+    });
+
+    byEmpDate.forEach((list) => {
+      if (list.length < 2) return;
+      const sorted = list
+        .map((te) => ({ te, range: getEntryMinuteRange(te) }))
+        .filter((x) => x.range !== null)
+        .sort((a, b) => a.range.startMin - b.range.startMin);
+
+      for (let i = 0; i < sorted.length; i++) {
+        for (let j = i + 1; j < sorted.length; j++) {
+          const a = sorted[i];
+          const b = sorted[j];
+          if (b.range.startMin < a.range.endMin) {
+            // Skip if supervisor explicitly overrode both entries with a reason
+            if (a.te.overlapOverrideNote && b.te.overlapOverrideNote) continue;
+            const overlapMin = Math.min(a.range.endMin, b.range.endMin) - b.range.startMin;
+            const pair = {
+              id: `${a.te.id}__${b.te.id}`,
+              employeeId: a.te.employeeId,
+              date: a.te.date,
+              entryA: a.te,
+              entryB: b.te,
+              overlapMin
+            };
+            overlappingPairs.push(pair);
+            if (!entryOverlapMap.has(a.te.id)) entryOverlapMap.set(a.te.id, []);
+            if (!entryOverlapMap.has(b.te.id)) entryOverlapMap.set(b.te.id, []);
+            entryOverlapMap.get(a.te.id).push(pair);
+            entryOverlapMap.get(b.te.id).push(pair);
+          }
+        }
+      }
+    });
+
+    // Simultaneous open active clocks for the same employee across multiple iPads
+    const clocksByEmp = new Map();
+    Object.values(tkState.activeClocksByEntry || {}).forEach((ac) => {
+      if (!ac || !ac.employeeId) return;
+      if (!clocksByEmp.has(ac.employeeId)) clocksByEmp.set(ac.employeeId, []);
+      clocksByEmp.get(ac.employeeId).push(ac);
+    });
+    const duplicateActiveClocks = [];
+    clocksByEmp.forEach((clocks, employeeId) => {
+      if (clocks.length >= 2) {
+        clocks.sort((a, b) => String(a.clockInIso || '').localeCompare(String(b.clockInIso || '')));
+        duplicateActiveClocks.push({ employeeId, clocks });
+      }
+    });
+
+    const blockingCount =
+      overlappingPairs.length +
+      conflictCopies.length +
+      lateQuarantines.length +
+      duplicateActiveClocks.length;
+
+    return {
+      duplicateActiveClocks,
+      overlappingPairs,
+      conflictCopies,
+      lateQuarantines,
+      blockingCount,
+      entryOverlapMap
+    };
+  }
+
+  function getEntryExceptionBadges(te, overlapMap = null) {
+    const badges = [];
+    if (!te) return badges;
+    if (overlapMap && overlapMap.has(te.id)) {
+      badges.push({ key: 'overlap', label: 'Overlap', severity: 'danger' });
+    }
+    if (te.conflictOfId && te.status === 'Needs Review') {
+      badges.push({ key: 'conflict', label: 'Conflict Copy', severity: 'danger' });
+    }
+    if (te.lateSubmissionFlag && te.status === 'Needs Review') {
+      badges.push({ key: 'late', label: 'Late Locked-Period', severity: 'danger' });
+    }
+    if (te.payId !== 'PTO' && calcEntryHours(te) > MAX_SHIFT_HOURS_FLAG) {
+      badges.push({ key: 'long_shift', label: `Long Shift (>12h)`, severity: 'warn' });
+    }
+    if (te.geofenceFlag) {
+      badges.push({ key: 'geofence', label: te.geofenceFlag, severity: 'warn' });
+    }
+    if (te.clockDriftFlag) {
+      badges.push({ key: 'drift', label: te.clockDriftFlag, severity: 'warn' });
+    }
+    if (te.injuryReported) {
+      badges.push({ key: 'injury', label: 'Injury Reported', severity: 'danger' });
+    }
+    return badges;
+  }
+
+  function getWeekExceptionsSummary(weekOffset = 0) {
+    const diag = detectTimeConflictsAndOverlaps(weekOffset);
+    const forgottenClocks = Object.values(tkState.activeClocksByEntry || {}).filter((ac) => isLongOrForgottenClock(ac));
+    const entries = getEntriesForWeek(weekOffset);
+    const flaggedEntryIds = new Set();
+    entries.forEach((te) => {
+      if (getEntryExceptionBadges(te, diag.entryOverlapMap).length > 0) {
+        flaggedEntryIds.add(te.id);
+      }
+    });
+    return {
+      ...diag,
+      forgottenClocks,
+      flaggedEntryIds,
+      totalExceptions: flaggedEntryIds.size + diag.duplicateActiveClocks.length + forgottenClocks.length
+    };
+  }
+
+  async function resolveOverlapKeepEntry(keepId, dropId, reason = 'Supervisor resolved overlap') {
+    if (!canManageCrewTime()) return { ok: false, error: 'Supervisor or Admin role required.' };
+    const idx = tkState.timeEntries.findIndex((t) => t.id === dropId);
+    if (idx === -1) return { ok: false, error: 'Entry to drop not found.' };
+    const dropTe = tkState.timeEntries[idx];
+    if (dropTe.status === 'Locked' && getEffectiveRole() !== 'admin') {
+      return { ok: false, error: 'Only Administrators can remove locked entries.' };
+    }
+    const storagePaths = normalizePunchPhotos(dropTe.punchPhotos).map((p) => p.storagePath).filter(Boolean);
+    tkState.timeEntries.splice(idx, 1);
+    tkState.outbox = tkState.outbox.filter((o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === dropId));
+    queueOutboxOp({ type: 'DELETE_TIME_ENTRY', entryId: dropId, storagePaths });
+    recordAudit(keepId, 'RESOLVE_OVERLAP_KEEP', `Kept ${keepId}, removed overlapping ${dropId}: ${reason}`);
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return { ok: true };
+  }
+
+  async function resolveOverlapAutoTrim(earlierId, laterId, reason = 'Auto-trimmed overlapping shift') {
+    if (!canManageCrewTime()) return { ok: false, error: 'Supervisor or Admin role required.' };
+    const earlier = tkState.timeEntries.find((t) => t.id === earlierId);
+    const later = tkState.timeEntries.find((t) => t.id === laterId);
+    if (!earlier || !later) return { ok: false, error: 'Overlapping entries not found.' };
+    if (earlier.status === 'Locked' && getEffectiveRole() !== 'admin') {
+      return { ok: false, error: 'Cannot trim a locked entry.' };
+    }
+    const prevVersion = Number(earlier.version) || 1;
+    earlier.endTime = later.startTime;
+    earlier.version = prevVersion + 1;
+    earlier.notes = [earlier.notes, `[Auto-trimmed to ${later.startTime}: ${reason}]`].filter(Boolean).join(' ');
+    tkState.outbox = tkState.outbox.filter((o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === earlier.id));
+    queueOutboxOp({
+      type: 'UPSERT_TIME_ENTRY',
+      entry: { ...earlier, punchPhotos: normalizePunchPhotos(earlier.punchPhotos) },
+      expectedVersion: prevVersion
+    });
+    recordAudit(earlier.id, 'RESOLVE_OVERLAP_TRIM', `Trimmed ${earlier.id} end time to ${later.startTime} before ${later.id}`);
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return { ok: true };
+  }
+
+  async function resolveOverlapOverride(entryAId, entryBId, note) {
+    if (!canManageCrewTime()) return { ok: false, error: 'Supervisor or Admin role required.' };
+    const cleanNote = String(note || '').trim();
+    if (!cleanNote) return { ok: false, error: 'An override explanation note is required.' };
+    const a = tkState.timeEntries.find((t) => t.id === entryAId);
+    const b = tkState.timeEntries.find((t) => t.id === entryBId);
+    if (!a || !b) return { ok: false, error: 'Entries not found.' };
+    [a, b].forEach((te) => {
+      const prevVersion = Number(te.version) || 1;
+      te.overlapOverrideNote = cleanNote;
+      te.version = prevVersion + 1;
+      tkState.outbox = tkState.outbox.filter((o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === te.id));
+      queueOutboxOp({
+        type: 'UPSERT_TIME_ENTRY',
+        entry: { ...te, punchPhotos: normalizePunchPhotos(te.punchPhotos) },
+        expectedVersion: prevVersion
+      });
+    });
+    recordAudit(entryAId, 'RESOLVE_OVERLAP_OVERRIDE', `Overrode overlap (${entryAId} & ${entryBId}): ${cleanNote}`);
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return { ok: true };
+  }
+
+  async function resolveDuplicateActiveClock(keepEntryId, dropEntryId, reason = 'Supervisor removed duplicate active clock') {
+    if (!canManageCrewTime()) return { ok: false, error: 'Supervisor or Admin role required.' };
+    const dropClock = tkState.activeClocksByEntry[dropEntryId];
+    if (!dropClock) return { ok: false, error: 'Duplicate clock not found.' };
+    delete tkState.activeClocksByEntry[dropEntryId];
+    rebuildActiveClocksView();
+    queueOutboxOp({ type: 'DELETE_ACTIVE_CLOCK', entryId: dropEntryId, employeeId: dropClock.employeeId });
+    recordAudit(keepEntryId, 'RESOLVE_DUP_CLOCK', `Kept active clock ${keepEntryId}, dropped ${dropEntryId}: ${reason}`);
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return { ok: true };
+  }
+
+  async function resolveConflictEntry(entryId, action = 'approve_copy', reason = 'Supervisor resolved conflict') {
+    if (!canManageCrewTime()) return { ok: false, error: 'Supervisor or Admin role required.' };
+    const entry = tkState.timeEntries.find((t) => t.id === entryId);
+    if (!entry) return { ok: false, error: 'Conflict entry not found.' };
+    if (action === 'dismiss') {
+      return resolveOverlapKeepEntry(entry.conflictOfId || entryId, entryId, reason);
+    }
+    const prevVersion = Number(entry.version) || 1;
+    entry.status = 'Signed';
+    entry.conflictOfId = '';
+    entry.conflictReason = '';
+    entry.lateSubmissionFlag = false;
+    entry.version = prevVersion + 1;
+    tkState.outbox = tkState.outbox.filter((o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === entry.id));
+    queueOutboxOp({
+      type: 'UPSERT_TIME_ENTRY',
+      entry: { ...entry, punchPhotos: normalizePunchPhotos(entry.punchPhotos) },
+      expectedVersion: prevVersion
+    });
+    recordAudit(entry.id, 'RESOLVE_CONFLICT', `Cleared conflict/quarantine flag on ${entry.id}: ${reason}`);
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return { ok: true };
+  }
+
+  async function loadOlderTimeEntries() {
+    tkState.loadedOlderEntries = true;
+    const ok = await syncFromSupabase({ includeAll: false });
+    if (ok) notify('Loaded full historical timecard archive.', false);
+    return ok;
+  }
+
   function exportSageTimeTxt(weekOffset = 0) {
+    const diag = detectTimeConflictsAndOverlaps(weekOffset);
+    if (diag.blockingCount > 0) {
+      notify(`Export blocked: resolve ${diag.blockingCount} overlap/conflict exception(s) in this week first.`, true);
+      return 0;
+    }
     const { bounds, entries } = computeWeeklyHoursSummary(weekOffset);
     const lines = entries.map((te) => {
       const emp = findEmployee(te.employeeId);
@@ -2839,6 +3394,11 @@
   }
 
   function exportWeeklyHoursCsv(weekOffset = 0) {
+    const diag = detectTimeConflictsAndOverlaps(weekOffset);
+    if (diag.blockingCount > 0) {
+      notify(`Export blocked: resolve ${diag.blockingCount} overlap/conflict exception(s) in this week first.`, true);
+      return 0;
+    }
     const { bounds, rows } = computeWeeklyHoursSummary(weekOffset);
     const header = ['Sage_Emp_ID', 'Employee_Name', 'Worked_Hrs', 'PTO_Hrs', 'Prevailing_Wage_Hrs', 'Total_Hrs'];
     const body = rows.map((r) => [
@@ -2858,6 +3418,11 @@
   }
 
   function exportCertifiedPwCsv(weekOffset = 0) {
+    const diag = detectTimeConflictsAndOverlaps(weekOffset);
+    if (diag.blockingCount > 0) {
+      notify(`Export blocked: resolve ${diag.blockingCount} overlap/conflict exception(s) in this week first.`, true);
+      return 0;
+    }
     const { bounds, pwLines } = computeWeeklyHoursSummary(weekOffset);
     const header = ['Date', 'Sage_Job_Number', 'Job_Name', 'Sage_Emp_ID', 'Employee_Name', 'Work_Class_Code', 'Work_Class_Name', 'Cost_Code', 'Hours'];
     const body = pwLines.map((l) => [
@@ -2898,12 +3463,23 @@
       if (Array.isArray(cached.workClassifications) && cached.workClassifications.length) {
         tkState.workClassifications = cached.workClassifications;
       }
-      if (cached.activeClocks && typeof cached.activeClocks === 'object') {
-        const cleanClocks = {};
-        Object.entries(cached.activeClocks).forEach(([k, v]) => {
-          if (v) cleanClocks[k] = { ...v, punchPhotos: normalizePunchPhotos(v.punchPhotos) };
+      if (cached.activeClocksByEntry && typeof cached.activeClocksByEntry === 'object') {
+        const cleanByEntry = {};
+        Object.entries(cached.activeClocksByEntry).forEach(([k, v]) => {
+          if (v) cleanByEntry[k] = { ...v, punchPhotos: normalizePunchPhotos(v.punchPhotos) };
         });
-        tkState.activeClocks = cleanClocks;
+        tkState.activeClocksByEntry = cleanByEntry;
+        rebuildActiveClocksView();
+      } else if (cached.activeClocks && typeof cached.activeClocks === 'object') {
+        const cleanByEntry = {};
+        Object.entries(cached.activeClocks).forEach(([k, v]) => {
+          if (v) {
+            const eid = v.entryId || k;
+            cleanByEntry[eid] = { ...v, entryId: eid, punchPhotos: normalizePunchPhotos(v.punchPhotos) };
+          }
+        });
+        tkState.activeClocksByEntry = cleanByEntry;
+        rebuildActiveClocksView();
       }
       if (Array.isArray(cached.timeEntries)) {
         tkState.timeEntries = cached.timeEntries.map((te) => ({
@@ -2940,17 +3516,35 @@
     subscribeRealtime();
   });
 
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && isAppOnline()) {
+      if (tkState.outbox.length > 0) {
+        flushOutbox({ silent: true }).then(() => syncFromSupabase({ includeAll: false }));
+      }
+    }
+  });
+
   window.addEventListener('act:logout', () => {
     try {
+      clearTimeout(realtimePullTimer);
+      realtimePullTimer = null;
+      const sb = getSupabase();
+      if (realtimeChannel && sb && typeof sb.removeChannel === 'function') {
+        try { sb.removeChannel(realtimeChannel); } catch (_) {}
+      }
+      realtimeChannel = null;
+
       const hasPendingOutbox = Array.isArray(tkState.outbox) && tkState.outbox.length > 0;
       tkState.initialized = false;
+      tkState.loadedOlderEntries = false;
       tkState.lastSyncedAt = null;
       tkState.activeClocks = {};
+      tkState.activeClocksByEntry = {};
       tkState.timeEntries = [];
       tkState.dailyLogs = [];
       tkState.supervisorCrews = {};
       tkState.auditLogs = [];
-      notify();
+      emitChange();
       // Preserve IndexedDB cache if unsynced offline punches are still queued in outbox
       if (!hasPendingOutbox && typeof indexedDB !== 'undefined') {
         const req = indexedDB.open(IDB_NAME, IDB_VERSION);
@@ -3061,6 +3655,20 @@
     upsertWorkClassification,
     deleteWorkClassification,
     setKioskLocked,
+
+    // Offline Reliability, Overlaps, BusyBusy Exceptions & Archive
+    getDeviceId,
+    getActiveClocksForEmployee,
+    isLongOrForgottenClock,
+    detectTimeConflictsAndOverlaps,
+    getEntryExceptionBadges,
+    getWeekExceptionsSummary,
+    resolveOverlapKeepEntry,
+    resolveOverlapAutoTrim,
+    resolveOverlapOverride,
+    resolveDuplicateActiveClock,
+    resolveConflictEntry,
+    loadOlderTimeEntries,
 
     // Exports (Hours Only)
     exportSageTimeTxt,
