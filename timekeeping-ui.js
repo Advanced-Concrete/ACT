@@ -4101,17 +4101,17 @@
     }
     if (act === 'export-sage-txt' && r.isAdmin) {
       const n = E().exportSageTimeTxt(ui.weekOffset);
-      toast(`Exported ${n} line(s) to Sage 300 .TXT`, false);
+      if (n > 0) toast(`Exported ${n} line(s) to Sage 300 .TXT`, false);
       return;
     }
     if (act === 'export-hours-csv' && r.isAdmin) {
       const n = E().exportWeeklyHoursCsv(ui.weekOffset);
-      toast(`Exported ${n} employee row(s) to .CSV`, false);
+      if (n > 0) toast(`Exported ${n} employee row(s) to .CSV`, false);
       return;
     }
     if (act === 'export-pw-csv' && r.isAdmin) {
       const n = E().exportCertifiedPwCsv(ui.weekOffset);
-      toast(`Exported ${n} prevailing wage line(s) to .CSV`, false);
+      if (n > 0) toast(`Exported ${n} prevailing wage line(s) to .CSV`, false);
       return;
     }
     if (act === 'toggle-exceptions-only') {
