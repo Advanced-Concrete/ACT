@@ -1779,11 +1779,12 @@
       for (const entry of visibleEntries) {
         const key = getReconcileFolderKey(entry.line);
         if (!groupMap.has(key)) {
-          groupMap.set(key, { key, entries: [], totalDollars: 0, matchedCount: 0 });
+          groupMap.set(key, { key, entries: [], totalCents: 0, totalDollars: 0, matchedCount: 0 });
         }
         const grp = groupMap.get(key);
         grp.entries.push(entry);
-        grp.totalDollars += getDisplayAmountNum(entry.line);
+        grp.totalCents += Math.round((Number(getDisplayAmountNum(entry.line)) || 0) * 100);
+        grp.totalDollars = grp.totalCents / 100;
         if (entry.stage === 'matched') grp.matchedCount++;
       }
 
