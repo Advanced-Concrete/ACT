@@ -298,9 +298,10 @@
 
     window.flushOfflineReceiptsQueue = async function flushOfflineReceiptsQueue(showToast = false) {
       if (!isOnline || !Array.isArray(state.offlineQueue) || state.offlineQueue.length === 0) return;
-      const queued = state.offlineQueue.splice(0, state.offlineQueue.length);
+      const pending = state.offlineQueue.slice();
       const touched = [];
-      queued.forEach(item => {
+      const itemResults = [];
+      pending.forEach(item => {
         let res = null;
         if (item.target_statement_id) {
           const target = state.statementLines.find(s => s.id === item.target_statement_id && !s.receipt_image);
@@ -308,9 +309,32 @@
         }
         if (!res) res = integrateUploadedReceipt(item);
         if (res) touched.push(res);
+        itemResults.push({ item, targetId: res?.id || null });
       });
-      await persistBatchStatementLines(touched, []);
-      if (showToast) showSimpleToast(`Synced ${queued.length} Offline Receipt(s)`, false);
+
+      const syncResult = await persistBatchStatementLines(touched, []);
+      const failedSet = new Set(syncResult?.failedIds || []);
+      const remaining = itemResults
+        .filter(({ targetId }) => targetId && failedSet.has(targetId))
+        .map(({ item }) => item);
+
+      const pendingSet = new Set(pending);
+      const newlyAddedDuringSync = state.offlineQueue.filter(q => !pendingSet.has(q));
+      state.offlineQueue = [...newlyAddedDuringSync, ...remaining];
+
+      try {
+        const db = await openDatabase();
+        db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
+      } catch (e) {}
+
+      const syncedCount = pending.length - remaining.length;
+      if (showToast) {
+        if (remaining.length > 0) {
+          showSimpleToast(`Synced ${syncedCount} receipt(s); ${remaining.length} failed and stayed queued`, true);
+        } else if (syncedCount > 0) {
+          showSimpleToast(`Synced ${syncedCount} Offline Receipt(s)`, false);
+        }
+      }
     };
 
     // =========================================================================
@@ -473,6 +497,7 @@
 
     async function persistBatchStatementLines(touchedItems = [], deletedIds = [], onStatus = null) {
       lastLocalReceiptWriteAt = Date.now();
+      const failedIds = new Set();
       const liveIds = new Set(state.statementLines.map(s => s.id));
       const uniqueMap = new Map();
       (touchedItems || []).forEach(item => {
@@ -502,13 +527,17 @@
         db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
       } catch (e) {}
 
-      if (!supabaseClient || !isOnline) return;
+      if (!supabaseClient || !isOnline) {
+        uniqueTouched.forEach(item => { if (item?.id) failedIds.add(item.id); });
+        return { ok: false, failedIds: Array.from(failedIds) };
+      }
 
       const sessionToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
       if (!sessionToken) {
         console.warn('Skipping statement_lines cloud sync: no active session token.');
+        uniqueTouched.forEach(item => { if (item?.id) failedIds.add(item.id); });
         broadcastReceiptsChange();
-        return;
+        return { ok: false, failedIds: Array.from(failedIds) };
       }
 
       // 3. Delete merged/removed rows in chunks of 50 via session-verified RPC
@@ -545,14 +574,17 @@
             });
             if (upErr || (upRes && upRes.ok === false)) {
               console.warn('Batch statement_lines upsert warning:', upErr || upRes?.error);
+              slice.forEach(row => { if (row?.id) failedIds.add(row.id); });
             }
           } catch (err) {
             console.warn('Batch statement_lines upsert warning:', err);
+            slice.forEach(row => { if (row?.id) failedIds.add(row.id); });
           }
         }
       }
 
       broadcastReceiptsChange();
+      return { ok: failedIds.size === 0, failedIds: Array.from(failedIds) };
     }
 
     // =========================================================================
@@ -1544,6 +1576,10 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     }
 
     function integrateUploadedReceipt(payload) {
+      if (payload?.id) {
+        const existingById = state.statementLines.find(s => s.id === payload.id);
+        if (existingById) return existingById;
+      }
       const match = findBestStatementMatch(payload);
       if (match) return applyReceiptOntoStatementLine(match, payload);
 
