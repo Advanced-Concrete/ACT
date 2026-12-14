@@ -1196,7 +1196,14 @@
       item.approved_by_pm = !item.approved_by_pm;
       try { localStorage.setItem('fieldops_job_time_entries', JSON.stringify(jobTimeEntries)); } catch (e) {}
       if (supabaseClient && isOnline) {
-        try { await supabaseClient.from('job_time_entries').update({ approved_by_pm: item.approved_by_pm }).eq('id', id); } catch (e) {}
+        try {
+          const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+          await supabaseClient.rpc('act_update_job_time_entry', {
+            p_session_token: token,
+            p_id: id,
+            p_patch: { approved_by_pm: item.approved_by_pm }
+          });
+        } catch (e) {}
       }
       renderPmPortalContent();
     }
@@ -1210,8 +1217,13 @@
       jobTimeEntries = jobTimeEntries.filter(t => t.id !== id);
       try { localStorage.setItem('fieldops_job_time_entries', JSON.stringify(jobTimeEntries)); } catch (e) {}
       if (supabaseClient && isOnline) {
-        try { await supabaseClient.from('job_time_entries').delete().eq('id', id); } catch (e) {}
+        try {
+          const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+          await supabaseClient.rpc('act_delete_job_time_entry', { p_session_token: token, p_id: id });
+        } catch (e) {}
       }
       renderPmPortalContent();
       showSimpleToast('Time Entry Removed', true);
     }
+
+window.addEventListener('act:logout', () => { jobTimeEntries = []; });
