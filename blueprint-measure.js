@@ -19,6 +19,8 @@
   const USER_MEASURES_TABLE = 'blueprint_user_measurements';
   const LOCAL_SCALE_CACHE_KEY = 'bp_page_scales_cache_v1';
   const LOCAL_MEASURES_CACHE_KEY = 'bp_user_measures_cache_v1';
+  const LOCAL_MEASURE_QUEUE_KEY = 'bp_measure_offline_queue_v1';
+  let measureQueueFlushInFlight = false;
   const SVG_NS = 'http://www.w3.org/2000/svg';
 
   const ARCHITECTURAL_PRESETS = [
@@ -298,6 +300,181 @@
   // =========================================================================
   // 3. SUPABASE SCALE SYNC & PER-USER MEASUREMENT SYNC
   // =========================================================================
+
+  // =========================================================================
+  // OFFLINE QUEUE FOR BLUEPRINT SCALES & MEASUREMENTS
+  // =========================================================================
+  function readMeasureQueue() {
+    const raw = loadLocalJSON(LOCAL_MEASURE_QUEUE_KEY, []);
+    return Array.isArray(raw) ? raw : [];
+  }
+
+  function writeMeasureQueue(ops) {
+    saveLocalJSON(LOCAL_MEASURE_QUEUE_KEY, Array.isArray(ops) ? ops : []);
+  }
+
+  function makeMeasureOpId() {
+    return 'bmop_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+  }
+
+  function enqueueBlueprintMeasureOp(type, key, payload) {
+    let ops = readMeasureQueue();
+    if (type === 'upsert_scale') {
+      ops = ops.filter((op) => !(op.type === 'upsert_scale' && op.key === key));
+    } else if (type === 'upsert_measurements') {
+      const incomingIds = new Set((Array.isArray(payload) ? payload : []).map((r) => r && r.id).filter(Boolean));
+      ops = ops
+        .map((op) => {
+          if (op.type === 'upsert_measurements' && Array.isArray(op.payload)) {
+            const kept = op.payload.filter((r) => !incomingIds.has(r && r.id));
+            return kept.length ? { ...op, payload: kept } : null;
+          }
+          if (op.type === 'delete_measurements' && op.payload && Array.isArray(op.payload.ids)) {
+            const keptIds = op.payload.ids.filter((id) => !incomingIds.has(id));
+            return keptIds.length ? { ...op, payload: { ...op.payload, ids: keptIds } } : null;
+          }
+          return op;
+        })
+        .filter(Boolean);
+    } else if (type === 'delete_measurements') {
+      const delIds = new Set((payload && Array.isArray(payload.ids) ? payload.ids : []).filter(Boolean));
+      ops = ops
+        .map((op) => {
+          if (op.type === 'upsert_measurements' && Array.isArray(op.payload)) {
+            const kept = op.payload.filter((r) => !delIds.has(r && r.id));
+            return kept.length ? { ...op, payload: kept } : null;
+          }
+          return op;
+        })
+        .filter(Boolean);
+    }
+
+    ops.push({
+      opId: makeMeasureOpId(),
+      type,
+      key: key || '',
+      payload,
+      queuedAt: new Date().toISOString()
+    });
+    writeMeasureQueue(ops);
+  }
+
+  function clearQueuedScaleForKey(key) {
+    const ops = readMeasureQueue();
+    const next = ops.filter((op) => !(op.type === 'upsert_scale' && op.key === key));
+    if (next.length !== ops.length) writeMeasureQueue(next);
+  }
+
+  function clearQueuedMeasurementIds(ids) {
+    const idSet = new Set((Array.isArray(ids) ? ids : []).filter(Boolean));
+    if (!idSet.size) return;
+    const ops = readMeasureQueue();
+    const next = ops
+      .map((op) => {
+        if (op.type === 'upsert_measurements' && Array.isArray(op.payload)) {
+          const kept = op.payload.filter((r) => !idSet.has(r && r.id));
+          return kept.length ? { ...op, payload: kept } : null;
+        }
+        if (op.type === 'delete_measurements' && op.payload && Array.isArray(op.payload.ids)) {
+          const keptIds = op.payload.ids.filter((id) => !idSet.has(id));
+          return keptIds.length ? { ...op, payload: { ...op.payload, ids: keptIds } } : null;
+        }
+        return op;
+      })
+      .filter(Boolean);
+    writeMeasureQueue(next);
+  }
+
+  function hasQueuedScaleForKey(key) {
+    return readMeasureQueue().some((op) => op.type === 'upsert_scale' && op.key === key);
+  }
+
+  function applyQueuedMeasurementsToRemote(userPageKey, remoteShapes) {
+    const ops = readMeasureQueue().filter((op) => op.key === userPageKey);
+    if (!ops.length) return remoteShapes;
+    const byId = new Map();
+    (remoteShapes || []).forEach((sh) => {
+      if (sh && sh.id) byId.set(sh.id, sh);
+    });
+    ops.forEach((op) => {
+      if (op.type === 'upsert_measurements' && Array.isArray(op.payload)) {
+        op.payload.forEach((row) => {
+          if (row && row.id) byId.set(row.id, sanitizeShapeRow(row));
+        });
+      } else if (op.type === 'delete_measurements' && op.payload && Array.isArray(op.payload.ids)) {
+        op.payload.ids.forEach((id) => byId.delete(id));
+      }
+    });
+    return Array.from(byId.values());
+  }
+
+  async function flushBlueprintMeasureQueue(showToast = false) {
+    if (measureQueueFlushInFlight) return 0;
+    const s = getViewerState();
+    const sb = s?.supabase || (typeof supabaseClient !== 'undefined' ? supabaseClient : null);
+    const online = typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
+    const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+    if (!sb || !online || !token) return 0;
+
+    const snapshot = readMeasureQueue();
+    if (!snapshot.length) return 0;
+
+    measureQueueFlushInFlight = true;
+    const succeededIds = new Set();
+    try {
+      for (const op of snapshot) {
+        try {
+          if (op.type === 'upsert_scale' && op.payload) {
+            const { data: rpcRes, error } = await sb.rpc('act_upsert_blueprint_page_scale', {
+              p_session_token: token,
+              p_row: op.payload
+            });
+            if (error || (rpcRes && rpcRes.ok === false)) continue;
+            succeededIds.add(op.opId);
+          } else if (op.type === 'upsert_measurements' && Array.isArray(op.payload) && op.payload.length) {
+            const { data: rpcRes, error } = await sb.rpc('act_upsert_blueprint_measurements', {
+              p_session_token: token,
+              p_rows: op.payload
+            });
+            if (error || (rpcRes && rpcRes.ok === false)) continue;
+            succeededIds.add(op.opId);
+          } else if (op.type === 'delete_measurements' && op.payload && Array.isArray(op.payload.ids) && op.payload.ids.length) {
+            const { data: rpcRes, error } = await sb.rpc('act_delete_blueprint_measurements', {
+              p_session_token: token,
+              p_ids: op.payload.ids,
+              p_user_id: op.payload.userId || getCurrentUserId()
+            });
+            if (error || (rpcRes && rpcRes.ok === false)) continue;
+            succeededIds.add(op.opId);
+          } else {
+            succeededIds.add(op.opId);
+          }
+        } catch {
+          // Stop early on network drop; remaining ops stay queued
+          break;
+        }
+      }
+
+      if (succeededIds.size > 0) {
+        const latest = readMeasureQueue();
+        const remaining = latest.filter((op) => !succeededIds.has(op.opId));
+        writeMeasureQueue(remaining);
+        if (showToast) {
+          toast(
+            succeededIds.size === 1
+              ? 'Synced 1 queued blueprint update!'
+              : `Synced ${succeededIds.size} queued blueprint updates!`,
+            'success'
+          );
+        }
+      }
+      return succeededIds.size;
+    } finally {
+      measureQueueFlushInFlight = false;
+    }
+  }
+  window.flushBlueprintMeasureQueue = flushBlueprintMeasureQueue;
+
   async function loadScaleForActivePage() {
     const s = getViewerState();
     const key = getDocPageKey(s);
@@ -312,6 +489,9 @@
     renderMeasureUI();
 
     if (!s.supabase || !s.isOnline) return;
+
+    await flushBlueprintMeasureQueue(false);
+    if (hasQueuedScaleForKey(key)) return;
 
     try {
       const { data, error } = await s.supabase
@@ -391,19 +571,23 @@
     saveLocalJSON(LOCAL_SCALE_CACHE_KEY, mState.scaleCache);
 
     let synced = false;
-    if (s.supabase && s.isOnline) {
+    const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+    if (s.supabase && s.isOnline && token) {
       try {
-        const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
         const { data: rpcRes, error } = await s.supabase.rpc('act_upsert_blueprint_page_scale', {
           p_session_token: token,
           p_row: record
         });
         if (error) throw error;
         if (rpcRes && rpcRes.ok === false) throw new Error(rpcRes.error || 'Failed to save sheet scale');
+        clearQueuedScaleForKey(key);
         synced = true;
       } catch (err) {
-        toast(`Scale saved locally (cloud sync warning: ${err.message})`, 'warning');
+        enqueueBlueprintMeasureOp('upsert_scale', key, record);
+        toast(`Scale saved & queued for sync (${err.message})`, 'warning');
       }
+    } else {
+      enqueueBlueprintMeasureOp('upsert_scale', key, record);
     }
 
     mState.calPoints = [];
@@ -412,8 +596,8 @@
 
     if (synced) {
       toast(`Sheet scale saved (${scaleLabel}) & synced for all users.`, 'success');
-    } else if (!s.isOnline) {
-      toast(`Sheet scale saved locally (${scaleLabel}) while offline.`, 'info');
+    } else if (!s.isOnline || !token) {
+      toast(`Sheet scale saved offline (${scaleLabel}) — queued to sync when back online.`, 'info');
     }
     return true;
   }
@@ -496,6 +680,8 @@
 
     if (!s.supabase || !s.isOnline) return;
 
+    await flushBlueprintMeasureQueue(false);
+
     try {
       const userId = getCurrentUserId();
       const { data, error } = await s.supabase
@@ -509,7 +695,7 @@
       if (error) return;
       if (getUserPageKey(getViewerState()) !== userPageKey) return;
 
-      const remoteShapes = (data || []).map(sanitizeShapeRow);
+      const remoteShapes = applyQueuedMeasurementsToRemote(userPageKey, (data || []).map(sanitizeShapeRow));
       mergeSavedShapesIntoState(remoteShapes);
       updateLocalSavedCacheForCurrentPage();
       renderMeasureUI();
@@ -551,20 +737,23 @@
     updateLocalSavedCacheForCurrentPage();
     renderMeasureUI();
 
-    if (!s.supabase || !s.isOnline) {
-      if (!silent) toast('Saved locally while offline.', 'info');
+    const userPageKey = getUserPageKey(s);
+    const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+    if (!s.supabase || !s.isOnline || !token) {
+      enqueueBlueprintMeasureOp('upsert_measurements', userPageKey, rows);
+      if (!silent) toast('Saved offline — queued to sync when back online.', 'info');
       return true;
     }
 
     try {
       mState.isSaving = true;
-      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
       const { data: rpcRes, error } = await s.supabase.rpc('act_upsert_blueprint_measurements', {
         p_session_token: token,
         p_rows: rows
       });
       if (error) throw error;
       if (rpcRes && rpcRes.ok === false) throw new Error(rpcRes.error || 'Failed to save measurements');
+      clearQueuedMeasurementIds(rows.map((r) => r.id));
       if (!silent) {
         toast(
           valid.length === 1
@@ -575,7 +764,8 @@
       }
       return true;
     } catch (err) {
-      if (!silent) toast(`Saved locally (sync warning: ${err.message})`, 'warning');
+      enqueueBlueprintMeasureOp('upsert_measurements', userPageKey, rows);
+      if (!silent) toast(`Saved locally & queued for sync (${err.message})`, 'warning');
       return false;
     } finally {
       mState.isSaving = false;
@@ -605,20 +795,27 @@
 
     if (wasSaved) {
       const s = getViewerState();
-      if (s?.supabase && s.isOnline) {
+      const userPageKey = getUserPageKey(s);
+      const userId = getCurrentUserId();
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      if (s?.supabase && s.isOnline && token) {
         try {
-          const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
           const { data: rpcRes, error } = await s.supabase.rpc('act_delete_blueprint_measurements', {
             p_session_token: token,
             p_ids: [shapeId],
-            p_user_id: getCurrentUserId()
+            p_user_id: userId
           });
           if (error) throw error;
           if (rpcRes && rpcRes.ok === false) throw new Error(rpcRes.error || 'Failed to delete measurement');
+          clearQueuedMeasurementIds([shapeId]);
           toast('Saved measurement deleted.', 'info');
         } catch (err) {
-          toast(`Removed locally (cloud delete warning: ${err.message})`, 'warning');
+          enqueueBlueprintMeasureOp('delete_measurements', userPageKey, { ids: [shapeId], userId });
+          toast(`Removed locally — delete queued for sync (${err.message})`, 'warning');
         }
+      } else {
+        enqueueBlueprintMeasureOp('delete_measurements', userPageKey, { ids: [shapeId], userId });
+        toast('Removed offline — delete queued for sync.', 'info');
       }
     }
   }
@@ -2447,20 +2644,27 @@
         renderMeasureUI();
 
         const cur = getViewerState();
-        if (cur?.supabase && cur.isOnline) {
+        const userPageKey = getUserPageKey(cur);
+        const userId = getCurrentUserId();
+        const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+        if (cur?.supabase && cur.isOnline && token) {
           try {
-            const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
             const { data: rpcRes, error } = await cur.supabase.rpc('act_delete_blueprint_measurements', {
               p_session_token: token,
               p_ids: idsToDelete,
-              p_user_id: getCurrentUserId()
+              p_user_id: userId
             });
             if (error) throw error;
             if (rpcRes && rpcRes.ok === false) throw new Error(rpcRes.error || 'Failed to delete measurements');
+            clearQueuedMeasurementIds(idsToDelete);
             toast('Deleted all saved measurements on this page.', 'info');
           } catch (err) {
-            toast(`Removed locally (cloud delete warning: ${err.message})`, 'warning');
+            enqueueBlueprintMeasureOp('delete_measurements', userPageKey, { ids: idsToDelete, userId });
+            toast(`Removed locally — delete queued for sync (${err.message})`, 'warning');
           }
+        } else {
+          enqueueBlueprintMeasureOp('delete_measurements', userPageKey, { ids: idsToDelete, userId });
+          toast('Removed offline — delete queued for sync.', 'info');
         }
       }
     };
@@ -2732,9 +2936,22 @@
     }
   };
 
+  window.addEventListener('online', () => {
+    flushBlueprintMeasureQueue(true);
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && navigator.onLine !== false) {
+      flushBlueprintMeasureQueue(false);
+    }
+  });
+
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', mountIfReady);
+    document.addEventListener('DOMContentLoaded', () => {
+      mountIfReady();
+      setTimeout(() => flushBlueprintMeasureQueue(false), 2500);
+    });
   } else {
     mountIfReady();
+    setTimeout(() => flushBlueprintMeasureQueue(false), 2500);
   }
 })();

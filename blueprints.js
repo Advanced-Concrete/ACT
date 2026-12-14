@@ -1,2957 +1,4787 @@
 // =========================================================================
-// ACT MASTER - BLUEPRINT REFERENCE MEASUREMENTS & TOOLBAR POLISH (blueprint-measure.js)
-// Drop-in Distance & Surface Area measurement overlay + Landscape/Fullscreen/Toolbar UX
+// ACT MASTER - BLUEPRINTS MODULE (blueprints.js)
+// Zero-conflict drop-in PDF blueprint & cross-sheet callout viewer
+// - Uses local vendored PDF.js worker (`./vendor/pdf.worker.min.js`)
+// - All Dropbox calls route through Supabase Edge Function `dropbox-proxy`
+// - Blueprint AI Callout Scanner routes through `callGeminiWithFallback()`
+//   (`gemini-proxy` Edge Function — zero client-side Gemini keys)
+// - Shared callout overlays sync via paginated `supabaseClient` (`blueprint_callout_links`)
+// - First-open Auto-Scan runs for ALL roles (strictly once per page across all
+//   devices via `blueprint_scanned_pages`); manual Re-Scan & AI Model Settings
+//   are Admin-only and sync to all devices via `app_settings`
+// - Device-local Pinned Drawing Sets + Recursive Whole-Folder Offline Downloads
+// - Offline Folder Browser mirroring `/Current Jobs/...` with search & sorting
 // - Role guards:
-//     Supervisor / PM / Admin: Calibrate & Recalibrate sheets (shared in Supabase)
-//     Crew:                    Measure Distance & Area on calibrated sheets (read-only scale)
-// - Top-left "Measured Totals" dropdown: select any measurement to highlight its lines
-//   and individual segment lengths on screen (never overlaps Fullscreen Measure/Exit bar)
-// - Per-user saved measurements synced across devices via `blueprint_user_measurements`
-// - Phone Landscape: Auto-compacts Measure Dock into a single ~42px horizontal strip
-// - Collapsible Measure Dock (▾) + One-tap Fullscreen (⛶ Full)
-// - Clean Mobile Toolbar: packs secondary Blueprint tools into ⋯ popover &
-//   hides the drawing action strip when no blueprint is open
+//     Admin:      Dropbox setup, Re-Scan Links, Model Settings, Add/Edit/Delete links, View/Offline
+//     PM/Supv:    Add/Edit/Delete links, View/Offline (triggers first-open Auto-Scan)
+//     Crew:       View/Offline only (triggers first-open Auto-Scan)
 // =========================================================================
-(function initBlueprintMeasure() {
+(function () {
   'use strict';
 
-  const SCALES_TABLE = 'blueprint_page_scales';
-  const USER_MEASURES_TABLE = 'blueprint_user_measurements';
-  const LOCAL_SCALE_CACHE_KEY = 'bp_page_scales_cache_v1';
-  const LOCAL_MEASURES_CACHE_KEY = 'bp_user_measures_cache_v1';
-  const LOCAL_MEASURE_QUEUE_KEY = 'bp_measure_offline_queue_v1';
-  let measureQueueFlushInFlight = false;
-  const SVG_NS = 'http://www.w3.org/2000/svg';
+  if (window.pdfjsLib && !window.pdfjsLib.GlobalWorkerOptions.workerSrc) {
+    window.pdfjsLib.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.js';
+  }
 
-  const ARCHITECTURAL_PRESETS = [
-    { label: '1/16" = 1\'-0"', ftPerIn: 16 },
-    { label: '3/32" = 1\'-0"', ftPerIn: 32 / 3 },
-    { label: '1/8" = 1\'-0"', ftPerIn: 8 },
-    { label: '3/16" = 1\'-0"', ftPerIn: 16 / 3 },
-    { label: '1/4" = 1\'-0"', ftPerIn: 4 },
-    { label: '3/8" = 1\'-0"', ftPerIn: 8 / 3 },
-    { label: '1/2" = 1\'-0"', ftPerIn: 2 },
-    { label: '3/4" = 1\'-0"', ftPerIn: 4 / 3 },
-    { label: '1" = 1\'-0"', ftPerIn: 1 }
-  ];
+  const LINKS_TABLE = 'blueprint_callout_links';
+  const SCANNED_PAGES_TABLE = 'blueprint_scanned_pages';
+  const SCANNER_SETTINGS_ROW_ID = 'blueprint_scanner_settings';
+  const PROXY_FN = 'dropbox-proxy';
+  const DEFAULT_LOCKED_ROOT = '/Current Jobs';
+  const PINNED_STORAGE_KEY = 'bp_pinned_sets_v1';
+  const LOCAL_IMPORTS_VIRTUAL_PATH = '__local_imports__';
 
-  const ENGINEERING_PRESETS = [
-    { label: '1" = 10\'', ftPerIn: 10 },
-    { label: '1" = 20\'', ftPerIn: 20 },
-    { label: '1" = 30\'', ftPerIn: 30 },
-    { label: '1" = 40\'', ftPerIn: 40 },
-    { label: '1" = 50\'', ftPerIn: 50 },
-    { label: '1" = 100\'', ftPerIn: 100 }
-  ];
-
-  const mState = {
-    active: false,
-    tool: 'distance', // 'distance' | 'area' | 'calibrate'
-    orthoSnap: false,
-    dockCollapsed: false,
-    fullscreen: false,
-    toolsPopoverOpen: false,
-    pageScale: null, // { scale_label, calibration_mode, width_ft, height_ft, calibrated_by, updated_at }
-    scaleCache: loadLocalJSON(LOCAL_SCALE_CACHE_KEY, {}),
-    savedCache: loadLocalJSON(LOCAL_MEASURES_CACHE_KEY, {}),
-    currentDocKey: '',
-    currentUserPageKey: '',
-
-    // Measurements on active page (unsaved + current user's saved)
-    shapes: [],
-    activeShapeId: null,
-    selectedShapeId: null,
-    totalsDropdownOpen: false,
-    isSaving: false,
-
-    // 2-Point Calibration points
-    calPoints: [],
-
-    // Tap vs Pan detection on viewport
-    tapCandidate: null,
-    multiTouchSeen: false,
-    activePointerIds: new Set(),
-
-    // Vertex drag fine-tuning
-    draggingHandle: null,
-
-    // Modal & mount state
-    modalTab: 'two_point',
-    mounted: false,
-    viewObserver: null
+  // Official Structured Outputs schema for rock-solid JSON on Gemini models
+  const CALLOUT_RESPONSE_SCHEMA = {
+    type: 'OBJECT',
+    properties: {
+      callouts: {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            label: { type: 'STRING' },
+            target_filename: { type: 'STRING' },
+            detail_title: { type: 'STRING' },
+            box_2d: {
+              type: 'ARRAY',
+              items: { type: 'INTEGER' }
+            }
+          },
+          required: ['label', 'target_filename', 'box_2d']
+        }
+      }
+    },
+    required: ['callouts']
   };
 
-  // =========================================================================
-  // 1. BRIDGE, USER IDENTITY & STORAGE HELPERS
-  // =========================================================================
-  function getBridge() {
-    return window.ACTBlueprints?._bridge || null;
+  // Non-sheet tokens to ignore during automatic sheet-number extraction
+  const IGNORED_SHEET_TOKENS = new Set([
+    'PDF', 'REV', 'REV1', 'REV2', 'REV3', 'REV4', 'ADD1', 'ADD2', 'RFI1', 'RFI2',
+    'ASI1', 'ASI2', 'DWG', 'CAD', 'BIM', 'NTS', 'TYP', 'SIM', 'OPP', 'REF', 'MAX',
+    'MIN', 'CL', 'EQ', 'TOC', 'TOS', 'BOF', 'TOF', 'FFL', 'FFE', 'NO', 'PG'
+  ]);
+
+  // -----------------------------------------------------------------------
+  // 1. SAFE ACT BRIDGES (Read top-level ACT globals safely without coupling)
+  // -----------------------------------------------------------------------
+  function getSupabase() {
+    return typeof supabaseClient !== 'undefined' ? supabaseClient : null;
   }
 
-  function getViewerState() {
-    const b = getBridge();
-    return b ? b.getState() : null;
+  function isAppOnline() {
+    const actOnline = typeof isOnline !== 'undefined' ? Boolean(isOnline) : true;
+    return actOnline && navigator.onLine;
   }
 
-  function getCurrentUserId() {
+  function getEffectiveRole() {
+    if (typeof getActiveUserEffectiveRole === 'function') {
+      return getActiveUserEffectiveRole();
+    }
+    return typeof currentRole !== 'undefined' ? currentRole : 'crew';
+  }
+
+  function canEditCallouts() {
+    const role = getEffectiveRole();
+    return role === 'admin' || role === 'pm' || role === 'supervisor';
+  }
+
+  function isAdminUser() {
+    return getEffectiveRole() === 'admin';
+  }
+
+  function isAutoScanEnabled() {
+    return SafeStorage.get('bp_admin_autoscan_enabled', 'true') !== 'false';
+  }
+
+  function getBlueprintModelPreference() {
+    return SafeStorage.get('bp_admin_gemini_model', 'auto') || 'auto';
+  }
+
+  function getBlueprintScanMode() {
+    return SafeStorage.get('bp_admin_scan_mode', 'combined') || 'combined';
+  }
+
+  function releaseBpCanvas(canvas) {
+    if (!canvas) return;
     try {
-      if (typeof activeCrewEmployeeId !== 'undefined' && activeCrewEmployeeId) {
-        return String(activeCrewEmployeeId);
+      canvas.width = 0;
+      canvas.height = 0;
+    } catch {}
+  }
+
+  async function loadScannerSettingsFromSupabase() {
+    const sb = getSupabase();
+    if (!sb || !isAppOnline()) return false;
+    try {
+      const { data, error } = await sb
+        .from('app_settings')
+        .select('ocr_api_key')
+        .eq('id', SCANNER_SETTINGS_ROW_ID)
+        .maybeSingle();
+      if (error || !data?.ocr_api_key) return false;
+      const cfg = JSON.parse(data.ocr_api_key);
+      if (typeof cfg.autoScanEnabled === 'boolean') {
+        SafeStorage.set('bp_admin_autoscan_enabled', cfg.autoScanEnabled ? 'true' : 'false');
+      }
+      if (typeof cfg.geminiModel === 'string' && cfg.geminiModel) {
+        SafeStorage.set('bp_admin_gemini_model', cfg.geminiModel);
+      }
+      if (typeof cfg.scanMode === 'string' && cfg.scanMode) {
+        SafeStorage.set('bp_admin_scan_mode', cfg.scanMode);
+      }
+      bpState.scannerSettingsLoaded = true;
+      updateConnectionBadges();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function saveScannerSettingsToSupabase() {
+    if (!isAdminUser()) return false;
+    const sb = getSupabase();
+    if (!sb || !isAppOnline()) return false;
+    try {
+      const payload = {
+        autoScanEnabled: isAutoScanEnabled(),
+        geminiModel: getBlueprintModelPreference(),
+        scanMode: getBlueprintScanMode()
+      };
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      const { data, error } = await sb.rpc('act_upsert_app_setting', {
+        p_session_token: token,
+        p_id: SCANNER_SETTINGS_ROW_ID,
+        p_ocr_api_key: JSON.stringify(payload)
+      });
+      return !error && Boolean(data?.ok);
+    } catch {
+      return false;
+    }
+  }
+
+  function getActiveUserDisplayName() {
+    try {
+      if (
+        typeof activeCrewEmployeeId !== 'undefined' &&
+        activeCrewEmployeeId &&
+        typeof state !== 'undefined' &&
+        Array.isArray(state.employees)
+      ) {
+        const emp = state.employees.find((e) => e.id === activeCrewEmployeeId);
+        if (emp?.full_name) return emp.full_name;
       }
     } catch {}
-    try {
-      const role =
-        typeof getActiveUserEffectiveRole === 'function'
-          ? getActiveUserEffectiveRole()
-          : typeof currentRole !== 'undefined'
-          ? currentRole
-          : '';
-      if (String(role).toLowerCase() === 'admin') return 'ADMIN';
-    } catch {}
-    const s = getViewerState();
-    if (s?.userName) {
-      return `user_${String(s.userName).toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
+    return isAdminUser() ? 'Administrator' : 'User';
+  }
+
+  function notify(msg, type = 'info') {
+    if (typeof showSimpleToast === 'function') {
+      showSimpleToast(msg, type === 'error' || type === 'warning');
+      return;
     }
-    return 'local_user';
+    console.log(`[Blueprints ${type}]`, msg);
   }
 
-  function toast(msg, type = 'info') {
-    const b = getBridge();
-    if (b?.notify) b.notify(msg, type);
-    else if (typeof showSimpleToast === 'function') showSimpleToast(msg, type === 'error' || type === 'warning');
-    else console.log(`[Measure ${type}]`, msg);
-  }
-
-  function loadLocalJSON(key, fallback) {
-    try {
-      const raw = window.localStorage.getItem(key);
-      return raw ? JSON.parse(raw) : fallback;
-    } catch {
-      return fallback;
+  const SafeStorage = {
+    get(key, fallback = '') {
+      try {
+        return window.localStorage.getItem(key) ?? fallback;
+      } catch {
+        return fallback;
+      }
+    },
+    set(key, val) {
+      try {
+        window.localStorage.setItem(key, String(val));
+      } catch {}
+    },
+    remove(key) {
+      try {
+        window.localStorage.removeItem(key);
+      } catch {}
+    },
+    getJSON(key, fallback = null) {
+      try {
+        const raw = window.localStorage.getItem(key);
+        return raw ? JSON.parse(raw) : fallback;
+      } catch {
+        return fallback;
+      }
+    },
+    setJSON(key, val) {
+      try {
+        window.localStorage.setItem(key, JSON.stringify(val));
+      } catch {}
     }
-  }
+  };
 
-  function saveLocalJSON(key, value) {
+  function requestPersistentDeviceStorage() {
     try {
-      window.localStorage.setItem(key, JSON.stringify(value));
+      if (navigator.storage && typeof navigator.storage.persist === 'function') {
+        navigator.storage.persist().catch(() => {});
+      }
     } catch {}
   }
 
-  function getDocPageKey(s) {
-    if (!s?.activeDoc?.docId) return '';
-    return `${s.activeDoc.docId}::${Number(s.activePage) || 1}`;
-  }
-
-  function getUserPageKey(s) {
-    const docKey = getDocPageKey(s);
-    if (!docKey) return '';
-    return `${getCurrentUserId()}::${docKey}`;
-  }
-
-  function esc(str) {
-    return String(str ?? '')
+  function escapeHtml(str) {
+    return String(str || '')
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
   }
 
-  // =========================================================================
-  // 2. MEASUREMENT MATH & FORMATTING
-  // =========================================================================
-  function distFeet(p1, p2, scale) {
-    if (!scale) return 0;
-    const dx = (p2.x - p1.x) * scale.width_ft;
-    const dy = (p2.y - p1.y) * scale.height_ft;
-    return Math.hypot(dx, dy);
+  function formatBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n <= 0) return '0.0 MB';
+    const gb = n / (1024 * 1024 * 1024);
+    if (gb >= 1) return `${gb.toFixed(2)} GB`;
+    const mb = n / (1024 * 1024);
+    return mb < 0.1 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${mb.toFixed(1)} MB`;
   }
 
-  function formatFeetInches(totalFeet) {
-    if (!isFinite(totalFeet) || totalFeet < 0) return `0'-0"`;
-    const totalEighths = Math.round(totalFeet * 12 * 8);
-    const feet = Math.floor(totalEighths / 96);
-    const remEighths = totalEighths % 96;
-    const inches = Math.floor(remEighths / 8);
-    const frac = remEighths % 8;
-    const fracMap = { 0: '', 1: ' 1/8', 2: ' 1/4', 3: ' 3/8', 4: ' 1/2', 5: ' 5/8', 6: ' 3/4', 7: ' 7/8' };
-    return `${feet}'-${inches}${fracMap[frac]}"`;
+  function normalizeSheetToken(name) {
+    return String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
   }
 
-  function formatDecimalFeet(ft) {
-    if (!isFinite(ft) || ft < 0) return '0.00\'';
-    return `${ft.toFixed(2)}'`;
+  function canonicalSheetCode(raw) {
+    return String(raw || '')
+      .toUpperCase()
+      .replace(/[\s\-_]+/g, '')
+      .replace(/^\.+|\.+$/g, '')
+      .trim();
   }
 
-  function formatSqFt(sqFt) {
-    if (!isFinite(sqFt) || sqFt < 0) return '0.0 sq ft';
-    return `${sqFt.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} sq ft`;
-  }
+  // -----------------------------------------------------------------------
+  // 2. ISOLATED INDEXEDDB OFFLINE CACHE (`ProDrawOfflineDB` v5)
+  // -----------------------------------------------------------------------
+  const ProDrawOfflineDB = {
+    dbName: 'ProDrawOfflineDB',
+    version: 5,
+    db: null,
+    async open() {
+      if (this.db) return this.db;
+      const openWithVersion = (ver) =>
+        new Promise((resolve, reject) => {
+          const req = ver ? indexedDB.open(this.dbName, ver) : indexedDB.open(this.dbName);
+          req.onupgradeneeded = (e) => {
+            const db = e.target.result;
+            if (!db.objectStoreNames.contains('documents')) {
+              db.createObjectStore('documents', { keyPath: 'docId' });
+            }
+            if (!db.objectStoreNames.contains('blobs')) {
+              db.createObjectStore('blobs');
+            }
+            if (!db.objectStoreNames.contains('overlays')) {
+              db.createObjectStore('overlays', { keyPath: 'docId' });
+            }
+          };
+          req.onsuccess = (e) => {
+            this.db = e.target.result;
+            resolve(this.db);
+          };
+          req.onerror = (e) => reject(e.target.error);
+        });
 
-  function formatShortDate(iso) {
-    if (!iso) return '';
-    const d = new Date(iso);
-    if (isNaN(d.getTime())) return '';
-    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-  }
-
-  function computeDistanceMetrics(points, scale, closed = false) {
-    if (!scale || points.length < 2) return { totalFt: 0, segments: [] };
-    const segments = [];
-    let totalFt = 0;
-    for (let i = 0; i < points.length - 1; i++) {
-      const len = distFeet(points[i], points[i + 1], scale);
-      segments.push({ a: points[i], b: points[i + 1], len });
-      totalFt += len;
-    }
-    if (closed && points.length >= 3) {
-      const len = distFeet(points[points.length - 1], points[0], scale);
-      segments.push({ a: points[points.length - 1], b: points[0], len });
-      totalFt += len;
-    }
-    return { totalFt, segments };
-  }
-
-  function computeAreaMetrics(points, scale) {
-    if (!scale || points.length < 2) return { areaSqFt: 0, perimeterFt: 0, edges: [], centroid: null };
-    const edges = [];
-    let perimeterFt = 0;
-    const edgeCount = points.length >= 3 ? points.length : points.length - 1;
-    for (let i = 0; i < edgeCount; i++) {
-      const a = points[i];
-      const b = points[(i + 1) % points.length];
-      const len = distFeet(a, b, scale);
-      edges.push({ a, b, len, isClosing: points.length >= 3 && i === points.length - 1 });
-      perimeterFt += len;
-    }
-
-    let areaSqFt = 0;
-    let centroid = null;
-    if (points.length >= 3) {
-      let sum = 0;
-      let cx = 0;
-      let cy = 0;
-      for (let i = 0; i < points.length; i++) {
-        const p1 = points[i];
-        const p2 = points[(i + 1) % points.length];
-        sum += (p1.x * scale.width_ft) * (p2.y * scale.height_ft) - (p2.x * scale.width_ft) * (p1.y * scale.height_ft);
-        cx += p1.x;
-        cy += p1.y;
+      try {
+        return await openWithVersion(this.version);
+      } catch (err) {
+        if (err && err.name === 'VersionError') {
+          return await openWithVersion(null);
+        }
+        throw err;
       }
-      areaSqFt = Math.abs(sum) * 0.5;
-      centroid = { x: cx / points.length, y: cy / points.length };
+    },
+    async getAllDocuments() {
+      try {
+        await this.open();
+        if (!this.db.objectStoreNames.contains('documents')) return [];
+        return await new Promise((resolve) => {
+          const tx = this.db.transaction('documents', 'readonly');
+          const req = tx.objectStore('documents').getAll();
+          req.onsuccess = () => resolve(req.result || []);
+          req.onerror = () => resolve([]);
+        });
+      } catch {
+        return [];
+      }
+    },
+    async saveDocument(meta, arrayBuffer) {
+      await this.open();
+      await new Promise((resolve, reject) => {
+        const tx = this.db.transaction('blobs', 'readwrite');
+        const req = tx.objectStore('blobs').put(arrayBuffer, meta.docId);
+        req.onsuccess = () => resolve();
+        req.onerror = (e) => reject(e.target.error);
+      });
+      return new Promise((resolve, reject) => {
+        const tx = this.db.transaction('documents', 'readwrite');
+        const req = tx.objectStore('documents').put(meta);
+        req.onsuccess = () => resolve();
+        req.onerror = (e) => reject(e.target.error);
+      });
+    },
+    async removeDocument(docId) {
+      try {
+        await this.open();
+        for (const store of ['blobs', 'documents', 'overlays']) {
+          if (!this.db.objectStoreNames.contains(store)) continue;
+          await new Promise((resolve) => {
+            const tx = this.db.transaction(store, 'readwrite');
+            tx.objectStore(store).delete(docId);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+          });
+        }
+      } catch {}
+    },
+    async getBlob(docId) {
+      try {
+        await this.open();
+        if (!this.db.objectStoreNames.contains('blobs')) return null;
+        return await new Promise((resolve) => {
+          const tx = this.db.transaction('blobs', 'readonly');
+          const req = tx.objectStore('blobs').get(docId);
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => resolve(null);
+        });
+      } catch {
+        return null;
+      }
+    },
+    async saveOverlays(docId, links) {
+      try {
+        await this.open();
+        if (!this.db.objectStoreNames.contains('overlays')) return;
+        await new Promise((resolve) => {
+          const tx = this.db.transaction('overlays', 'readwrite');
+          tx.objectStore('overlays').put({
+            docId,
+            links: Array.isArray(links) ? links : [],
+            syncedAt: new Date().toISOString()
+          });
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        });
+      } catch {}
+    },
+    async getOverlays(docId) {
+      try {
+        await this.open();
+        if (!this.db.objectStoreNames.contains('overlays')) return null;
+        return await new Promise((resolve) => {
+          const tx = this.db.transaction('overlays', 'readonly');
+          const req = tx.objectStore('overlays').get(docId);
+          req.onsuccess = () => resolve(req.result ? req.result.links : null);
+          req.onerror = () => resolve(null);
+        });
+      } catch {
+        return null;
+      }
+    },
+    async getAllOverlays() {
+      try {
+        await this.open();
+        if (!this.db.objectStoreNames.contains('overlays')) return [];
+        return await new Promise((resolve) => {
+          const tx = this.db.transaction('overlays', 'readonly');
+          const req = tx.objectStore('overlays').getAll();
+          req.onsuccess = () => resolve(req.result || []);
+          req.onerror = () => resolve([]);
+        });
+      } catch {
+        return [];
+      }
     }
-    return { areaSqFt, perimeterFt, edges, centroid };
+  };
+
+  // -----------------------------------------------------------------------
+  // 3. ISOLATED MODULE STATE
+  // -----------------------------------------------------------------------
+  const bpState = {
+    initialized: false,
+    isOpen: false,
+    dropboxConnected: false,
+    lockedRoot: DEFAULT_LOCKED_ROOT,
+    dbxClientId: '',
+    dbxUpdatedAt: null,
+    pendingRedirectCode: '',
+
+    activeDoc: null,
+    activePage: 1,
+    projectFiles: new Map(),
+    folderCache: new Map(),
+    offlineSets: new Map(),
+    memoryBlobs: new Map(),
+    pdfProxies: new Map(),
+    calloutLinks: [],
+    historyStack: [],
+    scannedPagesCache: new Set(),
+    inFlightScans: new Set(),
+    isScanningNow: false,
+    cachedBlueprintModel: null,
+    scannerSettingsLoaded: false,
+
+    // Device-local pins & offline folder browser state
+    pinnedSets: [],
+    offlineBrowserPath: '',
+    offlineSearchQuery: '',
+    offlineSortBy: 'name_asc',
+    folderSyncOp: null,
+
+    stageW: 1500,
+    stageH: 1000,
+    zoom: 1,
+    minZoom: 0.18,
+    maxZoom: 10.0,
+    panX: 20,
+    panY: 20,
+    qualityMultiplier: 1.25,
+    isInteracting: false,
+    detailDebounceTimer: null,
+    activeBaseRenderTask: null,
+    renderSerial: 0,
+    detailRenderSerial: 0,
+
+    addLinkMode: false,
+    activePointers: new Map(),
+    isDraggingPan: false,
+    panStartX: 0,
+    panStartY: 0,
+    panOriginX: 0,
+    panOriginY: 0,
+    pinchStartDist: 0,
+    pinchStartZoom: 1,
+    isDrawingCallout: false,
+    drawStartNormX: 0,
+    drawStartNormY: 0,
+    pendingRectNorm: null,
+    editingCalloutId: null,
+    selectedBadgeColor: 'blue',
+    selectedTargetKey: null,
+
+    calloutPickerPath: '',
+    calloutPickerEntries: [],
+    calloutPickerLoading: false,
+    dbxPath: '',
+    dbxEntries: []
+  };
+
+  // -----------------------------------------------------------------------
+  // 4. PATH HELPERS & DEVICE-LOCAL PIN MANAGEMENT
+  // -----------------------------------------------------------------------
+  function getLockedRoot() {
+    const base = (bpState.lockedRoot || DEFAULT_LOCKED_ROOT).trim();
+    if (!base) return DEFAULT_LOCKED_ROOT;
+    return (base.startsWith('/') ? base : `/${base}`).replace(/\/+$/, '');
   }
 
-  function isMeasurableShape(shape) {
-    if (!shape || !Array.isArray(shape.points)) return false;
-    return shape.type === 'area' ? shape.points.length >= 3 : shape.points.length >= 2;
+  function clampPath(path = '') {
+    const root = getLockedRoot();
+    if (!path || path.trim() === '' || path.trim() === '/') return root;
+    const norm = (path.startsWith('/') ? path : `/${path}`).replace(/\/+$/, '');
+    const lower = norm.toLowerCase();
+    const rootLower = root.toLowerCase();
+    if (lower === rootLower || lower.startsWith(`${rootLower}/`)) return norm;
+    return root;
   }
 
-  function getShapeSummary(shape, index, scale) {
-    if (shape.type === 'distance') {
-      const { totalFt, segments } = computeDistanceMetrics(shape.points, scale, shape.closed);
-      const defaultTitle = shape.closed
-        ? `Perimeter #${index + 1} (${segments.length} sides)`
-        : segments.length > 1
-        ? `Multi-Line #${index + 1} (${segments.length} lines)`
-        : `Line #${index + 1}`;
+  function getParentFolderPath(path = '') {
+    const clamped = clampPath(path);
+    const root = getLockedRoot();
+    if (!clamped || clamped.toLowerCase() === root.toLowerCase()) return root;
+    const idx = clamped.lastIndexOf('/');
+    const parent = idx > 0 ? clamped.slice(0, idx) : '';
+    return clampPath(parent);
+  }
+
+  function getDocFolderPath(docMeta) {
+    if (!docMeta) return clampPath(bpState.dbxPath || '');
+    const rawPath = docMeta.dropboxDisplayPath || docMeta.dropboxPath || '';
+    if (!rawPath) return clampPath(bpState.dbxPath || '');
+    const idx = rawPath.lastIndexOf('/');
+    const folder = idx > 0 ? rawPath.slice(0, idx) : '';
+    return clampPath(folder);
+  }
+
+  function getOfflineDocFolderPath(docMeta) {
+    if (!docMeta) return LOCAL_IMPORTS_VIRTUAL_PATH;
+    const raw = docMeta.dropboxDisplayPath || docMeta.dropboxPath || '';
+    if (!raw || docMeta.source === 'local') return LOCAL_IMPORTS_VIRTUAL_PATH;
+    const idx = raw.lastIndexOf('/');
+    const folder = idx > 0 ? raw.slice(0, idx) : '';
+    return clampPath(folder);
+  }
+
+  function getOfflineDocsInFolder(folderPath) {
+    const targetLower = String(folderPath || '').toLowerCase();
+    const out = [];
+    bpState.offlineSets.forEach((doc) => {
+      const docFolder = getOfflineDocFolderPath(doc).toLowerCase();
+      if (targetLower === LOCAL_IMPORTS_VIRTUAL_PATH) {
+        if (docFolder === LOCAL_IMPORTS_VIRTUAL_PATH) out.push(doc);
+      } else if (docFolder === targetLower || docFolder.startsWith(`${targetLower}/`)) {
+        out.push(doc);
+      }
+    });
+    return out;
+  }
+
+  function loadPinnedSets() {
+    const raw = SafeStorage.getJSON(PINNED_STORAGE_KEY, []);
+    bpState.pinnedSets = Array.isArray(raw) ? raw.filter((p) => p && p.key && p.name) : [];
+  }
+
+  function savePinnedSets() {
+    SafeStorage.setJSON(PINNED_STORAGE_KEY, bpState.pinnedSets);
+  }
+
+  function makePinKey(kind, identifier) {
+    return `${kind}::${String(identifier || '').trim().toLowerCase()}`;
+  }
+
+  function isPinned(kind, identifier) {
+    const key = makePinKey(kind, identifier);
+    return bpState.pinnedSets.some((p) => p.key === key);
+  }
+
+  function togglePinItem({ kind, name, path = '', docId = '' }) {
+    const identifier = kind === 'folder' ? clampPath(path) : docId || path;
+    const key = makePinKey(kind, identifier);
+    const existsIdx = bpState.pinnedSets.findIndex((p) => p.key === key);
+    if (existsIdx >= 0) {
+      bpState.pinnedSets.splice(existsIdx, 1);
+      savePinnedSets();
+      notify(`Unpinned "${name}"`, 'info');
+    } else {
+      bpState.pinnedSets.unshift({
+        key,
+        kind,
+        name: String(name || 'Drawing Set').trim(),
+        path: kind === 'folder' ? clampPath(path) : path,
+        pathLower: String(path || '').toLowerCase(),
+        docId: kind === 'file' ? docId : '',
+        pinnedAt: new Date().toISOString()
+      });
+      savePinnedSets();
+      notify(`Pinned "${name}" on this device`, 'success');
+    }
+    renderDropboxEntries();
+    renderOfflineModalList();
+  }
+
+  function registerProjectSiblingFiles(entries, folderPath) {
+    const rootLower = getLockedRoot().toLowerCase();
+    if (folderPath) {
+      bpState.folderCache.set(folderPath.toLowerCase(), entries);
+    }
+
+    (entries || []).forEach((entry) => {
+      if (entry['.tag'] === 'file' && entry.name.toLowerCase().endsWith('.pdf')) {
+        const pLower = String(entry.path_lower || '').toLowerCase();
+        if (!pLower.startsWith(`${rootLower}/`) && pLower !== rootLower) return;
+        const docId = `dbx_${pLower}`;
+        const existing = bpState.projectFiles.get(docId);
+        if (!existing) {
+          bpState.projectFiles.set(docId, {
+            docId,
+            name: entry.name,
+            source: 'dropbox',
+            dropboxPath: pLower,
+            dropboxDisplayPath: entry.path_display || entry.path_lower,
+            size: entry.size || 0,
+            numPages: 1,
+            isOffline: bpState.offlineSets.has(docId)
+          });
+        } else {
+          if (!existing.dropboxDisplayPath && entry.path_display) {
+            existing.dropboxDisplayPath = entry.path_display;
+          }
+          if (!existing.size && entry.size) {
+            existing.size = entry.size;
+          }
+        }
+      }
+    });
+
+    bpState.offlineSets.forEach((offMeta, docId) => {
+      if (!bpState.projectFiles.has(docId)) {
+        bpState.projectFiles.set(docId, { ...offMeta });
+      }
+    });
+  }
+
+  // -----------------------------------------------------------------------
+  // 5. SERVER-SIDE DROPBOX PROXY SERVICE (Zero tokens in browser!)
+  // -----------------------------------------------------------------------
+  async function extractFunctionError(error) {
+    if (!error) return 'Unknown Dropbox proxy error';
+    try {
+      if (error.context && typeof error.context.json === 'function') {
+        const body = await error.context.json();
+        if (body && body.error) return body.error;
+      }
+    } catch {}
+    return error.message || 'Dropbox proxy request failed';
+  }
+
+  async function invokeDropboxProxy(payload) {
+    const sb = getSupabase();
+    if (!sb) throw new Error('Supabase client is not configured.');
+    if (!isAppOnline()) throw new Error('Device is offline.');
+
+    const { data, error } = await sb.functions.invoke(PROXY_FN, { body: payload });
+    if (error) {
+      throw new Error(await extractFunctionError(error));
+    }
+    if (data && typeof data === 'object' && data.error) {
+      throw new Error(data.error);
+    }
+    return data;
+  }
+
+  const DropboxProxy = {
+    getRedirectUri() {
+      return window.location.origin + window.location.pathname;
+    },
+    generateCodeVerifier() {
+      const arr = new Uint8Array(48);
+      crypto.getRandomValues(arr);
+      return btoa(String.fromCharCode(...arr)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    },
+    async generateCodeChallenge(verifier) {
+      const data = new TextEncoder().encode(verifier);
+      const digest = await crypto.subtle.digest('SHA-256', data);
+      return btoa(String.fromCharCode(...new Uint8Array(digest))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    },
+
+    async refreshStatus() {
+      if (!getSupabase() || !isAppOnline()) {
+        updateConnectionBadges();
+        return null;
+      }
+      try {
+        const res = await invokeDropboxProxy({ action: 'status' });
+        bpState.dropboxConnected = Boolean(res?.connected);
+        if (res?.lockedRoot) bpState.lockedRoot = res.lockedRoot;
+        if (res?.clientId) bpState.dbxClientId = res.clientId;
+        bpState.dbxUpdatedAt = res?.updatedAt || null;
+        updateConnectionBadges();
+        return res;
+      } catch {
+        updateConnectionBadges();
+        return null;
+      }
+    },
+
+    async listFolder(path = '') {
+      const target = clampPath(path);
+      const res = await invokeDropboxProxy({ action: 'list_folder', path: target });
+      if (res?.lockedRoot) bpState.lockedRoot = res.lockedRoot;
+      bpState.dropboxConnected = true;
+      updateConnectionBadges();
+      return Array.isArray(res?.entries) ? res.entries : [];
+    },
+
+    async downloadFile(path) {
+      const target = clampPath(path);
+      try {
+        const linkRes = await invokeDropboxProxy({ action: 'get_temp_link', path: target });
+        if (linkRes?.link) {
+          const cdnRes = typeof window.fetchWithTimeout === 'function' ? await window.fetchWithTimeout(linkRes.link, {}, 90000) : await fetch(linkRes.link);
+          if (cdnRes.ok) {
+            return await cdnRes.arrayBuffer();
+          }
+        }
+      } catch {}
+
+      const sb = getSupabase();
+      const { data, error } = await sb.functions.invoke(PROXY_FN, {
+        body: { action: 'download_file', path: target }
+      });
+      if (error) {
+        throw new Error(await extractFunctionError(error));
+      }
+      if (data instanceof Blob) return await data.arrayBuffer();
+      if (data instanceof ArrayBuffer) return data;
+      throw new Error('Unexpected PDF download response.');
+    },
+
+    async startAdminDirectCodeFlow() {
+      if (!isAdminUser()) throw new Error('Only Administrators can connect Dropbox.');
+      const clientId = (document.getElementById('bpAdminClientIdInput')?.value || bpState.dbxClientId || '').trim();
+      if (!clientId) throw new Error('Enter your Dropbox App Key (Client ID) first.');
+
+      SafeStorage.set('bp_dbx_client_id_draft', clientId);
+      const verifier = this.generateCodeVerifier();
+      const challenge = await this.generateCodeChallenge(verifier);
+      SafeStorage.set('bp_dbx_pkce_verifier', verifier);
+
+      const params = new URLSearchParams({
+        client_id: clientId,
+        response_type: 'code',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        token_access_type: 'offline'
+      });
+      window.open(`https://www.dropbox.com/oauth2/authorize?${params.toString()}`, '_blank', 'noopener,noreferrer');
+      notify('Dropbox opened in a new tab. Copy the code and paste it here to click Connect.', 'info');
+    },
+
+    async startAdminRedirectFlow() {
+      if (!isAdminUser()) throw new Error('Only Administrators can connect Dropbox.');
+      const clientId = (document.getElementById('bpAdminClientIdInput')?.value || bpState.dbxClientId || '').trim();
+      if (!clientId) throw new Error('Enter your Dropbox App Key (Client ID) first.');
+
+      SafeStorage.set('bp_dbx_client_id_draft', clientId);
+      const verifier = this.generateCodeVerifier();
+      const challenge = await this.generateCodeChallenge(verifier);
+      const oauthState = this.generateCodeVerifier().slice(0, 24);
+      SafeStorage.set('bp_dbx_pkce_verifier', verifier);
+      SafeStorage.set('bp_dbx_oauth_state', oauthState);
+      SafeStorage.set('bp_dbx_used_redirect', 'true');
+
+      const params = new URLSearchParams({
+        client_id: clientId,
+        response_type: 'code',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        redirect_uri: this.getRedirectUri(),
+        token_access_type: 'offline',
+        state: oauthState
+      });
+      window.location.href = `https://www.dropbox.com/oauth2/authorize?${params.toString()}`;
+    },
+
+    async exchangeAdminCode(code, useRedirectUri = false) {
+      if (!isAdminUser()) throw new Error('Only Administrators can connect Dropbox.');
+      const cleanCode = String(code || '').trim();
+      const sessionToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : '';
+      const clientId = (
+        document.getElementById('bpAdminClientIdInput')?.value ||
+        SafeStorage.get('bp_dbx_client_id_draft', '') ||
+        bpState.dbxClientId
+      ).trim();
+      const verifier = SafeStorage.get('bp_dbx_pkce_verifier', '');
+
+      if (!sessionToken) throw new Error('Active Admin session required. Please sign in again.');
+      if (!clientId) throw new Error('Enter your Dropbox App Key (Client ID).');
+      if (!cleanCode) throw new Error('Paste the authorization code from Dropbox.');
+      if (!verifier) throw new Error('Missing PKCE session. Click "Step 1: Open Dropbox & Get Code" again.');
+
+      const res = await invokeDropboxProxy({
+        action: 'exchange_code',
+        clientId,
+        code: cleanCode,
+        codeVerifier: verifier,
+        redirectUri: useRedirectUri ? this.getRedirectUri() : '',
+        sessionToken
+      });
+
+      SafeStorage.remove('bp_dbx_pkce_verifier');
+      SafeStorage.remove('bp_dbx_oauth_state');
+      SafeStorage.remove('bp_dbx_used_redirect');
+      bpState.pendingRedirectCode = '';
+      bpState.dropboxConnected = Boolean(res?.connected);
+      bpState.dbxClientId = clientId;
+      if (res?.lockedRoot) bpState.lockedRoot = res.lockedRoot;
+      bpState.folderCache.clear();
+      await this.refreshStatus();
+      return true;
+    },
+
+    async disconnectAdmin() {
+      if (!isAdminUser()) throw new Error('Only Administrators can disconnect Dropbox.');
+      const sessionToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : '';
+      if (!sessionToken) throw new Error('Active Admin session required. Please sign in again.');
+
+      await invokeDropboxProxy({
+        action: 'disconnect',
+        sessionToken
+      });
+      bpState.dropboxConnected = false;
+      bpState.dbxEntries = [];
+      bpState.folderCache.clear();
+      updateConnectionBadges();
+      renderDropboxEntries();
+      return true;
+    },
+
+    captureRedirectCodeOnBoot() {
+      try {
+        const url = new URL(window.location.href);
+        const code = url.searchParams.get('code');
+        const err = url.searchParams.get('error_description') || url.searchParams.get('error');
+        if (!code && !err) return;
+
+        url.searchParams.delete('code');
+        url.searchParams.delete('state');
+        url.searchParams.delete('error');
+        url.searchParams.delete('error_description');
+        window.history.replaceState({}, document.title, url.toString());
+
+        if (code) {
+          bpState.pendingRedirectCode = code;
+          notify('Dropbox redirect code received. Open Admin → Dropbox Blueprints Setup and click Connect to finish.', 'info');
+        } else if (err) {
+          notify(`Dropbox OAuth error: ${err}`, 'error');
+        }
+      } catch {}
+    }
+  };
+
+  // -----------------------------------------------------------------------
+  // 6. SUPABASE CALLOUT LINKS & SCANNED-PAGE TRACKING (PAGINATED)
+  // -----------------------------------------------------------------------
+  const CalloutRepo = {
+    toDbRow(link) {
       return {
-        title: shape.name?.trim() || defaultTitle,
-        primaryTotal: scale ? formatFeetInches(totalFt) : '--',
-        secondaryTotal: scale ? formatDecimalFeet(totalFt) : '',
-        segmentLabels: segments.map((seg, i) => `L${i + 1}: ${formatFeetInches(seg.len)}`)
+        id: link.id,
+        source_doc_id: link.sourceDocId,
+        source_path: link.sourcePath || (link.sourceDocId?.startsWith('dbx_') ? link.sourceDocId.slice(4) : null),
+        source_page: Number(link.sourcePage) || 1,
+        target_doc_id: link.targetDocId,
+        target_path: link.targetPath || (link.targetDocId?.startsWith('dbx_') ? link.targetDocId.slice(4) : null),
+        target_doc_name: link.targetDocName || 'Drawing.pdf',
+        target_page: Number(link.targetPage) || 1,
+        label: link.label || '',
+        detail_title: link.detailTitle || '',
+        color: link.color || 'blue',
+        x: Number(link.x),
+        y: Number(link.y),
+        w: Number(link.w) || 0.018,
+        h: Number(link.h) || 0.026,
+        is_auto_scanned: Boolean(link.isAutoScanned),
+        updated_at: new Date().toISOString()
+      };
+    },
+    fromDbRow(row) {
+      return {
+        id: row.id,
+        sourceDocId: row.source_doc_id,
+        sourcePath: row.source_path || (row.source_doc_id?.startsWith('dbx_') ? row.source_doc_id.slice(4) : ''),
+        sourcePage: Number(row.source_page) || 1,
+        targetDocId: row.target_doc_id,
+        targetPath: row.target_path || (row.target_doc_id?.startsWith('dbx_') ? row.target_doc_id.slice(4) : ''),
+        targetDocName: row.target_doc_name || 'Drawing.pdf',
+        targetPage: Number(row.target_page) || 1,
+        label: row.label || '',
+        detailTitle: row.detail_title || '',
+        color: row.color || 'blue',
+        x: Number(row.x),
+        y: Number(row.y),
+        w: Number(row.w) || 0.018,
+        h: Number(row.h) || 0.026,
+        isAutoScanned: Boolean(row.is_auto_scanned)
+      };
+    },
+
+    async fetchAllLinks() {
+      const sb = getSupabase();
+      if (!sb || !isAppOnline()) return null;
+      const { data, error } = typeof window.fetchAllSupabaseRows === 'function'
+        ? await window.fetchAllSupabaseRows(LINKS_TABLE, {
+            orders: [{ column: 'updated_at', ascending: false, nullsFirst: false }]
+          })
+        : await sb.from(LINKS_TABLE).select('*').order('updated_at', { ascending: false });
+      if (error) throw error;
+      return (data || []).map((r) => this.fromDbRow(r));
+    },
+
+    async fetchLinksForDoc(sourceDocId) {
+      const sb = getSupabase();
+      if (!sb || !isAppOnline()) return null;
+      const { data, error } = typeof window.fetchAllSupabaseRows === 'function'
+        ? await window.fetchAllSupabaseRows(LINKS_TABLE, {
+            filter: (q) => q.eq('source_doc_id', sourceDocId),
+            orders: [{ column: 'updated_at', ascending: false, nullsFirst: false }]
+          })
+        : await sb.from(LINKS_TABLE).select('*').eq('source_doc_id', sourceDocId);
+      if (error) throw error;
+      return (data || []).map((r) => this.fromDbRow(r));
+    },
+
+    async upsertLink(link) {
+      const sb = getSupabase();
+      if (!sb || !isAppOnline()) return false;
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      const { data, error } = await sb.rpc('act_upsert_blueprint_callout_links', {
+        p_session_token: token,
+        p_rows: [this.toDbRow(link)]
+      });
+      if (error) throw error;
+      if (data && data.ok === false) throw new Error(data.error || 'Failed to save callout link');
+      return true;
+    },
+
+    async upsertManyLinks(links) {
+      const sb = getSupabase();
+      if (!sb || !isAppOnline() || !Array.isArray(links) || links.length === 0) return false;
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      const rows = links.map((l) => this.toDbRow(l));
+      for (let i = 0; i < rows.length; i += 100) {
+        const slice = rows.slice(i, i + 100);
+        const { data, error } = await sb.rpc('act_upsert_blueprint_callout_links', {
+          p_session_token: token,
+          p_rows: slice
+        });
+        if (error) throw error;
+        if (data && data.ok === false) throw new Error(data.error || 'Failed to save callout links');
+      }
+      return true;
+    },
+
+    async deleteLink(linkId) {
+      const sb = getSupabase();
+      if (!sb || !isAppOnline()) return false;
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      const { data, error } = await sb.rpc('act_delete_blueprint_callout_link', {
+        p_session_token: token,
+        p_id: linkId
+      });
+      if (error) throw error;
+      if (data && data.ok === false) throw new Error(data.error || 'Failed to delete callout link');
+      return true;
+    },
+
+    async deleteAutoScannedForPage(sourceDocId, sourcePage) {
+      const sb = getSupabase();
+      if (!sb || !isAppOnline()) return false;
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      const { data, error } = await sb.rpc('act_delete_blueprint_auto_links', {
+        p_session_token: token,
+        p_source_doc_id: sourceDocId,
+        p_source_page: Number(sourcePage) || 1
+      });
+      if (error) throw error;
+      if (data && data.ok === false) throw new Error(data.error || 'Failed to clear auto-scanned links');
+      return true;
+    },
+
+    async hasPageBeenScanned(docId, pageNum) {
+      const key = `${docId}::${Number(pageNum) || 1}`;
+      if (bpState.scannedPagesCache.has(key)) return true;
+
+      const sb = getSupabase();
+      if (!sb || !isAppOnline()) return true;
+
+      const { data, error } = await sb
+        .from(SCANNED_PAGES_TABLE)
+        .select('doc_id')
+        .eq('doc_id', docId)
+        .eq('page_number', Number(pageNum) || 1)
+        .maybeSingle();
+
+      if (error) {
+        return true;
+      }
+      if (data) {
+        bpState.scannedPagesCache.add(key);
+        return true;
+      }
+      return false;
+    },
+
+    async markPageScanned({ docId, pageNum, sourcePath, folderPath, scanMethod, linksFound }) {
+      const key = `${docId}::${Number(pageNum) || 1}`;
+      bpState.scannedPagesCache.add(key);
+
+      const sb = getSupabase();
+      if (!sb || !isAppOnline()) return false;
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      const { data, error } = await sb.rpc('act_upsert_blueprint_scanned_page', {
+        p_session_token: token,
+        p_row: {
+          doc_id: docId,
+          page_number: Number(pageNum) || 1,
+          source_path: sourcePath || null,
+          folder_path: folderPath || null,
+          scan_method: scanMethod || 'hybrid',
+          links_found: Number(linksFound) || 0,
+          scanned_by: getActiveUserDisplayName(),
+          scanned_at: new Date().toISOString()
+        }
+      });
+      if (error || (data && data.ok === false)) {
+        console.warn('Could not record scanned page:', error?.message || data?.error);
+        return false;
+      }
+      return true;
+    }
+  };
+
+  function mergeLinksIntoState(incomingLinks, replaceSourceDocId = null) {
+    if (!Array.isArray(incomingLinks)) return;
+    const map = new Map();
+    bpState.calloutLinks.forEach((l) => {
+      if (replaceSourceDocId && l.sourceDocId === replaceSourceDocId) return;
+      map.set(l.id, l);
+    });
+    incomingLinks.forEach((l) => {
+      if (l && l.id) map.set(l.id, l);
+    });
+    bpState.calloutLinks = Array.from(map.values());
+    SafeStorage.setJSON('prodraw_callout_links', bpState.calloutLinks);
+  }
+
+  async function syncDocOverlays(docId) {
+    if (!docId) return [];
+    if (getSupabase() && isAppOnline()) {
+      try {
+        const remote = await CalloutRepo.fetchLinksForDoc(docId);
+        if (Array.isArray(remote)) {
+          mergeLinksIntoState(remote, docId);
+          if (bpState.offlineSets.has(docId)) {
+            await ProDrawOfflineDB.saveOverlays(docId, remote);
+          }
+          return remote;
+        }
+      } catch {}
+    }
+    const cached = await ProDrawOfflineDB.getOverlays(docId);
+    if (Array.isArray(cached) && cached.length > 0) {
+      mergeLinksIntoState(cached, docId);
+      return cached;
+    }
+    return bpState.calloutLinks.filter((l) => l.sourceDocId === docId);
+  }
+
+  function ensureDocMetaRegistered(docId, fallbackLink = null) {
+    const existing = bpState.projectFiles.get(docId) || bpState.offlineSets.get(docId);
+    if (existing) return existing;
+
+    const dbxPath = fallbackLink?.targetPath || (docId?.startsWith('dbx_') ? docId.slice(4) : '');
+    if (!dbxPath) return null;
+
+    const rootLower = getLockedRoot().toLowerCase();
+    const pathLower = dbxPath.toLowerCase();
+    if (pathLower !== rootLower && !pathLower.startsWith(`${rootLower}/`)) {
+      notify('Referenced drawing is outside the permitted folder.', 'warning');
+      return null;
+    }
+
+    const fileName = fallbackLink?.targetDocName || dbxPath.split('/').pop() || 'Drawing.pdf';
+    const synthesized = {
+      docId: `dbx_${pathLower}`,
+      name: fileName,
+      source: 'dropbox',
+      dropboxPath: pathLower,
+      dropboxDisplayPath: dbxPath,
+      size: 0,
+      numPages: 1
+    };
+    bpState.projectFiles.set(synthesized.docId, synthesized);
+    return synthesized;
+  }
+
+  async function saveDocAndOverlaysOffline(docMeta, includeLinkedTargets = true, { silent = false, retainInRam = true } = {}) {
+    if (!docMeta) return;
+    requestPersistentDeviceStorage();
+
+    let buf = null;
+    if (bpState.memoryBlobs.has(docMeta.docId)) {
+      buf = bpState.memoryBlobs.get(docMeta.docId);
+    } else {
+      buf = await ProDrawOfflineDB.getBlob(docMeta.docId);
+      if (!buf) {
+        if (docMeta.source === 'dropbox' && docMeta.dropboxPath) {
+          if (!isAppOnline()) {
+            throw new Error(`"${docMeta.name}" is not saved offline on this device.`);
+          }
+          buf = await DropboxProxy.downloadFile(docMeta.dropboxPath);
+          if (retainInRam) {
+            bpState.memoryBlobs.set(docMeta.docId, buf);
+          }
+        }
+      }
+    }
+    if (!buf) throw new Error(`Could not download "${docMeta.name}".`);
+
+    const docLinks = await syncDocOverlays(docMeta.docId);
+    docMeta.isOffline = true;
+    docMeta.savedAt = new Date().toISOString();
+    if (!docMeta.size && buf.byteLength) docMeta.size = buf.byteLength;
+
+    await ProDrawOfflineDB.saveDocument(docMeta, buf);
+    await ProDrawOfflineDB.saveOverlays(docMeta.docId, docLinks);
+    bpState.offlineSets.set(docMeta.docId, docMeta);
+    bpState.projectFiles.set(docMeta.docId, docMeta);
+
+    let linkedSaved = 0;
+    if (includeLinkedTargets && docLinks.length > 0) {
+      const uniqueTargets = new Map();
+      docLinks.forEach((l) => {
+        if (l.targetDocId && l.targetDocId !== docMeta.docId && !bpState.offlineSets.has(l.targetDocId)) {
+          uniqueTargets.set(l.targetDocId, l);
+        }
+      });
+      for (const [targetId, linkRef] of uniqueTargets.entries()) {
+        try {
+          const targetMeta = ensureDocMetaRegistered(targetId, linkRef);
+          if (targetMeta) {
+            await saveDocAndOverlaysOffline(targetMeta, false, { silent: true, retainInRam: false });
+            linkedSaved += 1;
+          }
+        } catch {}
+      }
+    }
+
+    if (!silent) {
+      const suffix = linkedSaved > 0
+        ? ` + ${linkedSaved} linked sheet(s) & overlays saved offline`
+        : ` & ${docLinks.length} overlay(s) saved offline`;
+      notify(`"${docMeta.name}"${suffix}`, 'success');
+    }
+  }
+
+  async function removeDocAndOverlaysOffline(docId, { silent = false } = {}) {
+    const meta = bpState.projectFiles.get(docId) || bpState.offlineSets.get(docId);
+    await ProDrawOfflineDB.removeDocument(docId);
+    if (meta) meta.isOffline = false;
+    bpState.offlineSets.delete(docId);
+    if (!silent) {
+      notify(`Removed "${meta?.name || 'drawing'}" from offline cache`, 'info');
+    }
+  }
+
+  async function removeFolderOffline(folderPath, folderLabel) {
+    const docs = getOfflineDocsInFolder(folderPath);
+    if (docs.length === 0) return;
+    const totalBytes = docs.reduce((s, d) => s + (Number(d.size) || 0), 0);
+    const ok = confirm(
+      `Remove offline folder "${folderLabel}" from this device?\n\nDocuments: ${docs.length} PDF(s)\nSpace Freed: ${formatBytes(totalBytes)}`
+    );
+    if (!ok) return;
+
+    for (const d of docs) {
+      await removeDocAndOverlaysOffline(d.docId, { silent: true });
+    }
+    notify(`Removed ${docs.length} offline PDF(s) (${formatBytes(totalBytes)}) from this device`, 'info');
+    renderOfflineModalList();
+    renderDropboxEntries();
+    updateViewerHeaderBar();
+  }
+
+  // -----------------------------------------------------------------------
+  // 6B. RECURSIVE WHOLE-FOLDER OFFLINE DOWNLOAD (WITH UNIFORM CONFIRM MODAL)
+  // -----------------------------------------------------------------------
+  function ensureFolderOfflineModal() {
+    let modal = document.getElementById('bpFolderOfflineModal');
+    if (modal) return modal;
+
+    modal = document.createElement('div');
+    modal.id = 'bpFolderOfflineModal';
+    modal.className =
+      'hidden fixed inset-0 z-[72] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-3 text-slate-900';
+    modal.innerHTML = `
+      <div class="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-md overflow-hidden flex flex-col">
+        <div class="px-4 py-3 bg-slate-900 text-white flex items-center justify-between gap-2">
+          <div class="min-w-0">
+            <h3 id="bpFolderOfflineTitle" class="font-bold text-sm truncate">Download Folder Offline</h3>
+            <p id="bpFolderOfflinePathSub" class="text-[11px] text-slate-400 font-mono truncate"></p>
+          </div>
+          <button id="bpFolderOfflineCloseX" type="button" aria-label="Close"
+            class="text-slate-400 hover:text-white p-1 rounded-lg">✕</button>
+        </div>
+        <div id="bpFolderOfflineBody" class="p-4 space-y-3.5 text-xs"></div>
+      </div>
+    `;
+    document.body.appendChild(modal);
+
+    const cancelOrClose = () => {
+      if (bpState.folderSyncOp && !bpState.folderSyncOp.done) {
+        bpState.folderSyncOp.cancelled = true;
+      }
+      modal.classList.add('hidden');
+    };
+
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) cancelOrClose();
+    });
+    document.getElementById('bpFolderOfflineCloseX').onclick = cancelOrClose;
+    return modal;
+  }
+
+  async function collectFolderPdfsRecursive(rootFolderPath, token, onScanUpdate) {
+    const startPath = clampPath(rootFolderPath);
+    const visited = new Set();
+    const queue = [startPath];
+    const pdfMetas = [];
+    const seenDocIds = new Set();
+    let foldersScanned = 0;
+    let totalBytes = 0;
+
+    while (queue.length > 0) {
+      if (token.cancelled) return { cancelled: true, pdfMetas, foldersScanned, totalBytes };
+
+      const batch = [];
+      while (queue.length > 0 && batch.length < 3) {
+        const next = queue.shift();
+        const key = next.toLowerCase();
+        if (!visited.has(key)) {
+          visited.add(key);
+          batch.push(next);
+        }
+      }
+      if (batch.length === 0) break;
+
+      const results = await Promise.all(
+        batch.map(async (dirPath) => {
+          const entries = await DropboxProxy.listFolder(dirPath);
+          registerProjectSiblingFiles(entries, dirPath);
+          return { dirPath, entries };
+        })
+      );
+
+      for (const { entries } of results) {
+        foldersScanned += 1;
+        for (const entry of entries) {
+          if (entry['.tag'] === 'folder') {
+            const subPath = clampPath(entry.path_display || entry.path_lower);
+            if (!visited.has(subPath.toLowerCase())) {
+              queue.push(subPath);
+            }
+          } else if (entry['.tag'] === 'file' && String(entry.name || '').toLowerCase().endsWith('.pdf')) {
+            const pLower = String(entry.path_lower || '').toLowerCase();
+            const docId = `dbx_${pLower}`;
+            if (seenDocIds.has(docId)) continue;
+            seenDocIds.add(docId);
+            const meta = bpState.projectFiles.get(docId) || {
+              docId,
+              name: entry.name,
+              source: 'dropbox',
+              dropboxPath: pLower,
+              dropboxDisplayPath: entry.path_display || entry.path_lower,
+              size: Number(entry.size) || 0,
+              numPages: 1
+            };
+            if (!meta.size && entry.size) meta.size = Number(entry.size) || 0;
+            pdfMetas.push(meta);
+            totalBytes += Number(meta.size) || 0;
+          }
+        }
+      }
+
+      if (typeof onScanUpdate === 'function') {
+        onScanUpdate({ foldersScanned, queued: queue.length, pdfCount: pdfMetas.length, totalBytes });
+      }
+    }
+
+    pdfMetas.sort((a, b) =>
+      String(a.dropboxDisplayPath || a.name).localeCompare(String(b.dropboxDisplayPath || b.name), undefined, {
+        numeric: true,
+        sensitivity: 'base'
+      })
+    );
+
+    return { cancelled: false, pdfMetas, foldersScanned, totalBytes };
+  }
+
+  async function startFolderOfflineDownloadFlow(folderPath, folderName) {
+    if (!isAppOnline()) {
+      notify('Connect to the internet to download folders for offline use.', 'warning');
+      return;
+    }
+
+    const targetPath = clampPath(folderPath);
+    const displayName = folderName || targetPath.split('/').filter(Boolean).pop() || getLockedRoot();
+
+    const modal = ensureFolderOfflineModal();
+    const titleEl = document.getElementById('bpFolderOfflineTitle');
+    const pathEl = document.getElementById('bpFolderOfflinePathSub');
+    const bodyEl = document.getElementById('bpFolderOfflineBody');
+
+    if (titleEl) titleEl.textContent = `Download "${displayName}" Offline`;
+    if (pathEl) pathEl.textContent = targetPath;
+
+    const token = { cancelled: false, done: false };
+    bpState.folderSyncOp = token;
+
+    const renderScanning = (info) => {
+      bodyEl.innerHTML = `
+        <div class="py-4 text-center space-y-2.5">
+          <div class="w-7 h-7 mx-auto border-2 border-sky-600 border-t-transparent rounded-full animate-spin"></div>
+          <div class="text-xs font-bold text-slate-900">Scanning folder and subfolders...</div>
+          <div class="text-[11px] font-mono text-slate-500">
+            ${info.foldersScanned} folder(s) scanned • ${info.pdfCount} PDF(s) found (${formatBytes(info.totalBytes)})
+          </div>
+        </div>
+        <div class="flex justify-end pt-1 border-t border-slate-200">
+          <button id="bpFolderOfflineCancelBtn" type="button"
+            class="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs">
+            Cancel
+          </button>
+        </div>
+      `;
+      document.getElementById('bpFolderOfflineCancelBtn').onclick = () => {
+        token.cancelled = true;
+        modal.classList.add('hidden');
+      };
+    };
+
+    renderScanning({ foldersScanned: 0, queued: 1, pdfCount: 0, totalBytes: 0 });
+    modal.classList.remove('hidden');
+
+    let scan;
+    try {
+      scan = await collectFolderPdfsRecursive(targetPath, token, renderScanning);
+    } catch (err) {
+      token.done = true;
+      bodyEl.innerHTML = `
+        <div class="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold">
+          Error scanning folder: ${escapeHtml(err.message)}
+        </div>
+        <div class="flex justify-end">
+          <button id="bpFolderOfflineCancelBtn" type="button"
+            class="px-3.5 py-2 rounded-xl bg-slate-900 text-white font-bold text-xs">Close</button>
+        </div>
+      `;
+      document.getElementById('bpFolderOfflineCancelBtn').onclick = () => modal.classList.add('hidden');
+      return;
+    }
+
+    if (scan.cancelled) {
+      token.done = true;
+      modal.classList.add('hidden');
+      return;
+    }
+
+    const allPdfs = scan.pdfMetas;
+    const toDownload = allPdfs.filter((m) => !bpState.offlineSets.has(m.docId));
+    const alreadyOfflineCount = allPdfs.length - toDownload.length;
+    const downloadBytes = toDownload.reduce((s, m) => s + (Number(m.size) || 0), 0);
+    const largeWarning = downloadBytes > 150 * 1024 * 1024;
+
+    if (allPdfs.length === 0) {
+      token.done = true;
+      bodyEl.innerHTML = `
+        <div class="p-3.5 rounded-xl bg-slate-100 border border-slate-200 text-slate-700 text-xs text-center">
+          No PDF drawings were found inside <strong>${escapeHtml(displayName)}</strong> or its subfolders.
+        </div>
+        <div class="flex justify-end">
+          <button id="bpFolderOfflineCancelBtn" type="button"
+            class="px-3.5 py-2 rounded-xl bg-slate-900 text-white font-bold text-xs">Close</button>
+        </div>
+      `;
+      document.getElementById('bpFolderOfflineCancelBtn').onclick = () => modal.classList.add('hidden');
+      return;
+    }
+
+    // Uniform confirmation prompt (identical layout for single folders or massive nested trees)
+    bodyEl.innerHTML = `
+      <div class="grid grid-cols-2 gap-2.5">
+        <div class="p-3 rounded-xl bg-slate-100 border border-slate-200">
+          <div class="text-[10px] font-bold uppercase tracking-wider text-slate-500">Documents to Download</div>
+          <div class="text-xl font-extrabold font-mono text-slate-900 mt-0.5">${toDownload.length} <span class="text-xs font-bold text-slate-600">PDF${toDownload.length === 1 ? '' : 's'}</span></div>
+        </div>
+        <div class="p-3 rounded-xl bg-slate-100 border border-slate-200">
+          <div class="text-[10px] font-bold uppercase tracking-wider text-slate-500">Overall Download Size</div>
+          <div class="text-xl font-extrabold font-mono text-sky-700 mt-0.5">${escapeHtml(formatBytes(downloadBytes))}</div>
+        </div>
+      </div>
+
+      <div class="text-[11px] text-slate-600 space-y-1">
+        <div>
+          Includes <strong>${scan.foldersScanned}</strong> folder${scan.foldersScanned === 1 ? '' : 's'} (${allPdfs.length} total PDF${allPdfs.length === 1 ? '' : 's'})${
+            alreadyOfflineCount > 0 ? ` • <strong>${alreadyOfflineCount}</strong> already saved on this device` : ''
+          }.
+        </div>
+        <div>Saved strictly to this device with folder structure &amp; callout links preserved for offline browsing.</div>
+      </div>
+
+      ${
+        largeWarning
+          ? `<div class="p-2.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-[11px] font-semibold">
+              Large download (${escapeHtml(formatBytes(downloadBytes))}) — Wi-Fi recommended.
+            </div>`
+          : ''
+      }
+
+      <div class="flex items-center justify-between gap-2 pt-2 border-t border-slate-200">
+        ${
+          alreadyOfflineCount > 0
+            ? `<button id="bpFolderOfflineRemoveBtn" type="button"
+                class="px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-xs">
+                Remove Offline
+              </button>`
+            : '<span></span>'
+        }
+        <div class="flex items-center gap-2">
+          <button id="bpFolderOfflineCancelBtn" type="button"
+            class="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs">
+            ${toDownload.length === 0 ? 'Close' : 'Cancel'}
+          </button>
+          ${
+            toDownload.length > 0
+              ? `<button id="bpFolderOfflineConfirmBtn" type="button"
+                  class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs shadow-sm">
+                  Download ${toDownload.length} PDF${toDownload.length === 1 ? '' : 's'}
+                </button>`
+              : ''
+          }
+        </div>
+      </div>
+    `;
+
+    document.getElementById('bpFolderOfflineCancelBtn').onclick = () => {
+      token.done = true;
+      modal.classList.add('hidden');
+    };
+
+    const removeBtn = document.getElementById('bpFolderOfflineRemoveBtn');
+    if (removeBtn) {
+      removeBtn.onclick = async () => {
+        token.done = true;
+        modal.classList.add('hidden');
+        await removeFolderOffline(targetPath, displayName);
       };
     }
 
-    const { areaSqFt, perimeterFt, edges } = computeAreaMetrics(shape.points, scale);
-    const defaultTitle = `Area #${index + 1} (${shape.points.length} corners)`;
-    return {
-      title: shape.name?.trim() || defaultTitle,
-      primaryTotal: scale ? formatSqFt(areaSqFt) : '--',
-      secondaryTotal: scale ? `Perim ${formatFeetInches(perimeterFt)}` : '',
-      segmentLabels: edges.map((ed, i) => `S${i + 1}: ${formatFeetInches(ed.len)}`)
-    };
-  }
-
-  function applyOrthoIfEnabled(pt, prevPt, stageW, stageH) {
-    if (!mState.orthoSnap || !prevPt) return pt;
-    const dx = (pt.x - prevPt.x) * (stageW || 1);
-    const dy = (pt.y - prevPt.y) * (stageH || 1);
-    if (Math.abs(dx) >= Math.abs(dy)) {
-      return { x: pt.x, y: prevPt.y };
-    }
-    return { x: prevPt.x, y: pt.y };
-  }
-
-  function clientToNorm(clientX, clientY) {
-    const s = getViewerState();
-    const viewport = document.getElementById('bpCanvasViewport');
-    if (!s || !viewport) return null;
-    const rect = viewport.getBoundingClientRect();
-    const stageX = (clientX - rect.left - s.panX) / (s.zoom || 1);
-    const stageY = (clientY - rect.top - s.panY) / (s.zoom || 1);
-    return {
-      x: Math.max(0, Math.min(1, stageX / (s.stageW || 1))),
-      y: Math.max(0, Math.min(1, stageY / (s.stageH || 1)))
-    };
-  }
-
-  // =========================================================================
-  // 3. SUPABASE SCALE SYNC & PER-USER MEASUREMENT SYNC
-  // =========================================================================
-
-  // =========================================================================
-  // OFFLINE QUEUE FOR BLUEPRINT SCALES & MEASUREMENTS
-  // =========================================================================
-  function readMeasureQueue() {
-    const raw = loadLocalJSON(LOCAL_MEASURE_QUEUE_KEY, []);
-    return Array.isArray(raw) ? raw : [];
-  }
-
-  function writeMeasureQueue(ops) {
-    saveLocalJSON(LOCAL_MEASURE_QUEUE_KEY, Array.isArray(ops) ? ops : []);
-  }
-
-  function makeMeasureOpId() {
-    return 'bmop_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
-  }
-
-  function enqueueBlueprintMeasureOp(type, key, payload) {
-    let ops = readMeasureQueue();
-    if (type === 'upsert_scale') {
-      ops = ops.filter((op) => !(op.type === 'upsert_scale' && op.key === key));
-    } else if (type === 'upsert_measurements') {
-      const incomingIds = new Set((Array.isArray(payload) ? payload : []).map((r) => r && r.id).filter(Boolean));
-      ops = ops
-        .map((op) => {
-          if (op.type === 'upsert_measurements' && Array.isArray(op.payload)) {
-            const kept = op.payload.filter((r) => !incomingIds.has(r && r.id));
-            return kept.length ? { ...op, payload: kept } : null;
-          }
-          if (op.type === 'delete_measurements' && op.payload && Array.isArray(op.payload.ids)) {
-            const keptIds = op.payload.ids.filter((id) => !incomingIds.has(id));
-            return keptIds.length ? { ...op, payload: { ...op.payload, ids: keptIds } } : null;
-          }
-          return op;
-        })
-        .filter(Boolean);
-    } else if (type === 'delete_measurements') {
-      const delIds = new Set((payload && Array.isArray(payload.ids) ? payload.ids : []).filter(Boolean));
-      ops = ops
-        .map((op) => {
-          if (op.type === 'upsert_measurements' && Array.isArray(op.payload)) {
-            const kept = op.payload.filter((r) => !delIds.has(r && r.id));
-            return kept.length ? { ...op, payload: kept } : null;
-          }
-          return op;
-        })
-        .filter(Boolean);
+    const confirmBtn = document.getElementById('bpFolderOfflineConfirmBtn');
+    if (!confirmBtn) {
+      token.done = true;
+      return;
     }
 
-    ops.push({
-      opId: makeMeasureOpId(),
-      type,
-      key: key || '',
-      payload,
-      queuedAt: new Date().toISOString()
-    });
-    writeMeasureQueue(ops);
-  }
+    confirmBtn.onclick = async () => {
+      requestPersistentDeviceStorage();
+      let completed = 0;
+      let downloadedBytes = 0;
+      let failedCount = 0;
+      let activeName = toDownload[0]?.name || '';
 
-  function clearQueuedScaleForKey(key) {
-    const ops = readMeasureQueue();
-    const next = ops.filter((op) => !(op.type === 'upsert_scale' && op.key === key));
-    if (next.length !== ops.length) writeMeasureQueue(next);
-  }
+      const renderProgress = () => {
+        const pct = toDownload.length > 0 ? Math.round((completed / toDownload.length) * 100) : 100;
+        bodyEl.innerHTML = `
+          <div class="space-y-2.5">
+            <div class="flex items-center justify-between text-xs font-bold text-slate-900">
+              <span>Downloading ${completed} of ${toDownload.length} PDFs...</span>
+              <span class="font-mono text-sky-700">${pct}%</span>
+            </div>
+            <div class="w-full h-2.5 rounded-full bg-slate-200 overflow-hidden">
+              <div class="h-full bg-emerald-500 transition-all duration-150" style="width:${pct}%"></div>
+            </div>
+            <div class="flex items-center justify-between gap-2 text-[11px] font-mono text-slate-500">
+              <span class="truncate">${escapeHtml(activeName)}</span>
+              <span class="shrink-0">${formatBytes(downloadedBytes)} / ${formatBytes(downloadBytes)}</span>
+            </div>
+          </div>
+          <div class="flex justify-end pt-2 border-t border-slate-200">
+            <button id="bpFolderOfflineCancelBtn" type="button"
+              class="px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-xs">
+              Cancel Download
+            </button>
+          </div>
+        `;
+        document.getElementById('bpFolderOfflineCancelBtn').onclick = () => {
+          token.cancelled = true;
+        };
+      };
 
-  function clearQueuedMeasurementIds(ids) {
-    const idSet = new Set((Array.isArray(ids) ? ids : []).filter(Boolean));
-    if (!idSet.size) return;
-    const ops = readMeasureQueue();
-    const next = ops
-      .map((op) => {
-        if (op.type === 'upsert_measurements' && Array.isArray(op.payload)) {
-          const kept = op.payload.filter((r) => !idSet.has(r && r.id));
-          return kept.length ? { ...op, payload: kept } : null;
+      renderProgress();
+
+      let cursor = 0;
+      const workerCount = Math.min(2, toDownload.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (cursor < toDownload.length && !token.cancelled) {
+          const meta = toDownload[cursor++];
+          activeName = meta.name;
+          renderProgress();
+          try {
+            await saveDocAndOverlaysOffline(meta, false, { silent: true, retainInRam: false });
+            downloadedBytes += Number(meta.size) || 0;
+          } catch (err) {
+            failedCount += 1;
+            console.warn(`Failed offline download for ${meta.name}:`, err);
+          }
+          completed += 1;
+          renderProgress();
         }
-        if (op.type === 'delete_measurements' && op.payload && Array.isArray(op.payload.ids)) {
-          const keptIds = op.payload.ids.filter((id) => !idSet.has(id));
-          return keptIds.length ? { ...op, payload: { ...op.payload, ids: keptIds } } : null;
-        }
-        return op;
-      })
-      .filter(Boolean);
-    writeMeasureQueue(next);
-  }
+      });
 
-  function hasQueuedScaleForKey(key) {
-    return readMeasureQueue().some((op) => op.type === 'upsert_scale' && op.key === key);
-  }
+      await Promise.all(workers);
+      token.done = true;
+      modal.classList.add('hidden');
 
-  function applyQueuedMeasurementsToRemote(userPageKey, remoteShapes) {
-    const ops = readMeasureQueue().filter((op) => op.key === userPageKey);
-    if (!ops.length) return remoteShapes;
-    const byId = new Map();
-    (remoteShapes || []).forEach((sh) => {
-      if (sh && sh.id) byId.set(sh.id, sh);
-    });
-    ops.forEach((op) => {
-      if (op.type === 'upsert_measurements' && Array.isArray(op.payload)) {
-        op.payload.forEach((row) => {
-          if (row && row.id) byId.set(row.id, sanitizeShapeRow(row));
-        });
-      } else if (op.type === 'delete_measurements' && op.payload && Array.isArray(op.payload.ids)) {
-        op.payload.ids.forEach((id) => byId.delete(id));
+      renderDropboxEntries();
+      renderOfflineModalList();
+      updateViewerHeaderBar();
+
+      const savedOk = completed - failedCount;
+      if (token.cancelled) {
+        notify(`Download cancelled — ${savedOk} PDF(s) saved offline.`, 'info');
+      } else if (failedCount > 0) {
+        notify(`Saved ${savedOk} PDF(s) offline (${failedCount} failed — tap folder again to retry).`, 'warning');
+      } else {
+        notify(`Saved "${displayName}" offline (${savedOk} PDF${savedOk === 1 ? '' : 's'} • ${formatBytes(downloadedBytes)})`, 'success');
       }
-    });
-    return Array.from(byId.values());
+    };
   }
 
-  async function flushBlueprintMeasureQueue(showToast = false) {
-    if (measureQueueFlushInFlight) return 0;
-    const s = getViewerState();
-    const sb = s?.supabase || (typeof supabaseClient !== 'undefined' ? supabaseClient : null);
-    const online = typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
-    const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
-    if (!sb || !online || !token) return 0;
+  // -----------------------------------------------------------------------
+  // 7. SERVER-PROXIED GEMINI CALLOUT SCANNER (ROUTES VIA `gemini-proxy`)
+  // -----------------------------------------------------------------------
+ async function callGeminiForBlueprints(contents) {
+    if (typeof callGeminiWithFallback !== 'function') {
+      return {
+        ok: false,
+        errorReason: 'Server Gemini proxy (callGeminiWithFallback) is not available.'
+      };
+    }
 
-    const snapshot = readMeasureQueue();
-    if (!snapshot.length) return 0;
+    const pref = getBlueprintModelPreference();
+    const proxyOpts = { strictHydrogen: false };
+    if (pref && pref !== 'auto') {
+      proxyOpts.preferredModel = pref;
+      proxyOpts.model = pref;
+    }
 
-    measureQueueFlushInFlight = true;
-    const succeededIds = new Set();
+    const buildPayload = ({ includeSchema, includeThinkingCap }) => {
+      const generationConfig = {
+        temperature: 0,
+        responseMimeType: 'application/json',
+        maxOutputTokens: 16384
+      };
+      if (includeSchema) {
+        generationConfig.responseSchema = CALLOUT_RESPONSE_SCHEMA;
+      }
+      if (includeThinkingCap) {
+        generationConfig.thinkingConfig = { thinkingBudget: 0 };
+      }
+      return { contents, generationConfig };
+    };
+
     try {
-      for (const op of snapshot) {
-        try {
-          if (op.type === 'upsert_scale' && op.payload) {
-            const { data: rpcRes, error } = await sb.rpc('act_upsert_blueprint_page_scale', {
-              p_session_token: token,
-              p_row: op.payload
-            });
-            if (error || (rpcRes && rpcRes.ok === false)) continue;
-            succeededIds.add(op.opId);
-          } else if (op.type === 'upsert_measurements' && Array.isArray(op.payload) && op.payload.length) {
-            const { data: rpcRes, error } = await sb.rpc('act_upsert_blueprint_measurements', {
-              p_session_token: token,
-              p_rows: op.payload
-            });
-            if (error || (rpcRes && rpcRes.ok === false)) continue;
-            succeededIds.add(op.opId);
-          } else if (op.type === 'delete_measurements' && op.payload && Array.isArray(op.payload.ids) && op.payload.ids.length) {
-            const { data: rpcRes, error } = await sb.rpc('act_delete_blueprint_measurements', {
-              p_session_token: token,
-              p_ids: op.payload.ids,
-              p_user_id: op.payload.userId || getCurrentUserId()
-            });
-            if (error || (rpcRes && rpcRes.ok === false)) continue;
-            succeededIds.add(op.opId);
-          } else {
-            succeededIds.add(op.opId);
+      let res = await callGeminiWithFallback(
+        buildPayload({ includeSchema: true, includeThinkingCap: true }),
+        proxyOpts
+      );
+
+      if (!res?.ok && /thinking|budget|400|invalid/i.test(String(res?.errorReason || ''))) {
+        res = await callGeminiWithFallback(
+          buildPayload({ includeSchema: true, includeThinkingCap: false }),
+          proxyOpts
+        );
+      }
+
+      if (!res?.ok && /schema|400|invalid/i.test(String(res?.errorReason || ''))) {
+        res = await callGeminiWithFallback(
+          buildPayload({ includeSchema: false, includeThinkingCap: false }),
+          proxyOpts
+        );
+      }
+
+      if (res?.ok && res.data?.candidates?.length) {
+        const modelUsed = res.modelUsed || res.model || 'gemini-proxy';
+        bpState.cachedBlueprintModel = modelUsed;
+        return { ok: true, data: res.data, modelUsed };
+      }
+
+      return {
+        ok: false,
+        errorReason: res?.errorReason || 'Server Gemini proxy failed for blueprint scan.'
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        errorReason: err?.message || 'Blueprint AI scan request failed.'
+      };
+    }
+  }
+  function extractSheetCodesFromFilename(filename) {
+    const base = String(filename || '').replace(/\.pdf$/i, '').trim();
+    const codes = new Set();
+
+    const sheetRegex = /(?:^|[^A-Z0-9])([A-Z]{1,3}[-.\s]?\d{1,3}(?:[.\-]\d{1,3})?[A-Z]?)(?=$|[^A-Z0-9])/gi;
+    let m;
+    while ((m = sheetRegex.exec(base)) !== null) {
+      const canon = canonicalSheetCode(m[1]);
+      if (canon.length >= 2 && /[A-Z]/.test(canon) && /\d/.test(canon) && !IGNORED_SHEET_TOKENS.has(canon)) {
+        codes.add(canon);
+        if (/\.\d+$/.test(canon)) {
+          codes.add(canon.replace(/\.0+$/, '.0'));
+        }
+      }
+    }
+
+    const leadToken = base.split(/[\s_]+|\s+-\s+/)[0] || '';
+    const leadCanon = canonicalSheetCode(leadToken);
+    if (leadCanon.length >= 2 && !IGNORED_SHEET_TOKENS.has(leadCanon)) {
+      if (/[A-Z]/.test(leadCanon) && /\d/.test(leadCanon)) {
+        codes.add(leadCanon);
+      } else if (/^\d{2,4}(?:\.\d+)?$/.test(leadCanon)) {
+        codes.add(`NUM:${leadCanon}`);
+      }
+    }
+
+    return Array.from(codes);
+  }
+
+  function buildSiblingSheetIndex(activeDocMeta, siblingDocs) {
+    const selfCodes = new Set(extractSheetCodesFromFilename(activeDocMeta.name));
+    const codeToDoc = new Map();
+    const numericToDoc = new Map();
+    const filenameToDoc = new Map();
+
+    siblingDocs.forEach((doc) => {
+      if (!doc || doc.docId === activeDocMeta.docId) return;
+      filenameToDoc.set(doc.name.toLowerCase(), doc);
+      filenameToDoc.set(normalizeSheetToken(doc.name.replace(/\.pdf$/i, '')), doc);
+
+      const codes = extractSheetCodesFromFilename(doc.name);
+      codes.forEach((c) => {
+        if (selfCodes.has(c)) return;
+        if (c.startsWith('NUM:')) {
+          const num = c.slice(4);
+          if (!numericToDoc.has(num)) numericToDoc.set(num, doc);
+        } else if (!codeToDoc.has(c)) {
+          codeToDoc.set(c, doc);
+        }
+      });
+    });
+
+    return { selfCodes, codeToDoc, numericToDoc, filenameToDoc, siblingDocs };
+  }
+
+  function resolveSheetCodeToSibling(rawSheetCode, siblingIndex, allowNumericOnly = false) {
+    const canon = canonicalSheetCode(rawSheetCode);
+    if (!canon || siblingIndex.selfCodes.has(canon)) return null;
+
+    if (siblingIndex.codeToDoc.has(canon)) {
+      return siblingIndex.codeToDoc.get(canon);
+    }
+    if (/\.\d+$/.test(canon)) {
+      const normalizedZero = canon.replace(/\.0+$/, '.0');
+      if (siblingIndex.codeToDoc.has(normalizedZero)) {
+        return siblingIndex.codeToDoc.get(normalizedZero);
+      }
+    }
+    if (allowNumericOnly && /^\d{2,4}(?:\.\d+)?$/.test(canon) && siblingIndex.numericToDoc.has(canon)) {
+      return siblingIndex.numericToDoc.get(canon);
+    }
+    return null;
+  }
+
+  function isLikelyTitleBlockPosition(x, y) {
+    if (x > 0.80 && y > 0.80) return true;
+    if (x > 0.92) return true;
+    return false;
+  }
+
+  function normalizeHotspotBox(x, y, w, h) {
+    const MIN_W = 0.016;
+    const MIN_H = 0.022;
+    const MAX_W = 0.085;
+    const MAX_H = 0.085;
+
+    const cx = x + w / 2;
+    const cy = y + h / 2;
+    const finalW = Math.min(MAX_W, Math.max(MIN_W, w + 0.004));
+    const finalH = Math.min(MAX_H, Math.max(MIN_H, h + 0.005));
+
+    return {
+      x: Math.max(0, Math.min(1 - finalW, cx - finalW / 2)),
+      y: Math.max(0, Math.min(1 - finalH, cy - finalH / 2)),
+      w: finalW,
+      h: finalH
+    };
+  }
+
+  function deduplicateDetections(candidates, existingManualLinks) {
+    const accepted = [];
+    const dist = (a, b) => Math.hypot((a.x + a.w / 2) - (b.x + b.w / 2), (a.y + a.h / 2) - (b.y + b.h / 2));
+
+    for (const c of candidates) {
+      const hitsManual = existingManualLinks.some((m) => dist(c, m) < 0.024);
+      if (hitsManual) continue;
+
+      const dup = accepted.find((a) => a.targetDoc.docId === c.targetDoc.docId && dist(a, c) < 0.032);
+      if (dup) {
+        if (c.label.includes('/') && !dup.label.includes('/')) {
+          dup.label = c.label;
+          if (c.detailTitle && !dup.detailTitle) dup.detailTitle = c.detailTitle;
+        }
+        continue;
+      }
+      accepted.push(c);
+    }
+    return accepted;
+  }
+
+  async function scanPageVectorText(page, siblingIndex) {
+    const unscaled = page.getViewport({ scale: 1 });
+    const textContent = await page.getTextContent();
+    const rawItems = textContent?.items || [];
+    if (rawItems.length < 5) {
+      return { hasVectorText: false, detections: [] };
+    }
+
+    const items = [];
+    for (const item of rawItems) {
+      const str = String(item.str || '').trim();
+      if (!str || !Array.isArray(item.transform) || item.transform.length < 6) continue;
+
+      const tx = pdfjsLib.Util.transform(unscaled.transform, item.transform);
+      const fontH = Math.hypot(tx[2], tx[3]) || Math.abs(item.height) || 10;
+      const textW = item.width && item.width > 0 ? item.width : Math.max(fontH * 0.58 * str.length, 8);
+      const angle = Math.atan2(tx[1], tx[0]);
+      const isVertical = Math.abs(Math.sin(angle)) > 0.65;
+
+      let vx, vy, vw, vh;
+      if (isVertical) {
+        vw = fontH * 1.15;
+        vh = textW;
+        vx = tx[4] - vw / 2;
+        vy = tx[5] - (Math.sin(angle) < 0 ? vh : 0);
+      } else {
+        vw = textW;
+        vh = fontH * 1.15;
+        vx = tx[4];
+        vy = tx[5] - fontH;
+      }
+
+      const x = Math.max(0, Math.min(1, vx / (unscaled.width || 1)));
+      const y = Math.max(0, Math.min(1, vy / (unscaled.height || 1)));
+      const w = Math.max(0.002, Math.min(0.4, vw / (unscaled.width || 1)));
+      const h = Math.max(0.003, Math.min(0.2, vh / (unscaled.height || 1)));
+
+      items.push({ str, x, y, w, h, cx: x + w / 2, cy: y + h / 2 });
+    }
+
+    const detections = [];
+    const inlineFractionRe = /\b([A-Z0-9]{1,3})\s*\/\s*([A-Z]{1,3}[-.\s]?\d{1,3}(?:[.\-]\d{1,3})?[A-Z]?|\d{2,4}(?:\.\d+)?)\b/gi;
+    const standaloneSheetRe = /(?:^|[^A-Z0-9])([A-Z]{1,3}[-.\s]?\d{1,3}(?:[.\-]\d{1,3})?[A-Z]?)(?=$|[^A-Z0-9])/gi;
+
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      let matchedInline = false;
+
+      inlineFractionRe.lastIndex = 0;
+      let fm;
+      while ((fm = inlineFractionRe.exec(it.str)) !== null) {
+        const detailNum = fm[1].toUpperCase();
+        const sheetRaw = fm[2].toUpperCase();
+        const targetDoc = resolveSheetCodeToSibling(sheetRaw, siblingIndex, true);
+        if (!targetDoc) continue;
+
+        matchedInline = true;
+        const box = normalizeHotspotBox(it.x, it.y, it.w, it.h);
+        detections.push({
+          ...box,
+          label: `${detailNum}/${canonicalSheetCode(sheetRaw)}`,
+          detailTitle: 'Auto-linked callout',
+          targetDoc
+        });
+      }
+      if (matchedInline) continue;
+
+      if (isLikelyTitleBlockPosition(it.x, it.y)) continue;
+
+      standaloneSheetRe.lastIndex = 0;
+      let sm;
+      while ((sm = standaloneSheetRe.exec(it.str)) !== null) {
+        const sheetRaw = sm[1].toUpperCase();
+        const targetDoc = resolveSheetCodeToSibling(sheetRaw, siblingIndex, false);
+        if (!targetDoc) continue;
+
+        let detailAbove = null;
+        for (let j = 0; j < items.length; j++) {
+          if (i === j) continue;
+          const cand = items[j];
+          if (!/^[A-Z0-9]{1,3}$/i.test(cand.str)) continue;
+          const dx = Math.abs(cand.cx - it.cx);
+          const dy = it.cy - cand.cy;
+          const maxDx = Math.max(it.w * 0.9, 0.015);
+          const maxDy = Math.max(it.h * 3.2, 0.025);
+          if (dx <= maxDx && dy > 0.002 && dy <= maxDy) {
+            detailAbove = cand;
+            break;
           }
-        } catch {
-          // Stop early on network drop; remaining ops stay queued
+        }
+
+        let bx = it.x;
+        let by = it.y;
+        let bw = it.w;
+        let bh = it.h;
+        let label = canonicalSheetCode(sheetRaw);
+
+        if (detailAbove) {
+          bx = Math.min(it.x, detailAbove.x);
+          by = Math.min(it.y, detailAbove.y);
+          const maxX = Math.max(it.x + it.w, detailAbove.x + detailAbove.w);
+          const maxY = Math.max(it.y + it.h, detailAbove.y + detailAbove.h);
+          bw = maxX - bx;
+          bh = maxY - by;
+          label = `${detailAbove.str.toUpperCase()}/${label}`;
+        }
+
+        const box = normalizeHotspotBox(bx, by, bw, bh);
+        detections.push({
+          ...box,
+          label,
+          detailTitle: 'Auto-linked callout',
+          targetDoc
+        });
+      }
+    }
+
+    return { hasVectorText: items.length >= 15, detections };
+  }
+
+  function tryRecoverPartialCalloutsJson(rawText) {
+    const cleaned = String(rawText || '').replace(/```json|```/gi, '').trim();
+    if (!cleaned) return null;
+    try {
+      const direct = JSON.parse(cleaned.match(/\{[\s\S]*\}/)?.[0] || cleaned);
+      if (direct && typeof direct === 'object') return direct;
+    } catch {}
+
+    // Partial recovery if MAX_TOKENS truncated the trailing array bracket
+    const arrStart = cleaned.indexOf('"callouts"');
+    if (arrStart < 0) return null;
+    const bracketIdx = cleaned.indexOf('[', arrStart);
+    if (bracketIdx < 0) return null;
+    const slice = cleaned.slice(bracketIdx + 1);
+    const recovered = [];
+    let depth = 0;
+    let inStr = false;
+    let escaped = false;
+    let objStart = -1;
+
+    for (let i = 0; i < slice.length; i++) {
+      const ch = slice[i];
+      if (inStr) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') {
+        inStr = true;
+      } else if (ch === '{') {
+        if (depth === 0) objStart = i;
+        depth++;
+      } else if (ch === '}') {
+        depth--;
+        if (depth === 0 && objStart >= 0) {
+          try {
+            const parsedObj = JSON.parse(slice.slice(objStart, i + 1));
+            if (parsedObj && typeof parsedObj === 'object') recovered.push(parsedObj);
+          } catch {}
+          objStart = -1;
+        }
+      }
+    }
+
+    return recovered.length > 0 ? { callouts: recovered, _partialRecovered: true } : null;
+  }
+
+  async function scanPageGeminiVisionTiled(page, siblingIndex, onProgress) {
+    if (typeof callGeminiWithFallback !== 'function') {
+      return {
+        ok: false,
+        reason: 'Server Gemini proxy (callGeminiWithFallback) is not available.',
+        detections: [],
+        failedTiles: [],
+        modelUsed: ''
+      };
+    }
+
+    const siblingCatalog = siblingIndex.siblingDocs.map((doc) => ({
+      filename: doc.name,
+      codes: extractSheetCodesFromFilename(doc.name).map((c) => c.replace(/^NUM:/, ''))
+    }));
+
+    const isCoarseMobile = Boolean(
+      (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
+      window.innerWidth <= 900
+    );
+    const unscaled = page.getViewport({ scale: 1 });
+    const aspectRatio = unscaled.width / Math.max(1, unscaled.height);
+    const isDenseSheet = aspectRatio >= 1.32 || unscaled.width >= 1800 || siblingCatalog.length >= 12;
+
+    const maxDim = isCoarseMobile ? 2800 : (isDenseSheet ? 3400 : 3000);
+    const renderScale = Math.min(2.6, maxDim / Math.max(unscaled.width, unscaled.height));
+    const vp = page.getViewport({ scale: Math.max(1, renderScale) });
+
+    const fullCanvas = document.createElement('canvas');
+    fullCanvas.width = Math.floor(vp.width);
+    fullCanvas.height = Math.floor(vp.height);
+    const fullCtx = fullCanvas.getContext('2d', { alpha: false });
+    await page.render({ canvasContext: fullCtx, viewport: vp }).promise;
+
+    const overlap = 0.08;
+    const cols = isDenseSheet ? 3 : 2;
+    const rows = 2;
+    const tiles = [];
+    const rowLabels = ['Top', 'Bottom'];
+    const colLabels = cols === 3 ? ['Left', 'Center', 'Right'] : ['Left', 'Right'];
+
+    for (let r = 0; r < rows; r++) {
+      const y0 = r === 0 ? 0 : Math.max(0, (r / rows) - overlap / 2);
+      const y1 = r === rows - 1 ? 1 : Math.min(1, ((r + 1) / rows) + overlap / 2);
+      for (let c = 0; c < cols; c++) {
+        const x0 = c === 0 ? 0 : Math.max(0, (c / cols) - overlap / 2);
+        const x1 = c === cols - 1 ? 1 : Math.min(1, ((c + 1) / cols) + overlap / 2);
+        tiles.push({
+          name: `${rowLabels[r]}-${colLabels[c]}`,
+          x0,
+          y0,
+          x1,
+          y1,
+          depth: 0
+        });
+      }
+    }
+
+    const catalogText = siblingCatalog
+      .map((s) => `- "${s.filename}" (sheet codes: ${s.codes.join(', ') || 'filename match'})`)
+      .join('\n');
+
+    const promptText = `You are an expert construction blueprint callout detector inspecting a cropped section of an architectural, structural, or civil drawing.
+Locate EVERY detail callout bubble, section cut bubble, elevation marker, enlarged plan callout, or sheet reference note (e.g. "3/S2.0", stacked circle with "3" over "S2.0", "SEE SHEET S2.1") that points to one of the sibling PDF drawings in the same folder listed below.
+
+VALID TARGET DRAWINGS IN THIS FOLDER (ONLY return callouts that match one of these exact filenames):
+${catalogText}
+
+STRICT RULES:
+1. Ignore the drawing's own title block, revision table, and general sheet index tables.
+2. Only return callouts whose referenced sheet number matches one of the valid target drawings listed above. Do NOT invent filenames.
+3. For each callout, provide a tight bounding box [ymin, xmin, ymax, xmax] scaled 0 to 1000 relative to THIS image crop, centered directly on the callout bubble or reference text.
+4. Keep detail_title short (e.g., "Wall Footing Section") or empty string if none is printed nearby.
+5. Return ONLY JSON matching the response schema (empty "callouts" array if none are present in this crop).`;
+
+    const detections = [];
+    const failedTiles = [];
+    let completedTiles = 0;
+    let totalPlannedTiles = tiles.length;
+    let succeededTiles = 0;
+    let modelUsed = '';
+    let lastErrorReason = '';
+
+    const extractCalloutsFromTile = (callouts, tile) => {
+      for (const c of callouts) {
+        if (!Array.isArray(c.box_2d) || c.box_2d.length !== 4) continue;
+        const [rawY1, rawX1, rawY2, rawX2] = c.box_2d.map(Number);
+        if ([rawY1, rawX1, rawY2, rawX2].some((n) => isNaN(n))) continue;
+        const ymin = Math.min(rawY1, rawY2);
+        const ymax = Math.max(rawY1, rawY2);
+        const xmin = Math.min(rawX1, rawX2);
+        const xmax = Math.max(rawX1, rawX2);
+
+        const fnameLower = String(c.target_filename || '').trim().toLowerCase();
+        let targetDoc =
+          siblingIndex.filenameToDoc.get(fnameLower) ||
+          siblingIndex.filenameToDoc.get(normalizeSheetToken(fnameLower.replace(/\.pdf$/i, '')));
+
+        if (!targetDoc && c.label) {
+          const sheetPart = String(c.label).includes('/') ? String(c.label).split('/').pop() : String(c.label);
+          targetDoc = resolveSheetCodeToSibling(sheetPart, siblingIndex, true);
+        }
+        if (!targetDoc) continue;
+
+        const tileW = tile.x1 - tile.x0;
+        const tileH = tile.y1 - tile.y0;
+        const gx = tile.x0 + (Math.max(0, Math.min(1000, xmin)) / 1000) * tileW;
+        const gy = tile.y0 + (Math.max(0, Math.min(1000, ymin)) / 1000) * tileH;
+        const gw = (Math.max(1, Math.min(1000, xmax) - Math.max(0, xmin)) / 1000) * tileW;
+        const gh = (Math.max(1, Math.min(1000, ymax) - Math.max(0, ymin)) / 1000) * tileH;
+
+        if (isLikelyTitleBlockPosition(gx, gy) && !String(c.label || '').includes('/')) continue;
+
+        const box = normalizeHotspotBox(gx, gy, gw, gh);
+        detections.push({
+          ...box,
+          label: String(c.label || targetDoc.name.replace(/\.pdf$/i, '')).trim(),
+          detailTitle: String(c.detail_title || 'AI callout').trim(),
+          targetDoc
+        });
+      }
+    };
+
+    const scanSingleTile = async (tile) => {
+      const sx = Math.floor(tile.x0 * fullCanvas.width);
+      const sy = Math.floor(tile.y0 * fullCanvas.height);
+      const sw = Math.max(100, Math.floor((tile.x1 - tile.x0) * fullCanvas.width));
+      const sh = Math.max(100, Math.floor((tile.y1 - tile.y0) * fullCanvas.height));
+
+      const tileCanvas = document.createElement('canvas');
+      tileCanvas.width = sw;
+      tileCanvas.height = sh;
+      tileCanvas.getContext('2d', { alpha: false }).drawImage(fullCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+      const b64 = tileCanvas.toDataURL('image/jpeg', 0.88).split(',')[1];
+      releaseBpCanvas(tileCanvas);
+
+      const contents = [
+        {
+          role: 'user',
+          parts: [
+            { text: promptText },
+            { inlineData: { mimeType: 'image/jpeg', data: b64 } }
+          ]
+        }
+      ];
+
+      let parsed = null;
+      let tileErr = '';
+      let hitTokenCap = false;
+
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt > 0) {
+          if (typeof onProgress === 'function') {
+            onProgress(completedTiles, totalPlannedTiles, modelUsed, `retrying ${tile.name}`);
+          }
+          const backoffMs = (attempt === 1 ? 1200 : 2600) + Math.round(Math.random() * 450);
+          await new Promise((r) => setTimeout(r, backoffMs));
+        }
+
+        const res = await callGeminiForBlueprints(contents);
+        if (!res.ok) {
+          tileErr = res.errorReason || 'Gemini Vision scan failed.';
+          continue;
+        }
+
+        if (res.modelUsed) modelUsed = res.modelUsed;
+        const finishReason = String(res.data?.candidates?.[0]?.finishReason || '');
+        if (finishReason === 'MAX_TOKENS') hitTokenCap = true;
+
+        const rawText = (res.data?.candidates?.[0]?.content?.parts || [])
+          .filter((p) => !p.thought && p.text)
+          .map((p) => p.text)
+          .join('\n');
+
+        const recovered = tryRecoverPartialCalloutsJson(rawText);
+        if (recovered && typeof recovered === 'object') {
+          parsed = recovered;
+          if (recovered._partialRecovered) hitTokenCap = true;
+          break;
+        }
+        tileErr = hitTokenCap ? 'Dense tile hit output token limit.' : 'Malformed or truncated JSON response.';
+      }
+
+      // If a dense tile hit MAX_TOKENS on depth 0, split it into two overlapping sub-tiles to capture every callout
+      if (hitTokenCap && tile.depth === 0) {
+        const midX = (tile.x0 + tile.x1) / 2;
+        const subOverlap = (tile.x1 - tile.x0) * 0.08;
+        const subA = { name: `${tile.name} (A)`, x0: tile.x0, y0: tile.y0, x1: Math.min(tile.x1, midX + subOverlap), y1: tile.y1, depth: 1 };
+        const subB = { name: `${tile.name} (B)`, x0: Math.max(tile.x0, midX - subOverlap), y0: tile.y0, x1: tile.x1, y1: tile.y1, depth: 1 };
+        totalPlannedTiles += 1;
+        if (typeof onProgress === 'function') {
+          onProgress(completedTiles, totalPlannedTiles, modelUsed, `splitting dense ${tile.name}`);
+        }
+        await scanSingleTile(subA);
+        await scanSingleTile(subB);
+        return;
+      }
+
+      completedTiles += 1;
+      if (typeof onProgress === 'function') {
+        onProgress(completedTiles, totalPlannedTiles, modelUsed, '');
+      }
+
+      if (!parsed) {
+        lastErrorReason = tileErr || 'Gemini Vision scan failed.';
+        failedTiles.push({ name: tile.name, reason: lastErrorReason });
+        console.warn(`[Blueprints] ${tile.name} tile failed after retries:`, lastErrorReason);
+        return;
+      }
+
+      succeededTiles += 1;
+      const callouts = Array.isArray(parsed.callouts) ? parsed.callouts : [];
+      extractCalloutsFromTile(callouts, tile);
+    };
+
+    try {
+      for (let i = 0; i < tiles.length; i += 2) {
+        const pair = tiles.slice(i, i + 2);
+        await Promise.all(pair.map((t) => scanSingleTile(t)));
+        if (i + 2 < tiles.length) {
+          await new Promise((r) => setTimeout(r, 350));
+        }
+      }
+    } finally {
+      releaseBpCanvas(fullCanvas);
+    }
+
+    if (succeededTiles === 0) {
+      return {
+        ok: false,
+        reason: lastErrorReason || 'Gemini Vision scan failed.',
+        detections: [],
+        failedTiles,
+        partialFailure: false,
+        modelUsed: ''
+      };
+    }
+
+    return {
+      ok: true,
+      detections,
+      failedTiles,
+      partialFailure: failedTiles.length > 0,
+      modelUsed
+    };
+  }
+
+  async function scanActivePageForCallouts({ isManualRescan = false } = {}) {
+    if (isManualRescan && !isAdminUser()) {
+      notify('Only Administrators can manually re-scan drawings for callout links.', 'warning');
+      return;
+    }
+    if (!bpState.activeDoc || !isAppOnline()) {
+      if (isManualRescan) notify('Open a drawing while online to scan callout links.', 'warning');
+      return;
+    }
+
+    if (!bpState.scannerSettingsLoaded) {
+      await loadScannerSettingsFromSupabase();
+    }
+
+    const docMeta = bpState.activeDoc;
+    const pageNum = bpState.activePage;
+    const scanKey = `${docMeta.docId}::${pageNum}`;
+
+    if (bpState.inFlightScans.has(scanKey)) return;
+
+    if (!isManualRescan) {
+      if (!isAutoScanEnabled()) return;
+      const alreadyScanned = await CalloutRepo.hasPageBeenScanned(docMeta.docId, pageNum);
+      if (alreadyScanned) return;
+    }
+
+    bpState.inFlightScans.add(scanKey);
+    bpState.isScanningNow = true;
+    updateRescanButtonUI();
+
+    const busy = document.getElementById('bpPdfBusyIndicator');
+    const busyText = document.getElementById('bpPdfBusyText');
+    const setBusy = (msg) => {
+      if (busyText) busyText.textContent = msg;
+      busy?.classList.remove('hidden');
+    };
+
+    try {
+      setBusy(isManualRescan ? 'Re-scanning folder & sheet callouts...' : 'First-open Auto-Scan: checking sibling drawings...');
+
+      const folderPath = getDocFolderPath(docMeta);
+      let folderEntries = [];
+      if (docMeta.source === 'dropbox' && bpState.dropboxConnected) {
+        const cacheKey = folderPath.toLowerCase();
+        if (!isManualRescan && bpState.folderCache.has(cacheKey)) {
+          folderEntries = bpState.folderCache.get(cacheKey);
+        } else {
+          folderEntries = await DropboxProxy.listFolder(folderPath);
+          registerProjectSiblingFiles(folderEntries, folderPath);
+        }
+      }
+
+      const siblingDocs = folderEntries
+        .filter((e) => e['.tag'] === 'file' && String(e.name || '').toLowerCase().endsWith('.pdf'))
+        .map((e) => bpState.projectFiles.get(`dbx_${String(e.path_lower || '').toLowerCase()}`))
+        .filter((d) => d && d.docId !== docMeta.docId);
+
+      if (siblingDocs.length === 0) {
+        await CalloutRepo.markPageScanned({
+          docId: docMeta.docId,
+          pageNum,
+          sourcePath: docMeta.dropboxPath || '',
+          folderPath,
+          scanMethod: 'skipped_no_siblings',
+          linksFound: 0
+        });
+        if (isManualRescan) {
+          notify('No other PDF drawings found in this folder to link to.', 'info');
+        }
+        return;
+      }
+
+      const siblingIndex = buildSiblingSheetIndex(docMeta, siblingDocs);
+      const proxy = await getOrLoadPdfProxy(docMeta.docId);
+      const page = await proxy.getPage(pageNum);
+      const scanMode = getBlueprintScanMode();
+
+      let vectorDetections = [];
+      let ocrDetections = [];
+      let ocrModelUsed = '';
+      let scanMethod = 'vector_text';
+      let failedTiles = [];
+
+      if (scanMode !== 'vision_only') {
+        setBusy('Scanning PDF vector text for callouts...');
+        const vectorResult = await scanPageVectorText(page, siblingIndex);
+        vectorDetections = vectorResult.detections || [];
+      }
+
+      const shouldRunVision =
+        scanMode === 'combined' ||
+        scanMode === 'vision_only' ||
+        isManualRescan ||
+        vectorDetections.length === 0;
+
+      if (shouldRunVision) {
+        setBusy('Running Gemini Vision callout scan (tile 0/4)...');
+        const ocrResult = await scanPageGeminiVisionTiled(page, siblingIndex, (done, total, activeModel, note) => {
+          const tag = activeModel ? ` [${activeModel}]` : '';
+          const noteSuffix = note ? ` — ${note}` : '';
+          setBusy(`Gemini Vision callout scan${tag} (tile ${done}/${total}${noteSuffix})...`);
+        });
+        failedTiles = Array.isArray(ocrResult.failedTiles) ? ocrResult.failedTiles : [];
+        if (ocrResult.ok) {
+          ocrDetections = ocrResult.detections || [];
+          ocrModelUsed = ocrResult.modelUsed || 'gemini-vision';
+          scanMethod = vectorDetections.length > 0 ? `vector+${ocrModelUsed}` : ocrModelUsed;
+        } else {
+          scanMethod = vectorDetections.length > 0 ? 'vector_only_ocr_error' : 'failed_ocr';
+          if (isManualRescan) {
+            notify(ocrResult.reason || 'Gemini Vision scan unavailable.', 'warning');
+          }
+        }
+      }
+
+      const combinedDetections = [...vectorDetections, ...ocrDetections];
+
+      const manualLinksOnPage = bpState.calloutLinks.filter(
+        (l) => l.sourceDocId === docMeta.docId && Number(l.sourcePage) === Number(pageNum) && !l.isAutoScanned
+      );
+      const finalDetections = deduplicateDetections(combinedDetections, manualLinksOnPage);
+
+      if (isManualRescan) {
+        try {
+          await CalloutRepo.deleteAutoScannedForPage(docMeta.docId, pageNum);
+        } catch (delErr) {
+          console.warn('Could not clear old auto-scanned links:', delErr);
+        }
+        bpState.calloutLinks = bpState.calloutLinks.filter(
+          (l) => !(l.sourceDocId === docMeta.docId && Number(l.sourcePage) === Number(pageNum) && l.isAutoScanned)
+        );
+      }
+
+      const nowTs = Date.now();
+      const newLinkObjects = finalDetections.map((d, idx) => ({
+        id: `auto_${nowTs}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+        sourceDocId: docMeta.docId,
+        sourcePath: docMeta.dropboxPath || '',
+        sourcePage: pageNum,
+        targetDocId: d.targetDoc.docId,
+        targetPath: d.targetDoc.dropboxPath || '',
+        targetDocName: d.targetDoc.name,
+        targetPage: 1,
+        label: d.label,
+        detailTitle: d.detailTitle || '',
+        color: 'blue',
+        x: d.x,
+        y: d.y,
+        w: d.w,
+        h: d.h,
+        isAutoScanned: true
+      }));
+
+      if (newLinkObjects.length > 0) {
+        bpState.calloutLinks.push(...newLinkObjects);
+        SafeStorage.setJSON('prodraw_callout_links', bpState.calloutLinks);
+        await CalloutRepo.upsertManyLinks(newLinkObjects);
+
+        if (bpState.offlineSets.has(docMeta.docId)) {
+          const docLinks = bpState.calloutLinks.filter((l) => l.sourceDocId === docMeta.docId);
+          await ProDrawOfflineDB.saveOverlays(docMeta.docId, docLinks);
+        }
+      } else if (isManualRescan) {
+        SafeStorage.setJSON('prodraw_callout_links', bpState.calloutLinks);
+        if (bpState.offlineSets.has(docMeta.docId)) {
+          const docLinks = bpState.calloutLinks.filter((l) => l.sourceDocId === docMeta.docId);
+          await ProDrawOfflineDB.saveOverlays(docMeta.docId, docLinks);
+        }
+      }
+
+      const hadTileFailures = failedTiles.length > 0;
+
+      if (scanMethod !== 'failed_ocr' && !hadTileFailures) {
+        await CalloutRepo.markPageScanned({
+          docId: docMeta.docId,
+          pageNum,
+          sourcePath: docMeta.dropboxPath || '',
+          folderPath,
+          scanMethod,
+          linksFound: newLinkObjects.length
+        });
+      }
+
+      if (bpState.activeDoc?.docId === docMeta.docId && bpState.activePage === pageNum) {
+        renderCalloutOverlays();
+      }
+
+      const engineTag = ocrModelUsed ? `Gemini (${ocrModelUsed})` : 'Vector Scan';
+      if (hadTileFailures) {
+        const failedNames = failedTiles.map((t) => t.name).join(', ');
+        notify(
+          `${engineTag}: linked ${newLinkObjects.length} callout(s), but ${failedNames} tile(s) failed — tap Re-Scan Links to retry.`,
+          'warning'
+        );
+      } else if (newLinkObjects.length > 0) {
+        notify(`${engineTag}: auto-linked ${newLinkObjects.length} callout(s) to sibling drawings!`, 'success');
+      } else if (isManualRescan) {
+        notify(`${engineTag} complete: no matching sibling callouts found on this page.`, 'info');
+      }
+    } catch (err) {
+      console.error('Blueprint callout scan error:', err);
+      if (isManualRescan) {
+        notify(`Scan error: ${err.message}`, 'error');
+      }
+    } finally {
+      bpState.inFlightScans.delete(scanKey);
+      bpState.isScanningNow = bpState.inFlightScans.size > 0;
+      if (!bpState.isScanningNow) {
+        busy?.classList.add('hidden');
+      }
+      updateRescanButtonUI();
+    }
+  }
+
+  function updateRescanButtonUI() {
+    const btn = document.getElementById('bpRescanPageBtn');
+    const lbl = document.getElementById('bpRescanPageLabel');
+    if (!btn) return;
+    if (!isAdminUser()) {
+      btn.classList.add('hidden');
+      return;
+    }
+    btn.classList.remove('hidden');
+    btn.disabled = bpState.isScanningNow || !bpState.activeDoc;
+    if (lbl) lbl.textContent = bpState.isScanningNow ? 'Scanning...' : 'Re-Scan Links';
+  }
+
+  // -----------------------------------------------------------------------
+  // 8. PDF LOADING, RENDERING & VIEWPORT INTERACTION
+  // -----------------------------------------------------------------------
+  function isMobileBlueprintViewport() {
+    return Boolean(
+      (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
+      window.innerWidth <= 900
+    );
+  }
+
+  function touchLruMap(map, key, value) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+  }
+
+  function evictPdfMemoryCaches(keepDocId = null) {
+    const mobile = isMobileBlueprintViewport();
+    const maxProxies = mobile ? 3 : 6;
+    const maxBlobs = mobile ? 4 : 8;
+    const activeId = keepDocId || bpState.activeDoc?.docId || null;
+
+    while (bpState.pdfProxies.size > maxProxies) {
+      let victimKey = null;
+      for (const k of bpState.pdfProxies.keys()) {
+        if (k !== activeId) {
+          victimKey = k;
           break;
         }
       }
-
-      if (succeededIds.size > 0) {
-        const latest = readMeasureQueue();
-        const remaining = latest.filter((op) => !succeededIds.has(op.opId));
-        writeMeasureQueue(remaining);
-        if (showToast) {
-          toast(
-            succeededIds.size === 1
-              ? 'Synced 1 queued blueprint update!'
-              : `Synced ${succeededIds.size} queued blueprint updates!`,
-            'success'
-          );
-        }
-      }
-      return succeededIds.size;
-    } finally {
-      measureQueueFlushInFlight = false;
-    }
-  }
-  window.flushBlueprintMeasureQueue = flushBlueprintMeasureQueue;
-
-  async function loadScaleForActivePage() {
-    const s = getViewerState();
-    const key = getDocPageKey(s);
-    mState.currentDocKey = key;
-    if (!key) {
-      mState.pageScale = null;
-      renderMeasureUI();
-      return;
-    }
-
-    mState.pageScale = mState.scaleCache[key] || null;
-    renderMeasureUI();
-
-    if (!s.supabase || !s.isOnline) return;
-
-    await flushBlueprintMeasureQueue(false);
-    if (hasQueuedScaleForKey(key)) return;
-
-    try {
-      const { data, error } = await s.supabase
-        .from(SCALES_TABLE)
-        .select('doc_id, page_number, scale_label, calibration_mode, width_ft, height_ft, calibrated_by, updated_at')
-        .eq('doc_id', s.activeDoc.docId)
-        .eq('page_number', Number(s.activePage) || 1)
-        .maybeSingle();
-
-      if (error) return;
-      if (getDocPageKey(getViewerState()) !== key) return;
-
-      if (data && Number(data.width_ft) > 0 && Number(data.height_ft) > 0) {
-        mState.pageScale = {
-          scale_label: data.scale_label,
-          calibration_mode: data.calibration_mode,
-          width_ft: Number(data.width_ft),
-          height_ft: Number(data.height_ft),
-          calibrated_by: data.calibrated_by || '',
-          updated_at: data.updated_at || ''
-        };
-        mState.scaleCache[key] = mState.pageScale;
-        saveLocalJSON(LOCAL_SCALE_CACHE_KEY, mState.scaleCache);
-      } else {
-        mState.pageScale = null;
-        delete mState.scaleCache[key];
-        saveLocalJSON(LOCAL_SCALE_CACHE_KEY, mState.scaleCache);
-      }
-      renderMeasureUI();
-    } catch {}
-  }
-
-  async function saveScaleForActivePage({ scaleLabel, mode, widthFt, heightFt }) {
-    const s = getViewerState();
-    if (!s?.activeDoc) return false;
-    if (!s.canCalibrate) {
-      toast('Only Supervisors, PMs, and Admins can calibrate sheets.', 'warning');
-      return false;
-    }
-    if (!isFinite(widthFt) || !isFinite(heightFt) || widthFt <= 0 || heightFt <= 0) {
-      toast('Invalid scale calculation. Pick two points farther apart.', 'error');
-      return false;
-    }
-
-    if (mState.pageScale) {
-      const prevBy = mState.pageScale.calibrated_by || 'another user';
-      const prevDate = formatShortDate(mState.pageScale.updated_at);
-      const ok = confirm(
-        `Overwrite existing sheet scale?\n\nCurrent: ${mState.pageScale.scale_label} (set by ${prevBy}${prevDate ? ` on ${prevDate}` : ''})\nNew: ${scaleLabel}\n\nThis updates the shared scale for all users on this sheet.`
-      );
-      if (!ok) return false;
-    }
-
-    const nowIso = new Date().toISOString();
-    const record = {
-      doc_id: s.activeDoc.docId,
-      page_number: Number(s.activePage) || 1,
-      source_path: s.activeDoc.dropboxPath || null,
-      scale_label: scaleLabel,
-      calibration_mode: mode,
-      width_ft: widthFt,
-      height_ft: heightFt,
-      calibrated_by: s.userName || 'Supervisor',
-      updated_at: nowIso
-    };
-
-    const key = getDocPageKey(s);
-    mState.pageScale = {
-      scale_label: record.scale_label,
-      calibration_mode: record.calibration_mode,
-      width_ft: record.width_ft,
-      height_ft: record.height_ft,
-      calibrated_by: record.calibrated_by,
-      updated_at: record.updated_at
-    };
-    mState.scaleCache[key] = mState.pageScale;
-    saveLocalJSON(LOCAL_SCALE_CACHE_KEY, mState.scaleCache);
-
-    let synced = false;
-    const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
-    if (s.supabase && s.isOnline && token) {
+      if (!victimKey) break;
+      const oldProxy = bpState.pdfProxies.get(victimKey);
+      bpState.pdfProxies.delete(victimKey);
       try {
-        const { data: rpcRes, error } = await s.supabase.rpc('act_upsert_blueprint_page_scale', {
-          p_session_token: token,
-          p_row: record
-        });
-        if (error) throw error;
-        if (rpcRes && rpcRes.ok === false) throw new Error(rpcRes.error || 'Failed to save sheet scale');
-        clearQueuedScaleForKey(key);
-        synced = true;
-      } catch (err) {
-        enqueueBlueprintMeasureOp('upsert_scale', key, record);
-        toast(`Scale saved & queued for sync (${err.message})`, 'warning');
+        oldProxy?.destroy?.();
+      } catch {}
+    }
+
+    while (bpState.memoryBlobs.size > maxBlobs) {
+      let victimKey = null;
+      for (const k of bpState.memoryBlobs.keys()) {
+        if (k !== activeId) {
+          victimKey = k;
+          break;
+        }
       }
-    } else {
-      enqueueBlueprintMeasureOp('upsert_scale', key, record);
-    }
-
-    mState.calPoints = [];
-    mState.tool = 'distance';
-    renderMeasureUI();
-
-    if (synced) {
-      toast(`Sheet scale saved (${scaleLabel}) & synced for all users.`, 'success');
-    } else if (!s.isOnline || !token) {
-      toast(`Sheet scale saved offline (${scaleLabel}) — queued to sync when back online.`, 'info');
-    }
-    return true;
-  }
-
-  function sanitizeShapeRow(row) {
-    const pts = Array.isArray(row.points)
-      ? row.points
-          .map((p) => ({ x: Number(p.x), y: Number(p.y) }))
-          .filter((p) => isFinite(p.x) && isFinite(p.y))
-      : [];
-    return {
-      id: String(row.id),
-      type: row.shape_type === 'area' ? 'area' : 'distance',
-      points: pts,
-      closed: Boolean(row.closed),
-      name: String(row.name || ''),
-      saved: true,
-      updatedAt: row.updated_at || ''
-    };
-  }
-
-  function updateLocalSavedCacheForCurrentPage() {
-    const s = getViewerState();
-    const userPageKey = getUserPageKey(s);
-    if (!userPageKey) return;
-    const savedList = mState.shapes
-      .filter((sh) => sh.saved)
-      .map((sh) => ({
-        id: sh.id,
-        shape_type: sh.type,
-        points: sh.points,
-        closed: sh.closed,
-        name: sh.name || '',
-        updated_at: sh.updatedAt || new Date().toISOString()
-      }));
-    if (savedList.length > 0) {
-      mState.savedCache[userPageKey] = savedList;
-    } else {
-      delete mState.savedCache[userPageKey];
-    }
-    saveLocalJSON(LOCAL_MEASURES_CACHE_KEY, mState.savedCache);
-  }
-
-  function mergeSavedShapesIntoState(savedShapes) {
-    const unsaved = mState.shapes.filter((sh) => !sh.saved);
-    const savedIds = new Set(savedShapes.map((sh) => sh.id));
-    const keptUnsaved = unsaved.filter((sh) => !savedIds.has(sh.id));
-    mState.shapes = [...savedShapes, ...keptUnsaved];
-    if (mState.selectedShapeId && !mState.shapes.some((sh) => sh.id === mState.selectedShapeId)) {
-      mState.selectedShapeId = null;
+      if (!victimKey) break;
+      bpState.memoryBlobs.delete(victimKey);
     }
   }
 
-  async function loadUserMeasurementsForActivePage() {
-    const s = getViewerState();
-    const userPageKey = getUserPageKey(s);
-    const isSamePage = userPageKey === mState.currentUserPageKey;
-    mState.currentUserPageKey = userPageKey;
+  async function getDocumentBuffer(docMeta) {
+    if (!docMeta || !docMeta.docId) return null;
+    if (bpState.memoryBlobs.has(docMeta.docId)) {
+      const existing = bpState.memoryBlobs.get(docMeta.docId);
+      touchLruMap(bpState.memoryBlobs, docMeta.docId, existing);
+      return existing;
+    }
+    const cached = await ProDrawOfflineDB.getBlob(docMeta.docId);
+    if (cached) {
+      touchLruMap(bpState.memoryBlobs, docMeta.docId, cached);
+      evictPdfMemoryCaches(docMeta.docId);
+      return cached;
+    }
+    if (docMeta.source === 'dropbox' && docMeta.dropboxPath) {
+      if (!isAppOnline()) {
+        throw new Error(`"${docMeta.name}" is not saved offline on this device.`);
+      }
+      const buf = await DropboxProxy.downloadFile(docMeta.dropboxPath);
+      touchLruMap(bpState.memoryBlobs, docMeta.docId, buf);
+      evictPdfMemoryCaches(docMeta.docId);
+      return buf;
+    }
+    throw new Error(`Unable to load PDF binary for "${docMeta.name}".`);
+  }
 
-    if (!userPageKey) {
-      mState.shapes = [];
-      mState.activeShapeId = null;
-      mState.selectedShapeId = null;
-      renderMeasureUI();
+  async function getOrLoadPdfProxy(docId) {
+    if (bpState.pdfProxies.has(docId)) {
+      const existing = bpState.pdfProxies.get(docId);
+      touchLruMap(bpState.pdfProxies, docId, existing);
+      return existing;
+    }
+    const meta = bpState.projectFiles.get(docId) || bpState.offlineSets.get(docId);
+    if (!meta) throw new Error('Drawing metadata not found.');
+    if (!window.pdfjsLib) throw new Error('PDF.js engine is not loaded.');
+
+    const buf = await getDocumentBuffer(meta);
+    if (!buf) throw new Error(`Could not retrieve PDF data for "${meta.name}".`);
+
+    const loadingTask = window.pdfjsLib.getDocument({ data: buf.slice(0) });
+    const proxy = await loadingTask.promise;
+    meta.numPages = proxy.numPages || 1;
+    touchLruMap(bpState.pdfProxies, docId, proxy);
+    evictPdfMemoryCaches(docId);
+    return proxy;
+  }
+
+  async function openBlueprintDocument(docId, pageNum = 1, pushHistory = false, linkFallback = null) {
+    const meta = ensureDocMetaRegistered(docId, linkFallback);
+    if (!meta) {
+      notify('Target drawing not found.', 'error');
       return;
     }
-
-    if (!isSamePage) {
-      mState.shapes = [];
-      mState.activeShapeId = null;
-      mState.selectedShapeId = null;
-      mState.totalsDropdownOpen = false;
-    }
-
-    const cachedRows = mState.savedCache[userPageKey];
-    if (Array.isArray(cachedRows) && cachedRows.length > 0) {
-      mergeSavedShapesIntoState(cachedRows.map(sanitizeShapeRow));
-      renderMeasureUI();
-    }
-
-    if (!s.supabase || !s.isOnline) return;
-
-    await flushBlueprintMeasureQueue(false);
-
-    try {
-      const userId = getCurrentUserId();
-      const { data, error } = await s.supabase
-        .from(USER_MEASURES_TABLE)
-        .select('id, shape_type, points, closed, name, updated_at')
-        .eq('user_id', userId)
-        .eq('doc_id', s.activeDoc.docId)
-        .eq('page_number', Number(s.activePage) || 1)
-        .order('updated_at', { ascending: true });
-
-      if (error) return;
-      if (getUserPageKey(getViewerState()) !== userPageKey) return;
-
-      const remoteShapes = applyQueuedMeasurementsToRemote(userPageKey, (data || []).map(sanitizeShapeRow));
-      mergeSavedShapesIntoState(remoteShapes);
-      updateLocalSavedCacheForCurrentPage();
-      renderMeasureUI();
-    } catch {}
-  }
-
-  async function saveShapesToSupabase(shapesToSave, { silent = false } = {}) {
-    const s = getViewerState();
-    if (!s?.activeDoc) return false;
-    const valid = shapesToSave.filter(isMeasurableShape);
-    if (valid.length === 0) {
-      if (!silent) toast('Finish placing at least one measurement before saving.', 'warning');
-      return false;
-    }
-
-    const userId = getCurrentUserId();
-    const nowIso = new Date().toISOString();
-    const rows = valid.map((sh) => ({
-      id: sh.id,
-      user_id: userId,
-      user_name: s.userName || 'User',
-      doc_id: s.activeDoc.docId,
-      page_number: Number(s.activePage) || 1,
-      source_path: s.activeDoc.dropboxPath || null,
-      name: String(sh.name || '').trim(),
-      shape_type: sh.type,
-      points: sh.points,
-      closed: Boolean(sh.closed),
-      updated_at: nowIso
-    }));
-
-    valid.forEach((sh) => {
-      sh.saved = true;
-      sh.updatedAt = nowIso;
-      if (mState.activeShapeId === sh.id) {
-        mState.activeShapeId = null;
-      }
-    });
-    updateLocalSavedCacheForCurrentPage();
-    renderMeasureUI();
-
-    const userPageKey = getUserPageKey(s);
-    const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
-    if (!s.supabase || !s.isOnline || !token) {
-      enqueueBlueprintMeasureOp('upsert_measurements', userPageKey, rows);
-      if (!silent) toast('Saved offline — queued to sync when back online.', 'info');
-      return true;
-    }
-
-    try {
-      mState.isSaving = true;
-      const { data: rpcRes, error } = await s.supabase.rpc('act_upsert_blueprint_measurements', {
-        p_session_token: token,
-        p_rows: rows
+    if (pushHistory && bpState.activeDoc) {
+      bpState.historyStack.push({
+        doc: bpState.activeDoc,
+        page: bpState.activePage,
+        zoom: bpState.zoom,
+        panX: bpState.panX,
+        panY: bpState.panY
       });
-      if (error) throw error;
-      if (rpcRes && rpcRes.ok === false) throw new Error(rpcRes.error || 'Failed to save measurements');
-      clearQueuedMeasurementIds(rows.map((r) => r.id));
-      if (!silent) {
-        toast(
-          valid.length === 1
-            ? 'Measurement saved to your account.'
-            : `Saved ${valid.length} measurements to your account.`,
-          'success'
-        );
-      }
-      return true;
+    }
+
+    if (bpState.activeDetailRenderTask) {
+      try { bpState.activeDetailRenderTask.cancel(); } catch {}
+      bpState.activeDetailRenderTask = null;
+    }
+    const detailCanvas = document.getElementById('bpPdfDetailCanvas');
+    if (detailCanvas) {
+      detailCanvas.classList.add('hidden');
+      releaseBpCanvas(detailCanvas);
+    }
+
+    const busy = document.getElementById('bpPdfBusyIndicator');
+    const busyText = document.getElementById('bpPdfBusyText');
+    if (busyText) busyText.textContent = `Opening ${meta.name}...`;
+    busy?.classList.remove('hidden');
+
+    let openedOk = false;
+    try {
+      const [proxy] = await Promise.all([
+        getOrLoadPdfProxy(meta.docId),
+        syncDocOverlays(meta.docId)
+      ]);
+      bpState.activeDoc = meta;
+      bpState.activePage = Math.min(Math.max(1, Number(pageNum) || 1), proxy.numPages || 1);
+      await renderActivePageBase(true);
+      updateViewerHeaderBar();
+      openedOk = true;
     } catch (err) {
-      enqueueBlueprintMeasureOp('upsert_measurements', userPageKey, rows);
-      if (!silent) toast(`Saved locally & queued for sync (${err.message})`, 'warning');
-      return false;
+      notify(`Error opening PDF: ${err.message}`, 'error');
     } finally {
-      mState.isSaving = false;
-      renderTopTotalsDropdown();
-    }
-  }
-
-  async function deleteShapeById(shapeId, { skipConfirm = false } = {}) {
-    const shape = mState.shapes.find((sh) => sh.id === shapeId);
-    if (!shape) return;
-
-    if (!skipConfirm) {
-      const idx = mState.shapes.indexOf(shape);
-      const summary = getShapeSummary(shape, idx, mState.pageScale);
-      const msg = shape.saved
-        ? `Delete saved measurement "${summary.title}" (${summary.primaryTotal}) from your account across all devices?`
-        : `Delete measurement "${summary.title}" (${summary.primaryTotal})?`;
-      if (!confirm(msg)) return;
-    }
-
-    const wasSaved = Boolean(shape.saved);
-    mState.shapes = mState.shapes.filter((sh) => sh.id !== shapeId);
-    if (mState.activeShapeId === shapeId) mState.activeShapeId = null;
-    if (mState.selectedShapeId === shapeId) mState.selectedShapeId = null;
-    updateLocalSavedCacheForCurrentPage();
-    renderMeasureUI();
-
-    if (wasSaved) {
-      const s = getViewerState();
-      const userPageKey = getUserPageKey(s);
-      const userId = getCurrentUserId();
-      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
-      if (s?.supabase && s.isOnline && token) {
-        try {
-          const { data: rpcRes, error } = await s.supabase.rpc('act_delete_blueprint_measurements', {
-            p_session_token: token,
-            p_ids: [shapeId],
-            p_user_id: userId
-          });
-          if (error) throw error;
-          if (rpcRes && rpcRes.ok === false) throw new Error(rpcRes.error || 'Failed to delete measurement');
-          clearQueuedMeasurementIds([shapeId]);
-          toast('Saved measurement deleted.', 'info');
-        } catch (err) {
-          enqueueBlueprintMeasureOp('delete_measurements', userPageKey, { ids: [shapeId], userId });
-          toast(`Removed locally — delete queued for sync (${err.message})`, 'warning');
-        }
-      } else {
-        enqueueBlueprintMeasureOp('delete_measurements', userPageKey, { ids: [shapeId], userId });
-        toast('Removed offline — delete queued for sync.', 'info');
+      if (!bpState.isScanningNow) {
+        busy?.classList.add('hidden');
       }
     }
-  }
 
-  // =========================================================================
-  // 4. CLEAN TOOLBAR OVERFLOW (⋯ POPOVER), EMPTY-STATE HIDE & FULLSCREEN
-  // =========================================================================
-  function tagBlueprintTopChrome() {
-    const view = document.getElementById('viewBlueprints');
-    const viewport = document.getElementById('bpCanvasViewport');
-    if (!view || !viewport) return;
-
-    let el = viewport;
-    while (el && el !== view) {
-      let prev = el.previousElementSibling;
-      while (prev) {
-        prev.classList.add('bp-fs-chrome');
-        prev = prev.previousElementSibling;
-      }
-      el = el.parentElement;
+    if (openedOk && isAppOnline()) {
+      scanActivePageForCallouts({ isManualRescan: false }).catch(() => {});
     }
   }
 
-  function findActionToolbarRow() {
-    const measureBtn = document.getElementById('bpToggleMeasureBtn');
-    if (measureBtn?.parentElement) return measureBtn.parentElement;
+  async function renderActivePageBase(shouldFit = true) {
+    const stage = document.getElementById('bpDrawingStage');
+    const emptyEl = document.getElementById('bpEmptyViewportState');
+    const baseCanvas = document.getElementById('bpPdfBaseCanvas');
+    const detailCanvas = document.getElementById('bpPdfDetailCanvas');
 
-    const anchor =
-      document.getElementById('bpToggleAddLinkBtn') ||
-      document.getElementById('bpSaveOfflineBtn');
-    if (anchor?.parentElement && anchor.parentElement.id !== 'bpToolsPopoverMenu') {
-      return anchor.parentElement;
-    }
-
-    const fitBtn = document.getElementById('bpZoomFitBtn');
-    if (!fitBtn) return null;
-    const p = fitBtn.parentElement;
-    if (p && p.parentElement && p.parentElement.querySelector('#bpToggleAddLinkBtn, #bpSaveOfflineBtn')) {
-      return p.parentElement;
-    }
-    return p;
-  }
-
-  function ensureToolsPopover() {
-    let pop = document.getElementById('bpToolsPopoverMenu');
-    if (pop) return pop;
-
-    pop = document.createElement('div');
-    pop.id = 'bpToolsPopoverMenu';
-    pop.setAttribute('data-bp-measure-ui', '1');
-    pop.className = 'hidden';
-
-    pop.addEventListener('click', (e) => {
-      if (e.target.closest('button')) {
-        setTimeout(() => {
-          closeToolsPopover();
-          updateToolsButtonIndicator();
-        }, 60);
-      }
-    });
-
-    document.body.appendChild(pop);
-    return pop;
-  }
-
-  function openToolsPopover() {
-    const pop = ensureToolsPopover();
-    const btn = document.getElementById('bpToolsMenuBtn');
-    if (!btn) return;
-
-    const rect = btn.getBoundingClientRect();
-    pop.style.top = `${Math.round(rect.bottom + 6)}px`;
-    pop.style.right = `${Math.max(8, Math.round(window.innerWidth - rect.right))}px`;
-    pop.classList.remove('hidden');
-    mState.toolsPopoverOpen = true;
-    btn.setAttribute('aria-expanded', 'true');
-  }
-
-  function closeToolsPopover() {
-    const pop = document.getElementById('bpToolsPopoverMenu');
-    if (pop) pop.classList.add('hidden');
-    mState.toolsPopoverOpen = false;
-    document.getElementById('bpToolsMenuBtn')?.setAttribute('aria-expanded', 'false');
-  }
-
-  function updateToolsButtonIndicator() {
-    const dot = document.getElementById('bpToolsActiveDot');
-    const pop = document.getElementById('bpToolsPopoverMenu');
-    const menuBtn = document.getElementById('bpToolsMenuBtn');
-    if (!pop || !menuBtn) return;
-
-    const hasVisibleTool = Array.from(pop.children).some((el) => !el.classList.contains('hidden'));
-    menuBtn.classList.toggle('hidden', !hasVisibleTool);
-
-    if (!dot) return;
-    const addLinkBtn = document.getElementById('bpToggleAddLinkBtn');
-    const addLinkActive = Boolean(
-      addLinkBtn &&
-        !addLinkBtn.classList.contains('hidden') &&
-        /(bg-amber-500|bg-amber-400|bg-sky-500|bg-emerald-500|bg-indigo-500)(?!\/)/.test(addLinkBtn.className || '')
-    );
-    dot.classList.toggle('hidden', !addLinkActive);
-  }
-
-  function organizeToolbarOverflow() {
-    const actionRow = findActionToolbarRow();
-    if (!actionRow) return;
-    actionRow.classList.add('bp-action-row');
-
-    const pop = ensureToolsPopover();
-
-    let toolsBtn = document.getElementById('bpToolsMenuBtn');
-    if (!toolsBtn) {
-      toolsBtn = document.createElement('button');
-      toolsBtn.id = 'bpToolsMenuBtn';
-      toolsBtn.type = 'button';
-      toolsBtn.title = 'More Blueprint Tools';
-      toolsBtn.setAttribute('aria-haspopup', 'true');
-      toolsBtn.setAttribute('aria-expanded', 'false');
-      toolsBtn.className =
-        'relative h-8 px-2.5 rounded-lg text-xs font-extrabold bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-600/80 flex items-center justify-center gap-1 transition shrink-0';
-      toolsBtn.innerHTML = `
-        <span class="tracking-widest leading-none">⋯</span>
-        <span id="bpToolsActiveDot" class="hidden w-2 h-2 rounded-full bg-amber-400"></span>
-      `;
-      toolsBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        if (mState.toolsPopoverOpen) closeToolsPopover();
-        else openToolsPopover();
-      });
-      actionRow.appendChild(toolsBtn);
-    }
-
-    const fitBtn = document.getElementById('bpZoomFitBtn');
-    let zoomChild = null;
-    if (fitBtn) {
-      let cur = fitBtn;
-      while (cur && cur.parentElement !== actionRow) cur = cur.parentElement;
-      if (cur && cur.parentElement === actionRow) zoomChild = cur;
-    }
-
-    const coreIds = new Set(['bpToggleMeasureBtn', 'bpToggleFullscreenBtn', 'bpToolsMenuBtn']);
-
-    Array.from(actionRow.children).forEach((child) => {
-      if (child === zoomChild) return;
-      if (coreIds.has(child.id)) return;
-      if (!zoomChild && /zoom|fit/i.test(child.id || '')) return;
-      pop.appendChild(child);
-    });
-
-    const measureBtn = document.getElementById('bpToggleMeasureBtn');
-    const fsBtn = document.getElementById('bpToggleFullscreenBtn');
-    if (measureBtn) actionRow.appendChild(measureBtn);
-    if (fsBtn) actionRow.appendChild(fsBtn);
-    actionRow.appendChild(toolsBtn);
-
-    updateToolsButtonIndicator();
-  }
-
-  function syncToolbarEmptyState() {
-    const actionRow = findActionToolbarRow();
-    if (!actionRow) return;
-
-    const s = getViewerState();
-    const hasDoc = Boolean(s?.activeDoc);
-    actionRow.classList.toggle('bp-action-row-empty', !hasDoc);
-
-    if (!hasDoc) {
-      closeToolsPopover();
-      if (mState.fullscreen) setFullscreen(false);
-    } else {
-      organizeToolbarOverflow();
-    }
-  }
-
-  function setFullscreen(enabled) {
-    const next = Boolean(enabled);
-    if (next) {
-      closeToolsPopover();
-      tagBlueprintTopChrome();
-    }
-    mState.fullscreen = next;
-    document.body.classList.toggle('bp-focus-fullscreen', next);
-    renderFullscreenControls();
-    setTimeout(() => window.dispatchEvent(new Event('resize')), 40);
-  }
-
-  function renderFullscreenControls() {
-    const fsToolbarBtn = document.getElementById('bpToggleFullscreenBtn');
-    if (fsToolbarBtn) {
-      fsToolbarBtn.className = mState.fullscreen
-        ? 'h-8 px-2.5 rounded-lg text-xs font-extrabold bg-sky-500 text-slate-950 border border-sky-400 flex items-center gap-1 transition shrink-0'
-        : 'h-8 px-2.5 rounded-lg text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-600/80 flex items-center gap-1 transition shrink-0';
-    }
-
-    const floatBar = document.getElementById('bpFullscreenFloatBar');
-    if (!floatBar) return;
-
-    if (!mState.fullscreen) {
-      floatBar.classList.add('hidden');
+    if (!bpState.activeDoc) {
+      stage?.classList.add('hidden');
+      emptyEl?.classList.remove('hidden');
+      if (detailCanvas) releaseBpCanvas(detailCanvas);
+      updateViewerHeaderBar();
       return;
     }
 
-    floatBar.classList.remove('hidden');
-    floatBar.innerHTML = `
-      <button id="bpFsQuickMeasureBtn" type="button" title="Toggle Measure Mode"
-        class="h-8 px-2.5 rounded-lg text-xs font-extrabold border shadow-lg flex items-center gap-1 transition ${
-          mState.active
-            ? 'bg-emerald-500 text-slate-950 border-emerald-400'
-            : 'bg-slate-900/95 hover:bg-slate-800 text-slate-100 border-slate-700'
-        }">
-        <span>📐</span><span>Measure</span>
-      </button>
-      <button id="bpFsExitBtn" type="button" title="Exit Fullscreen"
-        class="h-8 px-2.5 rounded-lg bg-slate-900/95 hover:bg-slate-800 border border-slate-700 text-xs font-bold text-slate-100 shadow-lg flex items-center gap-1">
-        <span>⤡</span><span>Exit</span>
-      </button>
-    `;
-
-    document.getElementById('bpFsQuickMeasureBtn').onclick = () => setMeasureActive(!mState.active);
-    document.getElementById('bpFsExitBtn').onclick = () => setFullscreen(false);
-  }
-
-  // =========================================================================
-  // 5. DOM INJECTION & RESPONSIVE STYLING
-  // =========================================================================
-  function injectStyles() {
-    let style = document.getElementById('bpMeasureStyles');
-    if (!style) {
-      style = document.createElement('style');
-      style.id = 'bpMeasureStyles';
-      document.head.appendChild(style);
+    stage?.classList.remove('hidden');
+    emptyEl?.classList.add('hidden');
+    if (detailCanvas) {
+      detailCanvas.classList.add('hidden');
+      releaseBpCanvas(detailCanvas);
     }
-    style.textContent = `
-      #viewBlueprints.bp-measure-active #bpCalloutOverlayLayer {
-        pointer-events: none !important;
-      }
-      #viewBlueprints.bp-measure-active #bpCanvasViewport,
-      #viewBlueprints.bp-measure-active #bpCanvasViewport.cursor-grab,
-      #viewBlueprints.bp-measure-active #bpCanvasViewport.cursor-grabbing,
-      #viewBlueprints.bp-measure-active #bpDrawingStage {
-        cursor: crosshair !important;
-      }
-      #viewBlueprints.bp-measure-active [data-bp-measure-ui] {
-        cursor: default !important;
-      }
-      #viewBlueprints.bp-measure-active [data-bp-measure-ui] button {
-        cursor: pointer !important;
-      }
-      #viewBlueprints.bp-measure-active [data-bp-measure-ui] input {
-        cursor: text !important;
-      }
-
-      /* Clean Blueprints Action Bar (No horizontal overflow + Hidden when empty) */
-      .bp-action-row {
-        display: flex !important;
-        flex-wrap: nowrap !important;
-        align-items: center !important;
-        gap: 6px !important;
-        overflow: visible !important;
-      }
-      .bp-action-row #bpToggleMeasureBtn {
-        margin-left: auto !important;
-      }
-      .bp-action-row.bp-action-row-empty {
-        display: none !important;
-      }
-
-      /* Secondary Tools Popover */
-      #bpToolsPopoverMenu {
-        position: fixed;
-        z-index: 88;
-        width: 244px;
-        max-width: calc(100vw - 16px);
-        padding: 6px;
-        border-radius: 10px;
-        background-color: #0f172a;
-        border: 1px solid #334155;
-        box-shadow: 0 14px 34px rgba(0, 0, 0, 0.6);
-        display: flex;
-        flex-direction: column;
-        gap: 6px;
-      }
-      #bpToolsPopoverMenu.hidden {
-        display: none !important;
-      }
-      #bpToolsPopoverMenu > *:not(.hidden) {
-        width: 100% !important;
-        display: flex !important;
-        align-items: center !important;
-        justify-content: flex-start !important;
-        gap: 8px !important;
-        padding: 8px 10px !important;
-        border-radius: 6px !important;
-        font-size: 12px !important;
-        text-align: left !important;
-        margin: 0 !important;
-      }
-      html.act-light #bpToolsPopoverMenu {
-        background-color: #ffffff !important;
-        border-color: #94a3b8 !important;
-        box-shadow: 0 12px 28px rgba(15, 23, 42, 0.18) !important;
-      }
-
-      #bpMeasureStageLayer {
-        position: absolute;
-        inset: 0;
-        pointer-events: none;
-        z-index: 30;
-        --bp-inv-zoom: 1;
-      }
-      #bpMeasureSvg {
-        position: absolute;
-        inset: 0;
-        width: 100%;
-        height: 100%;
-        overflow: visible;
-        pointer-events: none;
-      }
-      .bp-m-handle {
-        position: absolute;
-        width: 30px;
-        height: 30px;
-        transform: translate(-50%, -50%) scale(var(--bp-inv-zoom, 1));
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        cursor: move;
-        pointer-events: auto;
-        touch-action: none;
-        z-index: 35;
-      }
-      .bp-m-handle.is-dimmed {
-        opacity: 0.25;
-      }
-      .bp-m-handle.is-close-target {
-        cursor: pointer !important;
-        z-index: 38;
-      }
-      .bp-m-handle.is-dragging {
-        cursor: crosshair !important;
-      }
-      .bp-m-handle-dot {
-        width: 11px;
-        height: 11px;
-        border-radius: 9999px;
-        border: 2px solid #ffffff;
-        box-shadow: 0 1px 4px rgba(0, 0, 0, 0.75);
-        transition: transform 120ms ease;
-      }
-      .bp-m-handle.is-highlighted .bp-m-handle-dot {
-        width: 13px;
-        height: 13px;
-        box-shadow: 0 0 0 4px rgba(251, 191, 36, 0.45), 0 1px 6px rgba(0, 0, 0, 0.85);
-      }
-      .bp-m-handle.is-close-target .bp-m-handle-dot {
-        width: 14px;
-        height: 14px;
-        box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.45), 0 1px 6px rgba(0, 0, 0, 0.85);
-      }
-      .bp-m-handle.is-close-target:hover .bp-m-handle-dot {
-        transform: scale(1.2);
-      }
-      .bp-m-handle.is-dragging .bp-m-handle-dot {
-        width: 15px;
-        height: 15px;
-        box-shadow: 0 0 0 6px rgba(16, 185, 129, 0.35), 0 1px 6px rgba(0,0,0,0.8);
-      }
-      .bp-m-label {
-        position: absolute;
-        transform: translate(-50%, -50%) scale(var(--bp-inv-zoom, 1));
-        padding: 2px 7px;
-        border-radius: 9999px;
-        font-size: 11px;
-        font-weight: 800;
-        line-height: 1.25;
-        white-space: nowrap;
-        pointer-events: none;
-        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.55);
-        z-index: 32;
-      }
-      .bp-m-label.is-highlighted {
-        z-index: 36;
-        padding: 3px 9px;
-        font-size: 12px;
-        box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.45), 0 3px 10px rgba(0, 0, 0, 0.75);
-      }
-
-      /* Fullscreen Focus Mode */
-      body.bp-focus-fullscreen > header {
-        display: none !important;
-      }
-      body.bp-focus-fullscreen #viewBlueprints {
-        top: 0 !important;
-        height: 100dvh !important;
-        max-height: 100dvh !important;
-      }
-      body.bp-focus-fullscreen .bp-fs-chrome {
-        display: none !important;
-      }
-      body.bp-focus-fullscreen #bpMeasureTotalsWrap .bp-totals-trigger-row {
-        max-width: calc(100vw - 188px) !important;
-      }
-      body.bp-focus-fullscreen #bpMeasureTopBanner {
-        top: 46px !important;
-      }
-
-      /* Collapsed Measure Dock Pill (Portrait & Landscape) */
-      #bpMeasureDock.is-collapsed {
-        left: auto !important;
-        right: 10px !important;
-        bottom: 10px !important;
-        transform: none !important;
-        width: auto !important;
-        max-width: calc(100% - 20px) !important;
-        padding: 6px 10px !important;
-        border-radius: 10px !important;
-      }
-
-      /* Phone Landscape Single-Row Measure Bar */
-      @media (orientation: landscape) and (max-height: 540px) {
-        #bpMeasureDock:not(.is-collapsed) {
-          left: 8px !important;
-          right: 8px !important;
-          bottom: 6px !important;
-          transform: none !important;
-          width: auto !important;
-          max-width: none !important;
-          padding: 5px 8px !important;
-          border-radius: 10px !important;
-          display: flex !important;
-          flex-direction: row !important;
-          align-items: center !important;
-          gap: 6px !important;
-          overflow-x: auto !important;
-          scrollbar-width: none;
-        }
-        #bpMeasureDock:not(.is-collapsed)::-webkit-scrollbar {
-          display: none;
-        }
-        #bpMeasureDock:not(.is-collapsed) > * {
-          margin-top: 0 !important;
-        }
-        #bpMeasureDock:not(.is-collapsed) .bp-mdock-header,
-        #bpMeasureDock:not(.is-collapsed) .bp-mdock-tools {
-          display: contents !important;
-        }
-        #bpMeasureDock:not(.is-collapsed) .bp-mdock-scale-info,
-        #bpMeasureDock:not(.is-collapsed) .bp-mdock-note,
-        #bpMeasureDock:not(.is-collapsed) .bp-mdock-eyebrow,
-        #bpMeasureDock:not(.is-collapsed) .bp-mdock-tool-lbl,
-        #bpMeasureDock:not(.is-collapsed) .bp-mdock-clear-extra,
-        #bpMeasureDock:not(.is-collapsed) .bp-mdock-land-full {
-          display: none !important;
-        }
-        #bpMeasureDock:not(.is-collapsed) .bp-mdock-land-short {
-          display: inline !important;
-        }
-        #bpMeasureDock:not(.is-collapsed) .bp-mdock-tools-left {
-          order: 1;
-          flex-shrink: 0;
-          gap: 4px !important;
-        }
-        #bpMeasureDock:not(.is-collapsed) .bp-mdock-readout {
-          order: 2;
-          flex: 1 1 auto;
-          min-width: 140px;
-          padding: 4px 8px !important;
-          border-radius: 6px !important;
-        }
-        #bpMeasureDock:not(.is-collapsed) .bp-mdock-readout-val {
-          font-size: 13px !important;
-          line-height: 1.2 !important;
-          white-space: nowrap;
-        }
-        #bpMeasureDock:not(.is-collapsed) .bp-mdock-tools-right {
-          order: 3;
-          flex-shrink: 0;
-          gap: 4px !important;
-        }
-        #bpMeasureDock:not(.is-collapsed) .bp-mdock-header-actions {
-          order: 4;
-          flex-shrink: 0;
-          gap: 4px !important;
-        }
-        #bpMeasureDock:not(.is-collapsed) button {
-          padding-top: 5px !important;
-          padding-bottom: 5px !important;
-          padding-left: 8px !important;
-          padding-right: 8px !important;
-          border-radius: 6px !important;
-          font-size: 11px !important;
-        }
-        #bpMeasureTotalsWrap {
-          top: 6px !important;
-          left: 8px !important;
-          right: 8px !important;
-          max-width: 380px !important;
-        }
-        #bpMeasureTotalsWrap #bpTotalsToggleBtn {
-          padding: 0 10px !important;
-          font-size: 11px !important;
-          border-radius: 6px !important;
-        }
-        #bpMeasureTotalsWrap .bp-totals-scroll {
-          max-height: 46dvh !important;
-        }
-        #bpMeasureTopBanner {
-          top: 6px !important;
-          padding: 5px 10px !important;
-          font-size: 11px !important;
-        }
-        body.bp-focus-fullscreen #bpMeasureTopBanner {
-          top: 44px !important;
-        }
-      }
-    `;
-  }
-
-  function ensureToolbarButtons() {
-    const actionRow = findActionToolbarRow();
-    if (!actionRow) return;
-
-    if (!document.getElementById('bpToggleMeasureBtn')) {
-      const btn = document.createElement('button');
-      btn.id = 'bpToggleMeasureBtn';
-      btn.type = 'button';
-      btn.className =
-        'h-8 px-2.5 rounded-lg text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-600/80 flex items-center gap-1 transition shrink-0';
-      btn.title = 'Measure Distance & Area';
-      btn.innerHTML = `<span>📐</span><span>Measure</span>`;
-      btn.addEventListener('click', () => {
-        const s = getViewerState();
-        if (!s?.activeDoc) {
-          toast('Open a blueprint first to measure.', 'info');
-          return;
-        }
-        closeToolsPopover();
-        setMeasureActive(!mState.active);
-      });
-      actionRow.appendChild(btn);
+    if (bpState.activeDetailRenderTask) {
+      try { bpState.activeDetailRenderTask.cancel(); } catch {}
+      bpState.activeDetailRenderTask = null;
     }
 
-    if (!document.getElementById('bpToggleFullscreenBtn')) {
-      const fsBtn = document.createElement('button');
-      fsBtn.id = 'bpToggleFullscreenBtn';
-      fsBtn.type = 'button';
-      fsBtn.className =
-        'h-8 px-2.5 rounded-lg text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-600/80 flex items-center gap-1 transition shrink-0';
-      fsBtn.title = 'Fullscreen Drawing View';
-      fsBtn.innerHTML = `<span>⛶</span><span>Full</span>`;
-      fsBtn.addEventListener('click', () => {
-        const s = getViewerState();
-        if (!s?.activeDoc) {
-          toast('Open a blueprint first.', 'info');
-          return;
-        }
-        setFullscreen(!mState.fullscreen);
-      });
-      actionRow.appendChild(fsBtn);
+    const serial = ++bpState.renderSerial;
+    const proxy = await getOrLoadPdfProxy(bpState.activeDoc.docId);
+    if (serial !== bpState.renderSerial) return;
+
+    const page = await proxy.getPage(bpState.activePage);
+    if (serial !== bpState.renderSerial) return;
+
+    const unscaled = page.getViewport({ scale: 1 });
+    bpState.stageW = unscaled.width;
+    bpState.stageH = unscaled.height;
+
+    stage.style.width = `${bpState.stageW}px`;
+    stage.style.height = `${bpState.stageH}px`;
+
+    if (shouldFit) fitViewport('page');
+    else applyStageTransform();
+
+    const mobile = isMobileBlueprintViewport();
+    const dpr = Math.min(window.devicePixelRatio || 1, mobile ? 1.5 : 2);
+    const maxSide = mobile ? 2048 : 3072;
+    const maxPixels = mobile ? 4200000 : 9500000;
+    const sideCapScale = maxSide / Math.max(1, Math.max(bpState.stageW, bpState.stageH));
+    const pixelCapScale = Math.sqrt(maxPixels / Math.max(1, bpState.stageW * bpState.stageH));
+    const targetScale = Math.min(
+      dpr * bpState.qualityMultiplier * (mobile ? 1.25 : 1.5),
+      sideCapScale,
+      pixelCapScale
+    );
+    const vp = page.getViewport({ scale: Math.max(0.75, targetScale) });
+
+    baseCanvas.width = Math.max(1, Math.floor(vp.width));
+    baseCanvas.height = Math.max(1, Math.floor(vp.height));
+    baseCanvas.style.width = `${bpState.stageW}px`;
+    baseCanvas.style.height = `${bpState.stageH}px`;
+
+    if (bpState.activeBaseRenderTask) {
+      try { bpState.activeBaseRenderTask.cancel(); } catch {}
     }
 
-    organizeToolbarOverflow();
-  }
+    const ctx = baseCanvas.getContext('2d', { alpha: false });
+    const renderTask = page.render({ canvasContext: ctx, viewport: vp });
+    bpState.activeBaseRenderTask = renderTask;
 
-  function ensureStageLayer() {
-    const stage = document.getElementById('bpDrawingStage');
-    if (!stage) return null;
-
-    let layer = document.getElementById('bpMeasureStageLayer');
-    if (!layer) {
-      layer = document.createElement('div');
-      layer.id = 'bpMeasureStageLayer';
-      layer.innerHTML = `<svg id="bpMeasureSvg"></svg><div id="bpMeasureHtmlLayer"></div>`;
-      stage.appendChild(layer);
+    try {
+      await renderTask.promise;
+    } catch (err) {
+      if (err?.name !== 'RenderingCancelledException') throw err;
+      return;
+    } finally {
+      if (bpState.activeBaseRenderTask === renderTask) {
+        bpState.activeBaseRenderTask = null;
+      }
     }
-    return layer;
+
+    renderCalloutOverlays();
+    window.ACTBlueprintMeasure?.onPageRendered?.();
+    updateViewerHeaderBar();
+    scheduleViewportDetailRender();
   }
 
-  function ensureFloatingDock() {
+  function scheduleViewportDetailRender() {
+    clearTimeout(bpState.detailDebounceTimer);
+    if (!bpState.activeDoc || bpState.zoom <= 1.05 || !bpState.isOpen) {
+      const dc = document.getElementById('bpPdfDetailCanvas');
+      if (dc) {
+        dc.classList.add('hidden');
+        releaseBpCanvas(dc);
+      }
+      return;
+    }
+    const delay = isMobileBlueprintViewport() ? 180 : 120;
+    bpState.detailDebounceTimer = setTimeout(() => renderViewportDetailOverlay(), delay);
+  }
+
+  async function renderViewportDetailOverlay() {
+    if (!bpState.activeDoc || bpState.zoom <= 1.05 || bpState.isInteracting || !bpState.isOpen) return;
     const viewport = document.getElementById('bpCanvasViewport');
+    const detailCanvas = document.getElementById('bpPdfDetailCanvas');
+    if (!viewport || !detailCanvas) return;
+
+    if (bpState.activeDetailRenderTask) {
+      try { bpState.activeDetailRenderTask.cancel(); } catch {}
+      bpState.activeDetailRenderTask = null;
+    }
+
+    const serial = ++bpState.detailRenderSerial;
+    const proxy = await getOrLoadPdfProxy(bpState.activeDoc.docId);
+    const page = await proxy.getPage(bpState.activePage);
+    if (serial !== bpState.detailRenderSerial) return;
+
+    const vw = viewport.clientWidth;
+    const vh = viewport.clientHeight;
+    const mobile = isMobileBlueprintViewport();
+    const margin = mobile ? 0.15 : 0.2;
+
+    const leftStage = Math.max(0, (-bpState.panX / bpState.zoom) - (vw / bpState.zoom) * margin);
+    const topStage = Math.max(0, (-bpState.panY / bpState.zoom) - (vh / bpState.zoom) * margin);
+    const rightStage = Math.min(bpState.stageW, ((-bpState.panX + vw) / bpState.zoom) + (vw / bpState.zoom) * margin);
+    const bottomStage = Math.min(bpState.stageH, ((-bpState.panY + vh) / bpState.zoom) + (vh / bpState.zoom) * margin);
+
+    const cropW = rightStage - leftStage;
+    const cropH = bottomStage - topStage;
+    if (cropW <= 10 || cropH <= 10) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, mobile ? 1.75 : 2);
+    const maxSide = mobile ? 2400 : 3600;
+    const maxPixels = mobile ? 5000000 : 12000000;
+    const effScale = Math.min(
+      bpState.zoom * dpr * bpState.qualityMultiplier,
+      maxSide / Math.max(cropW, cropH),
+      Math.sqrt(maxPixels / Math.max(1, cropW * cropH))
+    );
+    const outW = Math.floor(cropW * effScale);
+    const outH = Math.floor(cropH * effScale);
+    if (outW <= 0 || outH <= 0) return;
+
+    const offscreen = document.createElement('canvas');
+    offscreen.width = outW;
+    offscreen.height = outH;
+
+    const vp = page.getViewport({
+      scale: effScale,
+      offsetX: -leftStage * effScale,
+      offsetY: -topStage * effScale
+    });
+
+    const task = page.render({ canvasContext: offscreen.getContext('2d', { alpha: false }), viewport: vp });
+    bpState.activeDetailRenderTask = task;
+
+    try {
+      await task.promise;
+      if (serial !== bpState.detailRenderSerial) return;
+
+      detailCanvas.width = outW;
+      detailCanvas.height = outH;
+      detailCanvas.style.left = `${leftStage}px`;
+      detailCanvas.style.top = `${topStage}px`;
+      detailCanvas.style.width = `${cropW}px`;
+      detailCanvas.style.height = `${cropH}px`;
+      detailCanvas.getContext('2d').drawImage(offscreen, 0, 0);
+      detailCanvas.classList.remove('hidden');
+    } catch {
+      return;
+    } finally {
+      if (bpState.activeDetailRenderTask === task) {
+        bpState.activeDetailRenderTask = null;
+      }
+      releaseBpCanvas(offscreen);
+    }
+  }
+
+  function fitViewport(mode = 'page') {
+    const viewport = document.getElementById('bpCanvasViewport');
+    if (!viewport || !bpState.stageW || !bpState.stageH) return;
+    const pad = 24;
+    const availW = Math.max(100, viewport.clientWidth - pad * 2);
+    const availH = Math.max(100, viewport.clientHeight - pad * 2);
+    const nextZoom = mode === 'width'
+      ? availW / bpState.stageW
+      : Math.min(availW / bpState.stageW, availH / bpState.stageH);
+    bpState.zoom = Math.min(bpState.maxZoom, Math.max(bpState.minZoom, nextZoom));
+    bpState.panX = (viewport.clientWidth - bpState.stageW * bpState.zoom) / 2;
+    bpState.panY = (viewport.clientHeight - bpState.stageH * bpState.zoom) / 2;
+    applyStageTransform();
+    scheduleViewportDetailRender();
+  }
+
+  function applyStageTransform() {
+    const stage = document.getElementById('bpDrawingStage');
+    if (stage) {
+      stage.style.transform = `translate3d(${bpState.panX}px, ${bpState.panY}px, 0) scale(${bpState.zoom})`;
+      stage.style.setProperty('--bp-inv-zoom', String(1 / Math.max(bpState.zoom || 1, 0.15)));
+    }
+    const zoomLabel = document.getElementById('bpZoomPercentLabel');
+    if (zoomLabel) zoomLabel.textContent = `${Math.round(bpState.zoom * 100)}%`;
+    window.ACTBlueprintMeasure?.onTransformChanged?.(bpState.zoom);
+  }
+
+  function renderCalloutOverlays() {
+    const layer = document.getElementById('bpCalloutOverlayLayer');
+    if (!layer) return;
+    layer.innerHTML = '';
+    if (!bpState.activeDoc) return;
+
+    const pageLinks = bpState.calloutLinks.filter(
+      (l) => l.sourceDocId === bpState.activeDoc.docId && Number(l.sourcePage) === Number(bpState.activePage)
+    );
+
+    pageLinks.forEach((link) => {
+      const badge = document.createElement('div');
+      const colorCls = link.color === 'amber' ? 'bp-callout-amber'
+        : link.color === 'emerald' ? 'bp-callout-emerald'
+        : 'bp-callout-blue';
+      badge.className = `bp-callout-badge ${colorCls}`;
+      badge.style.left = `${(link.x * 100).toFixed(4)}%`;
+      badge.style.top = `${(link.y * 100).toFixed(4)}%`;
+      badge.style.width = `${((link.w || 0.018) * 100).toFixed(4)}%`;
+      badge.style.height = `${((link.h || 0.026) * 100).toFixed(4)}%`;
+      const autoTag = link.isAutoScanned ? ' [Auto-Scanned]' : '';
+      badge.title = `${link.label}${link.detailTitle ? ` — ${link.detailTitle}` : ''} → ${link.targetDocName} (Pg ${link.targetPage})${autoTag}`;
+
+      const rawDesc = String(link.detailTitle || '').trim();
+      const isGenericAutoDesc = /^(auto-linked callout|ai callout)$/i.test(rawDesc);
+      if (!link.isAutoScanned && rawDesc && !isGenericAutoDesc) {
+        const tag = document.createElement('span');
+        const posClasses = ['bp-callout-desc-tag', `bp-callout-desc-${link.color || 'blue'}`];
+        if (link.y < 0.04) posClasses.push('bp-desc-below');
+        if (link.x < 0.06) posClasses.push('bp-desc-left');
+        else if (link.x + (link.w || 0.018) > 0.94) posClasses.push('bp-desc-right');
+        tag.className = posClasses.join(' ');
+        tag.textContent = rawDesc;
+        badge.appendChild(tag);
+      }
+
+      badge.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (bpState.addLinkMode && canEditCallouts()) {
+          openCalloutModalForEdit(link);
+          return;
+        }
+        await openBlueprintDocument(link.targetDocId, link.targetPage || 1, true, link);
+      });
+      layer.appendChild(badge);
+    });
+  }
+
+  function bindViewportInteractions() {
+    const viewport = document.getElementById('bpCanvasViewport');
+    const rubberband = document.getElementById('bpCalloutRubberband');
     if (!viewport) return;
 
-    if (!document.getElementById('bpFullscreenFloatBar')) {
-      const fsFloat = document.createElement('div');
-      fsFloat.id = 'bpFullscreenFloatBar';
-      fsFloat.setAttribute('data-bp-measure-ui', '1');
-      fsFloat.className = 'hidden absolute top-2 right-2 z-50 flex items-center gap-1.5';
-      viewport.appendChild(fsFloat);
-    }
-
-    if (!document.getElementById('bpMeasureTopBanner')) {
-      const topBanner = document.createElement('div');
-      topBanner.id = 'bpMeasureTopBanner';
-      topBanner.setAttribute('data-bp-measure-ui', '1');
-      topBanner.className =
-        'hidden absolute top-3 left-1/2 -translate-x-1/2 z-40 max-w-[94%] px-3.5 py-2 rounded-xl bg-amber-500 text-slate-950 font-bold text-xs shadow-xl flex items-center gap-2.5';
-      viewport.appendChild(topBanner);
-    }
-
-    if (!document.getElementById('bpMeasureTotalsWrap')) {
-      const totalsWrap = document.createElement('div');
-      totalsWrap.id = 'bpMeasureTotalsWrap';
-      totalsWrap.setAttribute('data-bp-measure-ui', '1');
-      totalsWrap.className =
-        'hidden absolute top-2 left-2 right-2 z-40 max-w-md flex flex-col items-start pointer-events-none';
-      totalsWrap.addEventListener('wheel', (e) => e.stopPropagation(), { passive: true });
-      viewport.appendChild(totalsWrap);
-    }
-
-    if (!document.getElementById('bpMeasureDock')) {
-      const dock = document.createElement('div');
-      dock.id = 'bpMeasureDock';
-      dock.setAttribute('data-bp-measure-ui', '1');
-      dock.className =
-        'hidden absolute bottom-3 left-1/2 -translate-x-1/2 z-40 w-[95%] max-w-xl rounded-2xl bg-slate-900/95 border border-slate-700/90 shadow-2xl backdrop-blur p-3 text-slate-100 space-y-2.5';
-      viewport.appendChild(dock);
-    }
-  }
-
-  function ensureScaleModal() {
-    if (document.getElementById('bpScaleModal')) return;
-
-    const modal = document.createElement('div');
-    modal.id = 'bpScaleModal';
-    modal.setAttribute('data-bp-measure-ui', '1');
-    modal.className =
-      'hidden fixed inset-0 z-[90] bg-slate-950/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4';
-    modal.innerHTML = `
-      <div class="w-full max-w-md rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl overflow-hidden text-slate-100">
-        <div class="flex items-center justify-between px-4 py-3.5 border-b border-slate-800">
-          <div>
-            <h3 id="bpScaleModalTitle" class="text-base font-extrabold text-white">Set Sheet Scale</h3>
-            <p id="bpScaleModalSub" class="text-[11px] text-slate-400">Applies to this page for all users</p>
-          </div>
-          <button id="bpScaleModalCloseBtn" type="button"
-            class="w-9 h-9 rounded-xl bg-slate-800 hover:bg-slate-700 text-xl leading-none text-slate-300">&times;</button>
-        </div>
-        <div id="bpScaleModalBody" class="p-4 space-y-3.5 max-h-[80vh] overflow-y-auto"></div>
-      </div>
-    `;
-    document.body.appendChild(modal);
-
-    modal.addEventListener('click', (e) => {
-      if (e.target === modal) closeScaleModal();
-    });
-    document.getElementById('bpScaleModalCloseBtn').onclick = closeScaleModal;
-  }
-
-  function ensureCalibrationLengthModal() {
-    if (document.getElementById('bpCalLengthModal')) return;
-
-    const modal = document.createElement('div');
-    modal.id = 'bpCalLengthModal';
-    modal.setAttribute('data-bp-measure-ui', '1');
-    modal.className =
-      'hidden fixed inset-0 z-[92] bg-slate-950/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4';
-    modal.innerHTML = `
-      <div class="w-full max-w-sm rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-amber-500/40 shadow-2xl overflow-hidden text-slate-100">
-        <div class="flex items-center justify-between px-4 py-3.5 border-b border-slate-800">
-          <h3 class="text-base font-extrabold text-amber-300">Enter Known Length</h3>
-          <button id="bpCalLenCancelX" type="button"
-            class="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 text-lg leading-none text-slate-300">&times;</button>
-        </div>
-        <div class="p-4 space-y-3.5">
-          <p class="text-xs text-slate-300">Enter the printed dimension between the two points you just placed on the drawing.</p>
-          <div class="grid grid-cols-2 gap-3">
-            <div>
-              <label class="block text-[11px] font-bold text-slate-400 mb-1">Feet</label>
-              <input id="bpCalFeetInput" type="number" inputmode="decimal" min="0" step="any" placeholder="e.g. 20"
-                class="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-base font-bold text-white focus:outline-none focus:border-emerald-500" />
-            </div>
-            <div>
-              <label class="block text-[11px] font-bold text-slate-400 mb-1">Inches (optional)</label>
-              <input id="bpCalInchesInput" type="number" inputmode="decimal" min="0" step="any" placeholder="0"
-                class="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-base font-bold text-white focus:outline-none focus:border-emerald-500" />
-            </div>
-          </div>
-          <div class="flex gap-2 pt-1">
-            <button id="bpCalLenRepickBtn" type="button"
-              class="flex-1 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 border border-slate-700">
-              Re-Pick Points
-            </button>
-            <button id="bpCalLenSaveBtn" type="button"
-              class="flex-1 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-xs font-extrabold text-slate-950">
-              Save Scale
-            </button>
-          </div>
-        </div>
-      </div>
-    `;
-    document.body.appendChild(modal);
-
-    const cancel = () => {
-      modal.classList.add('hidden');
-      mState.calPoints = [];
-      mState.tool = 'distance';
-      renderMeasureUI();
-    };
-    document.getElementById('bpCalLenCancelX').onclick = cancel;
-    document.getElementById('bpCalLenRepickBtn').onclick = () => {
-      modal.classList.add('hidden');
-      mState.calPoints = [];
-      mState.tool = 'calibrate';
-      renderMeasureUI();
-    };
-    document.getElementById('bpCalLenSaveBtn').onclick = async () => {
-      const s = getViewerState();
-      if (!s || mState.calPoints.length < 2) return;
-
-      const feetVal = parseFloat(document.getElementById('bpCalFeetInput').value || '0');
-      const inchesVal = parseFloat(document.getElementById('bpCalInchesInput').value || '0');
-      const totalFeet = (isNaN(feetVal) ? 0 : feetVal) + (isNaN(inchesVal) ? 0 : inchesVal) / 12;
-      if (totalFeet <= 0) {
-        toast('Enter a length greater than 0.', 'warning');
-        return;
-      }
-
-      const [p1, p2] = mState.calPoints;
-      const dxPx = (p2.x - p1.x) * (s.stageW || 1);
-      const dyPx = (p2.y - p1.y) * (s.stageH || 1);
-      const distPx = Math.hypot(dxPx, dyPx);
-      if (distPx < 4) {
-        toast('Those two points are too close together. Pick across a longer dimension.', 'warning');
-        return;
-      }
-
-      const ftPerPx = totalFeet / distPx;
-      const widthFt = (s.stageW || 1) * ftPerPx;
-      const heightFt = (s.stageH || 1) * ftPerPx;
-      const label = `Calibrated (${formatFeetInches(totalFeet)} ref)`;
-
-      modal.classList.add('hidden');
-      await saveScaleForActivePage({
-        scaleLabel: label,
-        mode: 'calibrated',
-        widthFt,
-        heightFt
-      });
-    };
-  }
-
-  // =========================================================================
-  // 6. SCALE MODAL (SUPERVISOR / PM / ADMIN ONLY)
-  // =========================================================================
-  function openScaleModal() {
-    const s = getViewerState();
-    if (!s?.activeDoc) return;
-    if (!s.canCalibrate) {
-      toast('Only Supervisors, PMs, and Admins can calibrate sheets.', 'warning');
-      return;
-    }
-
-    ensureScaleModal();
-    const modal = document.getElementById('bpScaleModal');
-    const titleEl = document.getElementById('bpScaleModalTitle');
-    const subEl = document.getElementById('bpScaleModalSub');
-    if (titleEl) titleEl.textContent = mState.pageScale ? 'Recalibrate Sheet Scale' : 'Set Sheet Scale';
-    if (subEl) subEl.textContent = `${s.activeDoc.name} • Page ${s.activePage}`;
-
-    renderScaleModalBody();
-    modal.classList.remove('hidden');
-  }
-
-  function closeScaleModal() {
-    document.getElementById('bpScaleModal')?.classList.add('hidden');
-  }
-
-  function renderScaleModalBody() {
-    const body = document.getElementById('bpScaleModalBody');
-    const s = getViewerState();
-    if (!body || !s) return;
-
-    const existingHtml = mState.pageScale
-      ? `
-        <div class="rounded-xl bg-amber-500/15 border border-amber-400/40 p-3 text-xs text-amber-100">
-          <div class="font-bold text-amber-300">Current Shared Scale: ${esc(mState.pageScale.scale_label)}</div>
-          <div class="text-[11px] text-amber-200/80 mt-0.5">
-            Last set by ${esc(mState.pageScale.calibrated_by || 'Supervisor')}${mState.pageScale.updated_at ? ` on ${esc(formatShortDate(mState.pageScale.updated_at))}` : ''}. Recalibrating updates this page for everyone.
-          </div>
-        </div>
-      `
-      : '';
-
-    const tabsHtml = `
-      <div class="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-950 border border-slate-800">
-        <button data-scale-tab="two_point" type="button"
-          class="py-2 rounded-lg text-xs font-bold transition ${mState.modalTab === 'two_point' ? 'bg-emerald-500 text-slate-950' : 'text-slate-300 hover:bg-slate-800'}">
-          2-Point Calibrate
-        </button>
-        <button data-scale-tab="preset" type="button"
-          class="py-2 rounded-lg text-xs font-bold transition ${mState.modalTab === 'preset' ? 'bg-emerald-500 text-slate-950' : 'text-slate-300 hover:bg-slate-800'}">
-          Standard Presets
-        </button>
-      </div>
-    `;
-
-    let contentHtml = '';
-    if (mState.modalTab === 'two_point') {
-      contentHtml = `
-        <div class="rounded-xl bg-slate-800/70 border border-slate-700 p-3.5 space-y-2.5 text-xs text-slate-300">
-          <div class="font-bold text-sm text-white">Most Accurate Method</div>
-          <ol class="list-decimal list-inside space-y-1 text-slate-300">
-            <li>Zoom into a long printed dimension (like a 20'–40' grid bay or wall).</li>
-            <li>Tap both ends of that dimension line.</li>
-            <li>Enter the printed length to lock in the scale for the whole crew.</li>
-          </ol>
-          <button id="bpStartTwoPointCalBtn" type="button"
-            class="w-full mt-2 py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-sm shadow-lg transition">
-            Start 2-Point Calibration
-          </button>
-        </div>
-      `;
-    } else {
-      const paperWIn = (s.stageW / 72).toFixed(1);
-      const paperHIn = (s.stageH / 72).toFixed(1);
-      const renderButtons = (list) =>
-        list
-          .map(
-            (p) => `
-              <button type="button" data-preset-label="${esc(p.label)}" data-preset-ftperin="${p.ftPerIn}"
-                class="py-2.5 px-2 rounded-xl bg-slate-800 hover:bg-emerald-500/20 hover:border-emerald-400/50 border border-slate-700 text-xs font-bold text-slate-100 transition">
-                ${esc(p.label)}
-              </button>
-            `
-          )
-          .join('');
-
-      contentHtml = `
-        <div class="space-y-3">
-          <div class="text-[11px] text-slate-400">
-            Detected PDF sheet size: <strong class="text-slate-200">${paperWIn}" × ${paperHIn}"</strong>. Best for native CAD PDFs (use 2-Point Calibrate for scanned or fit-to-page sheets).
-          </div>
-          <div>
-            <div class="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Architectural</div>
-            <div class="grid grid-cols-3 gap-1.5">${renderButtons(ARCHITECTURAL_PRESETS)}</div>
-          </div>
-          <div>
-            <div class="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Civil / Engineering</div>
-            <div class="grid grid-cols-3 gap-1.5">${renderButtons(ENGINEERING_PRESETS)}</div>
-          </div>
-        </div>
-      `;
-    }
-
-    body.innerHTML = `${existingHtml}${tabsHtml}${contentHtml}`;
-
-    body.querySelectorAll('[data-scale-tab]').forEach((btn) => {
-      btn.onclick = () => {
-        mState.modalTab = btn.getAttribute('data-scale-tab');
-        renderScaleModalBody();
+    const clientToNorm = (clientX, clientY) => {
+      const rect = viewport.getBoundingClientRect();
+      const stageX = (clientX - rect.left - bpState.panX) / bpState.zoom;
+      const stageY = (clientY - rect.top - bpState.panY) / bpState.zoom;
+      return {
+        x: Math.max(0, Math.min(1, stageX / (bpState.stageW || 1))),
+        y: Math.max(0, Math.min(1, stageY / (bpState.stageH || 1)))
       };
-    });
-
-    const startCalBtn = document.getElementById('bpStartTwoPointCalBtn');
-    if (startCalBtn) {
-      startCalBtn.onclick = () => {
-        closeScaleModal();
-        mState.calPoints = [];
-        mState.tool = 'calibrate';
-        mState.totalsDropdownOpen = false;
-        mState.dockCollapsed = false;
-        renderMeasureUI();
-      };
-    }
-
-    body.querySelectorAll('[data-preset-ftperin]').forEach((btn) => {
-      btn.onclick = async () => {
-        const label = btn.getAttribute('data-preset-label');
-        const ftPerIn = parseFloat(btn.getAttribute('data-preset-ftperin'));
-        const cur = getViewerState();
-        if (!cur || !isFinite(ftPerIn)) return;
-        const widthFt = (cur.stageW / 72) * ftPerIn;
-        const heightFt = (cur.stageH / 72) * ftPerIn;
-        const saved = await saveScaleForActivePage({
-          scaleLabel: label,
-          mode: 'preset',
-          widthFt,
-          heightFt
-        });
-        if (saved) closeScaleModal();
-      };
-    });
-  }
-
-  // =========================================================================
-  // 7. OVERLAY RENDERING (SVG LINES/POLYGONS + HIGHLIGHTING + HANDLES/LABELS)
-  // =========================================================================
-  function updateZoomScaleVar(zoom) {
-    const layer = document.getElementById('bpMeasureStageLayer');
-    if (!layer) return;
-    const inv = 1 / Math.max(Number(zoom) || 1, 0.15);
-    layer.style.setProperty('--bp-inv-zoom', inv.toFixed(4));
-  }
-
-  function getActiveShape() {
-    if (!mState.activeShapeId) return null;
-    return mState.shapes.find((sh) => sh.id === mState.activeShapeId) || null;
-  }
-
-  function renderOverlayGraphics() {
-    const s = getViewerState();
-    const layer = ensureStageLayer();
-    const svg = document.getElementById('bpMeasureSvg');
-    const htmlLayer = document.getElementById('bpMeasureHtmlLayer');
-    if (!layer || !svg || !htmlLayer) return;
-
-    if (!mState.active || !s?.activeDoc) {
-      svg.innerHTML = '';
-      htmlLayer.innerHTML = '';
-      return;
-    }
-
-    updateZoomScaleVar(s.zoom);
-    const W = s.stageW || 1000;
-    const H = s.stageH || 1000;
-    svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
-    svg.innerHTML = '';
-    htmlLayer.innerHTML = '';
-
-    const hasSelection = Boolean(
-      mState.selectedShapeId && mState.shapes.some((sh) => sh.id === mState.selectedShapeId)
-    );
-
-    const addSvgEl = (tag, attrs) => {
-      const el = document.createElementNS(SVG_NS, tag);
-      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
-      svg.appendChild(el);
-      return el;
     };
 
-    const addLabel = (nx, ny, text, bgClass, isHighlighted = false) => {
-      const div = document.createElement('div');
-      div.className = `bp-m-label ${bgClass}${isHighlighted ? ' is-highlighted' : ''}`;
-      div.style.left = `${(nx * 100).toFixed(4)}%`;
-      div.style.top = `${(ny * 100).toFixed(4)}%`;
-      div.textContent = text;
-      htmlLayer.appendChild(div);
-    };
-
-    const addHandle = (nx, ny, dotBg, meta) => {
-      const h = document.createElement('div');
-      const classes = ['bp-m-handle'];
-      if (meta.isCloseTarget) classes.push('is-close-target');
-      if (meta.isDimmed) classes.push('is-dimmed');
-      if (meta.isHighlighted) classes.push('is-highlighted');
-      h.className = classes.join(' ');
-      h.style.left = `${(nx * 100).toFixed(4)}%`;
-      h.style.top = `${(ny * 100).toFixed(4)}%`;
-      if (meta.isCloseTarget) {
-        h.title = 'Click to close & finish measurement';
-      }
-      h.innerHTML = `<div class="bp-m-handle-dot" style="background:${dotBg};"></div>`;
-
-      if (meta.isCloseTarget) {
-        h.addEventListener('pointerdown', (e) => {
-          e.stopPropagation();
-          e.preventDefault();
-          const shape = mState.shapes.find((sh) => sh.id === meta.shapeId);
-          if (shape && !shape.closed && shape.points.length >= 3) {
-            shape.closed = true;
-            mState.activeShapeId = null;
-            renderMeasureUI();
-          }
-        });
-        htmlLayer.appendChild(h);
-        return;
-      }
-
-      h.addEventListener('pointerdown', (e) => {
-        e.stopPropagation();
-        e.preventDefault();
-        h.setPointerCapture(e.pointerId);
-        const cur = getViewerState();
-        mState.draggingHandle = {
-          pointerId: e.pointerId,
-          el: h,
-          meta,
-          startClientX: e.clientX,
-          startClientY: e.clientY,
-          origX: nx,
-          origY: ny,
-          zoom: cur?.zoom || 1,
-          stageW: cur?.stageW || 1,
-          stageH: cur?.stageH || 1,
-          moved: false
-        };
-      });
-
-      h.addEventListener('pointermove', (e) => {
-        const d = mState.draggingHandle;
-        if (!d || d.pointerId !== e.pointerId) return;
-        e.stopPropagation();
-        const dxScreen = e.clientX - d.startClientX;
-        const dyScreen = e.clientY - d.startClientY;
-
-        if (!d.moved) {
-          if (Math.hypot(dxScreen, dyScreen) <= 6) return;
-          d.moved = true;
-          d.el.classList.add('is-dragging');
-        }
-
-        const nextX = Math.max(0, Math.min(1, d.origX + dxScreen / (d.zoom * d.stageW)));
-        const nextY = Math.max(0, Math.min(1, d.origY + dyScreen / (d.zoom * d.stageH)));
-
-        if (d.meta.kind === 'cal') {
-          if (mState.calPoints[d.meta.idx]) {
-            mState.calPoints[d.meta.idx] = { x: nextX, y: nextY };
-          }
-        } else {
-          const shape = mState.shapes.find((sh) => sh.id === d.meta.shapeId);
-          if (shape && shape.points[d.meta.idx]) {
-            shape.points[d.meta.idx] = { x: nextX, y: nextY };
-          }
-        }
-        renderOverlayGraphics();
-        renderTopTotalsDropdown();
-        renderDock();
-      });
-
-      const finishDrag = (e) => {
-        const d = mState.draggingHandle;
-        if (!d || d.pointerId !== e.pointerId) return;
-        e.stopPropagation();
-        d.el.classList.remove('is-dragging');
-
-        if (d.moved && d.meta.kind === 'shape') {
-          const shape = mState.shapes.find((sh) => sh.id === d.meta.shapeId);
-          if (shape && shape.saved) {
-            saveShapesToSupabase([shape], { silent: true });
-          }
-        }
-        mState.draggingHandle = null;
-      };
-
-      h.addEventListener('pointerup', finishDrag);
-      h.addEventListener('pointercancel', finishDrag);
-      htmlLayer.appendChild(h);
-    };
-
-    if (mState.tool === 'calibrate' && mState.calPoints.length > 0) {
-      if (mState.calPoints.length === 2) {
-        const [p1, p2] = mState.calPoints;
-        addSvgEl('line', {
-          x1: p1.x * W,
-          y1: p1.y * H,
-          x2: p2.x * W,
-          y2: p2.y * H,
-          stroke: '#f59e0b',
-          'stroke-width': 3,
-          'stroke-dasharray': '7 5',
-          'vector-effect': 'non-scaling-stroke'
-        });
-      }
-      mState.calPoints.forEach((pt, idx) => {
-        addHandle(pt.x, pt.y, '#f59e0b', { kind: 'cal', idx });
-      });
-    }
-
-    const scale = mState.pageScale;
-    const orderedShapes = [...mState.shapes].sort((a, b) => {
-      if (a.id === mState.selectedShapeId) return 1;
-      if (b.id === mState.selectedShapeId) return -1;
-      return 0;
-    });
-
-    for (const shape of orderedShapes) {
-      const pts = shape.points;
-      if (!pts.length) continue;
-
-      const isSelected = hasSelection && shape.id === mState.selectedShapeId;
-      const isDimmed = hasSelection && !isSelected;
-      const strokeOpacity = isDimmed ? '0.2' : '1';
-
-      if (shape.type === 'distance') {
-        const { segments } = computeDistanceMetrics(pts, scale, shape.closed);
-        for (const seg of segments) {
-          if (isSelected) {
-            addSvgEl('line', {
-              x1: seg.a.x * W,
-              y1: seg.a.y * H,
-              x2: seg.b.x * W,
-              y2: seg.b.y * H,
-              stroke: '#fbbf24',
-              'stroke-width': 9,
-              'stroke-opacity': '0.45',
-              'stroke-linecap': 'round',
-              'vector-effect': 'non-scaling-stroke'
-            });
-          }
-          addSvgEl('line', {
-            x1: seg.a.x * W,
-            y1: seg.a.y * H,
-            x2: seg.b.x * W,
-            y2: seg.b.y * H,
-            stroke: isSelected ? '#fbbf24' : '#38bdf8',
-            'stroke-width': isSelected ? 4 : 3,
-            'stroke-opacity': strokeOpacity,
-            'stroke-linecap': 'round',
-            'vector-effect': 'non-scaling-stroke'
-          });
-          if (scale && !isDimmed) {
-            addLabel(
-              (seg.a.x + seg.b.x) / 2,
-              (seg.a.y + seg.b.y) / 2,
-              formatFeetInches(seg.len),
-              isSelected
-                ? 'bg-amber-400 text-slate-950 border-2 border-white'
-                : 'bg-sky-500 text-slate-950 border border-white/60',
-              isSelected
-            );
-          }
-        }
-        pts.forEach((pt, idx) => {
-          const isStartCloseable =
-            idx === 0 && !shape.closed && shape.id === mState.activeShapeId && pts.length >= 3;
-          addHandle(pt.x, pt.y, isStartCloseable || isSelected ? '#f59e0b' : '#0284c7', {
-            kind: 'shape',
-            shapeId: shape.id,
-            idx,
-            isCloseTarget: isStartCloseable,
-            isDimmed,
-            isHighlighted: isSelected
-          });
-        });
-      } else if (shape.type === 'area') {
-        const { areaSqFt, edges, centroid } = computeAreaMetrics(pts, scale);
-        if (pts.length >= 3) {
-          addSvgEl('polygon', {
-            points: pts.map((p) => `${(p.x * W).toFixed(2)},${(p.y * H).toFixed(2)}`).join(' '),
-            fill: isSelected ? 'rgba(16, 185, 129, 0.34)' : 'rgba(16, 185, 129, 0.22)',
-            'fill-opacity': isDimmed ? '0.2' : '1',
-            stroke: 'none'
-          });
-        }
-        for (const edge of edges) {
-          if (isSelected) {
-            addSvgEl('line', {
-              x1: edge.a.x * W,
-              y1: edge.a.y * H,
-              x2: edge.b.x * W,
-              y2: edge.b.y * H,
-              stroke: '#fbbf24',
-              'stroke-width': 8,
-              'stroke-opacity': '0.45',
-              'stroke-linecap': 'round',
-              'vector-effect': 'non-scaling-stroke'
-            });
-          }
-          addSvgEl('line', {
-            x1: edge.a.x * W,
-            y1: edge.a.y * H,
-            x2: edge.b.x * W,
-            y2: edge.b.y * H,
-            stroke: isSelected ? '#34d399' : '#10b981',
-            'stroke-width': isSelected ? 3.75 : 2.75,
-            'stroke-opacity': strokeOpacity,
-            'stroke-dasharray': edge.isClosing && !shape.closed ? '6 5' : '',
-            'vector-effect': 'non-scaling-stroke'
-          });
-          if (scale && edge.len > 0 && !isDimmed) {
-            addLabel(
-              (edge.a.x + edge.b.x) / 2,
-              (edge.a.y + edge.b.y) / 2,
-              formatFeetInches(edge.len),
-              isSelected
-                ? 'bg-amber-400 text-slate-950 border-2 border-white'
-                : 'bg-slate-900/90 text-emerald-300 border border-emerald-500/60',
-              isSelected
-            );
-          }
-        }
-        if (scale && centroid && pts.length >= 3 && !isDimmed) {
-          addLabel(
-            centroid.x,
-            centroid.y,
-            formatSqFt(areaSqFt),
-            isSelected
-              ? 'bg-emerald-400 text-slate-950 border-2 border-white'
-              : 'bg-emerald-500 text-slate-950 border border-white/70',
-            isSelected
-          );
-        }
-        pts.forEach((pt, idx) => {
-          const isStartCloseable =
-            idx === 0 && !shape.closed && shape.id === mState.activeShapeId && pts.length >= 3;
-          addHandle(pt.x, pt.y, isStartCloseable || isSelected ? '#f59e0b' : '#10b981', {
-            kind: 'shape',
-            shapeId: shape.id,
-            idx,
-            isCloseTarget: isStartCloseable,
-            isDimmed,
-            isHighlighted: isSelected
-          });
-        });
-      }
-    }
-  }
-
-  // =========================================================================
-  // 8. TOP MEASURED TOTALS DROPDOWN, CALIBRATION BANNER & FLOATING DOCK
-  // =========================================================================
-  function renderTopBanner() {
-    const banner = document.getElementById('bpMeasureTopBanner');
-    if (!banner) return;
-
-    if (!mState.active || mState.tool !== 'calibrate') {
-      banner.classList.add('hidden');
-      return;
-    }
-
-    const stepText =
-      mState.calPoints.length === 0
-        ? 'Calibrate: Tap the START of a known dimension (pan & zoom freely)'
-        : 'Calibrate: Tap the END of that dimension';
-
-    banner.innerHTML = `
-      <span>📏 ${esc(stepText)}</span>
-      <button id="bpCalCancelBannerBtn" type="button"
-        class="px-2 py-0.5 rounded-lg bg-slate-950/20 hover:bg-slate-950/35 text-slate-950 text-[11px] font-extrabold">
-        Cancel
-      </button>
-    `;
-    banner.classList.remove('hidden');
-
-    document.getElementById('bpCalCancelBannerBtn').onclick = () => {
-      mState.calPoints = [];
-      mState.tool = 'distance';
-      renderMeasureUI();
-    };
-  }
-
-  function renderTopTotalsDropdown() {
-    const wrap = document.getElementById('bpMeasureTotalsWrap');
-    const s = getViewerState();
-    if (!wrap) return;
-
-    const measurable = mState.shapes.filter(isMeasurableShape);
-    if (!mState.active || !s?.activeDoc || !mState.pageScale || mState.tool === 'calibrate' || measurable.length === 0) {
-      wrap.classList.add('hidden');
-      return;
-    }
-
-    wrap.classList.remove('hidden');
-    const scale = mState.pageScale;
-    const selectedIdx = mState.selectedShapeId
-      ? measurable.findIndex((sh) => sh.id === mState.selectedShapeId)
-      : -1;
-    const selectedShape = selectedIdx >= 0 ? measurable[selectedIdx] : null;
-    const selectedSummary = selectedShape ? getShapeSummary(selectedShape, selectedIdx, scale) : null;
-
-    const unsavedShapes = measurable.filter((sh) => !sh.saved);
-    const savedCount = measurable.length - unsavedShapes.length;
-
-    const triggerLabel = selectedSummary
-      ? `<span class="w-2 h-2 rounded-full bg-amber-400 shrink-0"></span>
-         <span class="truncate">${esc(selectedSummary.title)}: <strong class="text-amber-300">${esc(selectedSummary.primaryTotal)}</strong></span>`
-      : `<span class="w-2 h-2 rounded-full ${savedCount === measurable.length ? 'bg-emerald-400' : 'bg-sky-400'} shrink-0"></span>
-         <span class="truncate">Measured Totals (${measurable.length})</span>`;
-
-    let menuHtml = '';
-    if (mState.totalsDropdownOpen) {
-      const itemsHtml = measurable
-        .map((sh, idx) => {
-          const sum = getShapeSummary(sh, idx, scale);
-          const isSel = sh.id === mState.selectedShapeId;
-          const dotColor = sh.saved ? 'bg-emerald-400' : 'bg-slate-500';
-          const typeIcon = sh.type === 'area' ? '⬠' : '📏';
-
-          return `
-            <div class="rounded-xl border transition ${
-              isSel
-                ? 'bg-amber-500/15 border-amber-400/60'
-                : 'bg-slate-950/75 border-slate-800 hover:border-slate-700'
-            }">
-              <div class="flex items-center gap-2 p-2.5">
-                <button type="button" data-select-shape="${esc(sh.id)}"
-                  class="flex-1 min-w-0 text-left flex items-start gap-2.5">
-                  <span class="mt-1.5 w-2 h-2 rounded-full ${dotColor} shrink-0" title="${sh.saved ? 'Saved to your account' : 'Unsaved'}"></span>
-                  <div class="min-w-0 flex-1">
-                    <div class="text-xs font-bold ${isSel ? 'text-amber-200' : 'text-slate-200'} truncate">
-                      ${typeIcon} ${esc(sum.title)}
-                    </div>
-                    <div class="text-sm font-extrabold text-white leading-tight mt-0.5">
-                      ${esc(sum.primaryTotal)}
-                      ${sum.secondaryTotal ? `<span class="text-[11px] font-semibold text-slate-400 ml-1">${esc(sum.secondaryTotal)}</span>` : ''}
-                    </div>
-                  </div>
-                </button>
-
-                <div class="flex items-center gap-1 shrink-0">
-                  ${
-                    !sh.saved
-                      ? `<button type="button" data-save-shape="${esc(sh.id)}"
-                          class="px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-500/40 text-emerald-300 text-[11px] font-bold">
-                          Save
-                        </button>`
-                      : `<button type="button" data-rename-shape="${esc(sh.id)}" title="Rename saved measurement"
-                          class="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold flex items-center justify-center">
-                          ✎
-                        </button>`
-                  }
-                  <button type="button" data-delete-shape="${esc(sh.id)}" title="Delete measurement"
-                    class="w-8 h-8 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 border border-rose-500/30 text-rose-300 text-xs font-bold flex items-center justify-center">
-                    ✕
-                  </button>
-                </div>
-              </div>
-
-              ${
-                isSel && sum.segmentLabels.length > 0
-                  ? `
-                    <div class="px-3 pb-2.5 pt-1.5 border-t border-amber-400/25 flex flex-wrap gap-1.5">
-                      ${sum.segmentLabels
-                        .map(
-                          (lbl) =>
-                            `<span class="px-2 py-0.5 rounded-md bg-slate-900/90 border border-amber-400/40 text-[11px] font-bold text-amber-200">${esc(lbl)}</span>`
-                        )
-                        .join('')}
-                    </div>
-                  `
-                  : ''
-              }
-            </div>
-          `;
-        })
-        .join('');
-
-      menuHtml = `
-        <div class="pointer-events-auto mt-1.5 w-full rounded-2xl bg-slate-900/95 border border-slate-700/90 shadow-2xl backdrop-blur p-2.5 text-slate-100 space-y-2">
-          <div class="flex items-center justify-between gap-2 px-1">
-            <div class="text-[11px] text-slate-400 font-semibold">
-              Tap to highlight • <span class="text-emerald-400">●</span> Saved (${savedCount})
-            </div>
-            <div class="flex items-center gap-1.5">
-              ${
-                selectedShape
-                  ? `<button id="bpTotalsShowAllBtn" type="button"
-                      class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-bold text-slate-200">
-                      Show All
-                    </button>`
-                  : ''
-              }
-              ${
-                unsavedShapes.length > 0
-                  ? `<button id="bpTotalsSaveAllBtn" type="button" ${mState.isSaving ? 'disabled' : ''}
-                      class="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 text-[11px] font-extrabold">
-                      ${mState.isSaving ? 'Saving...' : `Save All (${unsavedShapes.length})`}
-                    </button>`
-                  : ''
-              }
-            </div>
-          </div>
-
-          <div class="bp-totals-scroll max-h-[45vh] overflow-y-auto space-y-1.5 pr-0.5">
-            ${itemsHtml}
-          </div>
-        </div>
-      `;
-    }
-
-    wrap.innerHTML = `
-      <div class="bp-totals-trigger-row pointer-events-auto flex items-center gap-1.5 max-w-full">
-        <button id="bpTotalsToggleBtn" type="button"
-          class="h-8 px-3 rounded-lg bg-slate-900/95 hover:bg-slate-800 border ${
-            selectedShape ? 'border-amber-400/70' : 'border-slate-700'
-          } shadow-xl backdrop-blur text-xs font-bold text-slate-100 flex items-center gap-1.5 max-w-full min-w-0">
-          ${triggerLabel}
-          <span class="text-slate-400 text-[10px] shrink-0">${mState.totalsDropdownOpen ? '▲' : '▼'}</span>
-        </button>
-        ${
-          selectedShape
-            ? `<button id="bpTotalsQuickClearSelBtn" type="button" title="Clear highlight"
-                class="h-8 px-2.5 rounded-lg bg-slate-900/95 hover:bg-slate-800 border border-slate-700 shadow-xl text-xs font-bold text-slate-300 shrink-0">
-                All
-              </button>`
-            : ''
-        }
-      </div>
-      ${menuHtml}
-    `;
-
-    document.getElementById('bpTotalsToggleBtn').onclick = () => {
-      mState.totalsDropdownOpen = !mState.totalsDropdownOpen;
-      renderTopTotalsDropdown();
-    };
-
-    const quickAllBtn = document.getElementById('bpTotalsQuickClearSelBtn');
-    if (quickAllBtn) {
-      quickAllBtn.onclick = () => {
-        mState.selectedShapeId = null;
-        renderMeasureUI();
-      };
-    }
-
-    const showAllBtn = document.getElementById('bpTotalsShowAllBtn');
-    if (showAllBtn) {
-      showAllBtn.onclick = () => {
-        mState.selectedShapeId = null;
-        renderMeasureUI();
-      };
-    }
-
-    const saveAllBtn = document.getElementById('bpTotalsSaveAllBtn');
-    if (saveAllBtn) {
-      saveAllBtn.onclick = async () => {
-        await saveShapesToSupabase(unsavedShapes);
-      };
-    }
-
-    wrap.querySelectorAll('[data-select-shape]').forEach((btn) => {
-      btn.onclick = () => {
-        const id = btn.getAttribute('data-select-shape');
-        mState.selectedShapeId = mState.selectedShapeId === id ? null : id;
-        renderMeasureUI();
-      };
-    });
-
-    wrap.querySelectorAll('[data-save-shape]').forEach((btn) => {
-      btn.onclick = async (e) => {
-        e.stopPropagation();
-        const id = btn.getAttribute('data-save-shape');
-        const sh = mState.shapes.find((item) => item.id === id);
-        if (sh) await saveShapesToSupabase([sh]);
-      };
-    });
-
-    wrap.querySelectorAll('[data-rename-shape]').forEach((btn) => {
-      btn.onclick = async (e) => {
-        e.stopPropagation();
-        const id = btn.getAttribute('data-rename-shape');
-        const sh = mState.shapes.find((item) => item.id === id);
-        if (!sh) return;
-        const nextName = prompt('Label for this measurement (e.g. "North Wall", "Main Slab"):', sh.name || '');
-        if (nextName === null) return;
-        sh.name = nextName.trim();
-        await saveShapesToSupabase([sh], { silent: false });
-      };
-    });
-
-    wrap.querySelectorAll('[data-delete-shape]').forEach((btn) => {
-      btn.onclick = async (e) => {
-        e.stopPropagation();
-        const id = btn.getAttribute('data-delete-shape');
-        await deleteShapeById(id);
-      };
-    });
-  }
-
-  function renderDock() {
-    const dock = document.getElementById('bpMeasureDock');
-    const s = getViewerState();
-    if (!dock) return;
-
-    if (!mState.active || !s?.activeDoc) {
-      dock.classList.add('hidden');
-      dock.classList.remove('is-collapsed');
-      return;
-    }
-
-    dock.classList.remove('hidden');
-    const scale = mState.pageScale;
-    const canCal = Boolean(s.canCalibrate);
-
-    const selectedShape = mState.selectedShapeId
-      ? mState.shapes.find((sh) => sh.id === mState.selectedShapeId)
-      : null;
-    const displayShape =
-      getActiveShape() || selectedShape || (mState.shapes.length > 0 ? mState.shapes[mState.shapes.length - 1] : null);
-
-    if (mState.dockCollapsed && mState.tool !== 'calibrate') {
-      dock.classList.add('is-collapsed');
-      let compactLabel = mState.tool === 'area' ? 'Area' : 'Distance';
-      if (displayShape && scale) {
-        if (displayShape.type === 'distance' && displayShape.points.length >= 2) {
-          compactLabel = formatFeetInches(computeDistanceMetrics(displayShape.points, scale, displayShape.closed).totalFt);
-        } else if (displayShape.type === 'area' && displayShape.points.length >= 3) {
-          compactLabel = formatSqFt(computeAreaMetrics(displayShape.points, scale).areaSqFt);
-        }
-      }
-      const canSaveCompact = displayShape && isMeasurableShape(displayShape) && !displayShape.saved;
-
-      dock.innerHTML = `
-        <div class="flex items-center gap-2">
-          <button id="bpDockExpandBtn" type="button"
-            class="flex items-center gap-1.5 text-xs font-extrabold text-white">
-            <span>📐</span>
-            <span>${esc(compactLabel)}</span>
-            <span class="text-slate-400 text-[10px]">▴</span>
-          </button>
-          ${
-            canSaveCompact
-              ? `<button id="bpDockSaveCurrentBtn" type="button"
-                  class="px-2 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[11px] font-extrabold">
-                  Save
-                </button>`
-              : ''
-          }
-          <button id="bpDockCloseBtn" type="button"
-            class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-slate-300 text-[11px] font-bold">
-            Done
-          </button>
-        </div>
-      `;
-
-      document.getElementById('bpDockExpandBtn').onclick = () => {
-        mState.dockCollapsed = false;
-        renderDock();
-      };
-      document.getElementById('bpDockCloseBtn').onclick = () => setMeasureActive(false);
-      const saveCompactBtn = document.getElementById('bpDockSaveCurrentBtn');
-      if (saveCompactBtn && displayShape) {
-        saveCompactBtn.onclick = async () => {
-          if (displayShape.type === 'area' && displayShape.points.length >= 3) {
-            displayShape.closed = true;
-          }
-          await saveShapesToSupabase([displayShape]);
-        };
-      }
-      return;
-    }
-
-    dock.classList.remove('is-collapsed');
-
-    let readoutHtml = '';
-    if (!scale) {
-      readoutHtml = canCal
-        ? `
-          <div class="bp-mdock-readout rounded-xl bg-amber-500/15 border border-amber-400/40 px-3 py-2 flex items-center justify-between gap-2">
-            <div class="bp-mdock-readout-val text-xs text-amber-200 font-semibold truncate">Sheet not calibrated yet.</div>
-            <button id="bpDockSetScaleNowBtn" type="button"
-              class="shrink-0 px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold text-xs">
-              Set Scale
-            </button>
-          </div>
-        `
-        : `
-          <div class="bp-mdock-readout rounded-xl bg-amber-500/15 border border-amber-400/40 px-3 py-2 text-xs text-amber-200 font-semibold truncate">
-            Not calibrated — ask a Supervisor, PM, or Admin.
-          </div>
-        `;
-    } else if (mState.tool === 'calibrate') {
-      readoutHtml = `
-        <div class="bp-mdock-readout rounded-xl bg-amber-500/15 border border-amber-400/40 px-3 py-2 text-xs text-amber-200 font-semibold">
-          Placing calibration points (${mState.calPoints.length}/2)...
-        </div>
-      `;
-    } else if (!displayShape) {
-      readoutHtml = `
-        <div class="bp-mdock-readout rounded-xl bg-slate-950/80 border border-slate-800 px-3 py-2 text-xs text-slate-300 truncate">
-          ${
-            mState.tool === 'distance'
-              ? 'Tap points to measure distance (tap start dot to close).'
-              : 'Tap 3+ corners around an area to measure sq ft.'
-          }
-        </div>
-      `;
-    } else if (displayShape.type === 'distance') {
-      const { totalFt, segments } = computeDistanceMetrics(displayShape.points, scale, displayShape.closed);
-      const headingLabel = displayShape.name
-        ? displayShape.name
-        : displayShape.closed
-        ? `Perimeter (${segments.length} sides)`
-        : `Distance ${segments.length > 1 ? `(${segments.length} segments)` : ''}`;
-      const canSaveThis = displayShape.points.length >= 2 && !displayShape.saved;
-
-      readoutHtml = `
-        <div class="bp-mdock-readout rounded-xl bg-slate-950/90 border border-sky-500/40 px-3.5 py-2 flex items-center justify-between gap-2">
-          <div class="min-w-0">
-            <div class="bp-mdock-eyebrow text-[10px] uppercase tracking-wider text-sky-400 font-bold truncate">
-              ${esc(headingLabel)}
-            </div>
-            <div class="bp-mdock-readout-val text-lg font-extrabold text-white leading-tight truncate">
-              ${displayShape.points.length >= 2 ? `${esc(formatFeetInches(totalFt))} <span class="text-xs font-semibold text-slate-400">(${esc(formatDecimalFeet(totalFt))})</span>` : 'Tap 2nd point...'}
-            </div>
-          </div>
-          <div class="flex items-center gap-1.5 shrink-0">
-            ${
-              canSaveThis
-                ? `<button id="bpDockSaveCurrentBtn" type="button" class="px-2.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-extrabold">Save</button>`
-                : ''
-            }
-            ${
-              displayShape.points.length >= 2 && mState.activeShapeId === displayShape.id && !displayShape.closed
-                ? `<button id="bpDockNewShapeBtn" type="button" class="px-2.5 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/40 text-sky-200 text-xs font-bold">New</button>`
-                : ''
-            }
-          </div>
-        </div>
-      `;
-    } else {
-      const { areaSqFt, perimeterFt } = computeAreaMetrics(displayShape.points, scale);
-      const canSaveThis = displayShape.points.length >= 3 && !displayShape.saved;
-      readoutHtml = `
-        <div class="bp-mdock-readout rounded-xl bg-slate-950/90 border border-emerald-500/40 px-3.5 py-2 flex items-center justify-between gap-2">
-          <div class="min-w-0">
-            <div class="bp-mdock-eyebrow text-[10px] uppercase tracking-wider text-emerald-400 font-bold truncate">
-              ${esc(displayShape.name || 'Surface Area')}
-            </div>
-            <div class="bp-mdock-readout-val text-lg font-extrabold text-white leading-tight truncate">
-              ${
-                displayShape.points.length >= 3
-                  ? `${esc(formatSqFt(areaSqFt))} <span class="text-xs font-semibold text-slate-400">• ${esc(formatFeetInches(perimeterFt))}</span>`
-                  : `Tap ${3 - displayShape.points.length} more corner${displayShape.points.length === 2 ? '' : 's'}...`
-              }
-            </div>
-          </div>
-          <div class="flex items-center gap-1.5 shrink-0">
-            ${
-              canSaveThis
-                ? `<button id="bpDockSaveCurrentBtn" type="button" class="px-2.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-extrabold">Save</button>`
-                : ''
-            }
-            ${
-              displayShape.points.length >= 3 && !displayShape.closed
-                ? `<button id="bpDockFinishAreaBtn" type="button" class="px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-200 text-xs font-bold">Finish</button>`
-                : ''
-            }
-          </div>
-        </div>
-      `;
-    }
-
-    const scaleStatusHtml = scale
-      ? `
-        <div class="bp-mdock-scale-info flex items-center gap-2 min-w-0">
-          <span class="w-2 h-2 rounded-full bg-emerald-400 shrink-0"></span>
-          <span class="text-xs font-bold text-emerald-300 truncate">${esc(scale.scale_label)}</span>
-          ${scale.calibrated_by ? `<span class="hidden sm:inline text-[11px] text-slate-400 truncate">• ${esc(scale.calibrated_by)}</span>` : ''}
-        </div>
-      `
-      : `
-        <div class="bp-mdock-scale-info flex items-center gap-2 min-w-0">
-          <span class="w-2 h-2 rounded-full bg-amber-400 shrink-0"></span>
-          <span class="text-xs font-bold text-amber-300 truncate">Not Calibrated</span>
-        </div>
-      `;
-
-    const unsavedCount = mState.shapes.filter((sh) => !sh.saved && sh.points.length > 0).length;
-    const hasAnyPoints = mState.shapes.some((sh) => sh.points.length > 0);
-    const activeTargetForUndo = getActiveShape() || mState.shapes.slice().reverse().find((sh) => !sh.saved);
-    const showUnsavedSuffix = unsavedCount > 0 && unsavedCount < mState.shapes.length;
-
-    dock.innerHTML = `
-      <div class="bp-mdock-header flex items-center justify-between gap-2">
-        ${scaleStatusHtml}
-        <div class="bp-mdock-header-actions flex items-center gap-1.5 shrink-0">
-          ${
-            canCal
-              ? `<button id="bpDockCalibrateBtn" type="button" title="${scale ? 'Recalibrate sheet scale' : 'Calibrate sheet scale'}"
-                  class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-[11px] font-bold text-slate-100">
-                  <span class="bp-mdock-land-full">${scale ? 'Recalibrate' : 'Calibrate'}</span>
-                  <span class="bp-mdock-land-short hidden">Cal</span>
-                </button>`
-              : ''
-          }
-          <button id="bpDockCollapseBtn" type="button" title="Minimize measure bar"
-            class="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-bold text-slate-300">
-            ▾
-          </button>
-          <button id="bpDockCloseBtn" type="button"
-            class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-rose-500/20 hover:text-rose-200 border border-slate-700 text-[11px] font-bold text-slate-300">
-            Done
-          </button>
-        </div>
-      </div>
-
-      ${readoutHtml}
-
-      <div class="bp-mdock-tools flex flex-wrap items-center justify-between gap-2">
-        <div class="bp-mdock-tools-left flex items-center gap-1.5">
-          <button id="bpToolDistanceBtn" type="button" title="Distance" ${!scale ? 'disabled' : ''}
-            class="px-3 py-2 rounded-xl text-xs font-bold transition ${
-              mState.tool === 'distance' && scale
-                ? 'bg-sky-500 text-slate-950'
-                : 'bg-slate-800 text-slate-300 hover:bg-slate-700 disabled:opacity-40'
-            }">
-            <span>📏</span><span class="bp-mdock-tool-lbl"> Distance</span>
-          </button>
-          <button id="bpToolAreaBtn" type="button" title="Surface Area" ${!scale ? 'disabled' : ''}
-            class="px-3 py-2 rounded-xl text-xs font-bold transition ${
-              mState.tool === 'area' && scale
-                ? 'bg-emerald-500 text-slate-950'
-                : 'bg-slate-800 text-slate-300 hover:bg-slate-700 disabled:opacity-40'
-            }">
-            <span>⬠</span><span class="bp-mdock-tool-lbl"> Area</span>
-          </button>
-          <button id="bpToolOrthoBtn" type="button" ${!scale ? 'disabled' : ''}
-            title="Lock segments to 90° horizontal/vertical"
-            class="px-2.5 py-2 rounded-xl text-xs font-bold border transition ${
-              mState.orthoSnap
-                ? 'bg-amber-500/25 text-amber-200 border-amber-400/60'
-                : 'bg-slate-800 text-slate-400 border-slate-700 hover:bg-slate-700 disabled:opacity-40'
-            }">
-            90°
-          </button>
-        </div>
-
-        <div class="bp-mdock-tools-right flex items-center gap-1.5">
-          <button id="bpToolUndoBtn" type="button" ${!activeTargetForUndo ? 'disabled' : ''}
-            class="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs font-bold text-slate-200">
-            Undo
-          </button>
-          <button id="bpToolClearBtn" type="button" ${!hasAnyPoints ? 'disabled' : ''}
-            class="px-2.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-40 border border-rose-500/30 text-xs font-bold text-rose-300">
-            Clear${showUnsavedSuffix ? '<span class="bp-mdock-clear-extra"> Unsaved</span>' : ''}
-          </button>
-        </div>
-      </div>
-
-      <div class="bp-mdock-note text-[10px] text-slate-500 text-center">
-        Reference only — verify critical dimensions against printed callouts. Tap amber start dot to close loop, or drag dots to fine-tune.
-      </div>
-    `;
-
-    document.getElementById('bpDockCloseBtn').onclick = () => setMeasureActive(false);
-    document.getElementById('bpDockCollapseBtn').onclick = () => {
-      mState.dockCollapsed = true;
-      renderDock();
-    };
-
-    const calBtn = document.getElementById('bpDockCalibrateBtn');
-    if (calBtn) calBtn.onclick = openScaleModal;
-    const setNowBtn = document.getElementById('bpDockSetScaleNowBtn');
-    if (setNowBtn) setNowBtn.onclick = openScaleModal;
-
-    document.getElementById('bpToolDistanceBtn').onclick = () => {
-      if (!mState.pageScale) return;
-      mState.tool = 'distance';
-      mState.activeShapeId = null;
-      renderMeasureUI();
-    };
-    document.getElementById('bpToolAreaBtn').onclick = () => {
-      if (!mState.pageScale) return;
-      mState.tool = 'area';
-      mState.activeShapeId = null;
-      renderMeasureUI();
-    };
-    document.getElementById('bpToolOrthoBtn').onclick = () => {
-      mState.orthoSnap = !mState.orthoSnap;
-      renderDock();
-    };
-
-    const saveCurrentBtn = document.getElementById('bpDockSaveCurrentBtn');
-    if (saveCurrentBtn && displayShape) {
-      saveCurrentBtn.onclick = async () => {
-        if (displayShape.type === 'area' && displayShape.points.length >= 3) {
-          displayShape.closed = true;
-        }
-        await saveShapesToSupabase([displayShape]);
-      };
-    }
-
-    const newShapeBtn = document.getElementById('bpDockNewShapeBtn');
-    if (newShapeBtn) {
-      newShapeBtn.onclick = () => {
-        mState.activeShapeId = null;
-        renderMeasureUI();
-      };
-    }
-    const finishAreaBtn = document.getElementById('bpDockFinishAreaBtn');
-    if (finishAreaBtn) {
-      finishAreaBtn.onclick = () => {
-        const sh = getActiveShape();
-        if (sh) sh.closed = true;
-        mState.activeShapeId = null;
-        renderMeasureUI();
-      };
-    }
-
-    document.getElementById('bpToolUndoBtn').onclick = () => {
-      const target = getActiveShape() || mState.shapes.slice().reverse().find((sh) => !sh.saved);
-      if (!target) return;
-      if (target.closed) {
-        target.closed = false;
-        mState.activeShapeId = target.id;
-        renderMeasureUI();
-        return;
-      }
-      target.points.pop();
-      if (target.points.length === 0) {
-        mState.shapes = mState.shapes.filter((sh) => sh.id !== target.id);
-        if (mState.activeShapeId === target.id) mState.activeShapeId = null;
-        if (mState.selectedShapeId === target.id) mState.selectedShapeId = null;
-      } else {
-        target.closed = false;
-        mState.activeShapeId = target.id;
-      }
-      renderMeasureUI();
-    };
-
-    document.getElementById('bpToolClearBtn').onclick = async () => {
-      const unsaved = mState.shapes.filter((sh) => !sh.saved);
-      const saved = mState.shapes.filter((sh) => sh.saved);
-
-      if (unsaved.length > 0) {
-        if (!confirm(`Clear ${unsaved.length} unsaved measurement${unsaved.length === 1 ? '' : 's'} from this page?`)) {
-          return;
-        }
-        mState.shapes = saved;
-        mState.activeShapeId = null;
-        if (mState.selectedShapeId && !saved.some((sh) => sh.id === mState.selectedShapeId)) {
-          mState.selectedShapeId = null;
-        }
-        renderMeasureUI();
-        if (saved.length > 0) {
-          toast('Cleared unsaved measurements. Your saved measurements were kept.', 'info');
-        }
-        return;
-      }
-
-      if (saved.length > 0) {
-        if (
-          !confirm(
-            `Delete all ${saved.length} of your saved measurement${saved.length === 1 ? '' : 's'} on this page across all devices?`
-          )
-        ) {
-          return;
-        }
-        const idsToDelete = saved.map((sh) => sh.id);
-        mState.shapes = [];
-        mState.activeShapeId = null;
-        mState.selectedShapeId = null;
-        mState.totalsDropdownOpen = false;
-        updateLocalSavedCacheForCurrentPage();
-        renderMeasureUI();
-
-        const cur = getViewerState();
-        const userPageKey = getUserPageKey(cur);
-        const userId = getCurrentUserId();
-        const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
-        if (cur?.supabase && cur.isOnline && token) {
-          try {
-            const { data: rpcRes, error } = await cur.supabase.rpc('act_delete_blueprint_measurements', {
-              p_session_token: token,
-              p_ids: idsToDelete,
-              p_user_id: userId
-            });
-            if (error) throw error;
-            if (rpcRes && rpcRes.ok === false) throw new Error(rpcRes.error || 'Failed to delete measurements');
-            clearQueuedMeasurementIds(idsToDelete);
-            toast('Deleted all saved measurements on this page.', 'info');
-          } catch (err) {
-            enqueueBlueprintMeasureOp('delete_measurements', userPageKey, { ids: idsToDelete, userId });
-            toast(`Removed locally — delete queued for sync (${err.message})`, 'warning');
-          }
-        } else {
-          enqueueBlueprintMeasureOp('delete_measurements', userPageKey, { ids: idsToDelete, userId });
-          toast('Removed offline — delete queued for sync.', 'info');
-        }
-      }
-    };
-  }
-
-  function renderMeasureUI() {
-    const view = document.getElementById('viewBlueprints');
-    const toggleBtn = document.getElementById('bpToggleMeasureBtn');
-
-    if (view) view.classList.toggle('bp-measure-active', mState.active);
-    if (toggleBtn) {
-      toggleBtn.className = mState.active
-        ? 'h-8 px-2.5 rounded-lg text-xs font-extrabold bg-emerald-500 text-slate-950 border border-emerald-400 flex items-center gap-1 transition shrink-0'
-        : 'h-8 px-2.5 rounded-lg text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-600/80 flex items-center gap-1 transition shrink-0';
-    }
-
-    syncToolbarEmptyState();
-    renderFullscreenControls();
-    renderTopBanner();
-    renderTopTotalsDropdown();
-    renderDock();
-    renderOverlayGraphics();
-  }
-
-  // =========================================================================
-  // 9. TAP-TO-MEASURE VIEWPORT LISTENER (PRESERVES PAN & PINCH-ZOOM)
-  // =========================================================================
-  function bindViewportTapHandler() {
-    const viewport = document.getElementById('bpCanvasViewport');
-    if (!viewport || viewport.dataset.bpMeasureBound === '1') return;
-    viewport.dataset.bpMeasureBound = '1';
+    viewport.addEventListener('wheel', (e) => {
+      if (!bpState.activeDoc || !bpState.isOpen) return;
+      e.preventDefault();
+      const rect = viewport.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+      const nextZoom = Math.min(bpState.maxZoom, Math.max(bpState.minZoom, bpState.zoom * factor));
+      bpState.panX = mx - (mx - bpState.panX) * (nextZoom / bpState.zoom);
+      bpState.panY = my - (my - bpState.panY) * (nextZoom / bpState.zoom);
+      bpState.zoom = nextZoom;
+      applyStageTransform();
+      scheduleViewportDetailRender();
+    }, { passive: false });
 
     viewport.addEventListener('pointerdown', (e) => {
-      if (!mState.active || e.button === 2) return;
-      if (e.target.closest('[data-bp-measure-ui]') || e.target.closest('.bp-m-handle') || e.target.closest('button')) {
+      if (!bpState.activeDoc || !bpState.isOpen) return;
+      if (e.target.closest('.bp-callout-badge') || e.target.closest('button')) return;
+      if (e.target.closest('[data-bp-measure-ui]') || e.target.closest('.bp-m-handle')) return;
+
+      viewport.setPointerCapture(e.pointerId);
+      bpState.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      if (bpState.addLinkMode && canEditCallouts() && bpState.activePointers.size === 1) {
+        bpState.isDrawingCallout = true;
+        const pt = clientToNorm(e.clientX, e.clientY);
+        bpState.drawStartNormX = pt.x;
+        bpState.drawStartNormY = pt.y;
+        if (rubberband) {
+          rubberband.style.left = `${pt.x * 100}%`;
+          rubberband.style.top = `${pt.y * 100}%`;
+          rubberband.style.width = '0%';
+          rubberband.style.height = '0%';
+          rubberband.classList.remove('hidden');
+        }
         return;
       }
 
-      mState.activePointerIds.add(e.pointerId);
-      if (mState.activePointerIds.size > 1) {
-        mState.multiTouchSeen = true;
-        mState.tapCandidate = null;
-        return;
+      if (bpState.activePointers.size === 1) {
+        bpState.isDraggingPan = true;
+        bpState.isInteracting = true;
+        bpState.panStartX = e.clientX;
+        bpState.panStartY = e.clientY;
+        bpState.panOriginX = bpState.panX;
+        bpState.panOriginY = bpState.panY;
+        viewport.classList.replace('cursor-grab', 'cursor-grabbing');
+      } else if (bpState.activePointers.size === 2) {
+        bpState.isDraggingPan = false;
+        const pts = Array.from(bpState.activePointers.values());
+        bpState.pinchStartDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+        bpState.pinchStartZoom = bpState.zoom;
       }
-
-      mState.multiTouchSeen = false;
-      mState.tapCandidate = {
-        pointerId: e.pointerId,
-        x: e.clientX,
-        y: e.clientY,
-        time: Date.now(),
-        moved: false
-      };
     });
 
     viewport.addEventListener('pointermove', (e) => {
-      const tc = mState.tapCandidate;
-      if (!tc || tc.pointerId !== e.pointerId) return;
-      if (Math.hypot(e.clientX - tc.x, e.clientY - tc.y) > 8) {
-        tc.moved = true;
+      if (!bpState.activePointers.has(e.pointerId)) return;
+      bpState.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      if (bpState.isDrawingCallout) {
+        const pt = clientToNorm(e.clientX, e.clientY);
+        const x = Math.min(bpState.drawStartNormX, pt.x);
+        const y = Math.min(bpState.drawStartNormY, pt.y);
+        const w = Math.abs(pt.x - bpState.drawStartNormX);
+        const h = Math.abs(pt.y - bpState.drawStartNormY);
+        if (rubberband) {
+          rubberband.style.left = `${x * 100}%`;
+          rubberband.style.top = `${y * 100}%`;
+          rubberband.style.width = `${w * 100}%`;
+          rubberband.style.height = `${h * 100}%`;
+        }
+        return;
+      }
+
+      if (bpState.activePointers.size === 2) {
+        const pts = Array.from(bpState.activePointers.values());
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        const midX = (pts[0].x + pts[1].x) / 2;
+        const midY = (pts[0].y + pts[1].y) / 2;
+        const rect = viewport.getBoundingClientRect();
+        const vx = midX - rect.left;
+        const vy = midY - rect.top;
+        const nextZoom = Math.min(
+          bpState.maxZoom,
+          Math.max(bpState.minZoom, bpState.pinchStartZoom * (dist / bpState.pinchStartDist))
+        );
+        bpState.panX = vx - (vx - bpState.panX) * (nextZoom / bpState.zoom);
+        bpState.panY = vy - (vy - bpState.panY) * (nextZoom / bpState.zoom);
+        bpState.zoom = nextZoom;
+        applyStageTransform();
+        return;
+      }
+
+      if (bpState.isDraggingPan) {
+        bpState.panX = bpState.panOriginX + (e.clientX - bpState.panStartX);
+        bpState.panY = bpState.panOriginY + (e.clientY - bpState.panStartY);
+        applyStageTransform();
       }
     });
 
-    const handleEnd = (e, cancelled) => {
-      mState.activePointerIds.delete(e.pointerId);
-      const tc = mState.tapCandidate;
+    const endPointer = (e) => {
+      bpState.activePointers.delete(e.pointerId);
+      if (bpState.isDrawingCallout) {
+        bpState.isDrawingCallout = false;
+        rubberband?.classList.add('hidden');
+        const pt = clientToNorm(e.clientX, e.clientY);
+        const rawW = Math.abs(pt.x - bpState.drawStartNormX);
+        const rawH = Math.abs(pt.y - bpState.drawStartNormY);
+        const STANDARD_W = 0.018;
+        const STANDARD_H = 0.026;
 
-      if (
-        !cancelled &&
-        mState.active &&
-        tc &&
-        tc.pointerId === e.pointerId &&
-        !tc.moved &&
-        !mState.multiTouchSeen &&
-        Date.now() - tc.time < 450
-      ) {
-        onCanvasTap(e.clientX, e.clientY);
+        let rect;
+        if (rawW < 0.005 && rawH < 0.005) {
+          rect = {
+            x: Math.max(0, Math.min(1 - STANDARD_W, pt.x - STANDARD_W / 2)),
+            y: Math.max(0, Math.min(1 - STANDARD_H, pt.y - STANDARD_H / 2)),
+            w: STANDARD_W,
+            h: STANDARD_H
+          };
+        } else {
+          rect = {
+            x: Math.min(bpState.drawStartNormX, pt.x),
+            y: Math.min(bpState.drawStartNormY, pt.y),
+            w: Math.max(0.005, rawW),
+            h: Math.max(0.005, rawH)
+          };
+        }
+        openCalloutModalForNewLink(rect);
       }
 
-      if (mState.activePointerIds.size === 0) {
-        mState.tapCandidate = null;
-        mState.multiTouchSeen = false;
+      if (bpState.activePointers.size === 0) {
+        bpState.isDraggingPan = false;
+        bpState.isInteracting = false;
+        viewport.classList.replace('cursor-grabbing', 'cursor-grab');
+        scheduleViewportDetailRender();
       }
     };
 
-    viewport.addEventListener('pointerup', (e) => handleEnd(e, false));
-    viewport.addEventListener('pointercancel', (e) => handleEnd(e, true));
-  }
+    viewport.addEventListener('pointerup', endPointer);
+    viewport.addEventListener('pointercancel', endPointer);
 
-  function onCanvasTap(clientX, clientY) {
-    const s = getViewerState();
-    if (!s?.activeDoc) return;
-    const rawPt = clientToNorm(clientX, clientY);
-    if (!rawPt) return;
-
-    if (mState.totalsDropdownOpen) {
-      mState.totalsDropdownOpen = false;
-    }
-
-    if (mState.tool === 'calibrate') {
-      if (!s.canCalibrate) return;
-      const pt =
-        mState.calPoints.length === 1
-          ? applyOrthoIfEnabled(rawPt, mState.calPoints[0], s.stageW, s.stageH)
-          : rawPt;
-      mState.calPoints.push(pt);
-      renderMeasureUI();
-
-      if (mState.calPoints.length === 2) {
-        ensureCalibrationLengthModal();
-        const fInp = document.getElementById('bpCalFeetInput');
-        const iInp = document.getElementById('bpCalInchesInput');
-        if (fInp) fInp.value = '';
-        if (iInp) iInp.value = '';
-        document.getElementById('bpCalLengthModal').classList.remove('hidden');
-        setTimeout(() => fInp?.focus(), 60);
+    window.addEventListener('resize', () => {
+      if (bpState.isOpen) {
+        positionBlueprintsSection();
+        if (bpState.activeDoc) scheduleViewportDetailRender();
       }
-      return;
-    }
-
-    if (!mState.pageScale) {
-      if (s.canCalibrate) openScaleModal();
-      else toast('This sheet is not calibrated yet. Ask a Supervisor, PM, or Admin to set the scale.', 'warning');
-      return;
-    }
-
-    mState.selectedShapeId = null;
-
-    let shape = getActiveShape();
-    if (!shape || shape.type !== mState.tool || shape.closed || shape.saved) {
-      shape = {
-        id: `m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        type: mState.tool,
-        points: [],
-        closed: false,
-        saved: false,
-        name: ''
-      };
-      mState.shapes.push(shape);
-      mState.activeShapeId = shape.id;
-    }
-
-    const prevPt = shape.points.length > 0 ? shape.points[shape.points.length - 1] : null;
-    const pt = applyOrthoIfEnabled(rawPt, prevPt, s.stageW, s.stageH);
-    shape.points.push(pt);
-    renderMeasureUI();
+    });
   }
 
-  // =========================================================================
-  // 10. LIFECYCLE & PUBLIC HOOKS FOR blueprints.js
-  // =========================================================================
-  function mountIfReady() {
-    if (!document.getElementById('bpCanvasViewport')) return;
-    injectStyles();
-    ensureToolbarButtons();
-    ensureStageLayer();
-    ensureFloatingDock();
-    tagBlueprintTopChrome();
-    bindViewportTapHandler();
-    syncToolbarEmptyState();
+  // -----------------------------------------------------------------------
+  // 9. DROPBOX BROWSER, PINNED SETS STRIP & OFFLINE FOLDER BROWSER UI
+  // -----------------------------------------------------------------------
+  function switchDropboxModalTab(tabName) {
+    const isOffline = tabName === 'offline';
+    const dropboxPanel = document.getElementById('bpModalPanelDropbox');
+    const offlinePanel = document.getElementById('bpModalPanelOffline');
+    const dropboxBtn = document.getElementById('bpModalTabDropboxBtn');
+    const offlineBtn = document.getElementById('bpModalTabOfflineBtn');
 
-    if (!mState.mounted) {
-      mState.mounted = true;
-
-      document.addEventListener('click', (e) => {
-        if (!mState.toolsPopoverOpen) return;
-        const pop = document.getElementById('bpToolsPopoverMenu');
-        const btn = document.getElementById('bpToolsMenuBtn');
-        if (pop?.contains(e.target) || btn?.contains(e.target)) return;
-        closeToolsPopover();
-      });
-
-      document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape') {
-          if (mState.toolsPopoverOpen) closeToolsPopover();
-          else if (mState.fullscreen) setFullscreen(false);
-        }
-      });
-
-      window.addEventListener('resize', () => {
-        if (mState.toolsPopoverOpen) closeToolsPopover();
-      });
-
-      const viewEl = document.getElementById('viewBlueprints');
-      if (viewEl && !mState.viewObserver) {
-        mState.viewObserver = new MutationObserver(() => {
-          if (!viewEl.classList.contains('hidden')) {
-            syncToolbarEmptyState();
-          } else {
-            closeToolsPopover();
-            if (mState.fullscreen) setFullscreen(false);
-          }
-        });
-        mState.viewObserver.observe(viewEl, { attributes: true, attributeFilter: ['class'] });
+    if (isOffline) {
+      dropboxPanel?.classList.add('hidden');
+      offlinePanel?.classList.remove('hidden');
+      if (offlineBtn) {
+        offlineBtn.className = 'px-3 py-1.5 rounded-t-lg text-xs font-bold bg-white text-slate-900 border-t border-x border-slate-200';
       }
-    }
-  }
-
-  function setMeasureActive(enabled) {
-    mountIfReady();
-    const next = Boolean(enabled);
-    if (next) {
-      closeToolsPopover();
-      getBridge()?.disableAddLinkMode?.();
-    }
-    mState.active = next;
-    if (!next) {
-      mState.calPoints = [];
-      mState.selectedShapeId = null;
-      mState.totalsDropdownOpen = false;
-      mState.dockCollapsed = false;
-      if (mState.tool === 'calibrate') mState.tool = 'distance';
-      closeScaleModal();
-      document.getElementById('bpCalLengthModal')?.classList.add('hidden');
+      if (dropboxBtn) {
+        dropboxBtn.className = 'px-3 py-1.5 rounded-t-lg text-xs font-semibold text-slate-600 hover:text-slate-900';
+      }
+      renderOfflineModalList();
     } else {
-      Promise.all([loadScaleForActivePage(), loadUserMeasurementsForActivePage()]);
+      offlinePanel?.classList.add('hidden');
+      dropboxPanel?.classList.remove('hidden');
+      if (dropboxBtn) {
+        dropboxBtn.className = 'px-3 py-1.5 rounded-t-lg text-xs font-bold bg-white text-slate-900 border-t border-x border-slate-200';
+      }
+      if (offlineBtn) {
+        offlineBtn.className = 'px-3 py-1.5 rounded-t-lg text-xs font-semibold text-slate-600 hover:text-slate-900';
+      }
     }
-    renderMeasureUI();
+    updateDropboxBackButton();
   }
 
-  window.ACTBlueprintMeasure = {
-    setActive: setMeasureActive,
-    setFullscreen,
-    onPageRendered() {
-      mountIfReady();
-      syncToolbarEmptyState();
-      const s = getViewerState();
-      const nextDocKey = getDocPageKey(s);
-      const nextUserKey = getUserPageKey(s);
-      if (nextDocKey !== mState.currentDocKey || nextUserKey !== mState.currentUserPageKey) {
-        mState.shapes = [];
-        mState.activeShapeId = null;
-        mState.selectedShapeId = null;
-        mState.totalsDropdownOpen = false;
-        mState.calPoints = [];
-        if (mState.tool === 'calibrate') mState.tool = 'distance';
-        loadScaleForActivePage();
-        if (mState.active) {
-          loadUserMeasurementsForActivePage();
-        } else {
-          mState.currentUserPageKey = '';
+  function ensureDropboxBackButton() {
+    let btn = document.getElementById('bpDbxModalBackBtn');
+    if (btn) return btn;
+
+    const modal = document.getElementById('bpDropboxModal');
+    const closeBtn = document.getElementById('bpCloseDropboxModalBtn');
+    const localBtn = document.getElementById('bpOpenLocalPdfPickerBtn');
+    const dot = document.getElementById('bpModalDbxStatusDot');
+    const sub = document.getElementById('bpModalDbxAccountSubtitle');
+    if (!modal || (!dot && !sub)) return null;
+
+    let notifierBlock = dot || sub;
+    while (notifierBlock && notifierBlock.parentElement && notifierBlock.parentElement !== modal) {
+      const parent = notifierBlock.parentElement;
+      if ((closeBtn && parent.contains(closeBtn)) || (localBtn && parent.contains(localBtn))) {
+        break;
+      }
+      notifierBlock = parent;
+    }
+
+    if (!notifierBlock || !notifierBlock.parentNode) return null;
+
+    notifierBlock.classList.add('hidden');
+    if (sub && !notifierBlock.contains(sub)) {
+      let subBlock = sub;
+      while (subBlock && subBlock.parentElement && subBlock.parentElement !== notifierBlock.parentElement) {
+        subBlock = subBlock.parentElement;
+      }
+      if (subBlock && subBlock !== notifierBlock) subBlock.classList.add('hidden');
+    }
+
+    btn = document.createElement('button');
+    btn.id = 'bpDbxModalBackBtn';
+    btn.type = 'button';
+    btn.innerHTML = `<span class="text-sm leading-none">←</span><span>Back</span>`;
+    btn.addEventListener('click', () => {
+      const onOfflineTab = !document.getElementById('bpModalPanelOffline')?.classList.contains('hidden');
+      const rootPath = getLockedRoot();
+
+      if (onOfflineTab) {
+        const curOff = bpState.offlineBrowserPath || '';
+        if (curOff === LOCAL_IMPORTS_VIRTUAL_PATH) {
+          bpState.offlineBrowserPath = '';
+          renderOfflineModalList();
+          return;
         }
+        if (curOff && curOff.toLowerCase() !== rootPath.toLowerCase()) {
+          bpState.offlineBrowserPath = getParentFolderPath(curOff);
+          renderOfflineModalList();
+          return;
+        }
+        if (curOff && curOff.toLowerCase() === rootPath.toLowerCase() && getOfflineDocsInFolder(LOCAL_IMPORTS_VIRTUAL_PATH).length > 0) {
+          bpState.offlineBrowserPath = '';
+          renderOfflineModalList();
+          return;
+        }
+        if (isAppOnline()) {
+          switchDropboxModalTab('dropbox');
+        }
+        return;
+      }
+
+      const curPath = clampPath(bpState.dbxPath || '');
+      if (curPath && curPath.toLowerCase() !== rootPath.toLowerCase()) {
+        loadDropboxFolder(getParentFolderPath(curPath));
+      }
+    });
+
+    notifierBlock.parentNode.insertBefore(btn, notifierBlock);
+    return btn;
+  }
+
+  function updateDropboxBackButton() {
+    const btn = ensureDropboxBackButton();
+    if (!btn) return;
+
+    const onOfflineTab = !document.getElementById('bpModalPanelOffline')?.classList.contains('hidden');
+    const rootPath = getLockedRoot();
+
+    let enabled = false;
+    let tooltip = `At top folder (${rootPath})`;
+
+    if (onOfflineTab) {
+      const curOff = bpState.offlineBrowserPath || '';
+      const hasLocal = getOfflineDocsInFolder(LOCAL_IMPORTS_VIRTUAL_PATH).length > 0;
+      const canStepUpOffline =
+        curOff === LOCAL_IMPORTS_VIRTUAL_PATH ||
+        Boolean(curOff && curOff.toLowerCase() !== rootPath.toLowerCase()) ||
+        Boolean(curOff && curOff.toLowerCase() === rootPath.toLowerCase() && hasLocal);
+
+      if (canStepUpOffline) {
+        enabled = true;
+        tooltip = 'Up one offline folder';
+      } else if (isAppOnline()) {
+        enabled = true;
+        tooltip = 'Back to Dropbox Browser';
+      }
+    } else {
+      const curPath = clampPath(bpState.dbxPath || '');
+      const canGoUp = Boolean(curPath && curPath.toLowerCase() !== rootPath.toLowerCase());
+      enabled = canGoUp;
+      if (canGoUp) tooltip = `Back to ${getParentFolderPath(curPath)}`;
+    }
+
+    btn.disabled = !enabled;
+    btn.title = tooltip;
+    btn.className = enabled
+      ? 'h-8 px-3 rounded-lg text-xs font-extrabold bg-sky-600 hover:bg-sky-700 active:scale-[0.98] text-white border border-sky-700 shadow-sm inline-flex items-center gap-1.5 shrink-0 transition cursor-pointer'
+      : 'h-8 px-3 rounded-lg text-xs font-bold bg-slate-100 text-slate-400 border border-slate-200 inline-flex items-center gap-1.5 shrink-0 opacity-50 cursor-not-allowed';
+  }
+
+  function buildPinnedSetsStrip(mode) {
+    if (!bpState.pinnedSets.length) return null;
+
+    const box = document.createElement('div');
+    box.className = 'rounded-xl bg-amber-50/80 border border-amber-300/80 p-2.5 space-y-2';
+    box.innerHTML = `
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-[10px] font-extrabold uppercase tracking-wider text-amber-900">★ Pinned Drawing Sets (${bpState.pinnedSets.length})</span>
+        <span class="text-[10px] font-semibold text-amber-800/80">This device</span>
+      </div>
+      <div class="flex flex-wrap gap-1.5" data-pin-chips="1"></div>
+    `;
+
+    const chipsWrap = box.querySelector('[data-pin-chips]');
+    bpState.pinnedSets.forEach((pin) => {
+      const isFolder = pin.kind === 'folder';
+      const offlineCount = isFolder ? getOfflineDocsInFolder(pin.path).length : bpState.offlineSets.has(pin.docId) ? 1 : 0;
+      const chip = document.createElement('div');
+      chip.className =
+        'inline-flex items-center rounded-lg bg-white border border-amber-300 shadow-sm overflow-hidden max-w-full';
+      chip.innerHTML = `
+        <button type="button" data-open-pin="1"
+          class="px-2.5 py-1.5 text-xs font-bold text-slate-900 hover:bg-amber-100/60 flex items-center gap-1.5 min-w-0 transition">
+          <span class="shrink-0">${isFolder ? '📁' : '📄'}</span>
+          <span class="truncate max-w-[180px]">${escapeHtml(pin.name)}</span>
+          ${
+            offlineCount > 0
+              ? `<span class="text-[9px] font-mono px-1 py-0.5 rounded bg-emerald-100 text-emerald-800 shrink-0">${isFolder ? `${offlineCount} off` : '✓'}</span>`
+              : ''
+          }
+        </button>
+        <button type="button" data-unpin="1" title="Unpin"
+          class="px-2 py-1.5 text-[11px] font-bold text-slate-400 hover:text-rose-600 hover:bg-rose-50 border-l border-amber-200 transition">
+          ✕
+        </button>
+      `;
+
+      chip.querySelector('[data-open-pin]').addEventListener('click', async () => {
+        if (isFolder) {
+          if (mode === 'offline' || !isAppOnline()) {
+            bpState.offlineBrowserPath = clampPath(pin.path);
+            bpState.offlineSearchQuery = '';
+            switchDropboxModalTab('offline');
+          } else {
+            loadDropboxFolder(pin.path);
+          }
+        } else {
+          if (!isAppOnline() && !bpState.offlineSets.has(pin.docId)) {
+            notify(`"${pin.name}" is not saved offline on this device.`, 'warning');
+            return;
+          }
+          document.getElementById('bpDropboxModal')?.classList.add('hidden');
+          await openBlueprintDocument(pin.docId, 1, false, { targetPath: pin.path, targetDocName: pin.name });
+        }
+      });
+
+      chip.querySelector('[data-unpin]').addEventListener('click', (e) => {
+        e.stopPropagation();
+        togglePinItem(pin);
+      });
+
+      chipsWrap.appendChild(chip);
+    });
+
+    return box;
+  }
+
+  function ensureDropboxFolderActionBar() {
+    let bar = document.getElementById('bpDbxFolderActionBar');
+    if (bar) return bar;
+
+    const crumbBar = document.getElementById('bpDbxBreadcrumbBar');
+    if (!crumbBar || !crumbBar.parentNode) return null;
+
+    bar = document.createElement('div');
+    bar.id = 'bpDbxFolderActionBar';
+    bar.className = 'px-3 py-1.5 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0';
+    crumbBar.parentNode.insertBefore(bar, crumbBar.nextSibling);
+    return bar;
+  }
+
+  function renderDropboxFolderActionBar() {
+    const bar = ensureDropboxFolderActionBar();
+    if (!bar) return;
+
+    const curPath = clampPath(bpState.dbxPath || '');
+    const curName = curPath.split('/').filter(Boolean).pop() || getLockedRoot();
+    const pinned = isPinned('folder', curPath);
+    const offlineDocs = getOfflineDocsInFolder(curPath);
+    const offlineBytes = offlineDocs.reduce((s, d) => s + (Number(d.size) || 0), 0);
+
+    bar.innerHTML = `
+      <div class="text-[11px] font-semibold text-slate-600 truncate min-w-0">
+        ${
+          offlineDocs.length > 0
+            ? `<span class="text-emerald-700 font-bold">✓ ${offlineDocs.length} PDF${offlineDocs.length === 1 ? '' : 's'} offline</span> (${formatBytes(offlineBytes)})`
+            : `<span>Folder actions for <strong class="text-slate-800">${escapeHtml(curName)}</strong></span>`
+        }
+      </div>
+      <div class="flex items-center gap-1.5 shrink-0">
+        <button id="bpCurFolderPinBtn" type="button"
+          class="px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${
+            pinned
+              ? 'bg-amber-100 text-amber-900 border-amber-400'
+              : 'bg-white hover:bg-amber-50 text-slate-700 border-slate-300'
+          }">
+          ${pinned ? '★ Pinned' : '☆ Pin Set'}
+        </button>
+        <button id="bpCurFolderOfflineBtn" type="button" ${!isAppOnline() ? 'disabled' : ''}
+          class="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white border border-emerald-700 shadow-sm transition">
+          ⬇ Download Folder Offline
+        </button>
+      </div>
+    `;
+
+    document.getElementById('bpCurFolderPinBtn').onclick = () => {
+      togglePinItem({ kind: 'folder', name: curName, path: curPath });
+      renderDropboxFolderActionBar();
+    };
+    document.getElementById('bpCurFolderOfflineBtn').onclick = () => {
+      startFolderOfflineDownloadFlow(curPath, curName);
+    };
+  }
+
+  function updateConnectionBadges() {
+    const connected = bpState.dropboxConnected;
+    const dot1 = document.getElementById('bpStatusDot');
+    const dot2 = document.getElementById('bpModalDbxStatusDot');
+    const sub = document.getElementById('bpModalDbxAccountSubtitle');
+    const drawerBadge = document.getElementById('drawerDbxBpStatus');
+    const adminBadge = document.getElementById('bpAdminConnBadge');
+    const adminInfo = document.getElementById('bpAdminStatusInfo');
+    const adminRootLbl = document.getElementById('bpAdminLockedRootLabel');
+    const adminDiscBtn = document.getElementById('bpAdminDisconnectBtn');
+    const adminClientInput = document.getElementById('bpAdminClientIdInput');
+    const adminRedirInput = document.getElementById('bpAdminRedirectUriInput');
+    const autoScanToggle = document.getElementById('bpAdminAutoScanToggle');
+    const modelSelect = document.getElementById('bpAdminGeminiModelSelect');
+    const scanModeSelect = document.getElementById('bpAdminScanModeSelect');
+
+    if (adminRootLbl) adminRootLbl.textContent = getLockedRoot();
+    if (adminRedirInput) adminRedirInput.value = DropboxProxy.getRedirectUri();
+    if (autoScanToggle) autoScanToggle.checked = isAutoScanEnabled();
+    if (modelSelect) modelSelect.value = getBlueprintModelPreference();
+    if (scanModeSelect) scanModeSelect.value = getBlueprintScanMode();
+    if (adminClientInput && !adminClientInput.value) {
+      adminClientInput.value = bpState.dbxClientId || SafeStorage.get('bp_dbx_client_id_draft', '');
+    }
+
+    if (connected) {
+      dot1?.classList.remove('bg-amber-300');
+      dot1?.classList.add('bg-emerald-400');
+      dot2?.classList.remove('bg-amber-400');
+      dot2?.classList.add('bg-emerald-400');
+      if (sub) sub.textContent = `Connected via Server Proxy • Locked to ${getLockedRoot()}`;
+      if (drawerBadge) {
+        drawerBadge.textContent = 'Synced';
+        drawerBadge.className = 'text-[10px] text-emerald-400 font-mono font-bold';
+      }
+      if (adminBadge) {
+        adminBadge.textContent = 'Connected';
+        adminBadge.className = 'text-[11px] font-mono px-2.5 py-1 rounded-lg bg-emerald-950 text-emerald-300 border border-emerald-500/40 shrink-0';
+      }
+      if (adminInfo) {
+        const ts = bpState.dbxUpdatedAt ? new Date(bpState.dbxUpdatedAt).toLocaleString() : 'Active';
+        adminInfo.textContent = `Server-side Dropbox token is active (last refreshed: ${ts}). Re-authorizing below rotates the stored token for all devices.`;
+      }
+      adminDiscBtn?.classList.remove('hidden');
+    } else {
+      dot1?.classList.remove('bg-emerald-400');
+      dot1?.classList.add('bg-amber-300');
+      dot2?.classList.remove('bg-emerald-400');
+      dot2?.classList.add('bg-amber-400');
+      if (sub) {
+        sub.textContent = isAdminUser()
+          ? 'Not Connected • Click Admin Setup to authorize Dropbox'
+          : 'Not Connected • Ask an ACT Administrator to connect Dropbox';
+      }
+      if (drawerBadge) {
+        drawerBadge.textContent = 'Setup';
+        drawerBadge.className = 'text-[10px] text-amber-400 font-mono font-bold';
+      }
+      if (adminBadge) {
+        adminBadge.textContent = 'Not Connected';
+        adminBadge.className = 'text-[11px] font-mono px-2.5 py-1 rounded-lg bg-slate-900 text-amber-400 shrink-0';
+      }
+      if (adminInfo) {
+        adminInfo.textContent = bpState.pendingRedirectCode
+          ? 'Redirect authorization code captured! Click Connect below to finish.'
+          : 'Not connected yet. Enter your Dropbox App Key below to authorize read-only access for all ACT users.';
+      }
+      adminDiscBtn?.classList.add('hidden');
+    }
+  }
+
+  async function loadDropboxFolder(path = '') {
+    const targetPath = clampPath(path);
+    bpState.dbxPath = targetPath;
+    updateDropboxBackButton();
+
+    const container = document.getElementById('bpDbxEntriesContainer');
+    const crumbBar = document.getElementById('bpDbxBreadcrumbBar');
+
+    if (crumbBar) {
+      crumbBar.innerHTML = '';
+      const lockedRoot = getLockedRoot();
+      const parts = targetPath.split('/').filter(Boolean);
+      let running = '';
+
+      parts.forEach((seg) => {
+        running += '/' + seg;
+        const segPath = running;
+        if (segPath.toLowerCase().length < lockedRoot.toLowerCase().length) return;
+        if (crumbBar.children.length > 0) {
+          const sep = document.createElement('span');
+          sep.className = 'text-slate-400';
+          sep.textContent = '/';
+          crumbBar.appendChild(sep);
+        }
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-900 shrink-0';
+        btn.textContent = seg;
+        btn.addEventListener('click', () => loadDropboxFolder(segPath));
+        crumbBar.appendChild(btn);
+      });
+      crumbBar.scrollLeft = crumbBar.scrollWidth;
+    }
+
+    renderDropboxFolderActionBar();
+
+    if (!isAppOnline()) {
+      if (container) {
+        container.innerHTML = '';
+        const pinStrip = buildPinnedSetsStrip('offline');
+        if (pinStrip) container.appendChild(pinStrip);
+        const msg = document.createElement('div');
+        msg.className = 'p-6 text-center text-xs text-slate-500';
+        msg.innerHTML = `Device is offline. Switch to the <strong>Offline Saved PDFs</strong> tab above to browse your cached folders.`;
+        container.appendChild(msg);
+      }
+      return;
+    }
+
+    if (container) {
+      container.innerHTML = `<div class="p-6 text-center text-xs text-slate-500">Loading folder...</div>`;
+    }
+
+    try {
+      const entries = await DropboxProxy.listFolder(targetPath);
+      bpState.dbxEntries = entries;
+      registerProjectSiblingFiles(entries, targetPath);
+      renderDropboxEntries();
+      updateViewerHeaderBar();
+    } catch (err) {
+      if (container) {
+        container.innerHTML = `<div class="p-4 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800">${escapeHtml(err.message)}</div>`;
+      }
+    }
+  }
+
+  function renderDropboxEntries() {
+    const container = document.getElementById('bpDbxEntriesContainer');
+    if (!container) return;
+
+    renderDropboxFolderActionBar();
+
+    const filtered = (bpState.dbxEntries || [])
+      .filter((e) => e['.tag'] === 'folder' || (e['.tag'] === 'file' && e.name.toLowerCase().endsWith('.pdf')))
+      .sort((a, b) => (a['.tag'] !== b['.tag']
+        ? (a['.tag'] === 'folder' ? -1 : 1)
+        : a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })));
+
+    container.innerHTML = '';
+    const pinStrip = buildPinnedSetsStrip('dropbox');
+    if (pinStrip) container.appendChild(pinStrip);
+
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'p-6 text-center text-xs text-slate-500';
+      empty.textContent = 'No subfolders or PDF blueprints found in this folder.';
+      container.appendChild(empty);
+      return;
+    }
+
+    filtered.forEach((entry) => {
+      const isFolder = entry['.tag'] === 'folder';
+      const row = document.createElement('div');
+      row.className = 'p-2.5 rounded-xl bg-white hover:bg-sky-50/60 border border-slate-200 flex items-center justify-between gap-2 cursor-pointer transition';
+
+      if (isFolder) {
+        const folderDisplayPath = clampPath(entry.path_display || entry.path_lower);
+        const pinned = isPinned('folder', folderDisplayPath);
+        const offlineDocs = getOfflineDocsInFolder(folderDisplayPath);
+
+        row.innerHTML = `
+          <div class="flex items-center gap-2.5 min-w-0 flex-1">
+            <span class="text-amber-500 font-bold text-sm shrink-0">📁</span>
+            <div class="min-w-0 flex-1">
+              <div class="text-xs font-bold text-slate-900 truncate">${escapeHtml(entry.name)}</div>
+              ${
+                offlineDocs.length > 0
+                  ? `<div class="text-[10px] font-mono text-emerald-700 font-semibold">${offlineDocs.length} PDF${offlineDocs.length === 1 ? '' : 's'} saved offline</div>`
+                  : ''
+              }
+            </div>
+          </div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button type="button" data-pin-folder="1" title="${pinned ? 'Unpin drawing set' : 'Pin drawing set'}"
+              class="w-7 h-7 rounded-lg text-sm font-bold border flex items-center justify-center transition ${
+                pinned
+                  ? 'bg-amber-100 text-amber-600 border-amber-400'
+                  : 'bg-slate-50 hover:bg-amber-50 text-slate-400 hover:text-amber-600 border-slate-200'
+              }">
+              ${pinned ? '★' : '☆'}
+            </button>
+            <button type="button" data-dl-folder="1" title="Download entire folder & subfolders offline"
+              class="px-2 py-1 rounded-lg text-[11px] font-bold border transition ${
+                offlineDocs.length > 0
+                  ? 'bg-emerald-100 hover:bg-emerald-200 text-emerald-800 border-emerald-300'
+                  : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300'
+              }">
+              ${offlineDocs.length > 0 ? '⬇ Sync' : '⬇ Offline'}
+            </button>
+            <span class="text-xs text-slate-400 pl-0.5">→</span>
+          </div>
+        `;
+
+        row.addEventListener('click', (e) => {
+          if (e.target.closest('[data-pin-folder]') || e.target.closest('[data-dl-folder]')) return;
+          loadDropboxFolder(folderDisplayPath);
+        });
+        row.querySelector('[data-pin-folder]').addEventListener('click', (e) => {
+          e.stopPropagation();
+          togglePinItem({ kind: 'folder', name: entry.name, path: folderDisplayPath });
+        });
+        row.querySelector('[data-dl-folder]').addEventListener('click', (e) => {
+          e.stopPropagation();
+          startFolderOfflineDownloadFlow(folderDisplayPath, entry.name);
+        });
       } else {
-        renderOverlayGraphics();
+        const docId = `dbx_${String(entry.path_lower || '').toLowerCase()}`;
+        const filePath = entry.path_display || entry.path_lower || '';
+        const isOff = bpState.offlineSets.has(docId);
+        const pinned = isPinned('file', docId);
+
+        row.innerHTML = `
+          <div class="flex items-center gap-2.5 min-w-0 flex-1">
+            <span class="text-sky-600 font-bold text-sm shrink-0">📄</span>
+            <div class="min-w-0 flex-1">
+              <div class="text-xs font-bold text-slate-900 truncate">${escapeHtml(entry.name)}</div>
+              <div class="text-[10px] font-mono text-slate-500">${formatBytes(entry.size)} ${isOff ? '• Available Offline' : ''}</div>
+            </div>
+          </div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button type="button" data-pin-file="1" title="${pinned ? 'Unpin PDF' : 'Pin PDF'}"
+              class="w-7 h-7 rounded-lg text-sm font-bold border flex items-center justify-center transition ${
+                pinned
+                  ? 'bg-amber-100 text-amber-600 border-amber-400'
+                  : 'bg-slate-50 hover:bg-amber-50 text-slate-400 hover:text-amber-600 border-slate-200'
+              }">
+              ${pinned ? '★' : '☆'}
+            </button>
+            <button type="button" data-off-btn="1"
+              class="px-2.5 py-1 rounded-lg text-[11px] font-bold border shrink-0 ${isOff ? 'bg-emerald-100 text-emerald-800 border-emerald-300' : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300'}">
+              ${isOff ? '✓ Offline' : 'Make Offline'}
+            </button>
+          </div>
+        `;
+        row.addEventListener('click', async (e) => {
+          if (e.target.closest('[data-off-btn]') || e.target.closest('[data-pin-file]')) return;
+          document.getElementById('bpDropboxModal')?.classList.add('hidden');
+          await openBlueprintDocument(docId, 1);
+        });
+        row.querySelector('[data-pin-file]').addEventListener('click', (e) => {
+          e.stopPropagation();
+          togglePinItem({ kind: 'file', name: entry.name, path: filePath, docId });
+        });
+        row.querySelector('[data-off-btn]')?.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          const meta = bpState.projectFiles.get(docId);
+          if (!meta) return;
+          try {
+            if (bpState.offlineSets.has(docId)) {
+              await removeDocAndOverlaysOffline(docId);
+            } else {
+              await saveDocAndOverlaysOffline(meta, true);
+            }
+          } catch (err) {
+            notify(err.message, 'error');
+          }
+          renderDropboxEntries();
+          renderOfflineModalList();
+          updateViewerHeaderBar();
+        });
       }
-    },
-    onTransformChanged(zoom) {
-      if (mState.active) updateZoomScaleVar(zoom);
-    },
-    onHeaderUpdated() {
-      mountIfReady();
-      syncToolbarEmptyState();
-      updateToolsButtonIndicator();
-      renderFullscreenControls();
-      if (mState.active) {
-        renderTopTotalsDropdown();
-        renderDock();
+      container.appendChild(row);
+    });
+  }
+
+  function sortOfflineItems(list) {
+    const mode = bpState.offlineSortBy || 'name_asc';
+    return [...list].sort((a, b) => {
+      if (mode === 'name_desc') {
+        return b.name.localeCompare(a.name, undefined, { numeric: true, sensitivity: 'base' });
       }
-    },
-    onViewerClosed() {
-      closeToolsPopover();
-      mState.currentUserPageKey = '';
-      mState.shapes = [];
-      mState.activeShapeId = null;
-      mState.selectedShapeId = null;
-      if (mState.fullscreen) setFullscreen(false);
-      setMeasureActive(false);
-      syncToolbarEmptyState();
+      if (mode === 'size_desc') {
+        return (Number(b.size || b.totalBytes) || 0) - (Number(a.size || a.totalBytes) || 0);
+      }
+      if (mode === 'size_asc') {
+        return (Number(a.size || a.totalBytes) || 0) - (Number(b.size || b.totalBytes) || 0);
+      }
+      if (mode === 'recent') {
+        const ta = Date.parse(a.savedAt || a.latestSavedAt || 0) || 0;
+        const tb = Date.parse(b.savedAt || b.latestSavedAt || 0) || 0;
+        if (tb !== ta) return tb - ta;
+      }
+      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+    });
+  }
+
+  function buildOfflineViewForPath(currentPath) {
+    const allDocs = Array.from(bpState.offlineSets.values());
+    const root = getLockedRoot();
+    const rootLower = root.toLowerCase();
+
+    const dropboxDocs = allDocs.filter((d) => getOfflineDocFolderPath(d) !== LOCAL_IMPORTS_VIRTUAL_PATH);
+    const localDocs = allDocs.filter((d) => getOfflineDocFolderPath(d) === LOCAL_IMPORTS_VIRTUAL_PATH);
+
+    // Virtual top level when both Dropbox folders and Local Imports exist
+    if (!currentPath) {
+      const folders = [];
+      if (dropboxDocs.length > 0) {
+        const totalBytes = dropboxDocs.reduce((s, d) => s + (Number(d.size) || 0), 0);
+        const latestSavedAt = dropboxDocs.reduce((m, d) => ((d.savedAt || '') > m ? d.savedAt : m), '');
+        folders.push({
+          name: root.replace(/^\//, ''),
+          path: root,
+          count: dropboxDocs.length,
+          totalBytes,
+          latestSavedAt
+        });
+      }
+      if (localDocs.length > 0) {
+        const totalBytes = localDocs.reduce((s, d) => s + (Number(d.size) || 0), 0);
+        const latestSavedAt = localDocs.reduce((m, d) => ((d.savedAt || '') > m ? d.savedAt : m), '');
+        folders.push({
+          name: 'Local Imports',
+          path: LOCAL_IMPORTS_VIRTUAL_PATH,
+          count: localDocs.length,
+          totalBytes,
+          latestSavedAt
+        });
+      }
+      return { folders, files: [] };
+    }
+
+    if (currentPath === LOCAL_IMPORTS_VIRTUAL_PATH) {
+      return { folders: [], files: localDocs };
+    }
+
+    const curClamped = clampPath(currentPath);
+    const curLower = curClamped.toLowerCase();
+    const prefix = `${curLower}/`;
+
+    const childFoldersMap = new Map();
+    const directFiles = [];
+
+    dropboxDocs.forEach((doc) => {
+      const docFolder = getOfflineDocFolderPath(doc);
+      const docFolderLower = docFolder.toLowerCase();
+
+      if (docFolderLower === curLower) {
+        directFiles.push(doc);
+      } else if (docFolderLower.startsWith(prefix)) {
+        const rel = docFolder.slice(curClamped.length + 1);
+        const nextSeg = rel.split('/')[0];
+        if (!nextSeg) return;
+        const childPath = `${curClamped}/${nextSeg}`;
+        const childKey = childPath.toLowerCase();
+        const existing = childFoldersMap.get(childKey);
+        if (!existing) {
+          childFoldersMap.set(childKey, {
+            name: nextSeg,
+            path: childPath,
+            count: 1,
+            totalBytes: Number(doc.size) || 0,
+            latestSavedAt: doc.savedAt || ''
+          });
+        } else {
+          existing.count += 1;
+          existing.totalBytes += Number(doc.size) || 0;
+          if ((doc.savedAt || '') > existing.latestSavedAt) {
+            existing.latestSavedAt = doc.savedAt || '';
+          }
+        }
+      }
+    });
+
+    if (curLower !== rootLower && childFoldersMap.size === 0 && directFiles.length === 0) {
+      return { folders: [], files: [], isEmptySubfolder: true };
+    }
+
+    return {
+      folders: Array.from(childFoldersMap.values()),
+      files: directFiles
+    };
+  }
+
+  function renderOfflineModalList() {
+    const modalList = document.getElementById('bpModalPanelOffline');
+    const allDocs = Array.from(bpState.offlineSets.values());
+    const countEl = document.getElementById('bpModalOfflineCount');
+    if (countEl) countEl.textContent = String(allDocs.length);
+    if (!modalList) return;
+
+    const root = getLockedRoot();
+    const hasDropbox = allDocs.some((d) => getOfflineDocFolderPath(d) !== LOCAL_IMPORTS_VIRTUAL_PATH);
+    const hasLocal = allDocs.some((d) => getOfflineDocFolderPath(d) === LOCAL_IMPORTS_VIRTUAL_PATH);
+
+    if (!bpState.offlineBrowserPath) {
+      if (hasDropbox && !hasLocal) {
+        bpState.offlineBrowserPath = root;
+      } else if (!hasDropbox && hasLocal) {
+        bpState.offlineBrowserPath = LOCAL_IMPORTS_VIRTUAL_PATH;
+      }
+    } else if (bpState.offlineBrowserPath === LOCAL_IMPORTS_VIRTUAL_PATH && !hasLocal) {
+      bpState.offlineBrowserPath = hasDropbox ? root : '';
+    }
+
+    updateDropboxBackButton();
+
+    modalList.innerHTML = '';
+
+    // 1. Pinned Sets Strip
+    const pinStrip = buildPinnedSetsStrip('offline');
+    if (pinStrip) modalList.appendChild(pinStrip);
+
+    if (allDocs.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'p-6 text-center text-xs text-slate-500';
+      empty.innerHTML = `No blueprints saved offline on this device yet.<br><span class="text-[11px] text-slate-400">Open the Dropbox Browser tab to save individual PDFs or whole folders offline.</span>`;
+      modalList.appendChild(empty);
+      return;
+    }
+
+    const totalOfflineBytes = allDocs.reduce((s, d) => s + (Number(d.size) || 0), 0);
+
+    // 2. Offline Breadcrumb + Storage Summary Bar
+    const navBar = document.createElement('div');
+    navBar.className = 'p-2 rounded-xl bg-white border border-slate-200 space-y-2';
+
+    const crumbRow = document.createElement('div');
+    crumbRow.className = 'flex items-center justify-between gap-2';
+
+    const crumbs = document.createElement('div');
+    crumbs.className = 'flex items-center gap-1 text-xs font-semibold overflow-x-auto min-w-0';
+
+    const addCrumb = (label, targetPath) => {
+      if (crumbs.children.length > 0) {
+        const sep = document.createElement('span');
+        sep.className = 'text-slate-400 shrink-0';
+        sep.textContent = '/';
+        crumbs.appendChild(sep);
+      }
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-900 shrink-0';
+      b.textContent = label;
+      b.addEventListener('click', () => {
+        bpState.offlineBrowserPath = targetPath;
+        bpState.offlineSearchQuery = '';
+        renderOfflineModalList();
+      });
+      crumbs.appendChild(b);
+    };
+
+    if (hasDropbox && hasLocal) {
+      addCrumb('Offline', '');
+    }
+
+    const curPath = bpState.offlineBrowserPath || '';
+    if (curPath === LOCAL_IMPORTS_VIRTUAL_PATH) {
+      addCrumb('Local Imports', LOCAL_IMPORTS_VIRTUAL_PATH);
+    } else if (curPath) {
+      const parts = clampPath(curPath).split('/').filter(Boolean);
+      let running = '';
+      parts.forEach((seg) => {
+        running += '/' + seg;
+        const segPath = running;
+        if (segPath.toLowerCase().length < root.toLowerCase().length) return;
+        addCrumb(seg, segPath);
+      });
+    }
+
+    const storagePill = document.createElement('span');
+    storagePill.className = 'text-[10px] font-mono font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-1 rounded-lg shrink-0';
+    storagePill.textContent = `${allDocs.length} PDF${allDocs.length === 1 ? '' : 's'} • ${formatBytes(totalOfflineBytes)}`;
+
+    crumbRow.appendChild(crumbs);
+    crumbRow.appendChild(storagePill);
+    navBar.appendChild(crumbRow);
+
+    // 3. Search & Sort Controls
+    const controlsRow = document.createElement('div');
+    controlsRow.className = 'flex items-center gap-1.5';
+    controlsRow.innerHTML = `
+      <input id="bpOfflineSearchInput" type="text" placeholder="Search all offline folders & PDFs..."
+        value="${escapeHtml(bpState.offlineSearchQuery || '')}"
+        class="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-300 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500" />
+      <select id="bpOfflineSortSelect" aria-label="Sort offline blueprints"
+        class="px-2 py-1.5 rounded-lg bg-slate-50 border border-slate-300 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-sky-500 shrink-0">
+        <option value="name_asc" ${bpState.offlineSortBy === 'name_asc' ? 'selected' : ''}>Name A–Z</option>
+        <option value="name_desc" ${bpState.offlineSortBy === 'name_desc' ? 'selected' : ''}>Name Z–A</option>
+        <option value="size_desc" ${bpState.offlineSortBy === 'size_desc' ? 'selected' : ''}>Largest</option>
+        <option value="size_asc" ${bpState.offlineSortBy === 'size_asc' ? 'selected' : ''}>Smallest</option>
+        <option value="recent" ${bpState.offlineSortBy === 'recent' ? 'selected' : ''}>Newest</option>
+      </select>
+    `;
+    navBar.appendChild(controlsRow);
+    modalList.appendChild(navBar);
+
+    const listWrap = document.createElement('div');
+    listWrap.id = 'bpOfflineEntriesListWrap';
+    listWrap.className = 'space-y-2';
+    modalList.appendChild(listWrap);
+
+    const renderOfflineRows = () => {
+      listWrap.innerHTML = '';
+      const q = (bpState.offlineSearchQuery || '').trim().toLowerCase();
+
+      if (q) {
+        const matches = sortOfflineItems(
+          allDocs.filter(
+            (d) =>
+              d.name.toLowerCase().includes(q) ||
+              String(d.dropboxDisplayPath || d.dropboxPath || '').toLowerCase().includes(q)
+          )
+        );
+        if (matches.length === 0) {
+          listWrap.innerHTML = `<div class="p-6 text-center text-xs text-slate-500">No offline PDFs match "${escapeHtml(bpState.offlineSearchQuery)}".</div>`;
+          return;
+        }
+        matches.forEach((doc) => listWrap.appendChild(createOfflineFileRow(doc, true)));
+        return;
+      }
+
+      const view = buildOfflineViewForPath(bpState.offlineBrowserPath || '');
+      const folders = sortOfflineItems(view.folders);
+      const files = sortOfflineItems(view.files);
+
+      if (folders.length === 0 && files.length === 0) {
+        listWrap.innerHTML = `<div class="p-6 text-center text-xs text-slate-500">No offline PDFs saved in this folder yet.</div>`;
+        return;
+      }
+
+      folders.forEach((folder) => {
+        const isVirtualLocal = folder.path === LOCAL_IMPORTS_VIRTUAL_PATH;
+        const pinned = !isVirtualLocal && isPinned('folder', folder.path);
+
+        const row = document.createElement('div');
+        row.className = 'p-2.5 rounded-xl bg-white hover:bg-sky-50/60 border border-slate-200 flex items-center justify-between gap-2 cursor-pointer transition';
+        row.innerHTML = `
+          <div class="flex items-center gap-2.5 min-w-0 flex-1">
+            <span class="text-amber-500 font-bold text-sm shrink-0">📁</span>
+            <div class="min-w-0 flex-1">
+              <div class="text-xs font-bold text-slate-900 truncate">${escapeHtml(folder.name)}</div>
+              <div class="text-[10px] font-mono text-slate-500">${folder.count} PDF${folder.count === 1 ? '' : 's'} • ${formatBytes(folder.totalBytes)}</div>
+            </div>
+          </div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            ${
+              !isVirtualLocal
+                ? `<button type="button" data-pin-off-folder="1" title="${pinned ? 'Unpin set' : 'Pin set'}"
+                    class="w-7 h-7 rounded-lg text-sm font-bold border flex items-center justify-center transition ${
+                      pinned
+                        ? 'bg-amber-100 text-amber-600 border-amber-400'
+                        : 'bg-slate-50 hover:bg-amber-50 text-slate-400 hover:text-amber-600 border-slate-200'
+                    }">
+                    ${pinned ? '★' : '☆'}
+                  </button>`
+                : ''
+            }
+            <button type="button" data-rm-off-folder="1" title="Remove entire folder from offline cache"
+              class="px-2 py-1 rounded-lg text-[10px] font-bold bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200">
+              Remove
+            </button>
+            <span class="text-xs text-slate-400 pl-0.5">→</span>
+          </div>
+        `;
+
+        row.addEventListener('click', (e) => {
+          if (e.target.closest('[data-pin-off-folder]') || e.target.closest('[data-rm-off-folder]')) return;
+          bpState.offlineBrowserPath = folder.path;
+          renderOfflineModalList();
+        });
+        row.querySelector('[data-pin-off-folder]')?.addEventListener('click', (e) => {
+          e.stopPropagation();
+          togglePinItem({ kind: 'folder', name: folder.name, path: folder.path });
+        });
+        row.querySelector('[data-rm-off-folder]')?.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          await removeFolderOffline(folder.path, folder.name);
+        });
+        listWrap.appendChild(row);
+      });
+
+      files.forEach((doc) => listWrap.appendChild(createOfflineFileRow(doc, false)));
+    };
+
+    const createOfflineFileRow = (doc, showFolderSub) => {
+      const pinned = isPinned('file', doc.docId);
+      const folderSub = showFolderSub ? getOfflineDocFolderPath(doc) : '';
+      const row = document.createElement('div');
+      row.className = 'p-2.5 rounded-xl bg-white hover:bg-sky-50/60 border border-slate-200 flex items-center justify-between gap-2 cursor-pointer transition';
+      row.innerHTML = `
+        <div class="flex items-center gap-2.5 min-w-0 flex-1">
+          <span class="text-sky-600 font-bold text-sm shrink-0">📄</span>
+          <div class="min-w-0 flex-1">
+            <div class="text-xs font-bold truncate text-slate-900">${escapeHtml(doc.name)}</div>
+            <div class="text-[10px] font-mono text-slate-500 truncate">
+              Offline Ready • ${formatBytes(doc.size)}${folderSub && folderSub !== LOCAL_IMPORTS_VIRTUAL_PATH ? ` • ${escapeHtml(folderSub)}` : ''}
+            </div>
+          </div>
+        </div>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button type="button" data-pin-off-file="1" title="${pinned ? 'Unpin PDF' : 'Pin PDF'}"
+            class="w-7 h-7 rounded-lg text-sm font-bold border flex items-center justify-center transition ${
+              pinned
+                ? 'bg-amber-100 text-amber-600 border-amber-400'
+                : 'bg-slate-50 hover:bg-amber-50 text-slate-400 hover:text-amber-600 border-slate-200'
+            }">
+            ${pinned ? '★' : '☆'}
+          </button>
+          <button type="button" data-rm-off="1"
+            class="px-2 py-1 rounded-lg text-[10px] font-bold shrink-0 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200">
+            Remove
+          </button>
+        </div>
+      `;
+      row.addEventListener('click', async (e) => {
+        if (e.target.closest('[data-rm-off]') || e.target.closest('[data-pin-off-file]')) return;
+        document.getElementById('bpDropboxModal')?.classList.add('hidden');
+        await openBlueprintDocument(doc.docId, 1);
+      });
+      row.querySelector('[data-pin-off-file]').addEventListener('click', (e) => {
+        e.stopPropagation();
+        togglePinItem({
+          kind: 'file',
+          name: doc.name,
+          path: doc.dropboxDisplayPath || doc.dropboxPath || '',
+          docId: doc.docId
+        });
+      });
+      row.querySelector('[data-rm-off]').addEventListener('click', async (e) => {
+        e.stopPropagation();
+        await removeDocAndOverlaysOffline(doc.docId);
+        renderOfflineModalList();
+        renderDropboxEntries();
+        updateViewerHeaderBar();
+      });
+      return row;
+    };
+
+    const searchInput = document.getElementById('bpOfflineSearchInput');
+    if (searchInput) {
+      searchInput.addEventListener('input', (e) => {
+        bpState.offlineSearchQuery = e.target.value;
+        renderOfflineRows();
+      });
+    }
+    const sortSelect = document.getElementById('bpOfflineSortSelect');
+    if (sortSelect) {
+      sortSelect.addEventListener('change', (e) => {
+        bpState.offlineSortBy = e.target.value;
+        renderOfflineRows();
+      });
+    }
+
+    renderOfflineRows();
+  }
+
+  function openDropboxModal() {
+    document.getElementById('bpDropboxModal')?.classList.remove('hidden');
+    const adminBtn = document.getElementById('bpOpenAdminSetupShortcutBtn');
+    if (adminBtn) adminBtn.classList.toggle('hidden', !isAdminUser());
+    ensureDropboxBackButton();
+    updateConnectionBadges();
+    renderOfflineModalList();
+
+    if (!isAppOnline()) {
+      switchDropboxModalTab('offline');
+      return;
+    }
+
+    switchDropboxModalTab('dropbox');
+    const startPath = bpState.dbxPath || getDocFolderPath(bpState.activeDoc) || getLockedRoot();
+    loadDropboxFolder(startPath);
+  }
+
+  // -----------------------------------------------------------------------
+  // 10. CALLOUT LINK MODAL (CURRENT-FOLDER-FIRST PICKER, ROLE-GUARDED)
+  // -----------------------------------------------------------------------
+  function setModalBadgeColor(color) {
+    bpState.selectedBadgeColor = color || 'blue';
+    document.querySelectorAll('.bp-callout-color-choice').forEach((btn) => {
+      const active = btn.getAttribute('data-badge-color') === bpState.selectedBadgeColor;
+      btn.className = active
+        ? 'bp-callout-color-choice py-1.5 px-1 rounded-lg border-2 border-slate-900 bg-slate-900 text-white font-bold text-[10px]'
+        : 'bp-callout-color-choice py-1.5 px-1 rounded-lg border border-slate-300 bg-white text-slate-700 font-bold text-[10px]';
+    });
+  }
+
+  function updateSelectedTargetSummary() {
+    const summaryEl = document.getElementById('bpSelectedTargetSummaryText');
+    const folderEl = document.getElementById('bpSelectedTargetFolderText');
+    const pageVal = Math.max(1, Number(document.getElementById('bpCalloutTargetPageInput')?.value) || 1);
+    const selectedDoc = bpState.selectedTargetKey ? bpState.projectFiles.get(bpState.selectedTargetKey) : null;
+
+    if (summaryEl) {
+      summaryEl.textContent = selectedDoc ? `${selectedDoc.name} (Pg ${pageVal})` : 'None selected';
+    }
+    if (folderEl) {
+      folderEl.textContent = selectedDoc && selectedDoc.dropboxPath ? getDocFolderPath(selectedDoc) : '';
+    }
+  }
+
+  async function loadCalloutPickerFolder(folderPath) {
+    const clamped = clampPath(folderPath);
+    bpState.calloutPickerPath = clamped;
+    const root = getLockedRoot();
+    const activeDocFolder = getDocFolderPath(bpState.activeDoc);
+
+    const pathLabel = document.getElementById('bpCalloutFolderPathLabel');
+    const upBtn = document.getElementById('bpCalloutFolderUpBtn');
+    const rootBtn = document.getElementById('bpCalloutFolderRootBtn');
+    const resetBtn = document.getElementById('bpCalloutFolderResetToCurrentBtn');
+
+    if (pathLabel) pathLabel.textContent = clamped || '/';
+
+    const canGoUp = Boolean(clamped && clamped.toLowerCase() !== root.toLowerCase());
+    upBtn?.classList.toggle('hidden', !canGoUp);
+    rootBtn?.classList.toggle('hidden', !canGoUp);
+    resetBtn?.classList.toggle('hidden', !(activeDocFolder && clamped.toLowerCase() !== activeDocFolder.toLowerCase()));
+
+    if (!isAppOnline()) {
+      const localMatches = Array.from(bpState.projectFiles.values()).filter((d) => {
+        if (!d.dropboxPath) return true;
+        return getDocFolderPath(d).toLowerCase() === clamped.toLowerCase();
+      });
+      bpState.calloutPickerEntries = localMatches.map((d) => ({
+        '.tag': 'file',
+        name: d.name,
+        path_lower: d.dropboxPath || '',
+        docId: d.docId,
+        size: d.size || 0
+      }));
+      bpState.calloutPickerLoading = false;
+      renderCalloutTargetCandidates();
+      return;
+    }
+
+    const cacheKey = clamped.toLowerCase();
+    if (bpState.folderCache.has(cacheKey)) {
+      bpState.calloutPickerEntries = bpState.folderCache.get(cacheKey);
+      bpState.calloutPickerLoading = false;
+      renderCalloutTargetCandidates();
+    } else {
+      bpState.calloutPickerLoading = true;
+      renderCalloutTargetCandidates();
+    }
+
+    try {
+      const entries = await DropboxProxy.listFolder(clamped);
+      registerProjectSiblingFiles(entries, clamped);
+      if (bpState.calloutPickerPath.toLowerCase() === cacheKey) {
+        bpState.calloutPickerEntries = entries;
+        bpState.calloutPickerLoading = false;
+        renderCalloutTargetCandidates();
+      }
+    } catch (err) {
+      if (bpState.calloutPickerPath.toLowerCase() === cacheKey) {
+        bpState.calloutPickerLoading = false;
+        const listEl = document.getElementById('bpCalloutTargetListContainer');
+        if (listEl) {
+          listEl.innerHTML = `<div class="p-3 text-center text-[11px] text-rose-700">${escapeHtml(err.message)}</div>`;
+        }
+      }
+    }
+  }
+
+  function renderCalloutTargetCandidates() {
+    const listEl = document.getElementById('bpCalloutTargetListContainer');
+    updateSelectedTargetSummary();
+    if (!listEl) return;
+
+    if (bpState.calloutPickerLoading) {
+      listEl.innerHTML = `<div class="p-4 text-center text-[11px] text-slate-500">Loading folder...</div>`;
+      return;
+    }
+
+    const q = (document.getElementById('bpTargetSearchInput')?.value || '').trim().toLowerCase();
+    const items = (bpState.calloutPickerEntries || [])
+      .filter((e) => e['.tag'] === 'folder' || (e['.tag'] === 'file' && e.name.toLowerCase().endsWith('.pdf')))
+      .filter((e) => !q || e.name.toLowerCase().includes(q))
+      .sort((a, b) => (a['.tag'] !== b['.tag']
+        ? (a['.tag'] === 'folder' ? -1 : 1)
+        : a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })));
+
+    listEl.innerHTML = '';
+    if (items.length === 0) {
+      listEl.innerHTML = `<div class="p-3 text-center text-[11px] text-slate-500">No PDFs or subfolders found here. Use "↑ Up Folder" above to browse another folder.</div>`;
+      return;
+    }
+
+    items.forEach((entry) => {
+      const isFolder = entry['.tag'] === 'folder';
+      const row = document.createElement('button');
+      row.type = 'button';
+
+      if (isFolder) {
+        row.className = 'w-full text-left px-3 py-2 flex items-center justify-between gap-2 bg-amber-50/40 hover:bg-amber-50 text-slate-800 transition';
+        row.innerHTML = `
+          <div class="flex items-center gap-2 min-w-0 flex-1">
+            <span class="text-amber-500 text-xs shrink-0">📁</span>
+            <span class="text-xs font-bold truncate">${escapeHtml(entry.name)}</span>
+          </div>
+          <span class="text-[10px] font-semibold text-slate-500 shrink-0">Open →</span>
+        `;
+        row.addEventListener('click', () => {
+          const inp = document.getElementById('bpTargetSearchInput');
+          if (inp) inp.value = '';
+          loadCalloutPickerFolder(entry.path_display || entry.path_lower);
+        });
+      } else {
+        const docId = entry.docId || `dbx_${String(entry.path_lower || '').toLowerCase()}`;
+        const isSelected = docId === bpState.selectedTargetKey;
+        const isCurrent = bpState.activeDoc && docId === bpState.activeDoc.docId;
+        const isOffline = bpState.offlineSets.has(docId);
+
+        row.className = `w-full text-left px-3 py-2 flex items-center justify-between gap-2 transition ${
+          isSelected ? 'bg-sky-100 text-sky-950 font-bold' : 'hover:bg-slate-50 text-slate-800'
+        }`;
+        row.innerHTML = `
+          <div class="min-w-0 flex-1">
+            <div class="text-xs truncate">📄 ${escapeHtml(entry.name)}</div>
+            <div class="text-[10px] font-mono text-slate-500">${isOffline ? 'Offline Ready' : 'Dropbox'}${isCurrent ? ' • Current Sheet' : ''}</div>
+          </div>
+          ${isSelected ? '<span class="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-sky-600 text-white shrink-0">Selected</span>' : ''}
+        `;
+        row.addEventListener('click', () => {
+          bpState.selectedTargetKey = docId;
+          renderCalloutTargetCandidates();
+        });
+      }
+      listEl.appendChild(row);
+    });
+  }
+
+  function openCalloutModalForNewLink(normRect) {
+    if (!canEditCallouts()) return;
+    bpState.editingCalloutId = null;
+    bpState.pendingRectNorm = normRect;
+    bpState.selectedTargetKey = null;
+    document.getElementById('bpCalloutModalTitle').textContent = 'Create Callout Link';
+    document.getElementById('bpDeleteCalloutBtn')?.classList.add('hidden');
+    const srcSub = document.getElementById('bpCalloutModalSourceSubtitle');
+    if (srcSub && bpState.activeDoc) {
+      srcSub.textContent = `From: ${bpState.activeDoc.name} (Page ${bpState.activePage})`;
+    }
+    document.getElementById('bpCalloutLabelInput').value = '';
+    document.getElementById('bpCalloutDetailTitleInput').value = '';
+    document.getElementById('bpCalloutTargetPageInput').value = '1';
+    document.getElementById('bpTargetSearchInput').value = '';
+    document.getElementById('bpSmartMatchBanner')?.classList.add('hidden');
+    setModalBadgeColor('blue');
+    document.getElementById('bpCalloutModal').classList.remove('hidden');
+
+    loadCalloutPickerFolder(getDocFolderPath(bpState.activeDoc));
+  }
+
+  function openCalloutModalForEdit(link) {
+    if (!canEditCallouts()) return;
+    bpState.editingCalloutId = link.id;
+    bpState.pendingRectNorm = { x: link.x, y: link.y, w: link.w || 0.018, h: link.h || 0.026 };
+    bpState.selectedTargetKey = link.targetDocId;
+    ensureDocMetaRegistered(link.targetDocId, link);
+    document.getElementById('bpCalloutModalTitle').textContent = link.isAutoScanned
+      ? 'Edit Auto-Scanned Callout Link'
+      : 'Edit Callout Link';
+    document.getElementById('bpDeleteCalloutBtn')?.classList.remove('hidden');
+    const srcSub = document.getElementById('bpCalloutModalSourceSubtitle');
+    if (srcSub && bpState.activeDoc) {
+      srcSub.textContent = `From: ${bpState.activeDoc.name} (Page ${bpState.activePage})`;
+    }
+    document.getElementById('bpCalloutLabelInput').value = link.label || '';
+    document.getElementById('bpCalloutDetailTitleInput').value = link.detailTitle || '';
+    document.getElementById('bpCalloutTargetPageInput').value = String(link.targetPage || 1);
+    document.getElementById('bpTargetSearchInput').value = '';
+    document.getElementById('bpSmartMatchBanner')?.classList.add('hidden');
+    setModalBadgeColor(link.color || 'blue');
+    document.getElementById('bpCalloutModal').classList.remove('hidden');
+
+    loadCalloutPickerFolder(getDocFolderPath(bpState.activeDoc));
+  }
+
+  function closeCalloutModal() {
+    document.getElementById('bpCalloutModal')?.classList.add('hidden');
+    document.getElementById('bpSmartMatchBanner')?.classList.add('hidden');
+    bpState.pendingRectNorm = null;
+    bpState.editingCalloutId = null;
+  }
+
+  async function deleteCalloutLinkById(linkId) {
+    if (!canEditCallouts()) return;
+    const existing = bpState.calloutLinks.find((l) => l.id === linkId);
+    bpState.calloutLinks = bpState.calloutLinks.filter((l) => l.id !== linkId);
+    SafeStorage.setJSON('prodraw_callout_links', bpState.calloutLinks);
+    if (existing && bpState.offlineSets.has(existing.sourceDocId)) {
+      const remaining = bpState.calloutLinks.filter((l) => l.sourceDocId === existing.sourceDocId);
+      await ProDrawOfflineDB.saveOverlays(existing.sourceDocId, remaining);
+    }
+    try {
+      await CalloutRepo.deleteLink(linkId);
+    } catch (err) {
+      notify(`Deleted locally (cloud sync pending): ${err.message}`, 'warning');
+    }
+    renderCalloutOverlays();
+    notify('Callout link deleted.', 'info');
+  }
+
+  // -----------------------------------------------------------------------
+  // 11. HEADER BAR, ROLE VISIBILITY & ACT LAYOUT MOUNTING
+  // -----------------------------------------------------------------------
+  function setAddLinkMode(enabled) {
+    bpState.addLinkMode = Boolean(enabled) && canEditCallouts();
+    const btn = document.getElementById('bpToggleAddLinkBtn');
+    const banner = document.getElementById('bpAddLinkBanner');
+    if (bpState.addLinkMode) {
+      btn?.classList.add('bg-amber-500', 'text-slate-950');
+      banner?.classList.remove('hidden');
+      window.ACTBlueprintMeasure?.setActive?.(false);
+    } else {
+      btn?.classList.remove('bg-amber-500', 'text-slate-950');
+      banner?.classList.add('hidden');
+    }
+  }
+
+  function updateViewerHeaderBar() {
+    const pillText = document.getElementById('bpActiveSheetPillText');
+    const sourceTag = document.getElementById('bpActiveSetSourceTag');
+    const stepper = document.getElementById('bpMultiPageStepperWrap');
+    const pageInd = document.getElementById('bpMultiPageIndicatorText');
+    const offPill = document.getElementById('bpOfflineBadgePill');
+    const backBtn = document.getElementById('bpBackHistoryPillBtn');
+    const backText = document.getElementById('bpBackHistoryPillText');
+    const addLinkBtn = document.getElementById('bpToggleAddLinkBtn');
+
+    if (addLinkBtn) {
+      addLinkBtn.classList.toggle('hidden', !canEditCallouts());
+    }
+    if (!canEditCallouts() && bpState.addLinkMode) {
+      setAddLinkMode(false);
+    }
+    updateRescanButtonUI();
+
+    if (!bpState.activeDoc) {
+      if (pillText) pillText.textContent = 'Select Blueprint...';
+      if (sourceTag) sourceTag.textContent = 'PDF';
+      stepper?.classList.add('hidden');
+      offPill?.classList.add('hidden');
+    } else {
+      if (pillText) pillText.textContent = bpState.activeDoc.name;
+      if (sourceTag) sourceTag.textContent = bpState.activeDoc.source === 'dropbox' ? 'DBX' : 'PDF';
+      const total = bpState.activeDoc.numPages || 1;
+      if (total > 1) {
+        stepper?.classList.remove('hidden');
+        stepper?.classList.add('flex');
+        if (pageInd) pageInd.textContent = `${bpState.activePage}/${total}`;
+      } else {
+        stepper?.classList.add('hidden');
+      }
+
+      const isOff = bpState.offlineSets.has(bpState.activeDoc.docId);
+      if (offPill) {
+        offPill.classList.remove('hidden');
+        offPill.textContent = isOff ? 'ON' : 'OFF';
+        offPill.className = isOff
+          ? 'text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-emerald-500/25 text-emerald-300 border border-emerald-500/50'
+          : 'text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-slate-700 text-slate-300 border border-slate-600';
+      }
+    }
+
+    if (bpState.historyStack.length > 0) {
+      const prev = bpState.historyStack[bpState.historyStack.length - 1];
+      backBtn?.classList.remove('hidden');
+      backBtn?.classList.add('flex');
+      if (backText) backText.textContent = `← Back to ${prev.doc.name} (Pg ${prev.page})`;
+    } else {
+      backBtn?.classList.add('hidden');
+      backBtn?.classList.remove('flex');
+    }
+    window.ACTBlueprintMeasure?.onHeaderUpdated?.();
+  }
+
+  function positionBlueprintsSection() {
+    const view = document.getElementById('viewBlueprints');
+    const actHeader = document.querySelector('body > header');
+    if (!view) return;
+    const topPx = actHeader ? Math.round(actHeader.getBoundingClientRect().height) : 53;
+    view.style.top = `${topPx}px`;
+  }
+
+  async function openBlueprintsView() {
+    await ensureInitialized();
+    bpState.isOpen = true;
+
+    ['viewCrew', 'viewAdmin', 'viewOtherModule', 'viewPmPortal', 'roleWorkspaceQuickBar'].forEach((id) => {
+      document.getElementById(id)?.classList.add('hidden');
+    });
+
+    const view = document.getElementById('viewBlueprints');
+    positionBlueprintsSection();
+    view?.classList.remove('hidden');
+    document.body.classList.add('bp-viewer-open');
+
+    const titleEl = document.getElementById('topBarPageTitle');
+    if (titleEl) titleEl.textContent = 'Blueprints';
+
+    if (typeof closeSideMenu === 'function') closeSideMenu();
+
+    updateViewerHeaderBar();
+    updateConnectionBadges();
+
+    DropboxProxy.refreshStatus().catch(() => {});
+    loadScannerSettingsFromSupabase().catch(() => {});
+    if (getSupabase() && isAppOnline()) {
+      CalloutRepo.fetchAllLinks()
+        .then((allLinks) => {
+          if (Array.isArray(allLinks)) {
+            mergeLinksIntoState(allLinks);
+            renderCalloutOverlays();
+          }
+        })
+        .catch(() => {});
+    }
+
+    if (bpState.activeDoc) {
+      fitViewport('page');
+    }
+  }
+
+  function closeBlueprintsView() {
+    bpState.isOpen = false;
+    setAddLinkMode(false);
+    if (bpState.folderSyncOp && !bpState.folderSyncOp.done) {
+      bpState.folderSyncOp.cancelled = true;
+    }
+    window.ACTBlueprintMeasure?.onViewerClosed?.();
+    document.getElementById('viewBlueprints')?.classList.add('hidden');
+    document.getElementById('bpDropboxModal')?.classList.add('hidden');
+    document.getElementById('bpCalloutModal')?.classList.add('hidden');
+    document.getElementById('bpFolderOfflineModal')?.classList.add('hidden');
+    document.body.classList.remove('bp-viewer-open');
+    clearTimeout(bpState.detailDebounceTimer);
+    if (bpState.activeBaseRenderTask) {
+      try { bpState.activeBaseRenderTask.cancel(); } catch {}
+    }
+  }
+
+  function openAdminDropboxSetupPage() {
+    if (!isAdminUser()) {
+      notify('Only Administrators can manage Dropbox connection setup.', 'warning');
+      return;
+    }
+    closeBlueprintsView();
+    document.getElementById('viewOtherModule')?.classList.add('hidden');
+    document.getElementById('viewCrew')?.classList.add('hidden');
+    document.getElementById('viewPmPortal')?.classList.add('hidden');
+    document.getElementById('viewAdmin')?.classList.remove('hidden');
+
+    document.querySelectorAll('[id^="adminPage_"]').forEach((el) => {
+      el.classList.toggle('hidden', el.id !== 'adminPage_dropbox_setup');
+    });
+    document.querySelectorAll('[id^="navAdmin_"]').forEach((btn) => {
+      const active = btn.id === 'navAdmin_dropbox_setup';
+      btn.className = active
+        ? 'w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 transition'
+        : 'w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-300 hover:bg-slate-800 hover:text-white transition';
+    });
+
+    const titleEl = document.getElementById('topBarPageTitle');
+    if (titleEl) titleEl.textContent = 'Dropbox Blueprints Setup';
+
+    const codeInp = document.getElementById('bpAdminDirectCodeInput');
+    if (codeInp && bpState.pendingRedirectCode && !codeInp.value) {
+      codeInp.value = bpState.pendingRedirectCode;
+    }
+
+    if (typeof closeSideMenu === 'function') closeSideMenu();
+    ensureInitialized().then(() =>
+      Promise.all([
+        DropboxProxy.refreshStatus(),
+        loadScannerSettingsFromSupabase()
+      ])
+    );
+  }
+
+  async function copyTextToClipboard(text, successMsg) {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        notify(successMsg, 'success');
+        return;
+      }
+    } catch {}
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      notify(successMsg, 'success');
+    } catch {
+      notify('Unable to copy automatically.', 'warning');
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // 12. UI EVENT BINDINGS
+  // -----------------------------------------------------------------------
+  function bindUIEvents() {
+    document.getElementById('bpOpenDropboxModalBtn')?.addEventListener('click', openDropboxModal);
+    document.getElementById('bpActiveSheetPillBtn')?.addEventListener('click', openDropboxModal);
+    document.getElementById('bpEmptyOpenDropboxBtn')?.addEventListener('click', openDropboxModal);
+    document.getElementById('bpCloseDropboxModalBtn')?.addEventListener('click', () => {
+      document.getElementById('bpDropboxModal')?.classList.add('hidden');
+    });
+    document.getElementById('bpOpenAdminSetupShortcutBtn')?.addEventListener('click', () => {
+      document.getElementById('bpDropboxModal')?.classList.add('hidden');
+      openAdminDropboxSetupPage();
+    });
+
+    // Dropbox Modal Tabs
+    document.getElementById('bpModalTabDropboxBtn')?.addEventListener('click', () => {
+      switchDropboxModalTab('dropbox');
+    });
+    document.getElementById('bpModalTabOfflineBtn')?.addEventListener('click', () => {
+      switchDropboxModalTab('offline');
+    });
+
+    // Local PDF Import
+    document.getElementById('bpOpenLocalPdfPickerBtn')?.addEventListener('click', () => {
+      document.getElementById('bpLocalPdfInput')?.click();
+    });
+    document.getElementById('bpLocalPdfInput')?.addEventListener('change', async (e) => {
+      const files = Array.from(e.target.files || []);
+      for (const file of files) {
+        const buf = await file.arrayBuffer();
+        const docId = `local_${file.name}_${file.size}`;
+        const meta = {
+          docId,
+          name: file.name,
+          source: 'local',
+          size: file.size,
+          numPages: 1,
+          isOffline: true,
+          savedAt: new Date().toISOString()
+        };
+        bpState.memoryBlobs.set(docId, buf);
+        await ProDrawOfflineDB.saveDocument(meta, buf);
+        bpState.offlineSets.set(docId, meta);
+        bpState.projectFiles.set(docId, meta);
+        document.getElementById('bpDropboxModal')?.classList.add('hidden');
+        await openBlueprintDocument(docId, 1);
+      }
+      renderOfflineModalList();
+      e.target.value = '';
+    });
+
+    // Offline Toggle
+    document.getElementById('bpSaveOfflineBtn')?.addEventListener('click', async () => {
+      if (!bpState.activeDoc) {
+        notify('Open a blueprint first.', 'info');
+        return;
+      }
+      try {
+        if (bpState.offlineSets.has(bpState.activeDoc.docId)) {
+          await removeDocAndOverlaysOffline(bpState.activeDoc.docId);
+        } else {
+          await saveDocAndOverlaysOffline(bpState.activeDoc, true);
+        }
+      } catch (err) {
+        notify(err.message, 'error');
+      }
+      updateViewerHeaderBar();
+      renderOfflineModalList();
+      renderDropboxEntries();
+    });
+
+    // Admin-Only Manual Re-Scan Button
+    document.getElementById('bpRescanPageBtn')?.addEventListener('click', () => {
+      scanActivePageForCallouts({ isManualRescan: true });
+    });
+
+    // Zoom & Multi-Page Controls
+    document.getElementById('bpZoomInBtn')?.addEventListener('click', () => {
+      bpState.zoom = Math.min(bpState.maxZoom, bpState.zoom * 1.25);
+      applyStageTransform();
+      scheduleViewportDetailRender();
+    });
+    document.getElementById('bpZoomOutBtn')?.addEventListener('click', () => {
+      bpState.zoom = Math.max(bpState.minZoom, bpState.zoom / 1.25);
+      applyStageTransform();
+      scheduleViewportDetailRender();
+    });
+    document.getElementById('bpZoomFitBtn')?.addEventListener('click', () => fitViewport('page'));
+
+    document.getElementById('bpPrevPageBtn')?.addEventListener('click', async () => {
+      if (!bpState.activeDoc || bpState.activePage <= 1) return;
+      bpState.activePage -= 1;
+      await renderActivePageBase(true);
+      if (isAppOnline()) {
+        scanActivePageForCallouts({ isManualRescan: false }).catch(() => {});
+      }
+    });
+    document.getElementById('bpNextPageBtn')?.addEventListener('click', async () => {
+      if (!bpState.activeDoc || bpState.activePage >= (bpState.activeDoc.numPages || 1)) return;
+      bpState.activePage += 1;
+      await renderActivePageBase(true);
+      if (isAppOnline()) {
+        scanActivePageForCallouts({ isManualRescan: false }).catch(() => {});
+      }
+    });
+
+    // Add / Edit Callout Link Mode Toggle
+    document.getElementById('bpToggleAddLinkBtn')?.addEventListener('click', () => {
+      if (!canEditCallouts()) return;
+      setAddLinkMode(!bpState.addLinkMode);
+    });
+    document.getElementById('bpCancelAddLinkBannerBtn')?.addEventListener('click', () => setAddLinkMode(false));
+
+    // Back Navigation History Pill
+    document.getElementById('bpBackHistoryPillBtn')?.addEventListener('click', async () => {
+      if (bpState.historyStack.length === 0) return;
+      const prev = bpState.historyStack.pop();
+      bpState.activeDoc = prev.doc;
+      bpState.activePage = prev.page;
+      bpState.zoom = prev.zoom;
+      bpState.panX = prev.panX;
+      bpState.panY = prev.panY;
+      await renderActivePageBase(false);
+      applyStageTransform();
+    });
+
+    // Callout Link Modal Folder Navigation
+    document.getElementById('bpCalloutFolderUpBtn')?.addEventListener('click', () => {
+      const inp = document.getElementById('bpTargetSearchInput');
+      if (inp) inp.value = '';
+      loadCalloutPickerFolder(getParentFolderPath(bpState.calloutPickerPath));
+    });
+    document.getElementById('bpCalloutFolderRootBtn')?.addEventListener('click', () => {
+      const inp = document.getElementById('bpTargetSearchInput');
+      if (inp) inp.value = '';
+      loadCalloutPickerFolder(getLockedRoot());
+    });
+    document.getElementById('bpCalloutFolderResetToCurrentBtn')?.addEventListener('click', () => {
+      const inp = document.getElementById('bpTargetSearchInput');
+      if (inp) inp.value = '';
+      loadCalloutPickerFolder(getDocFolderPath(bpState.activeDoc));
+    });
+
+    // Smart Auto-Match on Callout Label Input
+    document.getElementById('bpCalloutLabelInput')?.addEventListener('input', (e) => {
+      const val = String(e.target.value || '').trim();
+      const banner = document.getElementById('bpSmartMatchBanner');
+      const bannerText = document.getElementById('bpSmartMatchBannerText');
+      const sheetPart = val.includes('/') ? val.split('/').pop().trim() : val;
+      const token = normalizeSheetToken(sheetPart);
+      if (!token || token.length < 2) {
+        banner?.classList.add('hidden');
+        return;
+      }
+
+      const currentFolderPdfs = (bpState.calloutPickerEntries || [])
+        .filter((entry) => entry['.tag'] === 'file' && entry.name.toLowerCase().endsWith('.pdf'))
+        .map((entry) => bpState.projectFiles.get(entry.docId || `dbx_${String(entry.path_lower || '').toLowerCase()}`))
+        .filter(Boolean);
+
+      const match =
+        currentFolderPdfs.find((d) => normalizeSheetToken(d.name.replace(/\.pdf$/i, '')).includes(token)) ||
+        Array.from(bpState.projectFiles.values()).find((d) => normalizeSheetToken(d.name.replace(/\.pdf$/i, '')).includes(token));
+
+      if (match) {
+        bpState.selectedTargetKey = match.docId;
+        if (bannerText) bannerText.textContent = `Auto-matched: ${match.name}`;
+        banner?.classList.remove('hidden');
+        renderCalloutTargetCandidates();
+      } else {
+        banner?.classList.add('hidden');
+      }
+    });
+
+    document.getElementById('bpTargetSearchInput')?.addEventListener('input', renderCalloutTargetCandidates);
+    document.getElementById('bpCalloutTargetPageInput')?.addEventListener('input', updateSelectedTargetSummary);
+    document.querySelectorAll('.bp-callout-color-choice').forEach((btn) => {
+      btn.addEventListener('click', () => setModalBadgeColor(btn.getAttribute('data-badge-color')));
+    });
+
+    document.getElementById('bpCloseCalloutModalBtn')?.addEventListener('click', closeCalloutModal);
+    document.getElementById('bpCancelCalloutModalBtn')?.addEventListener('click', closeCalloutModal);
+    document.getElementById('bpDeleteCalloutBtn')?.addEventListener('click', async () => {
+      if (!bpState.editingCalloutId) return;
+      const id = bpState.editingCalloutId;
+      closeCalloutModal();
+      await deleteCalloutLinkById(id);
+    });
+    document.getElementById('bpSaveCalloutModalBtn')?.addEventListener('click', async () => {
+      if (!canEditCallouts() || !bpState.activeDoc || !bpState.pendingRectNorm) {
+        closeCalloutModal();
+        return;
+      }
+      const targetDoc = bpState.selectedTargetKey ? bpState.projectFiles.get(bpState.selectedTargetKey) : null;
+      if (!targetDoc) {
+        notify('Select a target PDF from the list first.', 'warning');
+        return;
+      }
+
+      const targetPage = Math.max(1, Number(document.getElementById('bpCalloutTargetPageInput')?.value) || 1);
+      const label = document.getElementById('bpCalloutLabelInput')?.value.trim() || targetDoc.name.replace(/\.pdf$/i, '');
+      const detailTitle = document.getElementById('bpCalloutDetailTitleInput')?.value.trim() || '';
+
+      const linkObj = {
+        id: bpState.editingCalloutId || `link_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        sourceDocId: bpState.activeDoc.docId,
+        sourcePath: bpState.activeDoc.dropboxPath || '',
+        sourcePage: bpState.activePage,
+        targetDocId: targetDoc.docId,
+        targetPath: targetDoc.dropboxPath || '',
+        targetDocName: targetDoc.name,
+        targetPage,
+        label,
+        detailTitle,
+        color: bpState.selectedBadgeColor || 'blue',
+        x: bpState.pendingRectNorm.x,
+        y: bpState.pendingRectNorm.y,
+        w: bpState.pendingRectNorm.w,
+        h: bpState.pendingRectNorm.h,
+        isAutoScanned: false
+      };
+
+      bpState.calloutLinks = bpState.calloutLinks.filter((l) => l.id !== linkObj.id);
+      bpState.calloutLinks.push(linkObj);
+      SafeStorage.setJSON('prodraw_callout_links', bpState.calloutLinks);
+
+      if (bpState.offlineSets.has(bpState.activeDoc.docId)) {
+        const docLinks = bpState.calloutLinks.filter((l) => l.sourceDocId === bpState.activeDoc.docId);
+        await ProDrawOfflineDB.saveOverlays(bpState.activeDoc.docId, docLinks);
+      }
+
+      let synced = false;
+      try {
+        synced = await CalloutRepo.upsertLink(linkObj);
+      } catch (err) {
+        notify(`Saved locally (cloud sync warning: ${err.message})`, 'warning');
+      }
+
+      renderCalloutOverlays();
+      closeCalloutModal();
+      notify(
+        synced ? `Callout to "${targetDoc.name}" synced to Supabase!` : `Callout to "${targetDoc.name}" saved locally!`,
+        'success'
+      );
+    });
+
+    // Admin Dropbox Setup Page Events (Session-verified — no Admin PIN input)
+    const showAdminErr = (msg) => {
+      const el = document.getElementById('bpAdminErrorBanner');
+      if (!el) return;
+      if (!msg) {
+        el.classList.add('hidden');
+        el.textContent = '';
+      } else {
+        el.textContent = msg;
+        el.classList.remove('hidden');
+      }
+    };
+
+    document.getElementById('bpAdminStartDirectAuthBtn')?.addEventListener('click', async () => {
+      showAdminErr('');
+      try {
+        await DropboxProxy.startAdminDirectCodeFlow();
+      } catch (err) {
+        showAdminErr(err.message);
+      }
+    });
+
+    document.getElementById('bpAdminCompleteDirectBtn')?.addEventListener('click', async () => {
+      showAdminErr('');
+      const code = document.getElementById('bpAdminDirectCodeInput')?.value || '';
+      const usedRedirect = Boolean(bpState.pendingRedirectCode && code.trim() === bpState.pendingRedirectCode.trim());
+      try {
+        await DropboxProxy.exchangeAdminCode(code, usedRedirect);
+        const codeInp = document.getElementById('bpAdminDirectCodeInput');
+        if (codeInp) codeInp.value = '';
+        notify('Dropbox connected & saved securely on server!', 'success');
+      } catch (err) {
+        showAdminErr(err.message);
+      }
+    });
+
+    document.getElementById('bpAdminCopyRedirectUriBtn')?.addEventListener('click', () => {
+      copyTextToClipboard(DropboxProxy.getRedirectUri(), 'Redirect URI copied!');
+    });
+
+    document.getElementById('bpAdminStartRedirectBtn')?.addEventListener('click', async () => {
+      showAdminErr('');
+      try {
+        await DropboxProxy.startAdminRedirectFlow();
+      } catch (err) {
+        showAdminErr(err.message);
+      }
+    });
+
+    document.getElementById('bpAdminDisconnectBtn')?.addEventListener('click', async () => {
+      showAdminErr('');
+      if (!confirm('Disconnect Dropbox for all ACT users?')) return;
+      try {
+        await DropboxProxy.disconnectAdmin();
+        notify('Dropbox disconnected on server.', 'info');
+      } catch (err) {
+        showAdminErr(err.message);
+      }
+    });
+
+    document.getElementById('bpAdminAutoScanToggle')?.addEventListener('change', async (e) => {
+      if (!isAdminUser()) return;
+      const enabled = Boolean(e.target.checked);
+      SafeStorage.set('bp_admin_autoscan_enabled', enabled ? 'true' : 'false');
+      const synced = await saveScannerSettingsToSupabase();
+      notify(
+        enabled
+          ? `First-open callout Auto-Scan enabled for all users${synced ? ' (synced to all devices)' : ''}.`
+          : `First-open callout Auto-Scan paused${synced ? ' (synced to all devices)' : ''}. Admins can still use Re-Scan Links manually.`,
+        'info'
+      );
+    });
+
+    document.getElementById('bpAdminGeminiModelSelect')?.addEventListener('change', async (e) => {
+      if (!isAdminUser()) return;
+      const val = String(e.target.value || 'auto');
+      SafeStorage.set('bp_admin_gemini_model', val);
+      bpState.cachedBlueprintModel = null;
+      const synced = await saveScannerSettingsToSupabase();
+      notify(
+        `Blueprint Callout AI Model set to: ${val === 'auto' ? 'Auto (Gemini 4 Best Available)' : val}${synced ? ' (synced to all devices)' : ''}`,
+        'success'
+      );
+    });
+
+    document.getElementById('bpAdminScanModeSelect')?.addEventListener('change', async (e) => {
+      if (!isAdminUser()) return;
+      const val = String(e.target.value || 'combined');
+      SafeStorage.set('bp_admin_scan_mode', val);
+      const synced = await saveScannerSettingsToSupabase();
+      notify(`Blueprint Scan Engine Mode updated${synced ? ' & synced to all devices' : ''}.`, 'info');
+    });
+  }
+
+  // -----------------------------------------------------------------------
+  // 13. INITIALIZATION & CLEAN ACT HOOK WRAPPERS
+  // -----------------------------------------------------------------------
+  async function ensureInitialized() {
+    if (bpState.initialized) return;
+    bpState.initialized = true;
+
+    bpState.calloutLinks = SafeStorage.getJSON('prodraw_callout_links', []);
+    loadPinnedSets();
+    bindViewportInteractions();
+    bindUIEvents();
+    ensureDropboxBackButton();
+    DropboxProxy.captureRedirectCodeOnBoot();
+
+    const [offlineDocs, offlineOverlays] = await Promise.all([
+      ProDrawOfflineDB.getAllDocuments(),
+      ProDrawOfflineDB.getAllOverlays()
+    ]);
+
+    offlineDocs.forEach((d) => {
+      d.isOffline = true;
+      bpState.offlineSets.set(d.docId, d);
+      bpState.projectFiles.set(d.docId, d);
+    });
+    offlineOverlays.forEach((entry) => {
+      if (Array.isArray(entry.links)) {
+        mergeLinksIntoState(entry.links);
+      }
+    });
+
+    updateConnectionBadges();
+    updateViewerHeaderBar();
+    renderOfflineModalList();
+    updateDropboxBackButton();
+  }
+
+  function installActNavigationHooks() {
+    const prevSelectMenu = window.selectMenuFeature;
+    window.selectMenuFeature = function (featureKey) {
+      if (featureKey === 'blueprints') {
+        openBlueprintsView();
+        return;
+      }
+      closeBlueprintsView();
+      if (typeof prevSelectMenu === 'function') {
+        return prevSelectMenu.apply(this, arguments);
+      }
+    };
+
+    const prevOpenAdmin = window.openAdminPage;
+    window.openAdminPage = function (pageKey) {
+      if (pageKey === 'dropbox_setup') {
+        openAdminDropboxSetupPage();
+        return;
+      }
+      closeBlueprintsView();
+      document.getElementById('adminPage_dropbox_setup')?.classList.add('hidden');
+      const navBtn = document.getElementById('navAdmin_dropbox_setup');
+      if (navBtn) {
+        navBtn.className = 'w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-300 hover:bg-slate-800 hover:text-white transition';
+      }
+      if (typeof prevOpenAdmin === 'function') {
+        return prevOpenAdmin.apply(this, arguments);
+      }
+    };
+
+    const prevPersonalCard = window.openMyPersonalCardView;
+    if (typeof prevPersonalCard === 'function') {
+      window.openMyPersonalCardView = function () {
+        closeBlueprintsView();
+        return prevPersonalCard.apply(this, arguments);
+      };
+    }
+
+    const prevLogout = window.logoutUser;
+    if (typeof prevLogout === 'function') {
+      window.logoutUser = function () {
+        closeBlueprintsView();
+        return prevLogout.apply(this, arguments);
+      };
+    }
+
+    const syncRoleControls = () => {
+      const bpBtn = document.getElementById('menuFeatBlueprints');
+      if (bpBtn) bpBtn.classList.remove('hidden');
+      updateViewerHeaderBar();
+      updateConnectionBadges();
+    };
+
+    const prevRefreshRole = window.refreshRoleUiVisibility;
+    if (typeof prevRefreshRole === 'function') {
+      window.refreshRoleUiVisibility = function () {
+        const res = prevRefreshRole.apply(this, arguments);
+        syncRoleControls();
+        return res;
+      };
+    }
+
+    const prevUpdateTopBar = window.updateTopBarIndicators;
+    if (typeof prevUpdateTopBar === 'function') {
+      window.updateTopBarIndicators = function () {
+        const res = prevUpdateTopBar.apply(this, arguments);
+        syncRoleControls();
+        return res;
+      };
+    }
+
+    syncRoleControls();
+  }
+
+  window.ACTBlueprints = {
+    open: openBlueprintsView,
+    close: closeBlueprintsView,
+    openAdminSetup: openAdminDropboxSetupPage,
+    rescanActivePage: () => scanActivePageForCallouts({ isManualRescan: true }),
+    refreshStatus: () => DropboxProxy.refreshStatus(),
+    _bridge: {
+      getState: () => ({
+        activeDoc: bpState.activeDoc,
+        activePage: bpState.activePage,
+        stageW: bpState.stageW,
+        stageH: bpState.stageH,
+        zoom: bpState.zoom,
+        panX: bpState.panX,
+        panY: bpState.panY,
+        isOpen: bpState.isOpen,
+        canCalibrate: canEditCallouts(),
+        userName: getActiveUserDisplayName(),
+        supabase: getSupabase(),
+        isOnline: isAppOnline()
+      }),
+      disableAddLinkMode: () => setAddLinkMode(false),
+      notify: (msg, type) => notify(msg, type)
     }
   };
 
   window.addEventListener('online', () => {
-    flushBlueprintMeasureQueue(true);
+    updateConnectionBadges();
+    DropboxProxy.refreshStatus().catch(() => {});
   });
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && navigator.onLine !== false) {
-      flushBlueprintMeasureQueue(false);
-    }
+  window.addEventListener('offline', () => {
+    updateConnectionBadges();
   });
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => {
-      mountIfReady();
-      setTimeout(() => flushBlueprintMeasureQueue(false), 2500);
-    });
-  } else {
-    mountIfReady();
-    setTimeout(() => flushBlueprintMeasureQueue(false), 2500);
-  }
+  installActNavigationHooks();
+  ensureInitialized()
+    .then(() => {
+      setTimeout(() => {
+        DropboxProxy.refreshStatus().catch(() => {});
+      }, 350);
+    })
+    .catch((err) => console.error('ACT Blueprints init error:', err));
 })();
