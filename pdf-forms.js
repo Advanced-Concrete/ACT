@@ -779,7 +779,7 @@ function injectEmailWebhookAdminButton() {
     : (typeof currentRole !== 'undefined' && currentRole === 'admin');
 
   hookBtn.classList.toggle('hidden', !isAdmin);
-  hookBtn.textContent = actEmailWebhookUrl ? '✉ Auto-Email: Active' : '⚙ Setup Auto-Email';
+  hookBtn.textContent = actEmailWebhookUrl ? '✉ Auto-Email: Active' : '✉ Auto-Email (Proxy)';
 }
 
 window.openEmailWebhookConfigModal = function() {
@@ -2234,7 +2234,10 @@ window.addEventListener('DOMContentLoaded', () => {
 window.openPrivateFormPdf = async function openPrivateFormPdf(event, rawUrl) {
   if (event && typeof event.preventDefault === 'function') event.preventDefault();
   if (!rawUrl) return;
-  const tab = window.open('about:blank', '_blank', 'noopener');
+  const tab = window.open('about:blank', '_blank');
+  if (tab) {
+    try { tab.opener = null; } catch {}
+  }
   try {
     const resolved = typeof window.actResolvePrivateStorageUrl === 'function'
       ? await window.actResolvePrivateStorageUrl(rawUrl)
@@ -2313,6 +2316,8 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
 
     // 1. Prefer authenticated Supabase Edge Function `email-proxy`
     if (typeof supabaseClient !== 'undefined' && supabaseClient && token) {
+      let proxyErrMsg = null;
+      let proxyNotFound = false;
       try {
         const { data, error } = await supabaseClient.functions.invoke('email-proxy', {
           body: { ...emailPayload, sessionToken: token }
@@ -2320,13 +2325,28 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
         if (!error && data && data.ok === true) {
           return true;
         }
-        // If Edge Function is deployed and explicitly rejected (401/400/502), only fall back if 404/not deployed
         const status = error?.context?.status;
-        if (status && status !== 404 && status !== 503) {
-          throw new Error(data?.error || error?.message || `Email proxy HTTP ${status}`);
+        let bodyMsg = data?.error || null;
+        if (!bodyMsg && error?.context && typeof error.context.json === 'function') {
+          try {
+            const errJson = await error.context.json();
+            bodyMsg = errJson?.error || errJson?.message || null;
+          } catch {}
+        }
+        if (status === 404) {
+          proxyNotFound = true;
+        } else {
+          proxyErrMsg = bodyMsg || error?.message || (status ? `email-proxy HTTP ${status}` : 'email-proxy rejected request');
         }
       } catch (proxyErr) {
-        if (!actEmailWebhookUrl) throw proxyErr;
+        proxyErrMsg = proxyErr?.message || String(proxyErr);
+      }
+
+      if (proxyErrMsg && !actEmailWebhookUrl) {
+        throw new Error(proxyErrMsg);
+      }
+      if (!proxyNotFound && !actEmailWebhookUrl) {
+        throw new Error('email-proxy did not confirm delivery');
       }
     }
 
