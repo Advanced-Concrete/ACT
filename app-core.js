@@ -334,33 +334,66 @@
       }, true);
     }
 
+    let _fullscreenZoomSeq = 0;
+
     function openFullscreenZoom(imgSrc) {
       if (!imgSrc) return;
+      const reqSeq = ++_fullscreenZoomSeq;
       const modal = document.getElementById('fullscreenZoomModal');
       const img = document.getElementById('fullscreenZoomImg');
+      if (img) {
+        img.onload = null;
+        img.onerror = null;
+        img.removeAttribute('src');
+        img.style.visibility = 'hidden';
+        img.style.width = '';
+        img.style.height = '';
+        img.style.transform = '';
+      }
       modal.classList.remove('hidden');
-      const applySrc = (resolved) => { img.src = resolved || imgSrc; };
+      const applySrc = (resolved) => {
+        if (reqSeq !== _fullscreenZoomSeq || !img) return;
+        img.onload = () => {
+          if (reqSeq !== _fullscreenZoomSeq) return;
+          const vp = document.getElementById('zoomViewport');
+          const vw = vp.clientWidth || window.innerWidth;
+          const vh = vp.clientHeight || (window.innerHeight - 100);
+          const nw = img.naturalWidth || 1000;
+          const nh = img.naturalHeight || 1000;
+          const fitScale = Math.min((vw * 0.96) / nw, (vh * 0.96) / nh, 1);
+          img.style.width = `${nw}px`;
+          img.style.height = `${nh}px`;
+          zoomState.baseFit = fitScale > 0 ? fitScale : 1;
+          resetFullscreenZoom();
+          img.style.visibility = 'visible';
+        };
+        img.onerror = () => {
+          if (reqSeq !== _fullscreenZoomSeq) return;
+          img.style.visibility = 'visible';
+        };
+        img.src = resolved || imgSrc;
+      };
       if (parsePrivateStorageTarget(imgSrc)) {
         window.actResolvePrivateStorageUrl(imgSrc).then(applySrc).catch(() => applySrc(imgSrc));
       } else {
         applySrc(imgSrc);
       }
-      img.onload = () => {
-        const vp = document.getElementById('zoomViewport');
-        const vw = vp.clientWidth || window.innerWidth;
-        const vh = vp.clientHeight || (window.innerHeight - 100);
-        const nw = img.naturalWidth || 1000;
-        const nh = img.naturalHeight || 1000;
-        const fitScale = Math.min((vw * 0.96) / nw, (vh * 0.96) / nh, 1);
-        img.style.width = `${nw}px`;
-        img.style.height = `${nh}px`;
-        zoomState.baseFit = fitScale > 0 ? fitScale : 1;
-        resetFullscreenZoom();
-      };
     }
 
     function closeFullscreenZoom() {
-      document.getElementById('fullscreenZoomModal').classList.add('hidden');
+      ++_fullscreenZoomSeq;
+      const modal = document.getElementById('fullscreenZoomModal');
+      const img = document.getElementById('fullscreenZoomImg');
+      if (modal) modal.classList.add('hidden');
+      if (img) {
+        img.onload = null;
+        img.onerror = null;
+        img.removeAttribute('src');
+        img.style.visibility = 'hidden';
+        img.style.width = '';
+        img.style.height = '';
+        img.style.transform = '';
+      }
     }
 
     function applyZoomTransform() {
@@ -661,8 +694,7 @@
       // Clear all user/company localStorage caches while preserving device-only preferences
       const SAFE_DEVICE_KEYS = new Set([
         'act_theme_mode',
-        'fieldops_sb_url',
-        'fieldops_sb_key'
+        'act_device_id'
       ]);
       try {
         const keysToRemove = [];
@@ -684,13 +716,18 @@
       const DEFAULT_SB_URL = "https://vvrhtbhpzkvslwqrhsam.supabase.co";
       const DEFAULT_SB_KEY = "sb_publishable_RnNFl0h-qmZOqoSFJgvO8w_kmzbv9zk";
 
-      const url = (localStorage.getItem("fieldops_sb_url") || DEFAULT_SB_URL).trim();
-      const key = (localStorage.getItem("fieldops_sb_key") || DEFAULT_SB_KEY).trim();
+      // Security: always pin to the official ACT Supabase project (ignore/clean any localStorage overrides)
+      try {
+        localStorage.removeItem('fieldops_sb_url');
+        localStorage.removeItem('fieldops_sb_key');
+      } catch (_) {}
+      const url = DEFAULT_SB_URL;
+      const key = DEFAULT_SB_KEY;
 
       const urlInp = document.getElementById("sbUrlInput");
       const keyInp = document.getElementById("sbKeyInput");
-      if (urlInp && !urlInp.value) urlInp.value = url;
-      if (keyInp && !keyInp.value) keyInp.value = key;
+      if (urlInp) urlInp.value = url;
+      if (keyInp) keyInp.value = key;
 
       if (supabaseClient && _sbActiveUrl === url && _sbActiveKey === key) {
         return true;
@@ -953,26 +990,94 @@
     };
 
     async function saveSupabaseCredentials() {
-      const url = document.getElementById('sbUrlInput').value.trim();
-      const key = document.getElementById('sbKeyInput').value.trim();
       const diag = document.getElementById('sbDiagnosticResult');
-      try {
-        localStorage.setItem('fieldops_sb_url', url);
-        localStorage.setItem('fieldops_sb_key', key);
-      } catch (e) {}
-
       if (initSupabaseClient()) {
-        if (diag) diag.innerHTML = `<p class="text-indigo-300 animate-pulse">Connecting &amp; syncing tables with Supabase...</p>`;
+        if (diag) diag.innerHTML = `<p class="text-indigo-300 animate-pulse">Verifying connection &amp; syncing tables with Supabase...</p>`;
         const ok = await pullFromSupabase(true);
         if (diag) {
           diag.innerHTML = ok
-            ? `<div class="p-3 rounded-xl bg-emerald-950 border border-emerald-500 text-emerald-200 font-semibold">✓ Connected to Supabase! Employees, Cards, Jobs, Cost Codes &amp; Receipts synced.</div>`
-            : `<div class="p-3 rounded-xl bg-amber-950 border border-amber-500 text-amber-200 font-semibold">Connected, but check your Supabase SQL policies.</div>`;
+            ? `<div class="p-3 rounded-xl bg-emerald-950 border border-emerald-500 text-emerald-200 font-semibold">✓ Connected to official ACT Supabase project! Employees, Cards, Jobs, Cost Codes &amp; Receipts synced.</div>`
+            : `<div class="p-3 rounded-xl bg-amber-950 border border-amber-500 text-amber-200 font-semibold">Connected, but check your network or Supabase SQL policies.</div>`;
         }
       } else {
         updateTopBarIndicators();
-        if (diag) diag.innerHTML = `<div class="p-3 rounded-xl bg-slate-900 border border-slate-700 text-slate-300">Supabase credentials cleared. Operating in Local IndexedDB mode.</div>`;
+        if (diag) diag.innerHTML = `<div class="p-3 rounded-xl bg-slate-900 border border-slate-700 text-slate-300">Operating in Local IndexedDB mode.</div>`;
         showSimpleToast('Local Mode Active', true);
+      }
+    }
+
+    async function loadAdminSystemHealth() {
+      const listEl = document.getElementById('adminErrorLogsList');
+      const sageAlertEl = document.getElementById('adminHealthSageAlert');
+      if (sageAlertEl) {
+        const sync = state.sageSyncStatus;
+        const lastDate = sync?.last_run_at ? new Date(sync.last_run_at) : null;
+        const ageHours = (lastDate && !isNaN(lastDate.getTime())) ? (Date.now() - lastDate.getTime()) / 3600000 : null;
+        if (sync && sync.ok === false) {
+          sageAlertEl.textContent = `⚠ Last Sage 300 CRE sync failed: ${sync.message || 'Check office PC Task Scheduler.'}`;
+          sageAlertEl.classList.remove('hidden');
+        } else if (ageHours !== null && ageHours > 24) {
+          sageAlertEl.textContent = `⚠ Sage 300 CRE has not synced in ${Math.floor(ageHours)} hours. Verify the office PC sync task.`;
+          sageAlertEl.classList.remove('hidden');
+        } else {
+          sageAlertEl.classList.add('hidden');
+        }
+      }
+      if (!listEl) return;
+      if (!supabaseClient || !isOnline) {
+        listEl.innerHTML = `<div class="p-3 rounded-xl bg-slate-900 border border-slate-700 text-slate-400">Offline — connect to view recent error logs.</div>`;
+        return;
+      }
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      if (!token) return;
+      listEl.innerHTML = `<div class="p-3 rounded-xl bg-slate-900 border border-slate-700 text-indigo-300 animate-pulse">Loading latest error logs...</div>`;
+      try {
+        const { data, error } = await supabaseClient.rpc('act_list_error_logs', {
+          p_session_token: token,
+          p_limit: 25
+        });
+        if (error || !data?.ok) {
+          listEl.innerHTML = `<div class="p-3 rounded-xl bg-amber-950/40 border border-amber-500/40 text-amber-200">${escCoreHtml(error?.message || data?.error || 'Could not load error logs.')}</div>`;
+          return;
+        }
+        const logs = Array.isArray(data.logs) ? data.logs : [];
+        if (logs.length === 0) {
+          listEl.innerHTML = `<div class="p-3 rounded-xl bg-emerald-950/40 border border-emerald-500/40 text-emerald-300 font-semibold">✓ Zero client errors logged.</div>`;
+          return;
+        }
+        listEl.innerHTML = logs.map((l) => {
+          const ts = l.created_at ? new Date(l.created_at).toLocaleString() : '';
+          const who = [l.user_name, l.user_role].filter(Boolean).join(' · ') || 'Unknown';
+          return `<div class="p-2.5 rounded-xl bg-slate-900 border border-slate-700/80 space-y-1">
+            <div class="flex items-center justify-between gap-2 text-[11px]">
+              <span class="font-bold text-rose-300">${escCoreHtml(l.module || 'app')} · ${escCoreHtml(l.action || 'error')}</span>
+              <span class="text-slate-400 font-mono">${escCoreHtml(ts)}</span>
+            </div>
+            <div class="text-slate-200 break-words">${escCoreHtml(l.message || '')}</div>
+            <div class="text-[10px] text-slate-400">${escCoreHtml(who)} · ${l.online === false ? 'Offline' : 'Online'}</div>
+          </div>`;
+        }).join('');
+      } catch (err) {
+        listEl.innerHTML = `<div class="p-3 rounded-xl bg-amber-950/40 border border-amber-500/40 text-amber-200">${escCoreHtml(err?.message || 'Error loading logs.')}</div>`;
+      }
+    }
+
+    async function pruneAdminErrorLogs() {
+      if (!supabaseClient || !isOnline) return showSimpleToast('Connect online to prune logs.', true);
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      if (!token) return showSimpleToast('Active Admin session required.', true);
+      try {
+        const { data, error } = await supabaseClient.rpc('act_prune_error_logs', {
+          p_session_token: token,
+          p_days: 90
+        });
+        if (error || !data?.ok) {
+          return showSimpleToast(error?.message || data?.error || 'Prune failed.', true);
+        }
+        showSimpleToast(`Pruned ${data.deleted || 0} log(s) older than 90 days.`, false);
+        loadAdminSystemHealth();
+      } catch (err) {
+        showSimpleToast(err?.message || 'Prune failed.', true);
       }
     }
 
@@ -2057,7 +2162,7 @@
 
       updateAdminCcReceiptsDropdownUi();
       if (pageKey === 'ocr_key') renderOcrKeyPage();
-      if (pageKey === 'supabase_sage') initSupabaseClient();
+      if (pageKey === 'supabase_sage') { initSupabaseClient(); loadAdminSystemHealth(); }
       closeSideMenu();
       renderAdminView();
     }
