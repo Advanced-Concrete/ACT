@@ -816,10 +816,11 @@ window.saveEmailWebhookUrl = async function(sendTest) {
 
   if (typeof supabaseClient !== 'undefined' && supabaseClient && isOnline) {
     try {
-      await supabaseClient.from('app_settings').upsert({
-        id: 'email_webhook_url',
-        ocr_api_key: val,
-        updated_at: new Date().toISOString()
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      await supabaseClient.rpc('act_upsert_app_setting', {
+        p_session_token: token,
+        p_id: 'email_webhook_url',
+        p_ocr_api_key: val
       });
     } catch (e) {}
   }
@@ -1010,7 +1011,10 @@ async function executeDeleteFormItem(mode, id) {
         const storagePath = target ? extractFormsStoragePath(target.pdf_url) : `templates/${id}.pdf`;
         if (storagePath) await supabaseClient.storage.from('forms').remove([storagePath]);
       } catch (e) {}
-      try { await supabaseClient.from('form_templates').delete().eq('id', id); } catch (e) {}
+      try {
+        const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+        await supabaseClient.rpc('act_delete_form_template', { p_session_token: token, p_id: id });
+      } catch (e) {}
     }
     closeModal();
     renderAvailableFormsList();
@@ -1025,7 +1029,10 @@ async function executeDeleteFormItem(mode, id) {
         const storagePath = target ? extractFormsStoragePath(target.filled_pdf_url) : null;
         if (storagePath) await supabaseClient.storage.from('forms').remove([storagePath]);
       } catch (e) {}
-      try { await supabaseClient.from('form_submissions').delete().eq('id', id); } catch (e) {}
+      try {
+        const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+        await supabaseClient.rpc('act_delete_form_submission', { p_session_token: token, p_id: id });
+      } catch (e) {}
     }
     closeModal();
     renderAvailableFormsList();
@@ -1173,7 +1180,10 @@ async function openEditFormTemplate(templateId) {
       ? await window.actResolvePrivateStorageUrl(tpl.pdf_url)
       : tpl.pdf_url;
     const fetchTpl = typeof window.fetchWithTimeout === 'function' ? window.fetchWithTimeout : fetch;
-    builderPdfBytes = await fetchTpl(resolvedTplUrl, {}, 45000).then(r => r.arrayBuffer());
+    builderPdfBytes = await fetchTpl(resolvedTplUrl, {}, 45000).then(r => {
+      if (!r.ok) throw new Error(`HTTP ${r.status} ${r.statusText || ''}`.trim());
+      return r.arrayBuffer();
+    });
     if (window.pdfjsLib) {
       builderPdfDoc = await window.pdfjsLib.getDocument({ data: builderPdfBytes.slice(0) }).promise;
       builderTotalPages = builderPdfDoc.numPages;
@@ -1662,7 +1672,10 @@ async function saveAdminPdfTemplate() {
   try { localStorage.setItem('fieldops_form_templates', JSON.stringify(formTemplates)); } catch (e) {}
 
   if (supabaseClient && isOnline) {
-    try { await supabaseClient.from('form_templates').upsert(updatedTemplate); } catch (e) {}
+    try {
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      await supabaseClient.rpc('act_upsert_form_template', { p_session_token: token, p_template: updatedTemplate });
+    } catch (e) {}
   }
 
   btn.disabled = false;
@@ -1924,7 +1937,10 @@ async function generateAndSendFilledPdf(mode) {
       ? await window.actResolvePrivateStorageUrl(activeFillerTemplate.pdf_url)
       : activeFillerTemplate.pdf_url;
     const fetchFiller = typeof window.fetchWithTimeout === 'function' ? window.fetchWithTimeout : fetch;
-    const existingPdfBytes = await fetchFiller(resolvedFillerUrl, {}, 45000).then(r => r.arrayBuffer());
+    const existingPdfBytes = await fetchFiller(resolvedFillerUrl, {}, 45000).then(r => {
+      if (!r.ok) throw new Error(`HTTP ${r.status} ${r.statusText || ''}`.trim());
+      return r.arrayBuffer();
+    });
     const pdfDoc = await window.PDFLib.PDFDocument.load(existingPdfBytes);
     const font = await pdfDoc.embedFont(window.PDFLib.StandardFonts.HelveticaBold);
     const pages = pdfDoc.getPages();
@@ -2035,7 +2051,10 @@ async function generateAndSendFilledPdf(mode) {
     formSubmissions.unshift(submissionRecord);
     try { localStorage.setItem('fieldops_form_submissions', JSON.stringify(formSubmissions)); } catch (e) {}
     if (typeof supabaseClient !== 'undefined' && supabaseClient && isOnline) {
-      try { await supabaseClient.from('form_submissions').insert(submissionRecord); } catch (e) {}
+      try {
+        const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+        await supabaseClient.rpc('act_insert_form_submission', { p_session_token: token, p_submission: submissionRecord });
+      } catch (e) {}
     }
 
     if (mode === 'download_only') {
