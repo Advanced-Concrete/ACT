@@ -1,8 +1,8 @@
-name: Deploy ACT to GitHub Pages
+name: Build Tailwind & Deploy ACT
 
 on:
   push:
-    branches: ["main"]
+    branches: [ main ]
   workflow_dispatch:
 
 permissions:
@@ -15,11 +15,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  verify:
+  build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -55,27 +55,44 @@ jobs:
             console.error(`Version mismatch! sw.js=${swVer}, mismatched index.html tags:`, [...new Set(bad)]);
             process.exit(1);
           }
-          console.log(`Parity OK: sw.js APP_VERSION (${swVer}) matches all ${tags.length} ?v= tags in index.html`);
+          console.log(`Parity OK: sw.js (${swVer}) matches all ${tags.length} ?v= tags in index.html`);
           EOF
 
+      - name: Download Tailwind CSS v3.4.19 Standalone CLI
+        run: |
+          curl -fsSL https://github.com/tailwindlabs/tailwindcss/releases/download/v3.4.19/tailwindcss-linux-x64 -o /tmp/tailwindcss
+          chmod +x /tmp/tailwindcss
+          /tmp/tailwindcss --help >/dev/null
+
+      - name: Compile minified Tailwind CSS
+        run: /tmp/tailwindcss -c ./tailwind.config.js -i ./tailwind.input.css -o ./tailwind.min.css --minify
+
+      - name: Stage public runtime assets only (exclude maintenance.md & build configs)
+        run: |
+          mkdir -p _site
+          cp index.html manifest.json sw.js styles.css tailwind.min.css _site/
+          cp *.js _site/
+          rm -f _site/tailwind.config.js
+          cp -r vendor _site/
+          cp "ACT Master App Icon.png" _site/
+          [ -f icon-192.png ] && cp icon-192.png _site/ || true
+          [ -f icon-512.png ] && cp icon-512.png _site/ || true
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v6
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: './_site'
+
   deploy:
-    needs: verify
+    needs: build
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Pages
-        uses: actions/configure-pages@v5
-
-      - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: '.'
-
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
