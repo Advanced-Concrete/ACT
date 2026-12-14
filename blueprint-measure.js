@@ -393,10 +393,13 @@
     let synced = false;
     if (s.supabase && s.isOnline) {
       try {
-        const { error } = await s.supabase
-          .from(SCALES_TABLE)
-          .upsert(record, { onConflict: 'doc_id,page_number' });
+        const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+        const { data: rpcRes, error } = await s.supabase.rpc('act_upsert_blueprint_page_scale', {
+          p_session_token: token,
+          p_row: record
+        });
         if (error) throw error;
+        if (rpcRes && rpcRes.ok === false) throw new Error(rpcRes.error || 'Failed to save sheet scale');
         synced = true;
       } catch (err) {
         toast(`Scale saved locally (cloud sync warning: ${err.message})`, 'warning');
@@ -555,10 +558,13 @@
 
     try {
       mState.isSaving = true;
-      const { error } = await s.supabase
-        .from(USER_MEASURES_TABLE)
-        .upsert(rows, { onConflict: 'id' });
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      const { data: rpcRes, error } = await s.supabase.rpc('act_upsert_blueprint_measurements', {
+        p_session_token: token,
+        p_rows: rows
+      });
       if (error) throw error;
+      if (rpcRes && rpcRes.ok === false) throw new Error(rpcRes.error || 'Failed to save measurements');
       if (!silent) {
         toast(
           valid.length === 1
@@ -601,12 +607,14 @@
       const s = getViewerState();
       if (s?.supabase && s.isOnline) {
         try {
-          const { error } = await s.supabase
-            .from(USER_MEASURES_TABLE)
-            .delete()
-            .eq('id', shapeId)
-            .eq('user_id', getCurrentUserId());
+          const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+          const { data: rpcRes, error } = await s.supabase.rpc('act_delete_blueprint_measurements', {
+            p_session_token: token,
+            p_ids: [shapeId],
+            p_user_id: getCurrentUserId()
+          });
           if (error) throw error;
+          if (rpcRes && rpcRes.ok === false) throw new Error(rpcRes.error || 'Failed to delete measurement');
           toast('Saved measurement deleted.', 'info');
         } catch (err) {
           toast(`Removed locally (cloud delete warning: ${err.message})`, 'warning');
@@ -2441,12 +2449,14 @@
         const cur = getViewerState();
         if (cur?.supabase && cur.isOnline) {
           try {
-            const { error } = await cur.supabase
-              .from(USER_MEASURES_TABLE)
-              .delete()
-              .in('id', idsToDelete)
-              .eq('user_id', getCurrentUserId());
+            const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+            const { data: rpcRes, error } = await cur.supabase.rpc('act_delete_blueprint_measurements', {
+              p_session_token: token,
+              p_ids: idsToDelete,
+              p_user_id: getCurrentUserId()
+            });
             if (error) throw error;
+            if (rpcRes && rpcRes.ok === false) throw new Error(rpcRes.error || 'Failed to delete measurements');
             toast('Deleted all saved measurements on this page.', 'info');
           } catch (err) {
             toast(`Removed locally (cloud delete warning: ${err.message})`, 'warning');
