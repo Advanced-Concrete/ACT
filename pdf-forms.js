@@ -908,12 +908,15 @@ async function loadFormTemplatesFromSupabase() {
       }
       if (!subRes.error && subRes.data) {
         formSubmissions = subRes.data;
-        try { localStorage.setItem('fieldops_form_submissions', JSON.stringify(formSubmissions)); } catch (e) {}
       }
     } catch (err) {
       console.warn('Forms load warning:', err);
     }
   }
+  if (typeof window.syncQueuedFormState === 'function') {
+    await window.syncQueuedFormState();
+  }
+  try { localStorage.setItem('fieldops_form_submissions', JSON.stringify(formSubmissions)); } catch (e) {}
   renderAvailableFormsList();
 }
 
@@ -949,15 +952,30 @@ function renderAvailableFormsList() {
     `;
   }).join('') || `<p class="text-xs text-slate-500 py-3">No PDF form templates uploaded yet. ${currentRole === 'admin' ? 'Click "+ Upload / Map PDF Template" above to add one.' : ''}</p>`;
 
-  subEl.innerHTML = formSubmissions.map(s => {
+  const queuedIds = window._actQueuedFormIds instanceof Set ? window._actQueuedFormIds : new Set();
+  const sortedSubs = [...formSubmissions].sort((a, b) => {
+    const ta = a && a.created_at ? new Date(a.created_at).getTime() : 0;
+    const tb = b && b.created_at ? new Date(b.created_at).getTime() : 0;
+    return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
+  });
+
+  subEl.innerHTML = sortedSubs.map(s => {
     const dateStr = s.created_at ? new Date(s.created_at).toLocaleDateString() : '';
+    const isQueued = queuedIds.has(s.id);
+    const statusBadge = isQueued
+      ? `<span class="inline-flex items-center px-1.5 py-0.5 rounded-md bg-amber-500/20 text-amber-300 border border-amber-500/40 font-bold text-[10px] uppercase tracking-wide shrink-0">Queued</span>`
+      : `<span class="inline-flex items-center px-1.5 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-bold text-[10px] uppercase tracking-wide shrink-0">Sent</span>`;
     return `
-      <div class="p-3 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-between gap-2 text-xs">
+      <div class="p-3 rounded-xl bg-slate-900 border ${isQueued ? 'border-amber-500/40' : 'border-slate-800'} flex items-center justify-between gap-2 text-xs">
         <div class="min-w-0">
-          <div class="font-bold text-white truncate">${escapeFormHtml(s.template_title || 'Completed Form')}</div>
+          <div class="flex items-center gap-1.5 min-w-0">
+            <span class="font-bold text-white truncate">${escapeFormHtml(s.template_title || 'Completed Form')}</span>
+            ${statusBadge}
+          </div>
           <div class="text-[11px] text-slate-400 truncate">${escapeFormHtml(s.submitted_by || 'Crew')} • ${dateStr} ${s.job_name ? `• ${escapeFormHtml(s.job_name)}` : ''}</div>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
+          ${isQueued && typeof isOnline !== 'undefined' && isOnline ? `<button type="button" onclick="window.flushOfflineFormQueue && window.flushOfflineFormQueue(true)" class="px-2 py-1.5 rounded-lg bg-amber-600/30 hover:bg-amber-600/50 text-amber-200 border border-amber-500/40 font-bold text-[11px]">Retry</button>` : ''}
           ${s.filled_pdf_url ? `<button type="button" onclick="openPrivateFormPdf(event, '${escapeFormHtml(s.filled_pdf_url)}')" class="px-2.5 py-1.5 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-bold text-[11px]">View PDF</button>` : ''}
           <button onclick="promptDeleteFormItem('submission', '${s.id}')" title="Delete Completed Form" class="px-2.5 py-1.5 rounded-lg bg-red-950/60 hover:bg-red-900 text-red-300 border border-red-500/30 font-bold text-[11px]">
             ✕
@@ -1022,6 +1040,9 @@ async function executeDeleteFormItem(mode, id) {
   } else {
     const target = formSubmissions.find(s => s.id === id);
     formSubmissions = formSubmissions.filter(s => s.id !== id);
+    if (typeof window.removeQueuedFormSubmission === 'function') {
+      await window.removeQueuedFormSubmission(id);
+    }
     try { localStorage.setItem('fieldops_form_submissions', JSON.stringify(formSubmissions)); } catch (e) {}
 
     if (supabaseClient && isOnline) {
@@ -2291,6 +2312,7 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
   const FORM_QUEUE_DB = 'ACT_OfflineFormQueue_v1';
   const FORM_QUEUE_STORE = 'pending';
   let formsFlushInFlight = false;
+  window._actQueuedFormIds = new Set();
 
   function openFormQueueDb() {
     return new Promise((resolve, reject) => {
@@ -2375,11 +2397,46 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
         tx.oncomplete = () => resolve();
         tx.onerror = (e) => reject(e.target.error);
       });
+      window._actQueuedFormIds.add(job.id);
       return true;
     } catch (e) {
       console.warn('Could not enqueue offline form submission:', e);
       return false;
     }
+  };
+
+  window.removeQueuedFormSubmission = async function removeQueuedFormSubmission(id) {
+    if (!id) return;
+    window._actQueuedFormIds.delete(id);
+    try {
+      const db = await openFormQueueDb();
+      await new Promise((resolve) => {
+        const tx = db.transaction(FORM_QUEUE_STORE, 'readwrite');
+        tx.objectStore(FORM_QUEUE_STORE).delete(id);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+    } catch {}
+  };
+
+  window.syncQueuedFormState = async function syncQueuedFormState() {
+    try {
+      const db = await openFormQueueDb();
+      const jobs = await new Promise((resolve) => {
+        const tx = db.transaction(FORM_QUEUE_STORE, 'readonly');
+        const req = tx.objectStore(FORM_QUEUE_STORE).getAll();
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+        req.onerror = () => resolve([]);
+      });
+      window._actQueuedFormIds = new Set(jobs.map(j => j.id).filter(Boolean));
+      const existingIds = new Set((formSubmissions || []).map(s => s.id));
+      jobs.forEach(j => {
+        if (j?.submissionRecord?.id && !existingIds.has(j.submissionRecord.id)) {
+          formSubmissions.unshift(j.submissionRecord);
+          existingIds.add(j.submissionRecord.id);
+        }
+      });
+    } catch {}
   };
 
   window.flushOfflineFormQueue = async function flushOfflineFormQueue(showToast = false) {
@@ -2444,8 +2501,16 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
         const tx = db.transaction(FORM_QUEUE_STORE, 'readwrite');
         if (!needsUpload && !needsDb && !needsEmail) {
           tx.objectStore(FORM_QUEUE_STORE).delete(job.id);
+          window._actQueuedFormIds.delete(job.id);
+          const idx = (formSubmissions || []).findIndex(s => s.id === job.id);
+          if (idx >= 0) {
+            formSubmissions[idx] = { ...formSubmissions[idx], ...rec };
+          } else if (rec.id) {
+            formSubmissions.unshift(rec);
+          }
           completedCount++;
         } else {
+          window._actQueuedFormIds.add(job.id);
           tx.objectStore(FORM_QUEUE_STORE).put({
             ...job,
             submissionRecord: rec,
@@ -2457,8 +2522,12 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
         }
       }
 
-      if (showToast && completedCount > 0 && typeof showSimpleToast === 'function') {
-        showSimpleToast(`Synced ${completedCount} queued field form(s)!`, false);
+      if (completedCount > 0) {
+        try { localStorage.setItem('fieldops_form_submissions', JSON.stringify(formSubmissions)); } catch (e) {}
+        if (typeof renderAvailableFormsList === 'function') renderAvailableFormsList();
+        if (showToast && typeof showSimpleToast === 'function') {
+          showSimpleToast(`Synced ${completedCount} queued field form(s)!`, false);
+        }
       }
     } catch (e) {
       console.warn('Offline form queue flush warning:', e);
