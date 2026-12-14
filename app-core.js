@@ -3568,3 +3568,96 @@
       renderAll();
       return state;
     });
+
+
+// =========================================================================
+// THROTTLED FOREGROUND MASTER-DATA REFRESH (jobs, employees, cost_codes, cards)
+// =========================================================================
+(function initActMasterDataForegroundRefresh() {
+  const MASTER_REFRESH_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes
+  let lastMasterRefreshAt = Date.now();
+  let masterRefreshInFlight = false;
+
+  window.refreshActMasterDataIfStale = async function refreshActMasterDataIfStale(force = false) {
+    if (masterRefreshInFlight) return false;
+    if (!force && (Date.now() - lastMasterRefreshAt) < MASTER_REFRESH_COOLDOWN_MS) return false;
+    if (typeof isOnline === 'undefined' || !isOnline) return false;
+    const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+    if (!token || typeof supabaseClient === 'undefined' || !supabaseClient) return false;
+    if (typeof fetchAllSupabaseRows !== 'function' || typeof state === 'undefined' || !state) return false;
+
+    masterRefreshInFlight = true;
+    try {
+      const [empRes, cardRes, jobRes, ccRes, syncRes] = await Promise.all([
+        fetchAllSupabaseRows('employees', {
+          select: window.SAFE_EMPLOYEE_COLUMNS,
+          orders: [{ column: 'full_name', ascending: true }]
+        }),
+        fetchAllSupabaseRows('cards', {
+          orders: [{ column: 'id', ascending: true }]
+        }),
+        fetchAllSupabaseRows('jobs', {
+          orders: [{ column: 'name', ascending: true }]
+        }),
+        fetchAllSupabaseRows('cost_codes', {
+          orders: [{ column: 'sage_cost_code', ascending: true, nullsFirst: false }, { column: 'name', ascending: true }]
+        }),
+        supabaseClient.from('sync_status').select('id, last_run_at, ok, message').eq('id', 'sage').maybeSingle()
+      ]);
+
+      let changed = false;
+      if (!empRes.error && Array.isArray(empRes.data)) {
+        state.employees = typeof stripSensitiveEmployeeFields === 'function'
+          ? empRes.data.map(stripSensitiveEmployeeFields)
+          : empRes.data;
+        changed = true;
+      }
+      if (!cardRes.error && Array.isArray(cardRes.data)) {
+        state.cards = cardRes.data;
+        changed = true;
+      }
+      if (!jobRes.error && Array.isArray(jobRes.data)) {
+        state.allJobs = typeof normalizeJobRecord === 'function'
+          ? jobRes.data.map(normalizeJobRecord)
+          : jobRes.data;
+        if (typeof rebuildActiveLaborJobsList === 'function') rebuildActiveLaborJobsList(state);
+        changed = true;
+      }
+      if (!ccRes.error && Array.isArray(ccRes.data)) {
+        state.costCodes = typeof normalizeCostCodeRecord === 'function'
+          ? ccRes.data.map(normalizeCostCodeRecord)
+          : ccRes.data;
+        changed = true;
+      }
+      if (!syncRes.error && syncRes.data) {
+        window._actSageSyncStatus = syncRes.data;
+      }
+
+      if (changed) {
+        lastMasterRefreshAt = Date.now();
+        try {
+          if (typeof openDatabase === 'function' && typeof STORE_NAME !== 'undefined') {
+            const db = await openDatabase();
+            db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
+          }
+        } catch {}
+        window.dispatchEvent(new CustomEvent('act:master-data-refreshed'));
+      }
+      return changed;
+    } catch (e) {
+      console.warn('Background master-data refresh warning:', e);
+      return false;
+    } finally {
+      masterRefreshInFlight = false;
+    }
+  };
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      window.refreshActMasterDataIfStale(false).catch(() => {});
+    }
+  });
+  window.addEventListener('online', () => {
+    window.refreshActMasterDataIfStale(false).catch(() => {});
+  });
+})();
