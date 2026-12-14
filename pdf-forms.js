@@ -2021,14 +2021,18 @@ async function generateAndSendFilledPdf(mode) {
     const safeFileName = `${activeFillerTemplate.title.replace(/[^a-zA-Z0-9_-]/g, '_')}_${localDateStamp}.pdf`;
 
     const subId = 'sub_' + Date.now();
+    const storagePath = `completed/${subId}_${safeFileName}`;
     let publicPdfUrl = null;
+    let uploadedToCloud = false;
+    let savedToDb = false;
+
     if (typeof supabaseClient !== 'undefined' && supabaseClient && isOnline) {
       try {
-        const storagePath = `completed/${subId}_${safeFileName}`;
         const { error } = await supabaseClient.storage.from('forms').upload(storagePath, pdfBlob, { contentType: 'application/pdf', upsert: true });
         if (!error) {
           const { data: pub } = supabaseClient.storage.from('forms').getPublicUrl(storagePath);
           publicPdfUrl = pub?.publicUrl || null;
+          uploadedToCloud = true;
         }
       } catch (e) {}
     }
@@ -2053,24 +2057,15 @@ async function generateAndSendFilledPdf(mode) {
     if (typeof supabaseClient !== 'undefined' && supabaseClient && isOnline) {
       try {
         const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
-        await supabaseClient.rpc('act_insert_form_submission', { p_session_token: token, p_submission: submissionRecord });
+        const { data: subRes, error: subErr } = await supabaseClient.rpc('act_insert_form_submission', { p_session_token: token, p_submission: submissionRecord });
+        if (!subErr && (!subRes || subRes.ok !== false)) savedToDb = true;
       } catch (e) {}
     }
 
-    if (mode === 'download_only') {
-      const blobUrl = URL.createObjectURL(pdfBlob);
-      const a = document.createElement('a');
-      a.href = blobUrl;
-      a.download = safeFileName;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
-      showSimpleToast('Completed PDF Downloaded!', false);
-    } else if (actEmailWebhookUrl && isOnline) {
-      const pdfBase64 = uint8ToBase64(pdfBytes);
+    const buildFormEmailPayload = (pdfUrlForBody, pdfBase64Str) => {
       const summaryRows = Object.entries(answers)
         .map(([k, v]) => `<tr><td style="padding:4px 8px;border:1px solid #cbd5e1;font-weight:bold;">${escapeFormHtml(k)}</td><td style="padding:4px 8px;border:1px solid #cbd5e1;">${escapeFormHtml(v)}</td></tr>`)
         .join('');
-
       const emailSubject = `${activeFillerTemplate.title}${detectedJobName ? ' — ' + detectedJobName : ''} (${submitterName})`;
       const htmlBody = `
         <div style="font-family:Arial,sans-serif;font-size:13px;color:#0f172a;">
@@ -2079,7 +2074,7 @@ async function generateAndSendFilledPdf(mode) {
             <strong>Submitted By:</strong> ${escapeFormHtml(submitterName)}<br>
             ${detectedJobName ? `<strong>Job:</strong> ${escapeFormHtml(detectedJobName)}<br>` : ''}
             <strong>Date:</strong> ${new Date().toLocaleString()}<br>
-            ${publicPdfUrl ? `<strong>Cloud PDF Link:</strong> <a href="${publicPdfUrl}">View / Download PDF</a>` : ''}
+            ${pdfUrlForBody ? `<strong>Cloud PDF Link:</strong> <a href="${pdfUrlForBody}">View / Download PDF</a>` : ''}
           </p>
           <table style="border-collapse:collapse;width:100%;max-width:540px;font-size:12px;">
             ${summaryRows}
@@ -2087,27 +2082,107 @@ async function generateAndSendFilledPdf(mode) {
           <p style="margin-top:12px;font-size:11px;color:#64748b;">The signed PDF copy (${escapeFormHtml(safeFileName)}) is attached to this email.</p>
         </div>
       `;
+      return {
+        recipientEmail,
+        subject: emailSubject,
+        body: `Completed form "${activeFillerTemplate.title}" submitted by ${submitterName}. Signed PDF is attached.`,
+        htmlBody,
+        fileName: safeFileName,
+        pdfBase64: pdfBase64Str,
+        senderName: 'ACT Field Forms'
+      };
+    };
 
-      const fetchMail = typeof window.fetchWithTimeout === 'function' ? window.fetchWithTimeout : fetch;
-      const response = await fetchMail(actEmailWebhookUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          recipientEmail,
-          subject: emailSubject,
-          body: `Completed form "${activeFillerTemplate.title}" submitted by ${submitterName}. Signed PDF is attached.`,
-          htmlBody,
-          fileName: safeFileName,
-          pdfBase64,
-          senderName: 'ACT Field Forms'
-        })
-      });
-
-      const resJson = await response.json();
-      if (!resJson || !resJson.ok) {
-        throw new Error(resJson?.error || 'Email webhook rejected request');
+    if (mode === 'download_only') {
+      const blobUrl = URL.createObjectURL(pdfBlob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = safeFileName;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+      if (!uploadedToCloud || !savedToDb) {
+        await window.enqueueOfflineFormSubmission?.({
+          id: subId,
+          storagePath,
+          safeFileName,
+          pdfBytes: new Uint8Array(pdfBytes),
+          submissionRecord,
+          emailPayload: null,
+          needsUpload: !uploadedToCloud,
+          needsDb: !savedToDb,
+          needsEmail: false
+        });
+        showSimpleToast('PDF Downloaded! Cloud backup queued for next reconnect.', false);
+      } else {
+        showSimpleToast('Completed PDF Downloaded!', false);
       }
-      showSimpleToast(`✉ PDF Emailed to ${recipientEmail}!`, false);
+    } else if (!isOnline) {
+      const pdfBase64 = uint8ToBase64(pdfBytes);
+      await window.enqueueOfflineFormSubmission?.({
+        id: subId,
+        storagePath,
+        safeFileName,
+        pdfBytes: new Uint8Array(pdfBytes),
+        submissionRecord,
+        emailPayload: recipientEmail ? buildFormEmailPayload(null, pdfBase64) : null,
+        needsUpload: true,
+        needsDb: true,
+        needsEmail: Boolean(recipientEmail)
+      });
+      showSimpleToast('Saved Offline — PDF will upload & email automatically when back online.', false);
+    } else if (recipientEmail) {
+      const pdfBase64 = uint8ToBase64(pdfBytes);
+      const emailPayload = buildFormEmailPayload(publicPdfUrl, pdfBase64);
+      try {
+        const sent = await window.sendFormEmailViaProxyOrWebhook(emailPayload);
+        if (sent) {
+          if (!uploadedToCloud || !savedToDb) {
+            await window.enqueueOfflineFormSubmission?.({
+              id: subId,
+              storagePath,
+              safeFileName,
+              pdfBytes: new Uint8Array(pdfBytes),
+              submissionRecord,
+              emailPayload: null,
+              needsUpload: !uploadedToCloud,
+              needsDb: !savedToDb,
+              needsEmail: false
+            });
+          }
+          showSimpleToast(`✉ PDF Emailed to ${recipientEmail}!`, false);
+        } else {
+          // Neither email-proxy nor direct webhook configured: fall back to native share/download
+          const pdfFile = new File([pdfBlob], safeFileName, { type: 'application/pdf' });
+          if (navigator.canShare && navigator.canShare({ files: [pdfFile] })) {
+            await navigator.share({
+              title: `${activeFillerTemplate.title} — ${submitterName}`,
+              text: `Completed form "${activeFillerTemplate.title}" submitted by ${submitterName}.`,
+              files: [pdfFile]
+            });
+          } else {
+            const blobUrl = URL.createObjectURL(pdfBlob);
+            const a = document.createElement('a');
+            a.href = blobUrl;
+            a.download = safeFileName;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+          }
+          showSimpleToast('Saved! (Configure Auto-Email Proxy/Webhook for silent sending)', false);
+        }
+      } catch (mailErr) {
+        await window.enqueueOfflineFormSubmission?.({
+          id: subId,
+          storagePath,
+          safeFileName,
+          pdfBytes: new Uint8Array(pdfBytes),
+          submissionRecord,
+          emailPayload,
+          needsUpload: !uploadedToCloud,
+          needsDb: !savedToDb,
+          needsEmail: true
+        });
+        showSimpleToast(`Saved & queued for auto-retry (${mailErr.message})`, true);
+      }
     } else {
       const pdfFile = new File([pdfBlob], safeFileName, { type: 'application/pdf' });
       if (navigator.canShare && navigator.canShare({ files: [pdfFile] })) {
@@ -2124,7 +2199,7 @@ async function generateAndSendFilledPdf(mode) {
         a.click();
         setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
       }
-      showSimpleToast('Saved! (Configure Auto-Email Webhook for silent sending)', false);
+      showSimpleToast('Saved!', false);
     }
 
     clearActiveDraftAfterSend();
@@ -2204,3 +2279,180 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
     } catch (_) {}
   });
 }
+
+
+// =========================================================================
+// ACT OFFLINE FORM QUEUE (IndexedDB) + EMAIL-PROXY HELPER
+// =========================================================================
+(function initActOfflineFormQueue() {
+  const FORM_QUEUE_DB = 'ACT_OfflineFormQueue_v1';
+  const FORM_QUEUE_STORE = 'pending';
+  let formsFlushInFlight = false;
+
+  function openFormQueueDb() {
+    return new Promise((resolve, reject) => {
+      if (typeof indexedDB === 'undefined') {
+        reject(new Error('IndexedDB unavailable'));
+        return;
+      }
+      const req = indexedDB.open(FORM_QUEUE_DB, 1);
+      req.onupgradeneeded = (e) => {
+        const db = e.target.result;
+        if (!db.objectStoreNames.contains(FORM_QUEUE_STORE)) {
+          db.createObjectStore(FORM_QUEUE_STORE, { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = (e) => resolve(e.target.result);
+      req.onerror = (e) => reject(e.target.error);
+    });
+  }
+
+  window.sendFormEmailViaProxyOrWebhook = async function sendFormEmailViaProxyOrWebhook(emailPayload) {
+    if (!emailPayload || !emailPayload.recipientEmail) return false;
+    const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+
+    // 1. Prefer authenticated Supabase Edge Function `email-proxy`
+    if (typeof supabaseClient !== 'undefined' && supabaseClient && token) {
+      try {
+        const { data, error } = await supabaseClient.functions.invoke('email-proxy', {
+          body: { ...emailPayload, sessionToken: token }
+        });
+        if (!error && data && data.ok === true) {
+          return true;
+        }
+        // If Edge Function is deployed and explicitly rejected (401/400/502), only fall back if 404/not deployed
+        const status = error?.context?.status;
+        if (status && status !== 404 && status !== 503) {
+          throw new Error(data?.error || error?.message || `Email proxy HTTP ${status}`);
+        }
+      } catch (proxyErr) {
+        if (!actEmailWebhookUrl) throw proxyErr;
+      }
+    }
+
+    // 2. Backwards-compatible fallback to direct Google Apps Script webhook URL
+    if (!actEmailWebhookUrl) return false;
+    const fetchMail = typeof window.fetchWithTimeout === 'function' ? window.fetchWithTimeout : fetch;
+    const response = await fetchMail(actEmailWebhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(emailPayload)
+    });
+    const resJson = await response.json();
+    if (!resJson || !resJson.ok) {
+      throw new Error(resJson?.error || 'Email webhook rejected request');
+    }
+    return true;
+  };
+
+  window.enqueueOfflineFormSubmission = async function enqueueOfflineFormSubmission(job) {
+    if (!job || !job.id) return false;
+    try {
+      const db = await openFormQueueDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(FORM_QUEUE_STORE, 'readwrite');
+        tx.objectStore(FORM_QUEUE_STORE).put({ ...job, queuedAt: Date.now() });
+        tx.oncomplete = () => resolve();
+        tx.onerror = (e) => reject(e.target.error);
+      });
+      return true;
+    } catch (e) {
+      console.warn('Could not enqueue offline form submission:', e);
+      return false;
+    }
+  };
+
+  window.flushOfflineFormQueue = async function flushOfflineFormQueue(showToast = false) {
+    if (formsFlushInFlight || typeof isOnline === 'undefined' || !isOnline) return;
+    if (typeof supabaseClient === 'undefined' || !supabaseClient) return;
+    const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+    if (!token) return;
+
+    formsFlushInFlight = true;
+    try {
+      const db = await openFormQueueDb();
+      const jobs = await new Promise((resolve) => {
+        const tx = db.transaction(FORM_QUEUE_STORE, 'readonly');
+        const req = tx.objectStore(FORM_QUEUE_STORE).getAll();
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+        req.onerror = () => resolve([]);
+      });
+      if (!jobs.length) return;
+
+      let completedCount = 0;
+      for (const job of jobs) {
+        let needsUpload = Boolean(job.needsUpload);
+        let needsDb = Boolean(job.needsDb);
+        let needsEmail = Boolean(job.needsEmail);
+        const rec = { ...(job.submissionRecord || {}) };
+
+        if (needsUpload && job.pdfBytes && job.storagePath) {
+          try {
+            const blob = new Blob([job.pdfBytes], { type: 'application/pdf' });
+            const { error } = await supabaseClient.storage.from('forms').upload(job.storagePath, blob, {
+              contentType: 'application/pdf',
+              upsert: true
+            });
+            if (!error) {
+              const { data: pub } = supabaseClient.storage.from('forms').getPublicUrl(job.storagePath);
+              rec.filled_pdf_url = pub?.publicUrl || rec.filled_pdf_url || null;
+              needsUpload = false;
+            }
+          } catch {}
+        }
+
+        if (needsDb && rec.id) {
+          try {
+            const { data: subRes, error: subErr } = await supabaseClient.rpc('act_insert_form_submission', {
+              p_session_token: token,
+              p_submission: rec
+            });
+            if (!subErr && (!subRes || subRes.ok !== false)) {
+              needsDb = false;
+            }
+          } catch {}
+        }
+
+        if (needsEmail && job.emailPayload) {
+          try {
+            const payload = { ...job.emailPayload };
+            const sent = await window.sendFormEmailViaProxyOrWebhook(payload);
+            if (sent) needsEmail = false;
+          } catch {}
+        }
+
+        const tx = db.transaction(FORM_QUEUE_STORE, 'readwrite');
+        if (!needsUpload && !needsDb && !needsEmail) {
+          tx.objectStore(FORM_QUEUE_STORE).delete(job.id);
+          completedCount++;
+        } else {
+          tx.objectStore(FORM_QUEUE_STORE).put({
+            ...job,
+            submissionRecord: rec,
+            needsUpload,
+            needsDb,
+            needsEmail,
+            lastAttemptAt: Date.now()
+          });
+        }
+      }
+
+      if (showToast && completedCount > 0 && typeof showSimpleToast === 'function') {
+        showSimpleToast(`Synced ${completedCount} queued field form(s)!`, false);
+      }
+    } catch (e) {
+      console.warn('Offline form queue flush warning:', e);
+    } finally {
+      formsFlushInFlight = false;
+    }
+  };
+
+  window.addEventListener('online', () => {
+    window.flushOfflineFormQueue(true).catch(() => {});
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      window.flushOfflineFormQueue(false).catch(() => {});
+    }
+  });
+})();
