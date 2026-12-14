@@ -1303,7 +1303,7 @@
       });
 
       const totalMissingCount = filtered.reduce((acc, r) => acc + Number(r.missing_count || 0), 0);
-      const totalMissingDollars = filtered.reduce((acc, r) => acc + Number(r.missing_total || 0), 0);
+      const totalMissingDollars = filtered.reduce((acc, r) => acc + Math.round((Number(r.missing_total) || 0) * 100), 0) / 100;
       const alertTierCount = filtered.filter(r => Number(r.missing_count || 0) >= 3).length;
 
       const monthOpts = `<option value="ALL" ${missingHistoryMonthFilter === 'ALL' ? 'selected' : ''}>All Closed Months (${allMonths.length})</option>` +
@@ -1328,7 +1328,7 @@
 
         bodyHtml = Array.from(grouped.entries()).map(([monthKey, rows]) => {
           const mCount = rows.reduce((s, r) => s + Number(r.missing_count || 0), 0);
-          const mDollars = rows.reduce((s, r) => s + Number(r.missing_total || 0), 0);
+          const mDollars = rows.reduce((s, r) => s + Math.round((Number(r.missing_total) || 0) * 100), 0) / 100;
           const mAlerts = rows.filter(r => Number(r.missing_count || 0) >= 3).length;
 
           const rowsHtml = rows.map(r => {
@@ -1446,3 +1446,5 @@
     if (typeof state !== 'undefined' && Array.isArray(state.statementLines)) {
       window.renderReceiptsExportControls();
     }
+
+window.addEventListener('act:logout', () => { missingHistoryRows = []; missingHistoryLoaded = false; missingHistoryError = ''; });
