@@ -24,7 +24,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
 
       - name: Syntax-check all JS files
         run: |
@@ -62,6 +62,7 @@ jobs:
         run: |
           curl -fsSL https://github.com/tailwindlabs/tailwindcss/releases/download/v3.4.19/tailwindcss-linux-x64 -o /tmp/tailwindcss
           chmod +x /tmp/tailwindcss
+          sha256sum /tmp/tailwindcss
           /tmp/tailwindcss --help >/dev/null
 
       - name: Compile minified Tailwind CSS
