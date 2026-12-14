@@ -148,12 +148,13 @@
         geminiModel: getBlueprintModelPreference(),
         scanMode: getBlueprintScanMode()
       };
-      const { error } = await sb.from('app_settings').upsert({
-        id: SCANNER_SETTINGS_ROW_ID,
-        ocr_api_key: JSON.stringify(payload),
-        updated_at: new Date().toISOString()
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      const { data, error } = await sb.rpc('act_upsert_app_setting', {
+        p_session_token: token,
+        p_id: SCANNER_SETTINGS_ROW_ID,
+        p_ocr_api_key: JSON.stringify(payload)
       });
-      return !error;
+      return !error && Boolean(data?.ok);
     } catch {
       return false;
     }
