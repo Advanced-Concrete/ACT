@@ -905,43 +905,57 @@
     async upsertLink(link) {
       const sb = getSupabase();
       if (!sb || !isAppOnline()) return false;
-      const { error } = await sb.from(LINKS_TABLE).upsert(this.toDbRow(link));
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      const { data, error } = await sb.rpc('act_upsert_blueprint_callout_links', {
+        p_session_token: token,
+        p_rows: [this.toDbRow(link)]
+      });
       if (error) throw error;
+      if (data && data.ok === false) throw new Error(data.error || 'Failed to save callout link');
       return true;
     },
 
     async upsertManyLinks(links) {
       const sb = getSupabase();
       if (!sb || !isAppOnline() || !Array.isArray(links) || links.length === 0) return false;
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
       const rows = links.map((l) => this.toDbRow(l));
-      if (typeof window.upsertSupabaseInChunks === 'function') {
-        const { error } = await window.upsertSupabaseInChunks(LINKS_TABLE, rows, 100);
+      for (let i = 0; i < rows.length; i += 100) {
+        const slice = rows.slice(i, i + 100);
+        const { data, error } = await sb.rpc('act_upsert_blueprint_callout_links', {
+          p_session_token: token,
+          p_rows: slice
+        });
         if (error) throw error;
-        return true;
+        if (data && data.ok === false) throw new Error(data.error || 'Failed to save callout links');
       }
-      const { error } = await sb.from(LINKS_TABLE).upsert(rows);
-      if (error) throw error;
       return true;
     },
 
     async deleteLink(linkId) {
       const sb = getSupabase();
       if (!sb || !isAppOnline()) return false;
-      const { error } = await sb.from(LINKS_TABLE).delete().eq('id', linkId);
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      const { data, error } = await sb.rpc('act_delete_blueprint_callout_link', {
+        p_session_token: token,
+        p_id: linkId
+      });
       if (error) throw error;
+      if (data && data.ok === false) throw new Error(data.error || 'Failed to delete callout link');
       return true;
     },
 
     async deleteAutoScannedForPage(sourceDocId, sourcePage) {
       const sb = getSupabase();
       if (!sb || !isAppOnline()) return false;
-      const { error } = await sb
-        .from(LINKS_TABLE)
-        .delete()
-        .eq('source_doc_id', sourceDocId)
-        .eq('source_page', Number(sourcePage) || 1)
-        .eq('is_auto_scanned', true);
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      const { data, error } = await sb.rpc('act_delete_blueprint_auto_links', {
+        p_session_token: token,
+        p_source_doc_id: sourceDocId,
+        p_source_page: Number(sourcePage) || 1
+      });
       if (error) throw error;
+      if (data && data.ok === false) throw new Error(data.error || 'Failed to clear auto-scanned links');
       return true;
     },
 
@@ -975,18 +989,22 @@
 
       const sb = getSupabase();
       if (!sb || !isAppOnline()) return false;
-      const { error } = await sb.from(SCANNED_PAGES_TABLE).upsert({
-        doc_id: docId,
-        page_number: Number(pageNum) || 1,
-        source_path: sourcePath || null,
-        folder_path: folderPath || null,
-        scan_method: scanMethod || 'hybrid',
-        links_found: Number(linksFound) || 0,
-        scanned_by: getActiveUserDisplayName(),
-        scanned_at: new Date().toISOString()
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      const { data, error } = await sb.rpc('act_upsert_blueprint_scanned_page', {
+        p_session_token: token,
+        p_row: {
+          doc_id: docId,
+          page_number: Number(pageNum) || 1,
+          source_path: sourcePath || null,
+          folder_path: folderPath || null,
+          scan_method: scanMethod || 'hybrid',
+          links_found: Number(linksFound) || 0,
+          scanned_by: getActiveUserDisplayName(),
+          scanned_at: new Date().toISOString()
+        }
       });
-      if (error) {
-        console.warn('Could not record scanned page:', error.message);
+      if (error || (data && data.ok === false)) {
+        console.warn('Could not record scanned page:', error?.message || data?.error);
         return false;
       }
       return true;
