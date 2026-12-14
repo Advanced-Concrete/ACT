@@ -1955,4 +1955,7 @@ html.act-light .placeholder-red-300::placeholder {
   }
 
 }
-
+html.act-light [class*="text-red-200/"],
+html.act-light [class*="text-red-300/"] { color: #991b1b !important; }
+html.act-light [class*="text-rose-200/"],
+html.act-light [class*="text-rose-300/"] { color: #be123c !important; }
