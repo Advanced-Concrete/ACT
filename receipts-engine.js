@@ -296,44 +296,55 @@
       initReceiptsRealtime();
     };
 
+    let receiptsFlushInFlight = false;
     window.flushOfflineReceiptsQueue = async function flushOfflineReceiptsQueue(showToast = false) {
-      if (!isOnline || !Array.isArray(state.offlineQueue) || state.offlineQueue.length === 0) return;
-      const pending = state.offlineQueue.slice();
-      const touched = [];
-      const itemResults = [];
-      pending.forEach(item => {
-        let res = null;
-        if (item.target_statement_id) {
-          const target = state.statementLines.find(s => s.id === item.target_statement_id && !s.receipt_image);
-          if (target) res = applyReceiptOntoStatementLine(target, item);
-        }
-        if (!res) res = integrateUploadedReceipt(item);
-        if (res) touched.push(res);
-        itemResults.push({ item, targetId: res?.id || null });
-      });
-
-      const syncResult = await persistBatchStatementLines(touched, []);
-      const failedSet = new Set(syncResult?.failedIds || []);
-      const remaining = itemResults
-        .filter(({ targetId }) => targetId && failedSet.has(targetId))
-        .map(({ item }) => item);
-
-      const pendingSet = new Set(pending);
-      const newlyAddedDuringSync = state.offlineQueue.filter(q => !pendingSet.has(q));
-      state.offlineQueue = [...newlyAddedDuringSync, ...remaining];
-
+      if (receiptsFlushInFlight || !isOnline || !Array.isArray(state.offlineQueue) || state.offlineQueue.length === 0) return;
+      receiptsFlushInFlight = true;
       try {
-        const db = await openDatabase();
-        db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
-      } catch (e) {}
+        const pending = state.offlineQueue.slice();
+        const touched = [];
+        const itemResults = [];
+        pending.forEach(item => {
+          let res = null;
+          if (item.target_statement_id) {
+            const target = state.statementLines.find(
+              s => s.id === item.target_statement_id && (!s.receipt_image || s.receipt_image === item.receipt_image)
+            );
+            if (target) res = applyReceiptOntoStatementLine(target, item);
+          }
+          if (!res) res = integrateUploadedReceipt(item);
+          if (res) {
+            if (!res.employee_id && item.employee_id) res.employee_id = item.employee_id;
+            touched.push(res);
+          }
+          itemResults.push({ item, targetId: res?.id || null });
+        });
 
-      const syncedCount = pending.length - remaining.length;
-      if (showToast) {
-        if (remaining.length > 0) {
-          showSimpleToast(`Synced ${syncedCount} receipt(s); ${remaining.length} failed and stayed queued`, true);
-        } else if (syncedCount > 0) {
-          showSimpleToast(`Synced ${syncedCount} Offline Receipt(s)`, false);
+        const syncResult = await persistBatchStatementLines(touched, []);
+        const failedSet = new Set(syncResult?.failedIds || []);
+        const remaining = itemResults
+          .filter(({ targetId }) => targetId && failedSet.has(targetId))
+          .map(({ item }) => item);
+
+        const pendingSet = new Set(pending);
+        const newlyAddedDuringSync = state.offlineQueue.filter(q => !pendingSet.has(q));
+        state.offlineQueue = [...newlyAddedDuringSync, ...remaining];
+
+        try {
+          const db = await openDatabase();
+          db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
+        } catch (e) {}
+
+        const syncedCount = pending.length - remaining.length;
+        if (showToast) {
+          if (remaining.length > 0) {
+            showSimpleToast(`Synced ${syncedCount} receipt(s); ${remaining.length} failed and stayed queued`, true);
+          } else if (syncedCount > 0) {
+            showSimpleToast(`Synced ${syncedCount} Offline Receipt(s)`, false);
+          }
         }
+      } finally {
+        receiptsFlushInFlight = false;
       }
     };
 
