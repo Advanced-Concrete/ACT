@@ -304,7 +304,38 @@
         const pending = state.offlineQueue.slice();
         const touched = [];
         const itemResults = [];
-        pending.forEach(item => {
+        for (const item of pending) {
+          // Run Gemini OCR on offline-queued receipts that were captured without a connection
+          const needsOcr =
+            Boolean(item.receipt_image) &&
+            !item.vendor &&
+            (item.amount === null || item.amount === undefined || item.amount === '') &&
+            !item.post_date;
+
+          if (needsOcr) {
+            let media = null;
+            try {
+              media = await loadExistingReceiptImageToMedia(item.receipt_image);
+              if (media && media.ok) {
+                const ocr = await extractReceiptOcrStrict(media);
+                if (ocr && !ocr.errorReason) {
+                  if (ocr.vendor) item.vendor = ocr.vendor;
+                  if (ocr.amount !== null && ocr.amount !== undefined) item.amount = ocr.amount;
+                  if (ocr.post_date) item.post_date = ocr.post_date;
+                  if (ocr.last_four && !item.last_four) {
+                    item.last_four = ocr.last_four;
+                    const matchedCard = (state.cards || []).find(c => c.last_four === ocr.last_four);
+                    if (matchedCard && !item.card_id) item.card_id = matchedCard.id;
+                  }
+                }
+              }
+            } catch (ocrErr) {
+              console.warn('[Receipts] Offline queue OCR skipped; saving photo anyway:', ocrErr);
+            } finally {
+              if (media && media.sourceCanvas) releaseCanvas(media.sourceCanvas);
+            }
+          }
+
           let res = null;
           if (item.target_statement_id) {
             const target = state.statementLines.find(
@@ -318,7 +349,7 @@
             touched.push(res);
           }
           itemResults.push({ item, targetId: res?.id || null });
-        });
+        }
 
         const syncResult = await persistBatchStatementLines(touched, []);
         const failedSet = new Set(syncResult?.failedIds || []);
@@ -913,6 +944,10 @@
     }
 
     async function loadExistingReceiptImageToMedia(imgSrc) {
+      const resolvedSrc =
+        typeof window.actResolvePrivateStorageUrl === 'function'
+          ? await window.actResolvePrivateStorageUrl(imgSrc)
+          : imgSrc;
       try {
         return await new Promise((resolve, reject) => {
           const img = new Image();
@@ -937,11 +972,12 @@
             });
           };
           img.onerror = () => reject(new Error('Image failed to load natively'));
-          img.src = imgSrc;
+          img.src = resolvedSrc;
         });
       } catch (e) {
         try {
-          const resp = typeof window.fetchWithTimeout === 'function' ? await window.fetchWithTimeout(imgSrc, {}, 30000) : await fetch(imgSrc);
+          const resp = typeof window.fetchWithTimeout === 'function' ? await window.fetchWithTimeout(resolvedSrc, {}, 30000) : await fetch(resolvedSrc);
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
           const blob = await resp.blob();
           const jpegBlob = await window.actConvertHeicToJpegBlob(blob, 0.90);
           const masterCanvas = await decodeBlobToCanvas(jpegBlob, 2200);

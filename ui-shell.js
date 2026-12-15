@@ -2712,9 +2712,40 @@
     return modal;
   }
 
+  const MISSING_RECEIPT_WINDOW_KEY = 'act_missing_receipt_halfday_v1';
+
+  function getMissingReceiptHalfDaySlotKey() {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    const half = now.getHours() < 12 ? 'am' : 'pm';
+    const empId = String(getActiveEmployeeId() || getEffectiveRole() || 'user');
+    return `${empId}::${y}-${m}-${d}::${half}`;
+  }
+
+  function shouldShowMissingReceiptForCurrentHalfDay() {
+    const slotKey = getMissingReceiptHalfDaySlotKey();
+    try {
+      const lastSlot = localStorage.getItem(MISSING_RECEIPT_WINDOW_KEY);
+      return lastSlot !== slotKey;
+    } catch (_) {
+      return missingAlertState.lastHalfDaySlot !== slotKey;
+    }
+  }
+
+  function markMissingReceiptShownForCurrentHalfDay() {
+    const slotKey = getMissingReceiptHalfDaySlotKey();
+    missingAlertState.lastHalfDaySlot = slotKey;
+    try {
+      localStorage.setItem(MISSING_RECEIPT_WINDOW_KEY, slotKey);
+    } catch (_) {}
+  }
+
   function showMissingReceiptModal(missingItems) {
     if (!Array.isArray(missingItems) || missingItems.length === 0) return false;
     if (!isUserSignedIn()) return false;
+    markMissingReceiptShownForCurrentHalfDay();
 
     const modal = ensureMissingReceiptModal();
     const count = missingItems.length;
@@ -3006,7 +3037,7 @@
       const queue = [];
 
       const openMissing = getMissingReceiptsForCurrentUser();
-      if (openMissing.length > 0) {
+      if (openMissing.length > 0 && shouldShowMissingReceiptForCurrentHalfDay()) {
         queue.push({ kind: 'open_missing', items: openMissing });
       }
 
