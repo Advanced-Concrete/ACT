@@ -1237,7 +1237,8 @@
 
       /* Phone Landscape Single-Row Measure Bar */
       @media (orientation: landscape) and (max-height: 540px) {
-        #bpMeasureDock:not(.is-collapsed) {
+        #bpMeasureDock:not(.is-collapsed):not(.hidden) {
+
           left: 8px !important;
           right: 8px !important;
           bottom: 6px !important;
