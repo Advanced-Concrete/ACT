@@ -20,6 +20,105 @@
   const LOCAL_SCALE_CACHE_KEY = 'bp_page_scales_cache_v1';
   const LOCAL_MEASURES_CACHE_KEY = 'bp_user_measures_cache_v1';
   const LOCAL_MEASURE_QUEUE_KEY = 'bp_measure_offline_queue_v1';
+  const LOCAL_MEASURE_COLOR_KEY = 'bp_measure_color_v1';
+
+  const MEASURE_COLORS = {
+    sky: {
+      id: 'sky',
+      label: 'Blue',
+      stroke: '#0284c7',
+      selectedStroke: '#38bdf8',
+      handle: '#0284c7',
+      fill: 'rgba(14, 165, 233, 0.13)',
+      selectedFill: 'rgba(14, 165, 233, 0.22)',
+      halo: '#38bdf8',
+      swatch: '#0ea5e9',
+      distLabelCls: 'bg-sky-500 text-slate-950 border border-white/70',
+      areaEdgeLabelCls: 'bg-slate-900/90 text-sky-300 border border-sky-500/60',
+      areaCenterLabelCls: 'bg-sky-500 text-slate-950 border border-white/70',
+      readoutBorder: 'border-sky-500/40',
+      readoutEyebrow: 'text-sky-400'
+    },
+    emerald: {
+      id: 'emerald',
+      label: 'Green',
+      stroke: '#059669',
+      selectedStroke: '#34d399',
+      handle: '#059669',
+      fill: 'rgba(16, 185, 129, 0.13)',
+      selectedFill: 'rgba(16, 185, 129, 0.22)',
+      halo: '#34d399',
+      swatch: '#10b981',
+      distLabelCls: 'bg-emerald-500 text-slate-950 border border-white/70',
+      areaEdgeLabelCls: 'bg-slate-900/90 text-emerald-300 border border-emerald-500/60',
+      areaCenterLabelCls: 'bg-emerald-500 text-slate-950 border border-white/70',
+      readoutBorder: 'border-emerald-500/40',
+      readoutEyebrow: 'text-emerald-400'
+    },
+    rose: {
+      id: 'rose',
+      label: 'Red',
+      stroke: '#e11d48',
+      selectedStroke: '#fb7185',
+      handle: '#e11d48',
+      fill: 'rgba(244, 63, 94, 0.13)',
+      selectedFill: 'rgba(244, 63, 94, 0.22)',
+      halo: '#fb7185',
+      swatch: '#f43f5e',
+      distLabelCls: 'bg-rose-500 text-white border border-white/70',
+      areaEdgeLabelCls: 'bg-slate-900/90 text-rose-300 border border-rose-500/60',
+      areaCenterLabelCls: 'bg-rose-500 text-white border border-white/70',
+      readoutBorder: 'border-rose-500/40',
+      readoutEyebrow: 'text-rose-400'
+    },
+    amber: {
+      id: 'amber',
+      label: 'Orange',
+      stroke: '#d97706',
+      selectedStroke: '#fbbf24',
+      handle: '#d97706',
+      fill: 'rgba(245, 158, 11, 0.14)',
+      selectedFill: 'rgba(245, 158, 11, 0.24)',
+      halo: '#fbbf24',
+      swatch: '#f59e0b',
+      distLabelCls: 'bg-amber-400 text-slate-950 border border-white/70',
+      areaEdgeLabelCls: 'bg-slate-900/90 text-amber-300 border border-amber-500/60',
+      areaCenterLabelCls: 'bg-amber-400 text-slate-950 border border-white/70',
+      readoutBorder: 'border-amber-500/40',
+      readoutEyebrow: 'text-amber-400'
+    }
+  };
+  const MEASURE_COLOR_ORDER = ['sky', 'emerald', 'rose', 'amber'];
+
+  function normalizeMeasureColor(raw, shapeType) {
+    if (raw && MEASURE_COLORS[raw]) return raw;
+    return shapeType === 'area' ? 'emerald' : 'sky';
+  }
+
+  function getShapeColorConfig(shape) {
+    return MEASURE_COLORS[normalizeMeasureColor(shape?.color, shape?.type)];
+  }
+
+  function loadSavedMeasureColor() {
+    try {
+      const saved = localStorage.getItem(LOCAL_MEASURE_COLOR_KEY);
+      if (saved && MEASURE_COLORS[saved]) return saved;
+    } catch {}
+    return 'sky';
+  }
+
+  function saveMeasureColorPref(colorId) {
+    try {
+      if (MEASURE_COLORS[colorId]) localStorage.setItem(LOCAL_MEASURE_COLOR_KEY, colorId);
+    } catch {}
+  }
+
+  function serializeShapePoints(shape) {
+    const colorId = normalizeMeasureColor(shape?.color, shape?.type);
+    return (shape?.points || []).map((p, idx) =>
+      idx === 0 ? { x: Number(p.x), y: Number(p.y), c: colorId } : { x: Number(p.x), y: Number(p.y) }
+    );
+  }
   let measureQueueFlushInFlight = false;
   const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -47,6 +146,7 @@
   const mState = {
     active: false,
     tool: 'distance', // 'distance' | 'area' | 'calibrate'
+    color: loadSavedMeasureColor(), // 'sky' | 'emerald' | 'rose' | 'amber'
     orthoSnap: false,
     dockCollapsed: false,
     fullscreen: false,
@@ -603,6 +703,8 @@
   }
 
   function sanitizeShapeRow(row) {
+    const shapeType = row.shape_type === 'area' ? 'area' : 'distance';
+    const rawColor = row.color || (Array.isArray(row.points) && row.points[0] && row.points[0].c);
     const pts = Array.isArray(row.points)
       ? row.points
           .map((p) => ({ x: Number(p.x), y: Number(p.y) }))
@@ -610,7 +712,8 @@
       : [];
     return {
       id: String(row.id),
-      type: row.shape_type === 'area' ? 'area' : 'distance',
+      type: shapeType,
+      color: normalizeMeasureColor(rawColor, shapeType),
       points: pts,
       closed: Boolean(row.closed),
       name: String(row.name || ''),
@@ -628,7 +731,7 @@
       .map((sh) => ({
         id: sh.id,
         shape_type: sh.type,
-        points: sh.points,
+        points: serializeShapePoints(sh),
         closed: sh.closed,
         name: sh.name || '',
         updated_at: sh.updatedAt || new Date().toISOString()
@@ -722,7 +825,7 @@
       source_path: s.activeDoc.dropboxPath || null,
       name: String(sh.name || '').trim(),
       shape_type: sh.type,
-      points: sh.points,
+      points: serializeShapePoints(sh),
       closed: Boolean(sh.closed),
       updated_at: nowIso
     }));
@@ -1159,30 +1262,47 @@
         cursor: crosshair !important;
       }
       .bp-m-handle-dot {
-        width: 11px;
-        height: 11px;
+        width: 8px;
+        height: 8px;
         border-radius: 9999px;
-        border: 2px solid #ffffff;
-        box-shadow: 0 1px 4px rgba(0, 0, 0, 0.75);
+        border: 1.5px solid #ffffff;
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.7);
         transition: transform 120ms ease;
       }
       .bp-m-handle.is-highlighted .bp-m-handle-dot {
-        width: 13px;
-        height: 13px;
-        box-shadow: 0 0 0 4px rgba(251, 191, 36, 0.45), 0 1px 6px rgba(0, 0, 0, 0.85);
+        width: 10px;
+        height: 10px;
+        box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.45), 0 1px 5px rgba(0, 0, 0, 0.85);
       }
       .bp-m-handle.is-close-target .bp-m-handle-dot {
-        width: 14px;
-        height: 14px;
-        box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.45), 0 1px 6px rgba(0, 0, 0, 0.85);
+        width: 12px;
+        height: 12px;
+        box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.45), 0 1px 5px rgba(0, 0, 0, 0.85);
       }
       .bp-m-handle.is-close-target:hover .bp-m-handle-dot {
         transform: scale(1.2);
       }
       .bp-m-handle.is-dragging .bp-m-handle-dot {
-        width: 15px;
-        height: 15px;
-        box-shadow: 0 0 0 6px rgba(16, 185, 129, 0.35), 0 1px 6px rgba(0,0,0,0.8);
+        width: 12px;
+        height: 12px;
+        box-shadow: 0 0 0 5px rgba(16, 185, 129, 0.35), 0 1px 5px rgba(0,0,0,0.8);
+      }
+      .bp-m-color-btn {
+        width: 22px;
+        height: 22px;
+        padding: 0 !important;
+        border-radius: 9999px !important;
+        border: 2px solid rgba(255, 255, 255, 0.28);
+        transition: transform 120ms ease, box-shadow 120ms ease, border-color 120ms ease;
+        flex-shrink: 0;
+      }
+      .bp-m-color-btn:hover:not(:disabled) {
+        transform: scale(1.12);
+      }
+      .bp-m-color-btn.is-active {
+        border-color: #ffffff;
+        box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.45);
+        transform: scale(1.08);
       }
       .bp-m-label {
         position: absolute;
@@ -1238,7 +1358,6 @@
       /* Phone Landscape Single-Row Measure Bar */
       @media (orientation: landscape) and (max-height: 540px) {
         #bpMeasureDock:not(.is-collapsed):not(.hidden) {
-
           left: 8px !important;
           right: 8px !important;
           bottom: 6px !important;
@@ -1302,13 +1421,17 @@
           flex-shrink: 0;
           gap: 4px !important;
         }
-        #bpMeasureDock:not(.is-collapsed) button {
+        #bpMeasureDock:not(.is-collapsed) button:not(.bp-m-color-btn) {
           padding-top: 5px !important;
           padding-bottom: 5px !important;
           padding-left: 8px !important;
           padding-right: 8px !important;
           border-radius: 6px !important;
           font-size: 11px !important;
+        }
+        #bpMeasureDock:not(.is-collapsed) .bp-m-color-btn {
+          width: 20px !important;
+          height: 20px !important;
         }
         #bpMeasureTotalsWrap {
           top: 6px !important;
@@ -1866,8 +1989,8 @@
           x2: p2.x * W,
           y2: p2.y * H,
           stroke: '#f59e0b',
-          'stroke-width': 3,
-          'stroke-dasharray': '7 5',
+          'stroke-width': 1.5,
+          'stroke-dasharray': '5 4',
           'vector-effect': 'non-scaling-stroke'
         });
       }
@@ -1890,6 +2013,7 @@
       const isSelected = hasSelection && shape.id === mState.selectedShapeId;
       const isDimmed = hasSelection && !isSelected;
       const strokeOpacity = isDimmed ? '0.2' : '1';
+      const c = getShapeColorConfig(shape);
 
       if (shape.type === 'distance') {
         const { segments } = computeDistanceMetrics(pts, scale, shape.closed);
@@ -1901,8 +2025,8 @@
               x2: seg.b.x * W,
               y2: seg.b.y * H,
               stroke: '#fbbf24',
-              'stroke-width': 9,
-              'stroke-opacity': '0.45',
+              'stroke-width': 4.5,
+              'stroke-opacity': '0.35',
               'stroke-linecap': 'round',
               'vector-effect': 'non-scaling-stroke'
             });
@@ -1912,8 +2036,8 @@
             y1: seg.a.y * H,
             x2: seg.b.x * W,
             y2: seg.b.y * H,
-            stroke: isSelected ? '#fbbf24' : '#38bdf8',
-            'stroke-width': isSelected ? 4 : 3,
+            stroke: isSelected ? c.selectedStroke : c.stroke,
+            'stroke-width': isSelected ? 2 : 1.25,
             'stroke-opacity': strokeOpacity,
             'stroke-linecap': 'round',
             'vector-effect': 'non-scaling-stroke'
@@ -1925,7 +2049,7 @@
               formatFeetInches(seg.len),
               isSelected
                 ? 'bg-amber-400 text-slate-950 border-2 border-white'
-                : 'bg-sky-500 text-slate-950 border border-white/60',
+                : c.distLabelCls,
               isSelected
             );
           }
@@ -1933,7 +2057,7 @@
         pts.forEach((pt, idx) => {
           const isStartCloseable =
             idx === 0 && !shape.closed && shape.id === mState.activeShapeId && pts.length >= 3;
-          addHandle(pt.x, pt.y, isStartCloseable || isSelected ? '#f59e0b' : '#0284c7', {
+          addHandle(pt.x, pt.y, isStartCloseable || isSelected ? '#f59e0b' : c.handle, {
             kind: 'shape',
             shapeId: shape.id,
             idx,
@@ -1947,7 +2071,7 @@
         if (pts.length >= 3) {
           addSvgEl('polygon', {
             points: pts.map((p) => `${(p.x * W).toFixed(2)},${(p.y * H).toFixed(2)}`).join(' '),
-            fill: isSelected ? 'rgba(16, 185, 129, 0.34)' : 'rgba(16, 185, 129, 0.22)',
+            fill: isSelected ? c.selectedFill : c.fill,
             'fill-opacity': isDimmed ? '0.2' : '1',
             stroke: 'none'
           });
@@ -1960,8 +2084,8 @@
               x2: edge.b.x * W,
               y2: edge.b.y * H,
               stroke: '#fbbf24',
-              'stroke-width': 8,
-              'stroke-opacity': '0.45',
+              'stroke-width': 4.5,
+              'stroke-opacity': '0.35',
               'stroke-linecap': 'round',
               'vector-effect': 'non-scaling-stroke'
             });
@@ -1971,10 +2095,10 @@
             y1: edge.a.y * H,
             x2: edge.b.x * W,
             y2: edge.b.y * H,
-            stroke: isSelected ? '#34d399' : '#10b981',
-            'stroke-width': isSelected ? 3.75 : 2.75,
+            stroke: isSelected ? c.selectedStroke : c.stroke,
+            'stroke-width': isSelected ? 2 : 1.25,
             'stroke-opacity': strokeOpacity,
-            'stroke-dasharray': edge.isClosing && !shape.closed ? '6 5' : '',
+            'stroke-dasharray': edge.isClosing && !shape.closed ? '5 4' : '',
             'vector-effect': 'non-scaling-stroke'
           });
           if (scale && edge.len > 0 && !isDimmed) {
@@ -1984,7 +2108,7 @@
               formatFeetInches(edge.len),
               isSelected
                 ? 'bg-amber-400 text-slate-950 border-2 border-white'
-                : 'bg-slate-900/90 text-emerald-300 border border-emerald-500/60',
+                : c.areaEdgeLabelCls,
               isSelected
             );
           }
@@ -1995,15 +2119,15 @@
             centroid.y,
             formatSqFt(areaSqFt),
             isSelected
-              ? 'bg-emerald-400 text-slate-950 border-2 border-white'
-              : 'bg-emerald-500 text-slate-950 border border-white/70',
+              ? 'bg-amber-400 text-slate-950 border-2 border-white'
+              : c.areaCenterLabelCls,
             isSelected
           );
         }
         pts.forEach((pt, idx) => {
           const isStartCloseable =
             idx === 0 && !shape.closed && shape.id === mState.activeShapeId && pts.length >= 3;
-          addHandle(pt.x, pt.y, isStartCloseable || isSelected ? '#f59e0b' : '#10b981', {
+          addHandle(pt.x, pt.y, isStartCloseable || isSelected ? '#f59e0b' : c.handle, {
             kind: 'shape',
             shapeId: shape.id,
             idx,
@@ -2083,7 +2207,7 @@
         .map((sh, idx) => {
           const sum = getShapeSummary(sh, idx, scale);
           const isSel = sh.id === mState.selectedShapeId;
-          const dotColor = sh.saved ? 'bg-emerald-400' : 'bg-slate-500';
+          const c = getShapeColorConfig(sh);
           const typeIcon = sh.type === 'area' ? '⬠' : '📏';
 
           return `
@@ -2095,7 +2219,7 @@
               <div class="flex items-center gap-2 p-2.5">
                 <button type="button" data-select-shape="${esc(sh.id)}"
                   class="flex-1 min-w-0 text-left flex items-start gap-2.5">
-                  <span class="mt-1.5 w-2 h-2 rounded-full ${dotColor} shrink-0" title="${sh.saved ? 'Saved to your account' : 'Unsaved'}"></span>
+                  <span class="mt-1.5 w-2.5 h-2.5 rounded-full shrink-0 border border-white/60" style="background:${c.swatch};" title="${esc(c.label)} • ${sh.saved ? 'Saved to your account' : 'Unsaved'}"></span>
                   <div class="min-w-0 flex-1">
                     <div class="text-xs font-bold ${isSel ? 'text-amber-200' : 'text-slate-200'} truncate">
                       ${typeIcon} ${esc(sum.title)}
@@ -2383,10 +2507,11 @@
         : `Distance ${segments.length > 1 ? `(${segments.length} segments)` : ''}`;
       const canSaveThis = displayShape.points.length >= 2 && !displayShape.saved;
 
+      const distColorCfg = getShapeColorConfig(displayShape);
       readoutHtml = `
-        <div class="bp-mdock-readout rounded-xl bg-slate-950/90 border border-sky-500/40 px-3.5 py-2 flex items-center justify-between gap-2">
+        <div class="bp-mdock-readout rounded-xl bg-slate-950/90 border ${distColorCfg.readoutBorder} px-3.5 py-2 flex items-center justify-between gap-2">
           <div class="min-w-0">
-            <div class="bp-mdock-eyebrow text-[10px] uppercase tracking-wider text-sky-400 font-bold truncate">
+            <div class="bp-mdock-eyebrow text-[10px] uppercase tracking-wider ${distColorCfg.readoutEyebrow} font-bold truncate">
               ${esc(headingLabel)}
             </div>
             <div class="bp-mdock-readout-val text-lg font-extrabold text-white leading-tight truncate">
@@ -2410,10 +2535,11 @@
     } else {
       const { areaSqFt, perimeterFt } = computeAreaMetrics(displayShape.points, scale);
       const canSaveThis = displayShape.points.length >= 3 && !displayShape.saved;
+      const areaColorCfg = getShapeColorConfig(displayShape);
       readoutHtml = `
-        <div class="bp-mdock-readout rounded-xl bg-slate-950/90 border border-emerald-500/40 px-3.5 py-2 flex items-center justify-between gap-2">
+        <div class="bp-mdock-readout rounded-xl bg-slate-950/90 border ${areaColorCfg.readoutBorder} px-3.5 py-2 flex items-center justify-between gap-2">
           <div class="min-w-0">
-            <div class="bp-mdock-eyebrow text-[10px] uppercase tracking-wider text-emerald-400 font-bold truncate">
+            <div class="bp-mdock-eyebrow text-[10px] uppercase tracking-wider ${areaColorCfg.readoutEyebrow} font-bold truncate">
               ${esc(displayShape.name || 'Surface Area')}
             </div>
             <div class="bp-mdock-readout-val text-lg font-extrabold text-white leading-tight truncate">
@@ -2513,6 +2639,23 @@
             }">
             90°
           </button>
+          <span class="w-px h-5 bg-slate-700/80 mx-0.5 shrink-0" aria-hidden="true"></span>
+          <div class="flex items-center gap-1.5 shrink-0" role="group" aria-label="Measurement color">
+            ${MEASURE_COLOR_ORDER.map((cid) => {
+              const cfg = MEASURE_COLORS[cid];
+              const colorTarget = selectedShape || getActiveShape();
+              const activeCid = colorTarget
+                ? normalizeMeasureColor(colorTarget.color, colorTarget.type)
+                : mState.color;
+              const isAct = activeCid === cid;
+              return `<button type="button" data-measure-color="${cid}" ${!scale ? 'disabled' : ''}
+                title="${esc(cfg.label)} measurement color"
+                aria-label="${esc(cfg.label)} measurement color"
+                aria-pressed="${isAct ? 'true' : 'false'}"
+                class="bp-m-color-btn ${isAct ? 'is-active' : ''} disabled:opacity-40"
+                style="background:${cfg.swatch};"></button>`;
+            }).join('')}
+          </div>
         </div>
 
         <div class="bp-mdock-tools-right flex items-center gap-1.5">
@@ -2559,6 +2702,25 @@
       mState.orthoSnap = !mState.orthoSnap;
       renderDock();
     };
+
+    dock.querySelectorAll('[data-measure-color]').forEach((btn) => {
+      btn.onclick = () => {
+        const cid = btn.getAttribute('data-measure-color');
+        if (!MEASURE_COLORS[cid]) return;
+        mState.color = cid;
+        saveMeasureColorPref(cid);
+        const target =
+          (mState.selectedShapeId ? mState.shapes.find((sh) => sh.id === mState.selectedShapeId) : null) ||
+          getActiveShape();
+        if (target && target.color !== cid) {
+          target.color = cid;
+          if (target.saved) {
+            saveShapesToSupabase([target], { silent: true });
+          }
+        }
+        renderMeasureUI();
+      };
+    });
 
     const saveCurrentBtn = document.getElementById('bpDockSaveCurrentBtn');
     if (saveCurrentBtn && displayShape) {
@@ -2799,6 +2961,7 @@
       shape = {
         id: `m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         type: mState.tool,
+        color: mState.color,
         points: [],
         closed: false,
         saved: false,
