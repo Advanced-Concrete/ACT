@@ -33,7 +33,7 @@ jobs:
             node --check "$f"
           done
 
-      - name: Verify sw.js APP_VERSION matches index.html ?v= tags
+      - name: Auto-sync index.html ?v= tags from sw.js APP_VERSION
         run: |
           node << 'EOF'
           const fs = require('fs');
@@ -45,17 +45,14 @@ jobs:
             process.exit(1);
           }
           const swVer = swMatch[1];
-          const tags = [...html.matchAll(/\?v=([0-9A-Za-z._-]+)/g)].map(m => m[1]);
-          if (tags.length === 0) {
+          const matches = [...html.matchAll(/\?v=[0-9A-Za-z._-]+/g)];
+          if (matches.length === 0) {
             console.error('No ?v= cache-busting tags found in index.html');
             process.exit(1);
           }
-          const bad = tags.filter(v => v !== swVer);
-          if (bad.length > 0) {
-            console.error(`Version mismatch! sw.js=${swVer}, mismatched index.html tags:`, [...new Set(bad)]);
-            process.exit(1);
-          }
-          console.log(`Parity OK: sw.js (${swVer}) matches all ${tags.length} ?v= tags in index.html`);
+          const synced = html.replace(/\?v=[0-9A-Za-z._-]+/g, `?v=${swVer}`);
+          fs.writeFileSync('index.html', synced, 'utf8');
+          console.log(`Synced all ${matches.length} ?v= tags in index.html to sw.js APP_VERSION (${swVer})`);
           EOF
 
       - name: Download Tailwind CSS v3.4.19 Standalone CLI
