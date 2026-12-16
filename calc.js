@@ -140,9 +140,10 @@
     pourTally: Array.isArray(saved.pourTally) ? saved.pourTally : [],
 
     // Concrete tab form state (paired ft / in inputs for fast 10-key mobile entry)
-    concreteSub: 'slab', // 'slab' | 'pier' | 'rebar'
+    concreteSub: 'slab', // 'slab' | 'pier' | 'stairs' | 'rebar'
     slabForm: { label: '', lenFt: '', lenIn: '', widFt: '', widIn: '', thick: '', qty: '1' },
     pierForm: { label: '', diam: '', depthFt: '', depthIn: '', qty: '4' },
+    stairForm: { mode: 'sloped', label: '', steps: '', widFt: '', widIn: '', riser: '', tread: '', throat: '8', landFt: '', landIn: '' },
     rebarForm: { lenFt: '', lenIn: '', widFt: '', widIn: '', oc: '16', bar: '#4', mats: '1', lap: '24', thick: '' },
 
     otherObserver: null
@@ -1946,6 +1947,148 @@
     });
   }
 
+
+  function computeStairVolume(st) {
+    const N = parseNumericValue(st.steps);
+    const W = combineFtInToFeet(st.widFt, st.widIn);
+    const R = parseNumericValue(st.riser) / 12;
+    const T = parseNumericValue(st.tread) / 12;
+    const t = parseNumericValue(st.throat) / 12;
+    const L = combineFtInToFeet(st.landFt, st.landIn);
+
+    if (N <= 0 || W <= 0 || R <= 0 || T <= 0) {
+      return { netCy: 0, netCf: 0, valid: false };
+    }
+
+    const vSteps = W * N * ((R * T) / 2);
+    let vBase = 0;
+    let vLand = 0;
+
+    if (st.mode === 'solid') {
+      vBase = W * ((N * R) * (N * T) / 2);
+      vLand = L > 0 ? W * L * (N * R) : 0;
+    } else {
+      const slopeLen = N * Math.hypot(R, T);
+      vBase = W * slopeLen * Math.max(0, t);
+      vLand = L > 0 ? W * L * Math.max(0, t) : 0;
+    }
+
+    const netCf = vSteps + vBase + vLand;
+    const netCy = netCf / 27;
+    return { netCy, netCf, valid: netCy > 0 };
+  }
+
+  function renderStairDiagramSvg(mode) {
+    const isSolid = mode === 'solid';
+    // 3D isometric stair diagram (3 steps + top landing) with clear measurement callouts
+    // Isometric projection helper: right-up = (+dx, -dy) for run, back-left = (-wx, -wy) for width
+    // Pre-computed clean coordinates on viewBox 0 0 380 225
+    const soffitSide = isSolid
+      ? `<polygon points="88,162 238,162 238,72 204,72 204,96 168,96 168,120 132,120 132,144 88,144"
+           fill="#1e293b" stroke="#38bdf8" stroke-width="1.5" stroke-linejoin="round"/>
+         <polygon points="238,72 308,72 308,162 238,162"
+           fill="#172033" stroke="#38bdf8" stroke-width="1.5" stroke-linejoin="round"/>`
+      : `<polygon points="88,162 114,162 238,94 238,72 204,72 204,96 168,96 168,120 132,120 132,144 88,144"
+           fill="#1e293b" stroke="#38bdf8" stroke-width="1.5" stroke-linejoin="round"/>
+         <polygon points="238,72 308,72 308,94 238,94"
+           fill="#172033" stroke="#38bdf8" stroke-width="1.5" stroke-linejoin="round"/>`;
+
+    const throatCallout = isSolid
+      ? `<text x="198" y="148" fill="#94a3b8" font-size="10" font-weight="700" text-anchor="middle">SOLID TO GRADE</text>`
+      : `<line x1="168" y1="120" x2="180" y2="136" stroke="#fbbf24" stroke-width="1.8" marker-start="url(#stArrY)" marker-end="url(#stArrY)"/>
+         <line x1="184" y1="138" x2="216" y2="152" stroke="#fbbf24" stroke-width="1" stroke-dasharray="2 2"/>
+         <text x="220" y="156" fill="#fbbf24" font-size="10.5" font-weight="800">Throat Depth (in)</text>`;
+
+    return `
+      <svg viewBox="0 0 380 218" class="w-full h-auto block" role="img" aria-label="3D concrete stair measurement guide">
+        <defs>
+          <marker id="stArr" viewBox="0 0 8 8" refX="4" refY="4" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+            <path d="M 1 1 L 7 4 L 1 7 z" fill="#34d399"/>
+          </marker>
+          <marker id="stArrB" viewBox="0 0 8 8" refX="4" refY="4" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+            <path d="M 1 1 L 7 4 L 1 7 z" fill="#38bdf8"/>
+          </marker>
+          <marker id="stArrY" viewBox="0 0 8 8" refX="4" refY="4" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+            <path d="M 1 1 L 7 4 L 1 7 z" fill="#fbbf24"/>
+          </marker>
+        </defs>
+
+        <!-- 3D Top Treads & Landing (shifted back-left by dx=-56, dy=-30) -->
+        <!-- Top Landing -->
+        <polygon points="238,72 308,72 252,42 182,42" fill="#334155" stroke="#64748b" stroke-width="1.2" stroke-linejoin="round"/>
+        <!-- Step 3 Riser & Tread -->
+        <polygon points="204,96 204,72 148,42 148,66" fill="#263449" stroke="#64748b" stroke-width="1.1" stroke-linejoin="round"/>
+        <polygon points="204,72 238,72 182,42 148,42" fill="#3b4d66" stroke="#64748b" stroke-width="1.2" stroke-linejoin="round"/>
+        <!-- Step 2 Riser & Tread -->
+        <polygon points="168,120 168,96 112,66 112,90" fill="#263449" stroke="#64748b" stroke-width="1.1" stroke-linejoin="round"/>
+        <polygon points="168,96 204,96 148,66 112,66" fill="#3b4d66" stroke="#64748b" stroke-width="1.2" stroke-linejoin="round"/>
+        <!-- Step 1 Riser & Tread -->
+        <polygon points="132,144 132,120 76,90 76,114" fill="#263449" stroke="#64748b" stroke-width="1.1" stroke-linejoin="round"/>
+        <polygon points="132,120 168,120 112,90 76,90" fill="#3b4d66" stroke="#64748b" stroke-width="1.2" stroke-linejoin="round"/>
+        <!-- Bottom Step Front Riser & Tread -->
+        <polygon points="88,162 88,144 32,114 32,132" fill="#263449" stroke="#38bdf8" stroke-width="1.3" stroke-linejoin="round"/>
+        <polygon points="88,144 132,144 76,114 32,114" fill="#3b4d66" stroke="#64748b" stroke-width="1.2" stroke-linejoin="round"/>
+
+        <!-- Front Cutaway Side Profile -->
+        ${soffitSide}
+
+        <!-- Dimension 1: Stair Width (front bottom edge) -->
+        <line x1="28" y1="142" x2="84" y2="172" stroke="#34d399" stroke-width="1.6" marker-start="url(#stArr)" marker-end="url(#stArr)"/>
+        <text x="48" y="176" fill="#34d399" font-size="10.5" font-weight="800" text-anchor="middle">Width</text>
+
+        <!-- Dimension 2: Riser Height (vertical face of bottom step) -->
+        <line x1="22" y1="115" x2="22" y2="132" stroke="#38bdf8" stroke-width="1.6" marker-start="url(#stArrB)" marker-end="url(#stArrB)"/>
+        <text x="18" y="126" fill="#38bdf8" font-size="10" font-weight="800" text-anchor="end">Riser</text>
+        <text x="18" y="137" fill="#94a3b8" font-size="9" font-weight="700" text-anchor="end">(in)</text>
+
+        <!-- Dimension 3: Tread Depth (horizontal top of step 2) -->
+        <line x1="78" y1="84" x2="114" y2="84" stroke="#38bdf8" stroke-width="1.6" marker-start="url(#stArrB)" marker-end="url(#stArrB)"/>
+        <text x="95" y="77" fill="#38bdf8" font-size="10" font-weight="800" text-anchor="middle">Tread (in)</text>
+
+        <!-- Dimension 4: Number of Steps (count along flight) -->
+        <line x1="76" y1="62" x2="152" y2="24" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="3 3"/>
+        <text x="108" y="34" fill="#e2e8f0" font-size="10" font-weight="800" text-anchor="middle">Steps (N)</text>
+
+        <!-- Dimension 5: Landing Length (top platform depth) -->
+        <line x1="184" y1="34" x2="254" y2="34" stroke="#34d399" stroke-width="1.6" marker-start="url(#stArr)" marker-end="url(#stArr)"/>
+        <text x="220" y="25" fill="#34d399" font-size="10.5" font-weight="800" text-anchor="middle">Landing Length</text>
+
+        <!-- Dimension 6: Throat Depth (sloped soffit) or Solid Fill label -->
+        ${throatCallout}
+
+        <!-- Footer hint -->
+        <text x="190" y="206" fill="#94a3b8" font-size="9.5" font-weight="600" text-anchor="middle">
+          ${isSolid ? 'Solid Fill: poured full depth down to grade' : 'Sloped Soffit: steps + sloped throat slab (8" standard)'}
+        </text>
+      </svg>
+    `;
+  }
+
+  function updateStairResults() {
+    const st = cState.stairForm;
+    const { netCy, netCf } = computeStairVolume(st);
+
+    const out = document.getElementById('ccStairResults');
+    if (out) {
+      out.innerHTML = `
+        <div class="flex items-end justify-between gap-2">
+          <div>
+            <div class="text-[10px] font-bold uppercase text-emerald-400">Volume</div>
+            <div class="text-2xl font-extrabold text-white font-mono">${fmtFixed(netCy, 2)} <span class="text-sm text-emerald-400">CY</span></div>
+          </div>
+          <div class="text-right text-[11px] text-slate-400 font-mono">
+            ${fmtNum(netCf, 1)} CF
+          </div>
+        </div>
+      `;
+    }
+
+    const diag = document.getElementById('ccStairDiagram');
+    if (diag) {
+      diag.innerHTML = renderStairDiagramSvg(st.mode);
+    }
+  }
+
  function updateRebarResults() {
     const rf = cState.rebarForm;
     const L = combineFtInToFeet(rf.lenFt, rf.lenIn);
@@ -2017,6 +2160,7 @@
   function renderConcreteTab(wrap) {
     const sf = cState.slabForm;
     const pf = cState.pierForm;
+    const st = cState.stairForm;
     const rf = cState.rebarForm;
 
     const totalTallyCy = cState.pourTally.reduce((s, p) => s + (p.netCy ?? p.orderCy ?? 0), 0);
@@ -2117,6 +2261,80 @@
           </div>
         </div>
       `;
+    } else if (cState.concreteSub === 'stairs') {
+      const isSolid = st.mode === 'solid';
+      bodyHtml = `
+        <div class="rounded-xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
+          <div class="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-slate-950 border border-slate-800">
+            <button type="button" data-stair-mode="sloped"
+              class="h-8 rounded-md text-xs font-extrabold transition ${
+                !isSolid ? 'bg-sky-500 text-slate-950 shadow-sm' : 'text-slate-300 hover:text-white'
+              }">
+              Sloped Soffit
+            </button>
+            <button type="button" data-stair-mode="solid"
+              class="h-8 rounded-md text-xs font-extrabold transition ${
+                isSolid ? 'bg-sky-500 text-slate-950 shadow-sm' : 'text-slate-300 hover:text-white'
+              }">
+              Solid Fill
+            </button>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2">
+            <div>
+              <label class="block text-[11px] font-bold text-slate-400 mb-1">Number of Steps</label>
+              <input id="ccStairSteps" type="text" inputmode="numeric" placeholder="e.g. 10" value="${esc(st.steps)}"
+                class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
+            </div>
+            <div>
+              <label class="block text-[11px] font-bold text-slate-400 mb-1">Riser Height (in)</label>
+              <div class="relative">
+                <input id="ccStairRiser" type="text" inputmode="decimal" placeholder="e.g. 7" value="${esc(st.riser)}"
+                  class="w-full h-9 pl-2.5 pr-7 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
+                <span class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400">in</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2">
+            <div>
+              <label class="block text-[11px] font-bold text-slate-400 mb-1">Tread Depth (in)</label>
+              <div class="relative">
+                <input id="ccStairTread" type="text" inputmode="decimal" placeholder="e.g. 11" value="${esc(st.tread)}"
+                  class="w-full h-9 pl-2.5 pr-7 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white" />
+                <span class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400">in</span>
+              </div>
+            </div>
+            <div class="${isSolid ? 'opacity-45' : ''}">
+              <label class="block text-[11px] font-bold text-slate-400 mb-1">Throat Depth (in)</label>
+              <div class="relative">
+                <input id="ccStairThroat" type="text" inputmode="decimal" value="${esc(st.throat)}" ${isSolid ? 'disabled' : ''}
+                  class="w-full h-9 pl-2.5 pr-7 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white disabled:cursor-not-allowed" />
+                <span class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400">in</span>
+              </div>
+            </div>
+          </div>
+
+          ${renderFtInField('Stair Width', 'ccStairWidFt', st.widFt, 'ccStairWidIn', st.widIn)}
+          ${renderFtInField('Landing Length (optional)', 'ccStairLandFt', st.landFt, 'ccStairLandIn', st.landIn)}
+
+          <div id="ccStairResults" class="rounded-xl bg-slate-950 border border-emerald-500/40 p-3"></div>
+
+          <div class="flex gap-2">
+            <input id="ccStairLabel" type="text" placeholder="Label (e.g. Front Entry Stairs)" value="${esc(st.label)}"
+              class="flex-1 h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white" />
+            <button id="ccAddStairPourBtn" type="button"
+              class="h-9 px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold shrink-0">
+              + Pour Tally
+            </button>
+          </div>
+
+          <div class="rounded-xl bg-slate-950 border border-slate-800 p-2.5">
+            <div class="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">Measurement Reference</div>
+            <div id="ccStairDiagram"></div>
+          </div>
+        </div>
+      `;
     } else {
       bodyHtml = `
         <div class="rounded-xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
@@ -2206,10 +2424,11 @@
       <div class="flex-1 min-h-0 overflow-y-auto custom-scroll p-2.5">
         <div class="act-calc-scroll-inner max-w-md mx-auto space-y-3 pb-4">
           ${tallyHtml}
-          <div class="grid grid-cols-3 gap-1.5">
-            ${subPill('slab', 'Slab / Footing')}
-            ${subPill('pier', 'Round Piers')}
-            ${subPill('rebar', 'Rebar / Joints')}
+          <div class="grid grid-cols-4 gap-1">
+            ${subPill('slab', 'Slab / Ftg')}
+            ${subPill('pier', 'Piers')}
+            ${subPill('stairs', 'Stairs')}
+            ${subPill('rebar', 'Rebar')}
           </div>
           ${bodyHtml}
         </div>
@@ -2293,6 +2512,41 @@
         addPourItemToTally(lbl, netCy);
         cState.pierForm.label = '';
         toast('Added piers to Pour Tally', false);
+        renderCalcBody();
+      };
+    } else if (cState.concreteSub === 'stairs') {
+      updateStairResults();
+      bindLive('ccStairSteps', cState.stairForm, 'steps', updateStairResults);
+      bindLive('ccStairRiser', cState.stairForm, 'riser', updateStairResults);
+      bindLive('ccStairTread', cState.stairForm, 'tread', updateStairResults);
+      bindLive('ccStairThroat', cState.stairForm, 'throat', updateStairResults);
+      bindLive('ccStairWidFt', cState.stairForm, 'widFt', updateStairResults);
+      bindLive('ccStairWidIn', cState.stairForm, 'widIn', updateStairResults);
+      bindLive('ccStairLandFt', cState.stairForm, 'landFt', updateStairResults);
+      bindLive('ccStairLandIn', cState.stairForm, 'landIn', updateStairResults);
+      bindLive('ccStairLabel', cState.stairForm, 'label', null);
+
+      wrap.querySelectorAll('[data-stair-mode]').forEach((b) => {
+        b.onclick = () => {
+          const nextMode = b.getAttribute('data-stair-mode');
+          if (nextMode !== 'sloped' && nextMode !== 'solid') return;
+          cState.stairForm.mode = nextMode;
+          renderConcreteTab(wrap);
+        };
+      });
+
+      document.getElementById('ccAddStairPourBtn').onclick = () => {
+        const { netCy, valid } = computeStairVolume(st);
+        if (!valid) return toast('Enter valid stair dimensions first', true);
+        const modeTag = st.mode === 'solid' ? 'Solid' : 'Sloped';
+        const widLbl = formatDimPairLabel(st.widFt, st.widIn);
+        const landFt = combineFtInToFeet(st.landFt, st.landIn);
+        const landTag = landFt > 0 ? ` + ${formatDimPairLabel(st.landFt, st.landIn)} Ldg` : '';
+        const autoLbl = `${st.steps}-Step Stairs (${widLbl} W, ${modeTag}${landTag})`;
+        const lbl = st.label.trim() || autoLbl;
+        addPourItemToTally(lbl, netCy);
+        cState.stairForm.label = '';
+        toast('Added stairs to Pour Tally', false);
         renderCalcBody();
       };
     } else {
