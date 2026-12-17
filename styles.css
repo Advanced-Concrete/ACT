@@ -1959,3 +1959,60 @@ html.act-light [class*="text-red-200/"],
 html.act-light [class*="text-red-300/"] { color: #991b1b !important; }
 html.act-light [class*="text-rose-200/"],
 html.act-light [class*="text-rose-300/"] { color: #be123c !important; }
+
+/* =========================================================================
+   CROSS-DEVICE DATE / TIME & FORM INPUT OVERFLOW FIX (iOS / iPadOS SAFARI)
+   ========================================================================= */
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+select,
+textarea {
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+input[type="date"],
+input[type="time"],
+input[type="datetime-local"],
+input[type="month"],
+input[type="week"] {
+  -webkit-appearance: none;
+  appearance: none;
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 2.25rem;
+  box-sizing: border-box;
+  text-align: left;
+  overflow: hidden;
+}
+
+input[type="date"]::-webkit-date-and-time-value,
+input[type="time"]::-webkit-date-and-time-value,
+input[type="datetime-local"]::-webkit-date-and-time-value,
+input[type="month"]::-webkit-date-and-time-value,
+input[type="week"]::-webkit-date-and-time-value {
+  text-align: left;
+  min-width: 0;
+  max-width: 100%;
+}
+
+input[type="date"]::-webkit-datetime-edit,
+input[type="time"]::-webkit-datetime-edit,
+input[type="datetime-local"]::-webkit-datetime-edit,
+input[type="month"]::-webkit-datetime-edit,
+input[type="week"]::-webkit-datetime-edit {
+  padding: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.grid > div,
+.grid > label,
+#fillerDynamicInputs,
+#fillerDynamicInputs > div {
+  min-width: 0;
+  max-width: 100%;
+}
