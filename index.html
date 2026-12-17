@@ -17,8 +17,8 @@
   <script src="vendor/supabase.js"></script>
   <script src="vendor/pdf-lib.min.js"></script>
 
-  <link rel="stylesheet" href="tailwind.min.css?v=2026.12.16-1" />
-  <link rel="stylesheet" href="styles.css?v=2026.12.16-1" />
+  <link rel="stylesheet" href="tailwind.min.css?v=2026.12.16-2" />
+  <link rel="stylesheet" href="styles.css?v=2026.12.16-2" />
 
   <style>
     /* Responsive 5-Card Reconciler KPI Grid & Single-Row Action Bar */
@@ -1101,14 +1101,29 @@
   <section id="viewBlueprints" class="hidden fixed inset-x-0 bottom-0 z-30 flex flex-col bg-slate-200 text-slate-900">
     <!-- Blueprints Action Toolbar -->
     <div class="bg-slate-900 text-white border-b border-slate-800 px-2.5 py-1.5 sm:px-3 sm:py-2 flex flex-wrap lg:flex-nowrap items-center justify-between gap-1.5 sm:gap-2 shrink-0 shadow-md">
-      <!-- Left: Active Drawing Pill + Multi-Page Steppers -->
-      <div class="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 lg:flex-initial">
+      <!-- Left: Active Drawing Pill + Prev/Next Sheet + Find + Multi-Page Steppers -->
+      <div class="flex items-center gap-1 sm:gap-1.5 min-w-0 flex-1 lg:flex-initial">
+        <button id="bpPrevSheetBtn" type="button" title="Previous Sheet in Folder"
+          class="hidden items-center justify-center p-1.5 rounded-lg bg-slate-800/95 hover:bg-slate-700 border border-slate-700 text-slate-200 disabled:opacity-35 transition shrink-0">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="15 18 9 12 15 6"></polyline></svg>
+        </button>
         <button id="bpActiveSheetPillBtn" type="button" title="Open Dropbox Browser to Switch Drawing"
           class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800/95 hover:bg-slate-700 border border-slate-700 text-left min-w-0 flex-1 lg:max-w-sm transition">
           <span id="bpActiveSetSourceTag" class="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 shrink-0">PDF</span>
           <span id="bpActiveSheetPillText" class="text-xs font-mono font-bold text-amber-300 truncate">Select Blueprint...</span>
           <svg class="w-3.5 h-3.5 text-slate-400 shrink-0 ml-auto" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
             <polyline points="6 9 12 15 18 9"></polyline>
+          </svg>
+        </button>
+        <button id="bpNextSheetBtn" type="button" title="Next Sheet in Folder"
+          class="hidden items-center justify-center p-1.5 rounded-lg bg-slate-800/95 hover:bg-slate-700 border border-slate-700 text-slate-200 disabled:opacity-35 transition shrink-0">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="9 18 15 12 9 6"></polyline></svg>
+        </button>
+        <button id="bpInSheetSearchBtn" type="button" title="Find text or numbers on this sheet"
+          class="hidden items-center justify-center p-1.5 rounded-lg bg-slate-800/95 hover:bg-slate-700 border border-slate-700 text-sky-300 transition shrink-0">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="7"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
           </svg>
         </button>
 
@@ -1203,9 +1218,37 @@
         <span id="bpPdfBusyText">Loading PDF sheet...</span>
       </div>
 
+      <div id="bpSearchMatchBar"
+        class="hidden absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/95 text-white text-xs shadow-2xl border border-slate-700 max-w-[94vw]">
+        <svg class="w-3.5 h-3.5 text-amber-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="11" cy="11" r="7"></circle>
+          <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+        </svg>
+        <input id="bpInSheetSearchInput" type="search" placeholder="Find on sheet..."
+          class="bg-slate-800 text-white placeholder-slate-400 border border-slate-700 rounded-lg px-2 py-1 text-xs w-32 sm:w-44 focus:outline-none focus:border-amber-400" />
+        <span id="bpSearchMatchCount" class="font-mono text-[11px] font-bold text-amber-300 px-1 whitespace-nowrap"></span>
+        <button id="bpSearchPrevHitBtn" type="button" title="Previous match" class="p-1 rounded hover:bg-slate-700 text-slate-200 disabled:opacity-35 transition shrink-0">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="15 18 9 12 15 6"></polyline></svg>
+        </button>
+        <button id="bpSearchNextHitBtn" type="button" title="Next match" class="p-1 rounded hover:bg-slate-700 text-slate-200 disabled:opacity-35 transition shrink-0">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="9 18 15 12 9 6"></polyline></svg>
+        </button>
+        <button id="bpSearchClearBtn" type="button" title="Close search" class="p-1 rounded hover:bg-slate-700 text-slate-400 hover:text-white transition shrink-0">✕</button>
+      </div>
+
+      <div id="bpSwipePreviewPill"
+        class="hidden pointer-events-none absolute top-1/2 -translate-y-1/2 z-30 flex items-center gap-2 px-3.5 py-2.5 rounded-2xl bg-slate-900/92 text-white text-xs font-bold shadow-2xl border border-slate-700 max-w-[70vw]">
+        <span id="bpSwipePreviewIcon" class="text-sm shrink-0">→</span>
+        <div class="min-w-0">
+          <div id="bpSwipePreviewAction" class="text-[10px] uppercase tracking-wide opacity-80 leading-tight">Pull for Next</div>
+          <div id="bpSwipePreviewName" class="font-mono text-xs truncate"></div>
+        </div>
+      </div>
+
       <div id="bpDrawingStage" class="hidden absolute top-0 left-0 origin-top-left bg-white shadow-2xl ring-1 ring-slate-900/20">
         <canvas id="bpPdfBaseCanvas" class="block pointer-events-none"></canvas>
         <canvas id="bpPdfDetailCanvas" class="absolute top-0 left-0 block pointer-events-none hidden"></canvas>
+        <div id="bpSearchHighlightLayer" class="absolute inset-0 overflow-hidden pointer-events-none" style="z-index: 8;"></div>
         <div id="bpCalloutOverlayLayer" class="absolute inset-0 overflow-hidden pointer-events-none"></div>
         <div id="bpCalloutRubberband" class="bp-callout-rubberband hidden"></div>
       </div>
@@ -1357,6 +1400,22 @@
 
       <div id="bpModalPanelDropbox" class="flex-1 flex flex-col min-h-0 overflow-hidden">
         <div id="bpDbxBreadcrumbBar" class="px-3 py-2 bg-white border-b border-slate-200 flex items-center gap-1 text-xs font-semibold overflow-x-auto shrink-0"></div>
+        <div id="bpDbxSearchBar" class="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center gap-1.5 shrink-0">
+          <div class="relative flex-1 min-w-0">
+            <svg class="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="7"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <input id="bpDbxSearchInput" type="search" placeholder="Search inside PDFs in this folder (keywords, notes, #s)..."
+              class="w-full pl-8 pr-7 py-1.5 rounded-lg bg-white border border-slate-300 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500" />
+            <button id="bpDbxSearchClearBtn" type="button" title="Clear search"
+              class="hidden absolute right-1.5 top-1/2 -translate-y-1/2 p-1 rounded text-slate-400 hover:text-slate-700 text-xs">✕</button>
+          </div>
+          <button id="bpDbxSearchSubmitBtn" type="button"
+            class="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold shadow-sm transition shrink-0">
+            Search
+          </button>
+        </div>
         <div id="bpDbxEntriesContainer" class="flex-1 overflow-y-auto p-3 space-y-2 bg-slate-50"></div>
       </div>
 
@@ -1366,23 +1425,23 @@
 
   <!-- ACT Application Modules (Unified release tag — matches APP_VERSION in sw.js) -->
   <span id="kpiTotalCards" class="hidden"></span>
-  <script src="error-logger.js?v=2026.12.16-1"></script>
-  <script src="app-core.js?v=2026.12.16-1"></script>
-  <script src="receipts-engine.js?v=2026.12.16-1"></script>
-  <script src="receipts-ui.js?v=2026.12.16-1"></script>
-  <script src="receipts-export.js?v=2026.12.16-1"></script>
-  <script src="pdf-forms.js?v=2026.12.16-1"></script>
-  <script src="pm-hub-roles.js?v=2026.12.16-1"></script>
-  <script src="blueprints.js?v=2026.12.16-1"></script>
-  <script src="blueprint-measure.js?v=2026.12.16-1"></script>
-  <script src="session-persist.js?v=2026.12.16-1"></script>
-  <script src="push-notify.js?v=2026.12.16-1"></script>
-  <script src="calendar.js?v=2026.12.16-1"></script>
-  <script src="documents.js?v=2026.12.16-1"></script>
-  <script src="calc.js?v=2026.12.16-1"></script>
-  <script src="timekeeping-engine.js?v=2026.12.16-1"></script>
-  <script src="timekeeping-ui.js?v=2026.12.16-1"></script>
-  <script src="ui-shell.js?v=2026.12.16-1"></script>
+  <script src="error-logger.js?v=2026.12.16-2"></script>
+  <script src="app-core.js?v=2026.12.16-2"></script>
+  <script src="receipts-engine.js?v=2026.12.16-2"></script>
+  <script src="receipts-ui.js?v=2026.12.16-2"></script>
+  <script src="receipts-export.js?v=2026.12.16-2"></script>
+  <script src="pdf-forms.js?v=2026.12.16-2"></script>
+  <script src="pm-hub-roles.js?v=2026.12.16-2"></script>
+  <script src="blueprints.js?v=2026.12.16-2"></script>
+  <script src="blueprint-measure.js?v=2026.12.16-2"></script>
+  <script src="session-persist.js?v=2026.12.16-2"></script>
+  <script src="push-notify.js?v=2026.12.16-2"></script>
+  <script src="calendar.js?v=2026.12.16-2"></script>
+  <script src="documents.js?v=2026.12.16-2"></script>
+  <script src="calc.js?v=2026.12.16-2"></script>
+  <script src="timekeeping-engine.js?v=2026.12.16-2"></script>
+  <script src="timekeeping-ui.js?v=2026.12.16-2"></script>
+  <script src="ui-shell.js?v=2026.12.16-2"></script>
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {

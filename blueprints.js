@@ -454,6 +454,24 @@
     pinchStartDist: 0,
     pinchStartZoom: 1,
     isDrawingCallout: false,
+
+    // Folder PDF search, in-viewer highlight & pull-past-edge swipe navigation
+    dbxSearchQuery: '',
+    dbxSearchResults: null,
+    dbxSearchLoading: false,
+    dbxSearchError: '',
+    dbxSearchSerial: 0,
+    swipeGesture: null,
+    prefetchInFlight: new Set(),
+    viewerSearch: {
+      query: '',
+      active: false,
+      matches: [],
+      activeIndex: -1,
+      pageNum: 1,
+      ocrOnly: false,
+      searchSerial: 0
+    },
     drawStartNormX: 0,
     drawStartNormY: 0,
     pendingRectNorm: null,
@@ -682,6 +700,25 @@
       bpState.dropboxConnected = true;
       updateConnectionBadges();
       return Array.isArray(res?.entries) ? res.entries : [];
+    },
+
+    async searchFolder(path = '', query = '', maxResults = 50) {
+      const target = clampPath(path);
+      const res = await invokeDropboxProxy({
+        action: 'search_folder',
+        path: target,
+        query: String(query || '').trim(),
+        maxResults
+      });
+      if (res?.lockedRoot) bpState.lockedRoot = res.lockedRoot;
+      bpState.dropboxConnected = true;
+      updateConnectionBadges();
+      return {
+        path: res?.path || target,
+        query: res?.query || String(query || '').trim(),
+        matches: Array.isArray(res?.matches) ? res.matches : [],
+        hasMore: Boolean(res?.has_more)
+      };
     },
 
     async downloadFile(path) {
@@ -2447,7 +2484,7 @@ STRICT RULES:
     return proxy;
   }
 
-  async function openBlueprintDocument(docId, pageNum = 1, pushHistory = false, linkFallback = null) {
+  async function openBlueprintDocument(docId, pageNum = 1, pushHistory = false, linkFallback = null, options = null) {
     const meta = ensureDocMetaRegistered(docId, linkFallback);
     if (!meta) {
       notify('Target drawing not found.', 'error');
@@ -2497,8 +2534,22 @@ STRICT RULES:
       }
     }
 
-    if (openedOk && isAppOnline()) {
-      scanActivePageForCallouts({ isManualRescan: false }).catch(() => {});
+    if (openedOk) {
+      if (options && options.highlightQuery) {
+        runViewerTextSearch(options.highlightQuery, {
+          fromDropboxSearch: Boolean(options.fromDropboxSearch),
+          allowCrossPage: true
+        }).catch(() => {});
+      } else {
+        clearViewerSearch();
+      }
+      ensureActiveFolderSiblingsLoaded().then(() => {
+        updateSheetNavButtons();
+        prefetchAdjacentSheets();
+      }).catch(() => {});
+      if (isAppOnline()) {
+        scanActivePageForCallouts({ isManualRescan: false }).catch(() => {});
+      }
     }
   }
 
@@ -2783,6 +2834,102 @@ STRICT RULES:
       scheduleViewportDetailRender();
     }, { passive: false });
 
+    // -------------------------------------------------------------------
+    // PULL-PAST-EDGE SWIPE NAVIGATION & IN-VIEWER SEARCH HIGHLIGHTING
+    // -------------------------------------------------------------------
+    function ensureSwipeAndSearchStyles() {
+      if (document.getElementById('bpSwipeSearchStyles')) return;
+      const st = document.createElement('style');
+      st.id = 'bpSwipeSearchStyles';
+      st.textContent = `
+        .bp-search-highlight {
+          position: absolute;
+          background: rgba(251, 191, 36, 0.36);
+          border: 2px solid rgba(217, 119, 6, 0.88);
+          border-radius: 3px;
+          box-sizing: border-box;
+          pointer-events: none;
+        }
+        .bp-search-highlight-active {
+          background: rgba(249, 115, 22, 0.42);
+          border: 2.5px solid rgba(234, 88, 12, 0.98);
+          box-shadow: 0 0 0 4px rgba(251, 146, 60, 0.42);
+          z-index: 2;
+        }
+        #bpSwipePreviewPill {
+          transition: transform 0.14s ease, background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, opacity 0.14s ease;
+        }
+        #bpSwipePreviewPill.is-ready {
+          background-color: #0ea5e9;
+          border-color: #38bdf8;
+          color: #020617;
+          transform: translateY(-50%) scale(1.04);
+        }
+        #bpSwipePreviewPill.is-boundary {
+          background-color: rgba(30, 41, 59, 0.9);
+          border-color: rgba(100, 116, 139, 0.65);
+          color: #cbd5e1;
+        }
+      `;
+      document.head.appendChild(st);
+    }
+    ensureSwipeAndSearchStyles();
+
+    function isMeasureModeActive() {
+      const dock = document.getElementById('bpMeasureDock');
+      return Boolean(dock && !dock.classList.contains('hidden'));
+    }
+
+    function hideSwipePreviewPill() {
+      const pill = document.getElementById('bpSwipePreviewPill');
+      if (!pill) return;
+      pill.classList.add('hidden');
+      pill.classList.remove('is-ready', 'is-boundary');
+      pill.style.left = '';
+      pill.style.right = '';
+    }
+
+    function updateSwipePreviewPill(direction, target, pullPx, thresholdPx) {
+      const pill = document.getElementById('bpSwipePreviewPill');
+      const iconEl = document.getElementById('bpSwipePreviewIcon');
+      const actEl = document.getElementById('bpSwipePreviewAction');
+      const nameEl = document.getElementById('bpSwipePreviewName');
+      if (!pill) return;
+
+      pill.classList.remove('hidden', 'is-ready', 'is-boundary');
+      if (direction === 'next') {
+        pill.style.right = '12px';
+        pill.style.left = '';
+      } else {
+        pill.style.left = '12px';
+        pill.style.right = '';
+      }
+
+      if (!target) {
+        pill.classList.add('is-boundary');
+        if (iconEl) iconEl.textContent = direction === 'next' ? '⇥' : '⇤';
+        if (actEl) actEl.textContent = direction === 'next' ? 'End of Folder' : 'First Sheet';
+        if (nameEl) nameEl.textContent = 'No more PDFs';
+        return;
+      }
+
+      const ready = pullPx >= thresholdPx;
+      if (ready) pill.classList.add('is-ready');
+      if (iconEl) iconEl.textContent = direction === 'next' ? '→' : '←';
+      if (actEl) {
+        if (target.type === 'page') {
+          actEl.textContent = ready
+            ? (direction === 'next' ? 'Release for Next Page' : 'Release for Prev Page')
+            : (direction === 'next' ? 'Pull for Next Page' : 'Pull for Prev Page');
+        } else {
+          actEl.textContent = ready
+            ? (direction === 'next' ? 'Release for Next Sheet' : 'Release for Prev Sheet')
+            : (direction === 'next' ? 'Pull for Next Sheet' : 'Pull for Prev Sheet');
+        }
+      }
+      if (nameEl) nameEl.textContent = target.label || '';
+    }
+
     viewport.addEventListener('pointerdown', (e) => {
       if (!bpState.activeDoc || !bpState.isOpen) return;
       if (e.target.closest('.bp-callout-badge') || e.target.closest('button')) return;
@@ -2813,9 +2960,18 @@ STRICT RULES:
         bpState.panStartY = e.clientY;
         bpState.panOriginX = bpState.panX;
         bpState.panOriginY = bpState.panY;
+        bpState.swipeGesture = {
+          hadPinch: false,
+          committed: false,
+          direction: null,
+          target: null,
+          vibrated: false
+        };
         viewport.classList.replace('cursor-grab', 'cursor-grabbing');
       } else if (bpState.activePointers.size === 2) {
         bpState.isDraggingPan = false;
+        if (bpState.swipeGesture) bpState.swipeGesture.hadPinch = true;
+        hideSwipePreviewPill();
         const pts = Array.from(bpState.activePointers.values());
         bpState.pinchStartDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
         bpState.pinchStartZoom = bpState.zoom;
@@ -2861,9 +3017,44 @@ STRICT RULES:
       }
 
       if (bpState.isDraggingPan) {
-        bpState.panX = bpState.panOriginX + (e.clientX - bpState.panStartX);
-        bpState.panY = bpState.panOriginY + (e.clientY - bpState.panStartY);
+        const dx = e.clientX - bpState.panStartX;
+        const dy = e.clientY - bpState.panStartY;
+        bpState.panX = bpState.panOriginX + dx;
+        bpState.panY = bpState.panOriginY + dy;
         applyStageTransform();
+
+        const sg = bpState.swipeGesture;
+        if (sg && !sg.hadPinch && !bpState.addLinkMode && !bpState.isDrawingCallout && !isMeasureModeActive()) {
+          const vw = viewport.clientWidth || 360;
+          const sheetW = (bpState.stageW || 0) * (bpState.zoom || 1);
+          const restGap = Math.max(0, (vw - sheetW) / 2);
+          const pullNext = dx < -30 ? Math.max(0, (vw - (bpState.panX + sheetW)) - restGap) : 0;
+          const pullPrev = dx > 30 ? Math.max(0, bpState.panX - restGap) : 0;
+          const horizDominant = Math.abs(dx) >= Math.abs(dy) * 0.85;
+          const threshold = Math.min(150, Math.max(82, vw * 0.26));
+
+          if (horizDominant && (pullNext > 28 || pullPrev > 28)) {
+            const dir = pullNext >= pullPrev ? 'next' : 'prev';
+            const pullPx = dir === 'next' ? pullNext : pullPrev;
+            const target = getAdjacentNavTarget(dir);
+            sg.direction = dir;
+            sg.target = target;
+            sg.committed = Boolean(target && pullPx >= threshold);
+            updateSwipePreviewPill(dir, target, pullPx, threshold);
+            if (sg.committed && !sg.vibrated) {
+              sg.vibrated = true;
+              try { navigator.vibrate?.(10); } catch {}
+            } else if (!sg.committed) {
+              sg.vibrated = false;
+            }
+          } else {
+            sg.direction = null;
+            sg.target = null;
+            sg.committed = false;
+            sg.vibrated = false;
+            hideSwipePreviewPill();
+          }
+        }
       }
     });
 
@@ -2898,10 +3089,19 @@ STRICT RULES:
       }
 
       if (bpState.activePointers.size === 0) {
+        const sg = bpState.swipeGesture;
+        const shouldFlip = Boolean(sg && sg.committed && sg.target && sg.direction);
+        const flipDir = sg?.direction || null;
+        bpState.swipeGesture = null;
+        hideSwipePreviewPill();
         bpState.isDraggingPan = false;
         bpState.isInteracting = false;
         viewport.classList.replace('cursor-grabbing', 'cursor-grab');
-        scheduleViewportDetailRender();
+        if (shouldFlip && flipDir) {
+          navigateAdjacentSheet(flipDir);
+        } else {
+          scheduleViewportDetailRender();
+        }
       }
     };
 
@@ -3255,9 +3455,751 @@ STRICT RULES:
     }
   }
 
+  // -----------------------------------------------------------------------
+  // SIBLING SHEET NAVIGATION, PREFETCH & IN-VIEWER TEXT SEARCH / HIGHLIGHT
+  // -----------------------------------------------------------------------
+  function getSiblingDocsForActive() {
+    if (!bpState.activeDoc) return [];
+    const active = bpState.activeDoc;
+    const isLocal = active.source !== 'dropbox';
+    const folderPath = isLocal ? LOCAL_IMPORTS_VIRTUAL_PATH : getDocFolderPath(active);
+    const folderLower = String(folderPath || '').toLowerCase();
+
+    const byId = new Map();
+    const consider = (doc) => {
+      if (!doc || !doc.docId || !doc.name) return;
+      if (!String(doc.name).toLowerCase().endsWith('.pdf')) return;
+      if (isLocal) {
+        if (doc.source === 'dropbox') return;
+        byId.set(doc.docId, doc);
+      } else {
+        if (doc.source !== 'dropbox') return;
+        if (getDocFolderPath(doc).toLowerCase() !== folderLower) return;
+        byId.set(doc.docId, doc);
+      }
+    };
+
+    if (!isLocal && folderLower && bpState.folderCache.has(folderLower)) {
+      const cachedEntries = bpState.folderCache.get(folderLower) || [];
+      cachedEntries.forEach((entry) => {
+        if (entry['.tag'] === 'file' && String(entry.name || '').toLowerCase().endsWith('.pdf')) {
+          const pLower = String(entry.path_lower || '').toLowerCase();
+          const docId = `dbx_${pLower}`;
+          const existing = bpState.projectFiles.get(docId) || bpState.offlineSets.get(docId);
+          if (existing) {
+            consider(existing);
+          } else {
+            consider({
+              docId,
+              name: entry.name,
+              source: 'dropbox',
+              dropboxPath: pLower,
+              dropboxDisplayPath: entry.path_display || entry.path_lower,
+              size: entry.size || 0,
+              numPages: 1,
+              isOffline: bpState.offlineSets.has(docId)
+            });
+          }
+        }
+      });
+    }
+
+    bpState.projectFiles.forEach((doc) => consider(doc));
+    bpState.offlineSets.forEach((doc) => consider(doc));
+    consider(active);
+
+    return Array.from(byId.values()).sort((a, b) =>
+      String(a.name || '').localeCompare(String(b.name || ''), undefined, {
+        numeric: true,
+        sensitivity: 'base'
+      })
+    );
+  }
+
+  async function ensureActiveFolderSiblingsLoaded() {
+    if (!bpState.activeDoc || bpState.activeDoc.source !== 'dropbox') return;
+    if (!isAppOnline()) return;
+    const folderPath = getDocFolderPath(bpState.activeDoc);
+    if (!folderPath) return;
+    const key = folderPath.toLowerCase();
+    if (bpState.folderCache.has(key)) return;
+    try {
+      const entries = await DropboxProxy.listFolder(folderPath);
+      registerProjectSiblingFiles(entries, folderPath);
+    } catch {}
+  }
+
+  function getAdjacentNavTarget(direction) {
+    if (!bpState.activeDoc) return null;
+    const active = bpState.activeDoc;
+    const totalPages = active.numPages || 1;
+
+    if (direction === 'next' && bpState.activePage < totalPages) {
+      const nextPg = bpState.activePage + 1;
+      return {
+        type: 'page',
+        doc: active,
+        page: nextPg,
+        label: `${active.name} (Pg ${nextPg}/${totalPages})`
+      };
+    }
+    if (direction === 'prev' && bpState.activePage > 1) {
+      const prevPg = bpState.activePage - 1;
+      return {
+        type: 'page',
+        doc: active,
+        page: prevPg,
+        label: `${active.name} (Pg ${prevPg}/${totalPages})`
+      };
+    }
+
+    const siblings = getSiblingDocsForActive();
+    if (siblings.length <= 1) return null;
+    const idx = siblings.findIndex((d) => d.docId === active.docId);
+    if (idx < 0) return null;
+
+    const nextIdx = direction === 'next' ? idx + 1 : idx - 1;
+    if (nextIdx < 0 || nextIdx >= siblings.length) return null;
+    const nextDoc = siblings[nextIdx];
+    return {
+      type: 'doc',
+      doc: nextDoc,
+      page: 1,
+      label: nextDoc.name
+    };
+  }
+
+  function updateSheetNavButtons() {
+    const prevBtn = document.getElementById('bpPrevSheetBtn');
+    const nextBtn = document.getElementById('bpNextSheetBtn');
+    const findBtn = document.getElementById('bpInSheetSearchBtn');
+
+    if (!bpState.activeDoc) {
+      prevBtn?.classList.add('hidden');
+      prevBtn?.classList.remove('flex');
+      nextBtn?.classList.add('hidden');
+      nextBtn?.classList.remove('flex');
+      findBtn?.classList.add('hidden');
+      findBtn?.classList.remove('flex');
+      return;
+    }
+
+    findBtn?.classList.remove('hidden');
+    findBtn?.classList.add('flex');
+
+    const siblings = getSiblingDocsForActive();
+    const totalPages = bpState.activeDoc.numPages || 1;
+    const hasNav = siblings.length > 1 || totalPages > 1;
+    const prevTarget = hasNav ? getAdjacentNavTarget('prev') : null;
+    const nextTarget = hasNav ? getAdjacentNavTarget('next') : null;
+
+    if (prevBtn) {
+      prevBtn.classList.toggle('hidden', !hasNav);
+      prevBtn.classList.toggle('flex', hasNav);
+      prevBtn.disabled = !prevTarget;
+      prevBtn.title = prevTarget ? `Previous: ${prevTarget.label}` : 'First sheet in folder';
+    }
+    if (nextBtn) {
+      nextBtn.classList.toggle('hidden', !hasNav);
+      nextBtn.classList.toggle('flex', hasNav);
+      nextBtn.disabled = !nextTarget;
+      nextBtn.title = nextTarget ? `Next: ${nextTarget.label}` : 'Last sheet in folder';
+    }
+  }
+
+  async function navigateAdjacentSheet(direction) {
+    const target = getAdjacentNavTarget(direction);
+    if (!target) return;
+    if (target.type === 'page') {
+      bpState.activePage = target.page;
+      await renderActivePageBase(true);
+      updateViewerHeaderBar();
+      if (bpState.viewerSearch.active && bpState.viewerSearch.query) {
+        runViewerTextSearch(bpState.viewerSearch.query, { allowCrossPage: false }).catch(() => {});
+      }
+      if (isAppOnline()) {
+        scanActivePageForCallouts({ isManualRescan: false }).catch(() => {});
+      }
+      return;
+    }
+    await openBlueprintDocument(target.doc.docId, target.page, false, target.doc);
+  }
+
+  function prefetchAdjacentSheets() {
+    if (!bpState.activeDoc || !isAppOnline()) return;
+    const nextTarget = getAdjacentNavTarget('next');
+    if (!nextTarget || nextTarget.type !== 'doc' || !nextTarget.doc) return;
+    const doc = nextTarget.doc;
+    if (doc.source !== 'dropbox' || !doc.dropboxPath) return;
+    if (doc.size && doc.size > 20 * 1024 * 1024) return;
+    if (bpState.memoryBlobs.has(doc.docId) || bpState.offlineSets.has(doc.docId)) return;
+    if (bpState.prefetchInFlight.has(doc.docId)) return;
+
+    bpState.prefetchInFlight.add(doc.docId);
+    setTimeout(async () => {
+      try {
+        if (!bpState.isOpen || !isAppOnline()) return;
+        const cached = await ProDrawOfflineDB.getBlob(doc.docId);
+        if (cached) return;
+        const buf = await DropboxProxy.downloadFile(doc.dropboxPath);
+        if (buf && !bpState.memoryBlobs.has(doc.docId)) {
+          touchLruMap(bpState.memoryBlobs, doc.docId, buf);
+          evictPdfMemoryCaches(bpState.activeDoc?.docId || null);
+        }
+      } catch {
+      } finally {
+        bpState.prefetchInFlight.delete(doc.docId);
+      }
+    }, 600);
+  }
+
+  function clearViewerSearch() {
+    bpState.viewerSearch.searchSerial += 1;
+    bpState.viewerSearch.query = '';
+    bpState.viewerSearch.active = false;
+    bpState.viewerSearch.matches = [];
+    bpState.viewerSearch.activeIndex = -1;
+    bpState.viewerSearch.ocrOnly = false;
+    const layer = document.getElementById('bpSearchHighlightLayer');
+    if (layer) layer.innerHTML = '';
+    const bar = document.getElementById('bpSearchMatchBar');
+    if (bar) bar.classList.add('hidden');
+  }
+
+  function updateViewerSearchBarUI(customStatusText = '') {
+    const bar = document.getElementById('bpSearchMatchBar');
+    const input = document.getElementById('bpInSheetSearchInput');
+    const countEl = document.getElementById('bpSearchMatchCount');
+    const prevBtn = document.getElementById('bpSearchPrevHitBtn');
+    const nextBtn = document.getElementById('bpSearchNextHitBtn');
+    if (!bar) return;
+
+    const vs = bpState.viewerSearch;
+    if (!vs.active) {
+      bar.classList.add('hidden');
+      return;
+    }
+
+    bar.classList.remove('hidden');
+    if (input && document.activeElement !== input) {
+      input.value = vs.query || '';
+    }
+
+    const total = vs.matches.length;
+    if (customStatusText) {
+      if (countEl) countEl.textContent = customStatusText;
+    } else if (total > 0) {
+      if (countEl) countEl.textContent = `${vs.activeIndex + 1} / ${total}`;
+    } else if (vs.ocrOnly) {
+      if (countEl) countEl.textContent = 'Dropbox OCR (no text layer)';
+    } else if (vs.query) {
+      if (countEl) countEl.textContent = '0 hits';
+    } else {
+      if (countEl) countEl.textContent = '';
+    }
+
+    if (prevBtn) prevBtn.disabled = total <= 1;
+    if (nextBtn) nextBtn.disabled = total <= 1;
+  }
+
+  function renderSearchHighlights() {
+    const layer = document.getElementById('bpSearchHighlightLayer');
+    if (!layer) return;
+    layer.innerHTML = '';
+    const vs = bpState.viewerSearch;
+    if (!vs.active || !vs.matches.length) return;
+    if (Number(vs.pageNum) !== Number(bpState.activePage)) return;
+
+    vs.matches.forEach((m, idx) => {
+      const box = document.createElement('div');
+      box.className = idx === vs.activeIndex
+        ? 'bp-search-highlight bp-search-highlight-active'
+        : 'bp-search-highlight';
+      box.style.left = `${m.x}px`;
+      box.style.top = `${m.y}px`;
+      box.style.width = `${m.w}px`;
+      box.style.height = `${m.h}px`;
+      layer.appendChild(box);
+    });
+  }
+
+  function focusSearchMatch(index) {
+    const vs = bpState.viewerSearch;
+    if (!vs.matches.length) return;
+    const total = vs.matches.length;
+    const safeIdx = ((index % total) + total) % total;
+    vs.activeIndex = safeIdx;
+    renderSearchHighlights();
+    updateViewerSearchBarUI();
+
+    const m = vs.matches[safeIdx];
+    const viewport = document.getElementById('bpCanvasViewport');
+    if (!viewport || !m) return;
+
+    const vw = viewport.clientWidth || 360;
+    const vh = viewport.clientHeight || 500;
+    const fitZoom = Math.min(
+      Math.max(100, vw - 48) / Math.max(1, bpState.stageW),
+      Math.max(100, vh - 48) / Math.max(1, bpState.stageH)
+    );
+    const idealZoom = Math.min(
+      3.5,
+      Math.max(fitZoom * 2.3, Math.min(2.6, (vw * 0.42) / Math.max(m.w, 60)))
+    );
+    bpState.zoom = Math.min(bpState.maxZoom, Math.max(bpState.minZoom, idealZoom));
+
+    const cx = m.x + m.w / 2;
+    const cy = m.y + m.h / 2;
+    bpState.panX = vw / 2 - cx * bpState.zoom;
+    bpState.panY = vh / 2 - cy * bpState.zoom;
+    applyStageTransform();
+    scheduleViewportDetailRender();
+  }
+
+  async function findTextMatchesOnPage(page, rawQuery) {
+    const cleanQuery = String(rawQuery || '').trim().replace(/\s+/g, ' ').toLowerCase();
+    if (!cleanQuery) return [];
+
+    const unscaled = page.getViewport({ scale: 1 });
+    const textContent = await page.getTextContent();
+    const rawItems = (textContent?.items || []).filter((it) => it && typeof it.str === 'string' && it.str.length > 0);
+    if (!rawItems.length) return [];
+
+    const mapped = rawItems.map((it) => {
+      const tr = it.transform || [1, 0, 0, 1, 0, 0];
+      const fontH = Math.max(4, Math.hypot(tr[2], tr[3]) || Math.abs(it.height) || 10);
+      const w = Math.max(1, Number(it.width) || fontH * 0.55 * it.str.length);
+      return {
+        str: it.str,
+        x: tr[4],
+        y: tr[5],
+        w,
+        h: fontH,
+        vertical: Math.abs(tr[1]) > Math.abs(tr[0])
+      };
+    });
+
+    const lines = [];
+    mapped.forEach((item) => {
+      const tol = Math.max(4, item.h * 0.45);
+      let line = lines.find((ln) => ln.vertical === item.vertical && Math.abs((item.vertical ? item.x : item.y) - ln.key) <= tol);
+      if (!line) {
+        line = { key: item.vertical ? item.x : item.y, vertical: item.vertical, items: [] };
+        lines.push(line);
+      }
+      line.items.push(item);
+    });
+
+    const results = [];
+    const pad = 3;
+
+    lines.forEach((line) => {
+      line.items.sort((a, b) => (line.vertical ? a.y - b.y : a.x - b.x));
+      let combined = '';
+      const charMap = [];
+
+      line.items.forEach((item, idx) => {
+        if (idx > 0 && combined.length > 0 && !combined.endsWith(' ') && !item.str.startsWith(' ')) {
+          combined += ' ';
+          charMap.push(null);
+        }
+        const len = item.str.length;
+        for (let c = 0; c < len; c++) {
+          const ch = item.str[c];
+          if (/\s/.test(ch)) {
+            if (!combined.endsWith(' ')) {
+              combined += ' ';
+              charMap.push({ item, charIdx: c, len });
+            }
+          } else {
+            combined += ch.toLowerCase();
+            charMap.push({ item, charIdx: c, len });
+          }
+        }
+      });
+
+      let pos = 0;
+      while (pos < combined.length) {
+        const hitIdx = combined.indexOf(cleanQuery, pos);
+        if (hitIdx < 0) break;
+        const endIdx = hitIdx + cleanQuery.length;
+
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (let k = hitIdx; k < endIdx; k++) {
+          const ref = charMap[k];
+          if (!ref) continue;
+          const it = ref.item;
+          const frac0 = ref.charIdx / Math.max(1, ref.len);
+          const frac1 = (ref.charIdx + 1) / Math.max(1, ref.len);
+          let ix0, iy0, ix1, iy1;
+          if (it.vertical) {
+            ix0 = it.x - it.h;
+            ix1 = it.x + it.h * 0.25;
+            iy0 = it.y + it.w * frac0;
+            iy1 = it.y + it.w * frac1;
+          } else {
+            ix0 = it.x + it.w * frac0;
+            ix1 = it.x + it.w * frac1;
+            iy0 = it.y - it.h * 0.22;
+            iy1 = it.y + it.h * 0.95;
+          }
+          if (ix0 < minX) minX = ix0;
+          if (iy0 < minY) minY = iy0;
+          if (ix1 > maxX) maxX = ix1;
+          if (iy1 > maxY) maxY = iy1;
+        }
+
+        if (Number.isFinite(minX) && Number.isFinite(minY)) {
+          const rect = unscaled.convertToViewportRectangle([minX, minY, maxX, maxY]);
+          const rx = Math.min(rect[0], rect[2]) - pad;
+          const ry = Math.min(rect[1], rect[3]) - pad;
+          const rw = Math.max(10, Math.abs(rect[2] - rect[0]) + pad * 2);
+          const rh = Math.max(10, Math.abs(rect[3] - rect[1]) + pad * 2);
+          results.push({ x: rx, y: ry, w: rw, h: rh });
+        }
+
+        pos = hitIdx + Math.max(1, cleanQuery.length);
+      }
+    });
+
+    results.sort((a, b) => (Math.abs(a.y - b.y) > 12 ? a.y - b.y : a.x - b.x));
+    return results;
+  }
+
+  async function runViewerTextSearch(rawQuery, { fromDropboxSearch = false, allowCrossPage = true } = {}) {
+    const query = String(rawQuery || '').trim();
+    if (!bpState.activeDoc) return;
+
+    const serial = ++bpState.viewerSearch.searchSerial;
+    bpState.viewerSearch.query = query;
+    bpState.viewerSearch.active = true;
+    bpState.viewerSearch.matches = [];
+    bpState.viewerSearch.activeIndex = -1;
+    bpState.viewerSearch.ocrOnly = false;
+    bpState.viewerSearch.pageNum = bpState.activePage;
+
+    if (!query) {
+      renderSearchHighlights();
+      updateViewerSearchBarUI('');
+      return;
+    }
+
+    updateViewerSearchBarUI('Scanning...');
+    try {
+      const proxy = await getOrLoadPdfProxy(bpState.activeDoc.docId);
+      if (serial !== bpState.viewerSearch.searchSerial) return;
+
+      let targetPage = bpState.activePage;
+      let pageObj = await proxy.getPage(targetPage);
+      let matches = await findTextMatchesOnPage(pageObj, query);
+      if (serial !== bpState.viewerSearch.searchSerial) return;
+
+      if (matches.length === 0 && allowCrossPage && (proxy.numPages || 1) > 1) {
+        const limit = Math.min(proxy.numPages, 25);
+        for (let p = 1; p <= limit; p++) {
+          if (p === targetPage) continue;
+          const candidatePage = await proxy.getPage(p);
+          const candidateMatches = await findTextMatchesOnPage(candidatePage, query);
+          if (serial !== bpState.viewerSearch.searchSerial) return;
+          if (candidateMatches.length > 0) {
+            targetPage = p;
+            matches = candidateMatches;
+            break;
+          }
+        }
+      }
+
+      if (targetPage !== bpState.activePage) {
+        bpState.activePage = targetPage;
+        await renderActivePageBase(true);
+        updateViewerHeaderBar();
+        if (serial !== bpState.viewerSearch.searchSerial) return;
+      }
+
+      bpState.viewerSearch.pageNum = bpState.activePage;
+      bpState.viewerSearch.matches = matches;
+
+      if (matches.length > 0) {
+        focusSearchMatch(0);
+      } else {
+        bpState.viewerSearch.ocrOnly = Boolean(fromDropboxSearch);
+        renderSearchHighlights();
+        updateViewerSearchBarUI();
+      }
+    } catch {
+      if (serial !== bpState.viewerSearch.searchSerial) return;
+      bpState.viewerSearch.ocrOnly = Boolean(fromDropboxSearch);
+      renderSearchHighlights();
+      updateViewerSearchBarUI();
+    }
+  }
+
+  function openInSheetSearchBar() {
+    if (!bpState.activeDoc) return;
+    bpState.viewerSearch.active = true;
+    updateViewerSearchBarUI();
+    const input = document.getElementById('bpInSheetSearchInput');
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // DROPBOX FOLDER FULL-TEXT PDF SEARCH
+  // -----------------------------------------------------------------------
+  function syncDbxSearchBarClearBtn() {
+    const input = document.getElementById('bpDbxSearchInput');
+    const clearBtn = document.getElementById('bpDbxSearchClearBtn');
+    if (!clearBtn) return;
+    const hasVal = Boolean((input?.value || '').trim() || bpState.dbxSearchQuery);
+    clearBtn.classList.toggle('hidden', !hasVal);
+  }
+
+  function clearDropboxFolderSearch(shouldRender = true) {
+    bpState.dbxSearchSerial += 1;
+    bpState.dbxSearchQuery = '';
+    bpState.dbxSearchResults = null;
+    bpState.dbxSearchLoading = false;
+    bpState.dbxSearchError = '';
+    const input = document.getElementById('bpDbxSearchInput');
+    if (input) input.value = '';
+    syncDbxSearchBarClearBtn();
+    if (shouldRender) renderDropboxEntries();
+  }
+
+  async function runDropboxFolderSearch(rawQuery) {
+    const q = String(rawQuery || '').trim();
+    if (q.length < 2) {
+      notify('Enter at least 2 characters to search PDFs in this folder.', 'warning');
+      return;
+    }
+    if (!isAppOnline()) {
+      notify('Dropbox search requires an internet connection. Use Offline Saved PDFs for offline search.', 'warning');
+      return;
+    }
+
+    const serial = ++bpState.dbxSearchSerial;
+    bpState.dbxSearchQuery = q;
+    bpState.dbxSearchLoading = true;
+    bpState.dbxSearchError = '';
+    bpState.dbxSearchResults = null;
+    syncDbxSearchBarClearBtn();
+
+    const container = document.getElementById('bpDbxEntriesContainer');
+    if (container) {
+      container.innerHTML = `
+        <div class="p-6 text-center text-xs text-slate-600 flex flex-col items-center gap-2">
+          <div class="w-4 h-4 border-2 border-sky-500 border-t-transparent rounded-full animate-spin"></div>
+          <div>Searching inside PDFs in <strong>${escapeHtml((bpState.dbxPath || getLockedRoot()).split('/').pop() || 'folder')}</strong> for "<strong>${escapeHtml(q)}</strong>"...</div>
+        </div>
+      `;
+    }
+
+    try {
+      const res = await DropboxProxy.searchFolder(bpState.dbxPath || getLockedRoot(), q, 50);
+      if (serial !== bpState.dbxSearchSerial) return;
+      bpState.dbxSearchLoading = false;
+      bpState.dbxSearchResults = res.matches || [];
+      registerProjectSiblingFiles(bpState.dbxSearchResults, '');
+      renderDropboxSearchResults();
+    } catch (err) {
+      if (serial !== bpState.dbxSearchSerial) return;
+      bpState.dbxSearchLoading = false;
+      bpState.dbxSearchError = err?.message || 'Folder search failed.';
+      renderDropboxSearchResults();
+    }
+  }
+
+  function renderDropboxSearchResults() {
+    const container = document.getElementById('bpDbxEntriesContainer');
+    if (!container) return;
+    container.innerHTML = '';
+
+    const q = bpState.dbxSearchQuery;
+    const folderLabel = (bpState.dbxPath || getLockedRoot()).split('/').filter(Boolean).pop() || 'Folder';
+    const matches = bpState.dbxSearchResults || [];
+
+    const header = document.createElement('div');
+    header.className = 'p-2.5 rounded-xl bg-sky-50 border border-sky-200 flex items-center justify-between gap-2 text-xs';
+    header.innerHTML = `
+      <div class="min-w-0 text-sky-950">
+        <span class="font-bold">${matches.length} PDF${matches.length === 1 ? '' : 's'}</span>
+        matching <span class="font-mono font-bold bg-amber-100 text-amber-900 px-1.5 py-0.5 rounded">${escapeHtml(q)}</span>
+        in <span class="font-semibold">${escapeHtml(folderLabel)}</span>
+      </div>
+      <button type="button" data-clear-dbx-search
+        class="px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 border border-sky-300 text-sky-900 text-[11px] font-bold shrink-0 transition">
+        Back to Folder
+      </button>
+    `;
+    header.querySelector('[data-clear-dbx-search]')?.addEventListener('click', () => clearDropboxFolderSearch(true));
+    container.appendChild(header);
+
+    if (bpState.dbxSearchError) {
+      const errBox = document.createElement('div');
+      errBox.className = 'p-4 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800';
+      errBox.textContent = bpState.dbxSearchError;
+      container.appendChild(errBox);
+      return;
+    }
+
+    if (matches.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'p-6 text-center text-xs text-slate-500';
+      empty.innerHTML = `No PDFs in <strong>${escapeHtml(folderLabel)}</strong> matched "${escapeHtml(q)}".`;
+      container.appendChild(empty);
+      return;
+    }
+
+    matches.forEach((m) => {
+      const docId = `dbx_${String(m.path_lower || '').toLowerCase()}`;
+      const isOff = bpState.offlineSets.has(docId);
+      const matchBadge = m.match_type === 'filename'
+        ? '<span class="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200 shrink-0">Filename</span>'
+        : '<span class="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 border border-sky-200 shrink-0">Content</span>';
+
+      const snippetHtml = Array.isArray(m.highlight_spans) && m.highlight_spans.length > 0
+        ? `<div class="text-[11px] text-slate-600 mt-1 line-clamp-2">${m.highlight_spans.map((sp) =>
+            sp.isHighlighted
+              ? `<mark class="bg-amber-200 text-slate-950 font-semibold px-0.5 rounded">${escapeHtml(sp.text)}</mark>`
+              : escapeHtml(sp.text)
+          ).join('')}</div>`
+        : '';
+
+      const subFolderHtml = m.in_subfolder && m.relative_folder
+        ? `<div class="text-[10px] font-mono text-slate-500 truncate">📁 ${escapeHtml(m.relative_folder)}</div>`
+        : '';
+
+      const row = document.createElement('div');
+      row.className = 'p-2.5 rounded-xl bg-white hover:bg-sky-50/70 border border-slate-200 flex items-center justify-between gap-2 cursor-pointer transition';
+      row.innerHTML = `
+        <div class="flex items-start gap-2.5 min-w-0 flex-1">
+          <span class="text-rose-500 font-bold text-sm shrink-0 mt-0.5">📄</span>
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center gap-1.5 flex-wrap">
+              <span class="text-xs font-mono font-bold text-slate-900 truncate">${escapeHtml(m.name)}</span>
+              ${matchBadge}
+              ${isOff ? '<span class="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 shrink-0">Offline</span>' : ''}
+            </div>
+            ${subFolderHtml}
+            ${snippetHtml}
+          </div>
+        </div>
+        <span class="text-[11px] font-mono text-slate-400 shrink-0">${formatBytes(m.size || 0)}</span>
+      `;
+
+      row.addEventListener('click', () => {
+        document.getElementById('bpDropboxModal')?.classList.add('hidden');
+        const fallback = {
+          docId,
+          name: m.name,
+          source: 'dropbox',
+          dropboxPath: m.path_lower,
+          dropboxDisplayPath: m.path_display || m.path_lower,
+          size: m.size || 0,
+          numPages: 1
+        };
+        openBlueprintDocument(docId, 1, false, fallback, {
+          highlightQuery: q,
+          fromDropboxSearch: true
+        });
+      });
+
+      container.appendChild(row);
+    });
+  }
+
+  async function runOfflineFolderTextSearch(rawQuery, listWrap, docsToScan) {
+    const q = String(rawQuery || '').trim();
+    if (q.length < 2) {
+      notify('Enter at least 2 characters to search inside offline PDFs.', 'warning');
+      return;
+    }
+    if (!window.pdfjsLib) {
+      notify('PDF.js engine is not loaded.', 'error');
+      return;
+    }
+
+    listWrap.innerHTML = `
+      <div class="p-4 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900 flex items-center gap-2">
+        <div class="w-3.5 h-3.5 border-2 border-sky-500 border-t-transparent rounded-full animate-spin shrink-0"></div>
+        <span id="bpOfflineScanProgress">Scanning 0 / ${docsToScan.length} offline PDFs for "${escapeHtml(q)}"...</span>
+      </div>
+    `;
+    const progEl = document.getElementById('bpOfflineScanProgress');
+    const qLower = q.replace(/\s+/g, ' ').toLowerCase();
+    const hits = [];
+
+    for (let i = 0; i < docsToScan.length; i++) {
+      const doc = docsToScan[i];
+      if (progEl) progEl.textContent = `Scanning ${i + 1} / ${docsToScan.length}: ${doc.name}...`;
+      try {
+        const buf = await ProDrawOfflineDB.getBlob(doc.docId);
+        if (!buf) continue;
+        const task = window.pdfjsLib.getDocument({ data: buf.slice(0) });
+        const pdf = await task.promise;
+        const maxPg = Math.min(pdf.numPages || 1, 20);
+        let firstPage = 0;
+        let hitCount = 0;
+        for (let p = 1; p <= maxPg; p++) {
+          const pg = await pdf.getPage(p);
+          const tc = await pg.getTextContent();
+          const txt = (tc?.items || []).map((it) => it.str || '').join(' ').replace(/\s+/g, ' ').toLowerCase();
+          if (txt.includes(qLower)) {
+            if (!firstPage) firstPage = p;
+            hitCount += 1;
+          }
+        }
+        try { await pdf.destroy(); } catch {}
+        if (firstPage > 0) {
+          hits.push({ doc, firstPage, matchedPages: hitCount });
+        }
+      } catch {}
+    }
+
+    listWrap.innerHTML = '';
+    const hdr = document.createElement('div');
+    hdr.className = 'p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-950 font-semibold';
+    hdr.innerHTML = `Found <strong>${hits.length}</strong> offline PDF${hits.length === 1 ? '' : 's'} containing <span class="font-mono bg-amber-100 text-amber-900 px-1 rounded">${escapeHtml(q)}</span>`;
+    listWrap.appendChild(hdr);
+
+    if (hits.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'p-6 text-center text-xs text-slate-500';
+      empty.textContent = 'No selectable text matches found in these offline PDFs.';
+      listWrap.appendChild(empty);
+      return;
+    }
+
+    hits.forEach(({ doc, firstPage, matchedPages }) => {
+      const row = document.createElement('div');
+      row.className = 'p-2.5 rounded-xl bg-white hover:bg-emerald-50/60 border border-slate-200 flex items-center justify-between gap-2 cursor-pointer transition';
+      row.innerHTML = `
+        <div class="flex items-center gap-2.5 min-w-0 flex-1">
+          <span class="text-rose-500 font-bold text-sm shrink-0">📄</span>
+          <div class="min-w-0 flex-1">
+            <div class="text-xs font-mono font-bold text-slate-900 truncate">${escapeHtml(doc.name)}</div>
+            <div class="text-[10px] text-emerald-700 font-semibold">Match on Page ${firstPage}${matchedPages > 1 ? ` (+${matchedPages - 1} more pg)` : ''}</div>
+          </div>
+        </div>
+        <span class="text-[11px] font-mono text-slate-400 shrink-0">${formatBytes(doc.size || 0)}</span>
+      `;
+      row.addEventListener('click', () => {
+        document.getElementById('bpDropboxModal')?.classList.add('hidden');
+        openBlueprintDocument(doc.docId, firstPage, false, doc, {
+          highlightQuery: q,
+          fromDropboxSearch: false
+        });
+      });
+      listWrap.appendChild(row);
+    });
+  }
+
   async function loadDropboxFolder(path = '') {
     const targetPath = clampPath(path);
     bpState.dbxPath = targetPath;
+    clearDropboxFolderSearch(false);
     updateDropboxBackButton();
 
     const container = document.getElementById('bpDbxEntriesContainer');
@@ -3667,9 +4609,13 @@ STRICT RULES:
     const controlsRow = document.createElement('div');
     controlsRow.className = 'flex items-center gap-1.5';
     controlsRow.innerHTML = `
-      <input id="bpOfflineSearchInput" type="text" placeholder="Search all offline folders & PDFs..."
+      <input id="bpOfflineSearchInput" type="text" placeholder="Filter filenames or search inside PDFs..."
         value="${escapeHtml(bpState.offlineSearchQuery || '')}"
         class="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-300 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500" />
+      <button id="bpOfflineDeepSearchBtn" type="button" title="Search text inside offline PDFs"
+        class="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold shrink-0 transition">
+        Search Text
+      </button>
       <select id="bpOfflineSortSelect" aria-label="Sort offline blueprints"
         class="px-2 py-1.5 rounded-lg bg-slate-50 border border-slate-300 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-sky-500 shrink-0">
         <option value="name_asc" ${bpState.offlineSortBy === 'name_asc' ? 'selected' : ''}>Name A–Z</option>
@@ -3831,6 +4777,12 @@ STRICT RULES:
         renderOfflineRows();
       });
     }
+    document.getElementById('bpOfflineDeepSearchBtn')?.addEventListener('click', () => {
+      const q = (document.getElementById('bpOfflineSearchInput')?.value || '').trim();
+      const curOffPath = bpState.offlineBrowserPath || '';
+      const scopedDocs = curOffPath ? getOfflineDocsInFolder(curOffPath) : allDocs;
+      runOfflineFolderTextSearch(q, listWrap, scopedDocs.length ? scopedDocs : allDocs);
+    });
     const sortSelect = document.getElementById('bpOfflineSortSelect');
     if (sortSelect) {
       sortSelect.addEventListener('change', (e) => {
@@ -4162,6 +5114,7 @@ STRICT RULES:
       backBtn?.classList.add('hidden');
       backBtn?.classList.remove('flex');
     }
+    updateSheetNavButtons();
     window.ACTBlueprintMeasure?.onHeaderUpdated?.();
   }
 
@@ -4380,6 +5333,64 @@ STRICT RULES:
       scheduleViewportDetailRender();
     });
     document.getElementById('bpZoomFitBtn')?.addEventListener('click', () => fitViewport('page'));
+
+    // Quick Prev/Next Sheet Buttons & Find-on-Sheet Button
+    document.getElementById('bpPrevSheetBtn')?.addEventListener('click', () => navigateAdjacentSheet('prev'));
+    document.getElementById('bpNextSheetBtn')?.addEventListener('click', () => navigateAdjacentSheet('next'));
+    document.getElementById('bpInSheetSearchBtn')?.addEventListener('click', openInSheetSearchBar);
+
+    // In-Viewer Search Match Bar Controls
+    const inSheetInput = document.getElementById('bpInSheetSearchInput');
+    let inSheetDebounce = null;
+    inSheetInput?.addEventListener('input', (e) => {
+      const val = e.target.value;
+      if (inSheetDebounce) clearTimeout(inSheetDebounce);
+      inSheetDebounce = setTimeout(() => {
+        runViewerTextSearch(val, { fromDropboxSearch: false, allowCrossPage: true });
+      }, 240);
+    });
+    inSheetInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (bpState.viewerSearch.matches.length > 0 && bpState.viewerSearch.query === inSheetInput.value.trim()) {
+          focusSearchMatch(bpState.viewerSearch.activeIndex + (e.shiftKey ? -1 : 1));
+        } else {
+          runViewerTextSearch(inSheetInput.value, { fromDropboxSearch: false, allowCrossPage: true });
+        }
+      } else if (e.key === 'Escape') {
+        clearViewerSearch();
+      }
+    });
+    document.getElementById('bpSearchPrevHitBtn')?.addEventListener('click', () => {
+      focusSearchMatch(bpState.viewerSearch.activeIndex - 1);
+    });
+    document.getElementById('bpSearchNextHitBtn')?.addEventListener('click', () => {
+      focusSearchMatch(bpState.viewerSearch.activeIndex + 1);
+    });
+    document.getElementById('bpSearchClearBtn')?.addEventListener('click', clearViewerSearch);
+
+    // Dropbox Folder Search Bar Controls
+    const dbxSearchInput = document.getElementById('bpDbxSearchInput');
+    dbxSearchInput?.addEventListener('input', () => {
+      syncDbxSearchBarClearBtn();
+      if (!dbxSearchInput.value.trim() && bpState.dbxSearchQuery) {
+        clearDropboxFolderSearch(true);
+      }
+    });
+    dbxSearchInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        runDropboxFolderSearch(dbxSearchInput.value);
+      } else if (e.key === 'Escape') {
+        clearDropboxFolderSearch(true);
+      }
+    });
+    document.getElementById('bpDbxSearchSubmitBtn')?.addEventListener('click', () => {
+      runDropboxFolderSearch(dbxSearchInput?.value || '');
+    });
+    document.getElementById('bpDbxSearchClearBtn')?.addEventListener('click', () => {
+      clearDropboxFolderSearch(true);
+    });
 
     document.getElementById('bpPrevPageBtn')?.addEventListener('click', async () => {
       if (!bpState.activeDoc || bpState.activePage <= 1) return;
