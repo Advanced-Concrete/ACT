@@ -20,6 +20,7 @@
 
     // Preserves expanded/collapsed state of Statement Reconciler monthly folders across re-renders
     const reconcileFolderOpenState = new Map();
+    let adminSearchQuery = '';
 
     window.onReceiptsModalClose = function onReceiptsModalClose() {
       modalNotListedItems.clear();
@@ -1316,15 +1317,153 @@
       });
 
       const chip = document.getElementById('adminActiveFilterChip');
+      const activeCatLabel = (adminFilter !== 'all' && ADMIN_KPI_CARD_STYLES[adminFilter])
+        ? ADMIN_KPI_CARD_STYLES[adminFilter].label
+        : 'All Items';
       if (chip) {
         if (adminFilter === 'all' || !ADMIN_KPI_CARD_STYLES[adminFilter]) {
           chip.classList.add('hidden');
         } else {
-          chip.textContent = `${ADMIN_KPI_CARD_STYLES[adminFilter].label}  •  ✕ Show All`;
+          chip.textContent = `${activeCatLabel}  •  ✕ Show All`;
           chip.classList.remove('hidden');
         }
       }
+
+      const searchInput = document.getElementById('reconcileSearchInput');
+      if (searchInput) {
+        searchInput.placeholder = `Search within ${activeCatLabel} (vendor, amount, date, card, job, OCR)...`;
+        if (document.activeElement !== searchInput && searchInput.value !== adminSearchQuery) {
+          searchInput.value = adminSearchQuery;
+        }
+      }
+      const clearBtn = document.getElementById('reconcileSearchClearBtn');
+      if (clearBtn) {
+        clearBtn.classList.toggle('hidden', !adminSearchQuery.trim());
+      }
     }
+
+    function buildReconcileSearchHaystack(line, maps) {
+      const fields = getResolvedDisplayFields(line);
+      const card = fields.last4 ? maps.cardByLast4.get(fields.last4) : null;
+      const emp = card ? maps.empById.get(card.assigned_employee_id) : null;
+      const job = resolveJobFast(line.job_id, maps.jobById);
+      const cc = resolveCostCodeFast(line.cost_code_id, maps.ccById);
+
+      const parts = [];
+      const add = (v) => {
+        if (v !== null && v !== undefined && v !== '') parts.push(String(v));
+      };
+
+      // Vendors, descriptions, memos (statement + OCR)
+      add(fields.vendor);
+      add(line.vendor);
+      add(line.ocr_vendor);
+      add(line.statement_vendor);
+      add(line.merchant);
+      add(line.description);
+      add(line.memo);
+
+      // Amounts in raw, fixed-decimal, absolute, and currency formats
+      const amtCandidates = [fields.amount, line.amount, line.ocr_amount, line.statement_amount];
+      amtCandidates.forEach((a) => {
+        if (a !== null && a !== undefined && a !== '' && Number.isFinite(Number(a))) {
+          const n = Number(a);
+          const absFixed = Math.abs(n).toFixed(2);
+          add(n);
+          add(n.toFixed(2));
+          add(absFixed);
+          add(`$${absFixed}`);
+          if (n < 0) {
+            add(`-$${absFixed}`);
+            add('refund credit');
+          }
+        }
+      });
+
+      // Dates in ISO and US MM/DD/YYYY + M/D/YYYY + month name formats
+      const dateCandidates = [fields.date, line.date, line.ocr_date, line.statement_date, line.statement_month];
+      const monthNames = ['january','february','march','april','may','june','july','august','september','october','november','december'];
+      dateCandidates.forEach((d) => {
+        if (!d) return;
+        const s = String(d).trim();
+        add(s);
+        const m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+        if (m) {
+          const yr = m[1], mo = m[2], dy = m[3];
+          const moNum = parseInt(mo, 10);
+          const dyNum = parseInt(dy, 10);
+          add(`${mo}/${dy}/${yr}`);
+          add(`${moNum}/${dyNum}/${yr}`);
+          add(`${mo}/${dy}`);
+          add(`${moNum}/${dyNum}`);
+          if (moNum >= 1 && moNum <= 12) {
+            add(monthNames[moNum - 1]);
+            add(monthNames[moNum - 1].slice(0, 3));
+          }
+        }
+      });
+
+      // Card, cardholder, employee
+      add(fields.last4);
+      add(line.card_last4);
+      add(line.ocr_card_last4);
+      add(line.cardholder_name);
+      add(card?.label);
+      add(card?.cardholder_name);
+      add(emp?.full_name);
+
+      // Job, cost code, equipment
+      add(job?.name);
+      add(job?.code);
+      add(line.job_id);
+      add(line.custom_job_name);
+      add(cc?.code);
+      add(cc?.name);
+      add(line.cost_code_id);
+      add(line.equipment_number);
+
+      // Notes, category, OCR raw text, filename, status
+      add(line.notes);
+      add(line.crew_notes);
+      add(line.admin_notes);
+      add(line.category);
+      add(line.status);
+      add(line.ocr_raw_text);
+      add(line.raw_text);
+      add(line.ocr_text);
+      add(line.receipt_filename);
+
+      return parts.join(' ').toLowerCase();
+    }
+
+    function matchesReconcileSearch(line, maps, tokens) {
+      if (!tokens.length) return true;
+      const haystack = buildReconcileSearchHaystack(line, maps);
+      return tokens.every((tok) => haystack.includes(tok));
+    }
+
+    window.setAdminReconcileSearch = function setAdminReconcileSearch(val) {
+      adminSearchQuery = String(val || '');
+      const clearBtn = document.getElementById('reconcileSearchClearBtn');
+      if (clearBtn) clearBtn.classList.toggle('hidden', !adminSearchQuery.trim());
+      if (typeof window.renderReceiptsAdminView === 'function') {
+        window.renderReceiptsAdminView();
+      }
+    };
+
+    window.clearAdminReconcileSearch = function clearAdminReconcileSearch() {
+      adminSearchQuery = '';
+      const input = document.getElementById('reconcileSearchInput');
+      if (input) {
+        input.value = '';
+        input.focus();
+      }
+      const clearBtn = document.getElementById('reconcileSearchClearBtn');
+      if (clearBtn) clearBtn.classList.add('hidden');
+      if (typeof window.renderReceiptsAdminView === 'function') {
+        window.renderReceiptsAdminView();
+      }
+    };
 
     function setAdminFilter(f) {
       adminFilter = (f !== 'all' && adminFilter === f) ? 'all' : (f || 'all');
@@ -1770,13 +1909,44 @@
       const feedEl = document.getElementById('reconcileFeedContainer');
       if (!feedEl) return;
 
-      if (!visibleEntries.length) {
-        feedEl.innerHTML = `<div class="bg-slate-800 border border-slate-700 rounded-xl p-6 text-center text-xs text-slate-400">No items match this view.</div>`;
+      const trimmedSearch = adminSearchQuery.trim();
+      const searchTokens = trimmedSearch ? trimmedSearch.toLowerCase().split(/\s+/).filter(Boolean) : [];
+      const activeCatLabel = (adminFilter !== 'all' && ADMIN_KPI_CARD_STYLES[adminFilter])
+        ? ADMIN_KPI_CARD_STYLES[adminFilter].label
+        : 'All Items';
+      const categoryTotalCount = visibleEntries.length;
+      const filteredEntries = searchTokens.length
+        ? visibleEntries.filter(({ line }) => matchesReconcileSearch(line, maps, searchTokens))
+        : visibleEntries;
+
+      const countBadge = document.getElementById('reconcileSearchCountBadge');
+      if (countBadge) {
+        if (searchTokens.length) {
+          countBadge.textContent = `Showing ${filteredEntries.length} of ${categoryTotalCount} in ${activeCatLabel}`;
+          countBadge.classList.remove('hidden');
+        } else {
+          countBadge.classList.add('hidden');
+        }
+      }
+
+      if (!filteredEntries.length) {
+        if (searchTokens.length) {
+          feedEl.innerHTML = `
+            <div class="bg-slate-800 border border-slate-700 rounded-xl p-6 text-center space-y-2">
+              <div class="text-xs text-slate-300">No matches for <span class="font-mono font-bold text-amber-300">"${escCoreHtml(trimmedSearch)}"</span> in <strong>${escCoreHtml(activeCatLabel)}</strong>.</div>
+              <button type="button" onclick="window.clearAdminReconcileSearch()"
+                class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-xs font-bold text-white transition">
+                Clear Search
+              </button>
+            </div>`;
+        } else {
+          feedEl.innerHTML = `<div class="bg-slate-800 border border-slate-700 rounded-xl p-6 text-center text-xs text-slate-400">No items match this view.</div>`;
+        }
         return;
       }
 
       const groupMap = new Map();
-      for (const entry of visibleEntries) {
+      for (const entry of filteredEntries) {
         const key = getReconcileFolderKey(entry.line);
         if (!groupMap.has(key)) {
           groupMap.set(key, { key, entries: [], totalCents: 0, totalDollars: 0, matchedCount: 0 });
@@ -1798,7 +1968,7 @@
       if (groupMap.has('UNASSIGNED')) orderedKeys.push('UNASSIGNED');
 
       const newestAssignedKey = assignedMonthKeys[0] || null;
-      const isFiltered = adminFilter !== 'all';
+      const isFiltered = adminFilter !== 'all' || searchTokens.length > 0;
 
       feedEl.innerHTML = orderedKeys.map(key => {
         const grp = groupMap.get(key);
@@ -1807,7 +1977,7 @@
           const defaultOpen = isFiltered || key === 'UNLINKED_RECEIPTS' || key === newestAssignedKey || (!newestAssignedKey && key === 'UNASSIGNED');
           reconcileFolderOpenState.set(key, defaultOpen);
         }
-        const isOpen = reconcileFolderOpenState.get(key) === true;
+        const isOpen = searchTokens.length > 0 ? true : (reconcileFolderOpenState.get(key) === true);
 
         const isAssignedMonth = key !== 'UNLINKED_RECEIPTS' && key !== 'UNASSIGNED';
         const folderTitle = typeof formatStatementMonthLabel === 'function'

@@ -14,7 +14,7 @@
 //   - Cross-origin (Supabase, Dropbox, Gemini): Passed straight through
 // =========================================================================
 
-const APP_VERSION = '2026.12.16-2';
+const APP_VERSION = '2026.12.17-1';
 const VENDOR_CACHE = 'act-vendor-v1';
 const SHELL_CACHE = `act-shell-${APP_VERSION}`;
 const ACTIVE_CACHES = [VENDOR_CACHE, SHELL_CACHE];
@@ -33,7 +33,10 @@ const STATIC_SHELL_FILES = [
   'index.html',
   'manifest.json',
   'icon-192.png',
-  'icon-512.png'
+  'icon-512.png',
+  'assets/hilti-hde-500-a22.jpg',
+  'assets/hilti-hde-500-22.jpg',
+  'assets/hilti-hdm-500.jpg'
 ];
 
 const VERSIONED_APP_FILES = [

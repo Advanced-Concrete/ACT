@@ -145,6 +145,16 @@
     pierForm: { label: '', diam: '', depthFt: '', depthIn: '', qty: '4' },
     stairForm: { mode: 'sloped', label: '', steps: '', widFt: '', widIn: '', riser: '', tread: '', throat: '8', landFt: '', landIn: '' },
     rebarForm: { lenFt: '', lenIn: '', widFt: '', widIn: '', oc: '16', bar: '#4', mats: '1', lap: '24', thick: '' },
+    hiltiForm: {
+      dispenser: 'hde-a22', // 'hde-a22' | 'hde-22' | 'hdm-500'
+      anchorType: 'rebar',  // 'rebar' | 'rod' | 'custom'
+      sizeKey: '#4',
+      barDia: '0.500',
+      holeDia: '0.625',
+      embedIn: '',
+      holes: '',
+      overfillPct: 20
+    },
 
     otherObserver: null
   };
@@ -1703,9 +1713,10 @@
 
     bar.innerHTML = `
       <div class="act-calc-tabs-row max-w-md mx-auto flex items-center gap-1.5">
-        <div class="flex-1 grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-slate-950 border border-slate-800">
-          ${tabBtn('keypad', 'Calculator')}
+        <div class="flex-1 grid grid-cols-4 gap-1 p-0.5 rounded-lg bg-slate-950 border border-slate-800">
+          ${tabBtn('keypad', 'Calc')}
           ${tabBtn('concrete', `Concrete${pourCount ? ` (${pourCount})` : ''}`)}
+          ${tabBtn('hilti', 'Hilti')}
           ${tabBtn('tape', `Tape${tapeCount ? ` (${tapeCount})` : ''}`)}
         </div>
         <button id="actCalcSettingsBtn" type="button" title="Calculator Settings (${esc(matLabel)} — ${fmtNum(cState.weightLbsPerCy, 0)} lb/CY)"
@@ -1736,6 +1747,8 @@
       renderKeypadTab(wrap);
     } else if (cState.activeTab === 'concrete') {
       renderConcreteTab(wrap);
+    } else if (cState.activeTab === 'hilti') {
+      renderHiltiTab(wrap);
     } else {
       renderTapeTab(wrap);
     }
@@ -2584,6 +2597,495 @@
         renderCalcBody();
       };
     });
+  }
+
+  // =========================================================================
+  // HILTI EPOXY VOLUME & DISPENSER DIAL CALCULATOR
+  // =========================================================================
+  const HILTI_DISPENSERS = [
+    {
+      id: 'hde-a22',
+      name: 'HDE 500-A22',
+      sub: '22V • Dial 1–14',
+      img: 'assets/hilti-hde-500-a22.jpg'
+    },
+    {
+      id: 'hde-22',
+      name: 'HDE 500-22',
+      sub: 'Nuron • 5–70 mL',
+      img: 'assets/hilti-hde-500-22.jpg'
+    },
+    {
+      id: 'hdm-500',
+      name: 'HDM 500',
+      sub: 'Manual Gun',
+      img: 'assets/hilti-hdm-500.jpg'
+    }
+  ];
+
+  const HILTI_REBAR_PRESETS = [
+    { key: '#3',  label: '#3 (3/8")',   bar: 0.375, hole: 0.500, holeFrac: '1/2"' },
+    { key: '#4',  label: '#4 (1/2")',   bar: 0.500, hole: 0.625, holeFrac: '5/8"' },
+    { key: '#5',  label: '#5 (5/8")',   bar: 0.625, hole: 0.750, holeFrac: '3/4"' },
+    { key: '#6',  label: '#6 (3/4")',   bar: 0.750, hole: 0.875, holeFrac: '7/8"' },
+    { key: '#7',  label: '#7 (7/8")',   bar: 0.875, hole: 1.000, holeFrac: '1"' },
+    { key: '#8',  label: '#8 (1")',     bar: 1.000, hole: 1.125, holeFrac: '1-1/8"' },
+    { key: '#9',  label: '#9 (1-1/8")', bar: 1.128, hole: 1.375, holeFrac: '1-3/8"' },
+    { key: '#10', label: '#10 (1-1/4")',bar: 1.270, hole: 1.500, holeFrac: '1-1/2"' },
+    { key: '#11', label: '#11 (1-3/8")',bar: 1.410, hole: 1.750, holeFrac: '1-3/4"' }
+  ];
+
+  const HILTI_ROD_PRESETS = [
+    { key: '3/8"',   label: '3/8" Rod',   bar: 0.375, hole: 0.4375, holeFrac: '7/16"' },
+    { key: '1/2"',   label: '1/2" Rod',   bar: 0.500, hole: 0.5625, holeFrac: '9/16"' },
+    { key: '5/8"',   label: '5/8" Rod',   bar: 0.625, hole: 0.750,  holeFrac: '3/4"' },
+    { key: '3/4"',   label: '3/4" Rod',   bar: 0.750, hole: 0.875,  holeFrac: '7/8"' },
+    { key: '7/8"',   label: '7/8" Rod',   bar: 0.875, hole: 1.000,  holeFrac: '1"' },
+    { key: '1"',     label: '1" Rod',     bar: 1.000, hole: 1.125,  holeFrac: '1-1/8"' },
+    { key: '1-1/4"', label: '1-1/4" Rod', bar: 1.250, hole: 1.375,  holeFrac: '1-3/8"' }
+  ];
+
+  function computeHiltiEpoxy(f) {
+    const d0 = parseFloat(f.holeDia);
+    const db = parseFloat(f.barDia);
+    const hef = parseFloat(f.embedIn);
+    const qty = parseInt(f.holes, 10);
+    const overfill = Math.max(0, Number(f.overfillPct) || 0);
+
+    if (!isFinite(d0) || !isFinite(db) || !isFinite(hef) || d0 <= db || hef <= 0 || db <= 0) {
+      return { valid: false, holeError: isFinite(d0) && isFinite(db) && d0 <= db };
+    }
+
+    const netIn3 = (Math.PI / 4) * (d0 * d0 - db * db) * hef;
+    const holeIn3 = netIn3 * (1 + overfill / 100);
+    const holeOz = holeIn3 / 1.8046875;
+    const holeMl = holeIn3 * 16.387064;
+
+    const validQty = isFinite(qty) && qty > 0 ? qty : 0;
+    const totalOz = validQty > 0 ? holeOz * validQty : 0;
+    const totalMl = validQty > 0 ? holeMl * validQty : 0;
+
+    // Usable fl oz per foil pack after Hilti initial nozzle purge (2-4 strokes)
+    const usable11Oz = 10.0;
+    const usable16Oz = 15.4;
+
+    const holesPer11 = holeOz > 0 ? Math.floor(usable11Oz / holeOz) : 0;
+    const holesPer16 = holeOz > 0 ? Math.floor(usable16Oz / holeOz) : 0;
+    const packs11 = totalOz > 0 ? Math.ceil(totalOz / usable11Oz) : 0;
+    const packs16 = totalOz > 0 ? Math.ceil(totalOz / usable16Oz) : 0;
+
+    // HDE 500 cordless dial math (5 mL per whole step, 2.5 mL per small click, max 70 mL/pull)
+    const pulls = Math.max(1, Math.ceil(holeMl / 70));
+    const mlPerPull = holeMl / pulls;
+    let halfSteps = Math.max(2, Math.min(28, Math.round(mlPerPull / 2.5)));
+    const wholeNum = Math.floor(halfSteps / 2); // 1..14
+    const smallClicks = halfSteps % 2;          // 0 or 1
+    const nuronMlBase = wholeNum * 5;           // 5..70 mL
+    const manualStrokes = Math.max(1, Math.round((holeMl / 13) * 2) / 2);
+    const fillDepthIn = hef * (2 / 3);
+
+    return {
+      valid: true,
+      d0,
+      db,
+      hef,
+      qty: validQty,
+      holeIn3,
+      holeOz,
+      holeMl,
+      totalOz,
+      totalMl,
+      holesPer11,
+      holesPer16,
+      packs11,
+      packs16,
+      pulls,
+      mlPerPull,
+      wholeNum,
+      smallClicks,
+      nuronMlBase,
+      manualStrokes,
+      fillDepthIn
+    };
+  }
+
+  function buildHiltiDialSvg(dispenserId, res) {
+    if (dispenserId === 'hdm-500') {
+      const fillLabel = res.valid ? `${fmtNum(res.fillDepthIn, 1)}"` : '2/3 Depth';
+      const depthLabel = res.valid ? `${fmtNum(res.hef, 1)}"` : 'Embed';
+      const strokesLabel = res.valid ? `~${fmtNum(res.manualStrokes, 1)} strokes / hole` : 'Fill bottom 2/3 of hole';
+      return `
+        <svg viewBox="0 0 260 150" class="w-full max-w-[260px] mx-auto block" role="img" aria-label="Manual HDM 500 Hole Fill Guide">
+          <rect x="20" y="20" width="220" height="110" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1.5"/>
+          <rect x="95" y="20" width="70" height="92" fill="#0f172a" stroke="#475569" stroke-width="1.5"/>
+          <rect x="97" y="52" width="66" height="58" fill="#dc2626" fill-opacity="0.72"/>
+          <line x1="88" y1="52" x2="172" y2="52" stroke="#fbbf24" stroke-width="2" stroke-dasharray="4 3"/>
+          <text x="178" y="56" fill="#fbbf24" font-size="10" font-weight="800" font-family="ui-monospace,monospace">2/3 Fill (${esc(fillLabel)})</text>
+          <line x1="78" y1="20" x2="78" y2="112" stroke="#38bdf8" stroke-width="1.5"/>
+          <line x1="73" y1="20" x2="83" y2="20" stroke="#38bdf8" stroke-width="1.5"/>
+          <line x1="73" y1="112" x2="83" y2="112" stroke="#38bdf8" stroke-width="1.5"/>
+          <text x="70" y="70" text-anchor="end" fill="#38bdf8" font-size="10" font-weight="800" font-family="ui-monospace,monospace">${esc(depthLabel)}</text>
+          <text x="130" y="139" text-anchor="middle" fill="#e2e8f0" font-size="10" font-weight="700" font-family="system-ui,sans-serif">${esc(strokesLabel)}</text>
+        </svg>
+      `;
+    }
+
+    const isNuron = dispenserId === 'hde-22';
+    // 14 major positions from -50 deg (setting 1) to +210 deg (setting 14), 20 deg apart
+    // OFF sits at -90 deg (top center)
+    const cx = 110, cy = 110, rOuter = 98, rLabel = 80, rKnob = 62;
+    const activeSetting = res.valid ? (res.wholeNum + res.smallClicks * 0.5) : 1;
+    const pointerAngleDeg = res.valid ? (-50 + (activeSetting - 1) * 20) : -90;
+
+    let ticksSvg = '';
+    for (let s = 1; s <= 14; s++) {
+      const deg = -50 + (s - 1) * 20;
+      const rad = (deg * Math.PI) / 180;
+      const lx = cx + rLabel * Math.cos(rad);
+      const ly = cy + rLabel * Math.sin(rad);
+      if (s % 2 === 1) {
+        const lbl = isNuron ? String(s * 5) : String(s);
+        ticksSvg += `<text x="${lx.toFixed(1)}" y="${(ly + 4).toFixed(1)}" text-anchor="middle" fill="#0f172a" font-size="${isNuron ? '11' : '12.5'}" font-weight="900" font-family="system-ui,sans-serif">${lbl}</text>`;
+      } else {
+        ticksSvg += `<circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="4.2" fill="#0f172a"/>`;
+      }
+      // Small half-click indicator dot between settings
+      if (s < 14) {
+        const hDeg = deg + 10;
+        const hRad = (hDeg * Math.PI) / 180;
+        const hx = cx + (rLabel + 2) * Math.cos(hRad);
+        const hy = cy + (rLabel + 2) * Math.sin(hRad);
+        ticksSvg += `<circle cx="${hx.toFixed(1)}" cy="${hy.toFixed(1)}" r="1.6" fill="#450a0a" opacity="0.65"/>`;
+      }
+    }
+
+    return `
+      <svg viewBox="0 0 220 220" class="w-44 h-44 mx-auto block select-none" role="img" aria-label="Hilti HDE Dosage Dial Indicator">
+        <circle cx="${cx}" cy="${cy}" r="${rOuter}" fill="#dc2626" stroke="#0f172a" stroke-width="4.5"/>
+        <text x="${cx}" y="31" text-anchor="middle" fill="#0f172a" font-size="11" font-weight="900" font-family="system-ui,sans-serif">OFF</text>
+        <text x="136" y="34" text-anchor="middle" fill="#0f172a" font-size="11" font-weight="900">↦</text>
+        <text x="64" y="54" text-anchor="middle" fill="#0f172a" font-size="11" font-weight="900">»</text>
+        ${ticksSvg}
+        <circle cx="${cx}" cy="${cy}" r="${rKnob}" fill="#1e293b" stroke="#020617" stroke-width="3.5"/>
+        <circle cx="${cx}" cy="${cy}" r="${rKnob - 9}" fill="#0f172a"/>
+        <g transform="rotate(${pointerAngleDeg.toFixed(1)} ${cx} ${cy})">
+          <path d="M ${cx - 52} ${cy - 13} L ${cx + 34} ${cy - 13} L ${cx + 56} ${cy} L ${cx + 34} ${cy + 13} L ${cx - 52} ${cy + 13} Z"
+            fill="#334155" stroke="#020617" stroke-width="3" stroke-linejoin="round"/>
+          <circle cx="${cx + 42}" cy="${cy}" r="3.5" fill="#fbbf24"/>
+        </g>
+      </svg>
+    `;
+  }
+
+  function renderHiltiTab(wrap) {
+    const f = cState.hiltiForm;
+    const res = computeHiltiEpoxy(f);
+    const presets = f.anchorType === 'rod' ? HILTI_ROD_PRESETS : HILTI_REBAR_PRESETS;
+    const activeDispenser = HILTI_DISPENSERS.find((d) => d.id === f.dispenser) || HILTI_DISPENSERS[0];
+
+    let dialHeadline = 'Enter embedment depth to calculate dial setting';
+    let dialSub = '';
+    if (res.valid) {
+      if (f.dispenser === 'hdm-500') {
+        dialHeadline = `Fill to ${fmtNum(res.fillDepthIn, 1)}" depth (2/3 of hole)`;
+        dialSub = `Approx. ${fmtNum(res.manualStrokes, 1)} full manual trigger strokes per hole`;
+      } else if (f.dispenser === 'hde-22') {
+        const clickTxt = res.smallClicks ? ' + 1 small click' : ' + 0 small clicks';
+        const pullPrefix = res.pulls > 1 ? `${res.pulls} pulls at ` : 'Set dial to ';
+        dialHeadline = `${pullPrefix}${res.nuronMlBase} mL${clickTxt}`;
+        dialSub = `${fmtNum(res.mlPerPull, 1)} mL (${fmtNum(res.mlPerPull / 29.5735, 2)} fl oz) per pull`;
+      } else {
+        const clickTxt = res.smallClicks ? ' + 1 small click' : ' + 0 small clicks';
+        const pullPrefix = res.pulls > 1 ? `${res.pulls} pulls at ` : 'Turn dial to ';
+        dialHeadline = `${pullPrefix}${res.wholeNum}${clickTxt}`;
+        dialSub = `Setting ${res.wholeNum}${res.smallClicks ? '.5' : ''} (~${fmtNum(res.mlPerPull, 1)} mL / ${fmtNum(res.mlPerPull / 29.5735, 2)} fl oz per pull)`;
+      }
+    } else if (res.holeError) {
+      dialHeadline = 'Hole diameter must be larger than bar/rod diameter';
+    }
+
+    wrap.innerHTML = `
+      <div class="max-w-md mx-auto space-y-2.5 pb-4">
+        <!-- Dispenser / Gun Selector with Tool Images -->
+        <div class="rounded-xl bg-slate-900 border border-slate-800 p-2.5 space-y-2">
+          <div class="flex items-center justify-between">
+            <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-300">Select Hilti Dispenser</span>
+            <span class="text-[10px] font-mono font-bold text-red-400">${esc(activeDispenser.name)}</span>
+          </div>
+          <div class="grid grid-cols-3 gap-1.5">
+            ${HILTI_DISPENSERS.map((d) => {
+              const on = f.dispenser === d.id;
+              return `
+                <button type="button" data-hilti-gun="${d.id}"
+                  class="rounded-xl p-1.5 text-center border transition flex flex-col items-center gap-1 ${
+                    on
+                      ? 'bg-red-950/50 border-red-500 ring-2 ring-red-500/40 shadow-md'
+                      : 'bg-slate-950/80 border-slate-800 hover:border-slate-600'
+                  }">
+                  <div class="w-full aspect-[4/3] rounded-lg bg-white overflow-hidden flex items-center justify-center p-1">
+                    <img src="${d.img}" alt="${esc(d.name)}" class="w-full h-full object-contain" loading="eager" />
+                  </div>
+                  <div class="text-[11px] font-extrabold leading-tight ${on ? 'text-white' : 'text-slate-200'}">${esc(d.name)}</div>
+                  <div class="text-[9px] font-mono leading-tight ${on ? 'text-red-300' : 'text-slate-400'}">${esc(d.sub)}</div>
+                </button>
+              `;
+            }).join('')}
+          </div>
+        </div>
+
+        <!-- Anchor & Hole Inputs -->
+        <div class="rounded-xl bg-slate-900 border border-slate-800 p-3 space-y-2.5">
+          <div class="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-slate-950 border border-slate-800">
+            ${[
+              ['rebar', 'Rebar'],
+              ['rod', 'Threaded Rod'],
+              ['custom', 'Custom']
+            ].map(([k, lbl]) => `
+              <button type="button" data-hilti-type="${k}"
+                class="h-7 rounded-md text-[11px] font-extrabold transition ${
+                  f.anchorType === k ? 'bg-red-600 text-white shadow-sm' : 'text-slate-300 hover:text-white'
+                }">${lbl}</button>
+            `).join('')}
+          </div>
+
+          ${f.anchorType !== 'custom' ? `
+            <div>
+              <label class="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
+                ${f.anchorType === 'rebar' ? 'Rebar Size' : 'Threaded Rod Size'}
+              </label>
+              <select id="hiltiSizeSelect"
+                class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-xs font-bold text-white focus:outline-none focus:border-red-500">
+                ${presets.map((p) => `
+                  <option value="${esc(p.key)}" ${f.sizeKey === p.key ? 'selected' : ''}>
+                    ${esc(p.label)} — Std Bit ${esc(p.holeFrac)}
+                  </option>
+                `).join('')}
+              </select>
+            </div>
+          ` : ''}
+
+          <div class="grid grid-cols-2 gap-2">
+            <div>
+              <label class="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
+                ${f.anchorType === 'custom' ? 'Bar / Rod Ø (in)' : 'Anchor Ø (in)'}
+              </label>
+              <input id="hiltiBarDiaInput" type="number" inputmode="decimal" step="any" min="0"
+                value="${esc(f.barDia)}" placeholder="0.500"
+                class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-mono font-bold text-white focus:outline-none focus:border-red-500" />
+            </div>
+            <div>
+              <label class="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
+                Drill Hole Ø (in)
+              </label>
+              <input id="hiltiHoleDiaInput" type="number" inputmode="decimal" step="any" min="0"
+                value="${esc(f.holeDia)}" placeholder="0.625"
+                class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-mono font-bold text-white focus:outline-none focus:border-red-500" />
+            </div>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2">
+            <div>
+              <label class="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
+                Embedment Depth (in)
+              </label>
+              <input id="hiltiEmbedInput" type="number" inputmode="decimal" step="any" min="0"
+                value="${esc(f.embedIn)}" placeholder="e.g. 6"
+                class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-mono font-bold text-white focus:outline-none focus:border-red-500" />
+            </div>
+            <div>
+              <label class="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
+                Number of Holes
+              </label>
+              <input id="hiltiHolesInput" type="number" inputmode="numeric" step="1" min="0"
+                value="${esc(f.holes)}" placeholder="e.g. 50"
+                class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-mono font-bold text-white focus:outline-none focus:border-red-500" />
+            </div>
+          </div>
+
+          <div class="flex items-center justify-between gap-2 pt-0.5">
+            <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Overfill Margin</span>
+            <div class="flex items-center gap-1">
+              ${[0, 20, 30].map((pct) => `
+                <button type="button" data-hilti-overfill="${pct}"
+                  class="px-2 py-1 rounded-md text-[10px] font-extrabold border transition ${
+                    Number(f.overfillPct) === pct
+                      ? 'bg-red-600 border-red-500 text-white'
+                      : 'bg-slate-950 border-slate-700 text-slate-300 hover:text-white'
+                  }">${pct === 0 ? '0% Net' : pct === 20 ? '20% Std' : '30% Rough'}</button>
+              `).join('')}
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Results: Foil Pack Counts & Per-Hole Volume -->
+        <div id="hiltiResultsPanel" class="space-y-2.5">
+          <div class="rounded-xl bg-slate-900 border border-slate-800 p-3 space-y-2.5">
+            <div class="grid grid-cols-2 gap-2">
+              <div class="rounded-xl bg-slate-950 border border-slate-800 p-2.5 text-center">
+                <div class="text-[10px] font-bold uppercase tracking-wider text-slate-400">11.1 oz Packs</div>
+                <div id="hiltiPacks11Val" class="text-2xl font-mono font-black text-amber-300 leading-tight mt-0.5">
+                  ${res.valid && res.qty > 0 ? res.packs11 : '—'}
+                </div>
+                <div id="hiltiHolesPer11Val" class="text-[10px] font-mono text-slate-400 mt-0.5">
+                  ${res.valid ? `~${res.holesPer11} holes / pack` : '10.0 oz usable'}
+                </div>
+              </div>
+              <div class="rounded-xl bg-slate-950 border border-emerald-500/40 p-2.5 text-center">
+                <div class="text-[10px] font-bold uppercase tracking-wider text-emerald-300">16.9 oz Packs</div>
+                <div id="hiltiPacks16Val" class="text-2xl font-mono font-black text-emerald-400 leading-tight mt-0.5">
+                  ${res.valid && res.qty > 0 ? res.packs16 : '—'}
+                </div>
+                <div id="hiltiHolesPer16Val" class="text-[10px] font-mono text-slate-400 mt-0.5">
+                  ${res.valid ? `~${res.holesPer16} holes / pack` : '15.4 oz usable'}
+                </div>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 gap-2 text-center pt-1 border-t border-slate-800/80">
+              <div>
+                <div class="text-[10px] font-bold uppercase text-slate-400">Per Hole</div>
+                <div id="hiltiPerHoleVal" class="text-xs font-mono font-extrabold text-white">
+                  ${res.valid ? `${fmtNum(res.holeOz, 2)} fl oz (${fmtNum(res.holeMl, 1)} mL)` : '—'}
+                </div>
+              </div>
+              <div>
+                <div class="text-[10px] font-bold uppercase text-slate-400">Total Epoxy</div>
+                <div id="hiltiTotalVolVal" class="text-xs font-mono font-extrabold text-sky-300">
+                  ${res.valid && res.qty > 0 ? `${fmtNum(res.totalOz, 1)} fl oz (${fmtNum(res.totalMl, 0)} mL)` : '—'}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Dispenser Dial / Fill Indicator Graphic -->
+          <div class="rounded-xl bg-slate-900 border border-slate-800 p-3 text-center space-y-2">
+            <div class="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
+              ${esc(activeDispenser.name)} Dosage Setting
+            </div>
+            <div id="hiltiDialSvgWrap">
+              ${buildHiltiDialSvg(f.dispenser, res)}
+            </div>
+            <div id="hiltiDialHeadline" class="text-sm font-extrabold ${res.valid ? 'text-white' : 'text-slate-400'}">
+              ${esc(dialHeadline)}
+            </div>
+            <div id="hiltiDialSub" class="text-[11px] font-mono text-slate-400">
+              ${esc(dialSub)}
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const refreshHiltiOutputs = () => {
+      const r = computeHiltiEpoxy(f);
+      const p11 = document.getElementById('hiltiPacks11Val');
+      const hp11 = document.getElementById('hiltiHolesPer11Val');
+      const p16 = document.getElementById('hiltiPacks16Val');
+      const hp16 = document.getElementById('hiltiHolesPer16Val');
+      const perHole = document.getElementById('hiltiPerHoleVal');
+      const totVol = document.getElementById('hiltiTotalVolVal');
+      const svgWrap = document.getElementById('hiltiDialSvgWrap');
+      const headEl = document.getElementById('hiltiDialHeadline');
+      const subEl = document.getElementById('hiltiDialSub');
+
+      if (p11) p11.textContent = r.valid && r.qty > 0 ? String(r.packs11) : '—';
+      if (hp11) hp11.textContent = r.valid ? `~${r.holesPer11} holes / pack` : '10.0 oz usable';
+      if (p16) p16.textContent = r.valid && r.qty > 0 ? String(r.packs16) : '—';
+      if (hp16) hp16.textContent = r.valid ? `~${r.holesPer16} holes / pack` : '15.4 oz usable';
+      if (perHole) perHole.textContent = r.valid ? `${fmtNum(r.holeOz, 2)} fl oz (${fmtNum(r.holeMl, 1)} mL)` : '—';
+      if (totVol) totVol.textContent = r.valid && r.qty > 0 ? `${fmtNum(r.totalOz, 1)} fl oz (${fmtNum(r.totalMl, 0)} mL)` : '—';
+      if (svgWrap) svgWrap.innerHTML = buildHiltiDialSvg(f.dispenser, r);
+
+      let hTxt = 'Enter embedment depth to calculate dial setting';
+      let sTxt = '';
+      if (r.valid) {
+        if (f.dispenser === 'hdm-500') {
+          hTxt = `Fill to ${fmtNum(r.fillDepthIn, 1)}" depth (2/3 of hole)`;
+          sTxt = `Approx. ${fmtNum(r.manualStrokes, 1)} full manual trigger strokes per hole`;
+        } else if (f.dispenser === 'hde-22') {
+          const clickTxt = r.smallClicks ? ' + 1 small click' : ' + 0 small clicks';
+          const pullPrefix = r.pulls > 1 ? `${r.pulls} pulls at ` : 'Set dial to ';
+          hTxt = `${pullPrefix}${r.nuronMlBase} mL${clickTxt}`;
+          sTxt = `${fmtNum(r.mlPerPull, 1)} mL (${fmtNum(r.mlPerPull / 29.5735, 2)} fl oz) per pull`;
+        } else {
+          const clickTxt = r.smallClicks ? ' + 1 small click' : ' + 0 small clicks';
+          const pullPrefix = r.pulls > 1 ? `${r.pulls} pulls at ` : 'Turn dial to ';
+          hTxt = `${pullPrefix}${r.wholeNum}${clickTxt}`;
+          sTxt = `Setting ${r.wholeNum}${r.smallClicks ? '.5' : ''} (~${fmtNum(r.mlPerPull, 1)} mL / ${fmtNum(r.mlPerPull / 29.5735, 2)} fl oz per pull)`;
+        }
+      } else if (r.holeError) {
+        hTxt = 'Hole diameter must be larger than bar/rod diameter';
+      }
+      if (headEl) {
+        headEl.textContent = hTxt;
+        headEl.className = `text-sm font-extrabold ${r.valid ? 'text-white' : 'text-slate-400'}`;
+      }
+      if (subEl) subEl.textContent = sTxt;
+    };
+
+    wrap.querySelectorAll('[data-hilti-gun]').forEach((btn) => {
+      btn.onclick = () => {
+        f.dispenser = btn.getAttribute('data-hilti-gun');
+        renderHiltiTab(wrap);
+      };
+    });
+
+    wrap.querySelectorAll('[data-hilti-type]').forEach((btn) => {
+      btn.onclick = () => {
+        const nextType = btn.getAttribute('data-hilti-type');
+        f.anchorType = nextType;
+        if (nextType === 'rebar') {
+          const p = HILTI_REBAR_PRESETS[1]; // #4
+          f.sizeKey = p.key;
+          f.barDia = String(p.bar);
+          f.holeDia = String(p.hole);
+        } else if (nextType === 'rod') {
+          const p = HILTI_ROD_PRESETS[1]; // 1/2"
+          f.sizeKey = p.key;
+          f.barDia = String(p.bar);
+          f.holeDia = String(p.hole);
+        }
+        renderHiltiTab(wrap);
+      };
+    });
+
+    wrap.querySelectorAll('[data-hilti-overfill]').forEach((btn) => {
+      btn.onclick = () => {
+        f.overfillPct = Number(btn.getAttribute('data-hilti-overfill')) || 0;
+        renderHiltiTab(wrap);
+      };
+    });
+
+    const sizeSel = document.getElementById('hiltiSizeSelect');
+    if (sizeSel) {
+      sizeSel.onchange = () => {
+        const list = f.anchorType === 'rod' ? HILTI_ROD_PRESETS : HILTI_REBAR_PRESETS;
+        const found = list.find((p) => p.key === sizeSel.value);
+        if (found) {
+          f.sizeKey = found.key;
+          f.barDia = String(found.bar);
+          f.holeDia = String(found.hole);
+          const bIn = document.getElementById('hiltiBarDiaInput');
+          const hIn = document.getElementById('hiltiHoleDiaInput');
+          if (bIn) bIn.value = f.barDia;
+          if (hIn) hIn.value = f.holeDia;
+          refreshHiltiOutputs();
+        }
+      };
+    }
+
+    const bindNum = (id, key) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.oninput = () => {
+        f[key] = el.value;
+        refreshHiltiOutputs();
+      };
+    };
+    bindNum('hiltiBarDiaInput', 'barDia');
+    bindNum('hiltiHoleDiaInput', 'holeDia');
+    bindNum('hiltiEmbedInput', 'embedIn');
+    bindNum('hiltiHolesInput', 'holes');
   }
 
   function renderTapeTab(wrap) {

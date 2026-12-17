@@ -17,8 +17,8 @@
   <script src="vendor/supabase.js"></script>
   <script src="vendor/pdf-lib.min.js"></script>
 
-  <link rel="stylesheet" href="tailwind.min.css?v=2026.12.16-2" />
-  <link rel="stylesheet" href="styles.css?v=2026.12.16-2" />
+  <link rel="stylesheet" href="tailwind.min.css?v=2026.12.17-1" />
+  <link rel="stylesheet" href="styles.css?v=2026.12.17-1" />
 
   <style>
     /* Responsive 5-Card Reconciler KPI Grid & Single-Row Action Bar */
@@ -644,6 +644,26 @@
               ↻ Rescan
             </button>
           </div>
+        </div>
+
+        <!-- Category-Scoped Statement & Receipt Search Bar -->
+        <div id="reconcileSearchBar" class="space-y-1.5">
+          <div class="relative flex items-center">
+            <svg class="w-4 h-4 text-slate-400 absolute left-3 pointer-events-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="7"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <input id="reconcileSearchInput" type="search" autocomplete="off"
+              oninput="window.setAdminReconcileSearch && window.setAdminReconcileSearch(this.value)"
+              placeholder="Search within All Items (vendor, amount, date, card, job, OCR)..."
+              class="w-full h-10 pl-9 pr-9 rounded-xl bg-slate-900 border border-slate-700 text-xs sm:text-sm text-white placeholder-slate-400 focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500 transition" />
+            <button id="reconcileSearchClearBtn" type="button" title="Clear search"
+              onclick="window.clearAdminReconcileSearch && window.clearAdminReconcileSearch()"
+              class="hidden absolute right-2 p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 text-xs font-bold transition">
+              ✕
+            </button>
+          </div>
+          <div id="reconcileSearchCountBadge" class="hidden px-1 text-[11px] font-semibold text-sky-300"></div>
         </div>
 
         <div id="reconcileRescanProgress" class="hidden p-3 rounded-xl bg-indigo-950/80 border border-indigo-500/50 text-xs text-indigo-200 font-semibold"></div>
@@ -1425,23 +1445,23 @@
 
   <!-- ACT Application Modules (Unified release tag — matches APP_VERSION in sw.js) -->
   <span id="kpiTotalCards" class="hidden"></span>
-  <script src="error-logger.js?v=2026.12.16-2"></script>
-  <script src="app-core.js?v=2026.12.16-2"></script>
-  <script src="receipts-engine.js?v=2026.12.16-2"></script>
-  <script src="receipts-ui.js?v=2026.12.16-2"></script>
-  <script src="receipts-export.js?v=2026.12.16-2"></script>
-  <script src="pdf-forms.js?v=2026.12.16-2"></script>
-  <script src="pm-hub-roles.js?v=2026.12.16-2"></script>
-  <script src="blueprints.js?v=2026.12.16-2"></script>
-  <script src="blueprint-measure.js?v=2026.12.16-2"></script>
-  <script src="session-persist.js?v=2026.12.16-2"></script>
-  <script src="push-notify.js?v=2026.12.16-2"></script>
-  <script src="calendar.js?v=2026.12.16-2"></script>
-  <script src="documents.js?v=2026.12.16-2"></script>
-  <script src="calc.js?v=2026.12.16-2"></script>
-  <script src="timekeeping-engine.js?v=2026.12.16-2"></script>
-  <script src="timekeeping-ui.js?v=2026.12.16-2"></script>
-  <script src="ui-shell.js?v=2026.12.16-2"></script>
+  <script src="error-logger.js?v=2026.12.17-1"></script>
+  <script src="app-core.js?v=2026.12.17-1"></script>
+  <script src="receipts-engine.js?v=2026.12.17-1"></script>
+  <script src="receipts-ui.js?v=2026.12.17-1"></script>
+  <script src="receipts-export.js?v=2026.12.17-1"></script>
+  <script src="pdf-forms.js?v=2026.12.17-1"></script>
+  <script src="pm-hub-roles.js?v=2026.12.17-1"></script>
+  <script src="blueprints.js?v=2026.12.17-1"></script>
+  <script src="blueprint-measure.js?v=2026.12.17-1"></script>
+  <script src="session-persist.js?v=2026.12.17-1"></script>
+  <script src="push-notify.js?v=2026.12.17-1"></script>
+  <script src="calendar.js?v=2026.12.17-1"></script>
+  <script src="documents.js?v=2026.12.17-1"></script>
+  <script src="calc.js?v=2026.12.17-1"></script>
+  <script src="timekeeping-engine.js?v=2026.12.17-1"></script>
+  <script src="timekeeping-ui.js?v=2026.12.17-1"></script>
+  <script src="ui-shell.js?v=2026.12.17-1"></script>
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
