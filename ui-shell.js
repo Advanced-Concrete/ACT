@@ -958,6 +958,9 @@
   function classifyAction(btn) {
     if (!btn || btn.disabled) return null;
     if (
+      btn.hasAttribute('data-no-delete-guard') ||
+      btn.closest('#reconcileSearchBar') ||
+      btn.closest('#adminPage_reconcile') ||
       btn.closest('#actDoubleConfirmModal') ||
       btn.closest('#appModal') ||
       btn.closest('#actMissingReceiptModal') ||
