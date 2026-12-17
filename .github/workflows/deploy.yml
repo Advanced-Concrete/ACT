@@ -72,6 +72,7 @@ jobs:
           cp *.js _site/
           rm -f _site/tailwind.config.js
           cp -r vendor _site/
+          [ -d assets ] && cp -r assets _site/ || true
           cp "ACT Master App Icon.png" _site/
           [ -f icon-192.png ] && cp icon-192.png _site/ || true
           [ -f icon-512.png ] && cp icon-512.png _site/ || true
