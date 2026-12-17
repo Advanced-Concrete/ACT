@@ -2780,6 +2780,7 @@
   function renderHiltiTab(wrap) {
     const f = cState.hiltiForm;
     const res = computeHiltiEpoxy(f);
+    if (f.anchorType !== 'rod') f.anchorType = 'rebar';
     const presets = f.anchorType === 'rod' ? HILTI_ROD_PRESETS : HILTI_REBAR_PRESETS;
     const activeDispenser = HILTI_DISPENSERS.find((d) => d.id === f.dispenser) || HILTI_DISPENSERS[0];
 
@@ -2805,8 +2806,9 @@
     }
 
     wrap.innerHTML = `
-      <div class="max-w-md mx-auto space-y-2.5 pb-4">
-        <!-- Dispenser / Gun Selector with Tool Images -->
+      <div class="flex-1 min-h-0 overflow-y-auto custom-scroll p-2.5">
+        <div class="act-calc-scroll-inner max-w-md mx-auto space-y-2.5 pb-6">
+          <!-- Dispenser / Gun Selector with Tool Images -->
         <div class="rounded-xl bg-slate-900 border border-slate-800 p-2.5 space-y-2">
           <div class="flex items-center justify-between">
             <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-300">Select Hilti Dispenser</span>
@@ -2835,11 +2837,10 @@
 
         <!-- Anchor & Hole Inputs -->
         <div class="rounded-xl bg-slate-900 border border-slate-800 p-3 space-y-2.5">
-          <div class="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-slate-950 border border-slate-800">
+          <div class="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-slate-950 border border-slate-800">
             ${[
               ['rebar', 'Rebar'],
-              ['rod', 'Threaded Rod'],
-              ['custom', 'Custom']
+              ['rod', 'Threaded Rod']
             ].map(([k, lbl]) => `
               <button type="button" data-hilti-type="${k}"
                 class="h-7 rounded-md text-[11px] font-extrabold transition ${
@@ -2848,39 +2849,18 @@
             `).join('')}
           </div>
 
-          ${f.anchorType !== 'custom' ? `
-            <div>
-              <label class="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
-                ${f.anchorType === 'rebar' ? 'Rebar Size' : 'Threaded Rod Size'}
-              </label>
-              <select id="hiltiSizeSelect"
-                class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-xs font-bold text-white focus:outline-none focus:border-red-500">
-                ${presets.map((p) => `
-                  <option value="${esc(p.key)}" ${f.sizeKey === p.key ? 'selected' : ''}>
-                    ${esc(p.label)} — Std Bit ${esc(p.holeFrac)}
-                  </option>
-                `).join('')}
-              </select>
-            </div>
-          ` : ''}
-
-          <div class="grid grid-cols-2 gap-2">
-            <div>
-              <label class="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
-                ${f.anchorType === 'custom' ? 'Bar / Rod Ø (in)' : 'Anchor Ø (in)'}
-              </label>
-              <input id="hiltiBarDiaInput" type="number" inputmode="decimal" step="any" min="0"
-                value="${esc(f.barDia)}" placeholder="0.500"
-                class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-mono font-bold text-white focus:outline-none focus:border-red-500" />
-            </div>
-            <div>
-              <label class="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
-                Drill Hole Ø (in)
-              </label>
-              <input id="hiltiHoleDiaInput" type="number" inputmode="decimal" step="any" min="0"
-                value="${esc(f.holeDia)}" placeholder="0.625"
-                class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-mono font-bold text-white focus:outline-none focus:border-red-500" />
-            </div>
+          <div>
+            <label class="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
+              ${f.anchorType === 'rebar' ? 'Rebar Size' : 'Threaded Rod Size'}
+            </label>
+            <select id="hiltiSizeSelect"
+              class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-xs font-bold text-white focus:outline-none focus:border-red-500">
+              ${presets.map((p) => `
+                <option value="${esc(p.key)}" ${f.sizeKey === p.key ? 'selected' : ''}>
+                  ${esc(p.label)} — Std Bit ${esc(p.holeFrac)}
+                </option>
+              `).join('')}
+            </select>
           </div>
 
           <div class="grid grid-cols-2 gap-2">
@@ -2974,6 +2954,7 @@
           </div>
         </div>
       </div>
+      </div>
     `;
 
     const refreshHiltiOutputs = () => {
@@ -3065,10 +3046,6 @@
           f.sizeKey = found.key;
           f.barDia = String(found.bar);
           f.holeDia = String(found.hole);
-          const bIn = document.getElementById('hiltiBarDiaInput');
-          const hIn = document.getElementById('hiltiHoleDiaInput');
-          if (bIn) bIn.value = f.barDia;
-          if (hIn) hIn.value = f.holeDia;
           refreshHiltiOutputs();
         }
       };
@@ -3082,8 +3059,6 @@
         refreshHiltiOutputs();
       };
     };
-    bindNum('hiltiBarDiaInput', 'barDia');
-    bindNum('hiltiHoleDiaInput', 'holeDia');
     bindNum('hiltiEmbedInput', 'embedIn');
     bindNum('hiltiHolesInput', 'holes');
   }
