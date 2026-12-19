@@ -53,6 +53,134 @@ function getFillerJobFieldValue(fieldId) {
   return sel.value.trim();
 }
 
+const PDF_ROUTING_PM_PREFIX = '__ASSIGNED_PM__';
+
+function parseTemplateEmailRouting(rawVal) {
+  const s = String(rawVal || '').trim();
+  if (s === PDF_ROUTING_PM_PREFIX) {
+    return { mode: 'pm', email: '' };
+  }
+  if (s.startsWith(PDF_ROUTING_PM_PREFIX + '|')) {
+    return { mode: 'pm', email: s.slice(PDF_ROUTING_PM_PREFIX.length + 1).trim() };
+  }
+  return { mode: 'fixed', email: s };
+}
+
+function serializeTemplateEmailRouting(mode, email) {
+  const cleanEmail = String(email || '').trim();
+  if (mode === 'pm') {
+    return cleanEmail ? `${PDF_ROUTING_PM_PREFIX}|${cleanEmail}` : PDF_ROUTING_PM_PREFIX;
+  }
+  return cleanEmail || null;
+}
+
+function updateAdminTemplateEmailModeUi() {
+  const modeEl = document.getElementById('adminTemplateEmailMode');
+  const lblEl = document.getElementById('adminTemplateEmailLabel');
+  const inpEl = document.getElementById('adminTemplateEmail');
+  const helpEl = document.getElementById('adminTemplateEmailHelp');
+  const mode = modeEl ? modeEl.value : 'fixed';
+  if (mode === 'pm') {
+    if (lblEl) lblEl.textContent = 'Fallback Email if Job Has No PM Email (Optional)';
+    if (inpEl) inpEl.placeholder = 'office@company.com';
+    if (helpEl) helpEl.textContent = "Automatically emails the selected job's assigned Project Manager (uses fallback if job is unlisted or has no PM email).";
+  } else {
+    if (lblEl) lblEl.textContent = 'Designated Email Recipient (Optional)';
+    if (inpEl) inpEl.placeholder = 'hr@company.com';
+    if (helpEl) helpEl.textContent = 'Always pre-fills this recipient even when a Job is selected on the form.';
+  }
+}
+
+function resolveJobPmInfo(jobName) {
+  const cleanName = String(jobName || '').trim();
+  if (!cleanName || cleanName === getPdfNotListedJobId()) return { pmName: '', pmEmail: '' };
+  const pool = (Array.isArray(state.jobs) && state.jobs.length ? state.jobs : (state.allJobs || []));
+  const job = pool.find(j => String(j.name || '').trim() === cleanName)
+    || (state.allJobs || []).find(j => String(j.name || '').trim() === cleanName);
+  if (!job) return { pmName: '', pmEmail: '' };
+
+  let pmName = typeof window.getJobPmName === 'function'
+    ? window.getJobPmName(job)
+    : String(job.pm_name || job.project_manager || '').trim();
+  let pmEmail = String(job.pm_email || '').trim();
+
+  if (!pmEmail && Array.isArray(state.employees)) {
+    let matchedEmp = null;
+    if (job.pm_employee_id) {
+      matchedEmp = state.employees.find(e => String(e.id) === String(job.pm_employee_id));
+    }
+    if (!matchedEmp && typeof window.jobMatchesEmployeePm === 'function') {
+      matchedEmp = state.employees.find(e => window.jobMatchesEmployeePm(job, e));
+    }
+    if (matchedEmp) {
+      if (!pmName) pmName = String(matchedEmp.full_name || '').trim();
+      pmEmail = String(matchedEmp.email || '').trim();
+    }
+  }
+  return { pmName, pmEmail };
+}
+
+function applyFillerEmailRoutingForJob(jobValue) {
+  if (!activeFillerTemplate) return;
+  const routing = parseTemplateEmailRouting(activeFillerTemplate.default_email);
+  const emailInp = document.getElementById('fillerRecipientEmail');
+  const hintEl = document.getElementById('fillerRoutingHint');
+  if (!emailInp) return;
+
+  if (routing.mode !== 'pm') {
+    if (hintEl) {
+      if (routing.email) {
+        hintEl.textContent = `Designated recipient: ${routing.email}`;
+        hintEl.className = 'text-[11px] font-semibold text-sky-300';
+      } else {
+        hintEl.textContent = '';
+        hintEl.className = 'hidden text-[11px] font-semibold';
+      }
+    }
+    return;
+  }
+
+  const val = String(jobValue || '').trim();
+  if (!val) {
+    emailInp.value = routing.email || '';
+    if (hintEl) {
+      hintEl.textContent = routing.email
+        ? `Routes to assigned PM once a Job is selected (fallback: ${routing.email}).`
+        : "Routes automatically to the selected job's assigned Project Manager.";
+      hintEl.className = 'text-[11px] font-semibold text-sky-300';
+    }
+    return;
+  }
+
+  if (val === getPdfNotListedJobId()) {
+    emailInp.value = routing.email || '';
+    if (hintEl) {
+      hintEl.textContent = routing.email
+        ? `Job not listed — using fallback email (${routing.email}).`
+        : 'Job not listed — enter a recipient email above.';
+      hintEl.className = 'text-[11px] font-semibold text-amber-300';
+    }
+    return;
+  }
+
+  const { pmName, pmEmail } = resolveJobPmInfo(val);
+  if (pmEmail) {
+    emailInp.value = pmEmail;
+    if (hintEl) {
+      hintEl.textContent = `✓ Assigned PM: ${pmName ? `${pmName} (${pmEmail})` : pmEmail}`;
+      hintEl.className = 'text-[11px] font-semibold text-emerald-400';
+    }
+  } else {
+    emailInp.value = routing.email || '';
+    if (hintEl) {
+      hintEl.textContent = routing.email
+        ? `No PM email on file for this job${pmName ? ` (${pmName})` : ''} — using fallback (${routing.email}).`
+        : `No PM email on file for this job${pmName ? ` (${pmName})` : ''} — enter a recipient email above.`;
+      hintEl.className = 'text-[11px] font-semibold text-amber-300';
+    }
+  }
+}
+
 function handleFillerJobSelectChange(fieldId, shouldFocus = true) {
   const sel = document.getElementById(`fill_${fieldId}`);
   const wrap = document.getElementById(`fill_custom_wrap_${fieldId}`);
@@ -64,6 +192,7 @@ function handleFillerJobSelectChange(fieldId, shouldFocus = true) {
   if (isNotListed && shouldFocus && inp) {
     inp.focus();
   }
+  applyFillerEmailRoutingForJob(sel.value);
 }
 
 function selectMenuFeature(featureKey) {
@@ -933,7 +1062,7 @@ function renderAvailableFormsList() {
       <div class="p-3 rounded-xl bg-slate-900 border border-slate-700 flex items-center justify-between gap-2">
         <div class="min-w-0">
           <div class="text-xs font-bold text-white truncate">${escapeFormHtml(t.title)}</div>
-          <div class="text-[11px] text-slate-400">${fieldCount} input field(s) ${t.default_email ? `• Sends to ${escapeFormHtml(t.default_email)}` : ''}</div>
+          <div class="text-[11px] text-slate-400">${fieldCount} input field(s) ${(() => { const r = parseTemplateEmailRouting(t.default_email); if (r.mode === 'pm') return `• Sends to Assigned PM${r.email ? ` (fallback: ${escapeFormHtml(r.email)})` : ''}`; return r.email ? `• Sends to ${escapeFormHtml(r.email)}` : ''; })()}</div>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
           <button onclick="openFormFiller('${t.id}')" class="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow">
@@ -1167,7 +1296,10 @@ function resetTemplateBuilder() {
   builderZoom = 1.0;
   document.getElementById('adminPdfTemplateFile').value = '';
   document.getElementById('adminTemplateTitle').value = '';
+  const modeEl = document.getElementById('adminTemplateEmailMode');
+  if (modeEl) modeEl.value = 'fixed';
   document.getElementById('adminTemplateEmail').value = '';
+  updateAdminTemplateEmailModeUi();
   const saveBtn = document.getElementById('btnSaveFormTemplate');
   if (saveBtn) saveBtn.textContent = '💾 Save & Publish PDF Template';
   const canvas = document.getElementById('pdfBuilderCanvas');
@@ -1189,7 +1321,11 @@ async function openEditFormTemplate(templateId) {
   builderZoom = 1.0;
 
   document.getElementById('adminTemplateTitle').value = tpl.title || '';
-  document.getElementById('adminTemplateEmail').value = tpl.default_email || '';
+  const parsedRouting = parseTemplateEmailRouting(tpl.default_email);
+  const editModeEl = document.getElementById('adminTemplateEmailMode');
+  if (editModeEl) editModeEl.value = parsedRouting.mode;
+  document.getElementById('adminTemplateEmail').value = parsedRouting.email || '';
+  updateAdminTemplateEmailModeUi();
   const saveBtn = document.getElementById('btnSaveFormTemplate');
   if (saveBtn) saveBtn.textContent = '💾 Save Updated Pin Locations';
 
@@ -1647,7 +1783,9 @@ function removeBuilderField(id) {
 
 async function saveAdminPdfTemplate() {
   const title = document.getElementById('adminTemplateTitle').value.trim();
-  const defaultEmail = document.getElementById('adminTemplateEmail').value.trim();
+  const emailMode = (document.getElementById('adminTemplateEmailMode')?.value || 'fixed');
+  const rawEmail = document.getElementById('adminTemplateEmail').value.trim();
+  const defaultEmail = serializeTemplateEmailRouting(emailMode, rawEmail);
   if (!builderPdfDataUrl || !title) {
     return showSimpleToast('Upload a PDF and enter a Form Title', true);
   }
@@ -1728,7 +1866,9 @@ function openFormFiller(templateId) {
   draftState.activeTemplateId = String(templateId);
 
   document.getElementById('fillerFormTitle').textContent = tpl.title;
-  document.getElementById('fillerRecipientEmail').value = tpl.default_email || '';
+  const openRouting = parseTemplateEmailRouting(tpl.default_email);
+  document.getElementById('fillerRecipientEmail').value = openRouting.email || '';
+  applyFillerEmailRoutingForJob('');
 
   const emp = state.employees.find(e => e.id === activeCrewEmployeeId);
   const currentEmpName = emp ? emp.full_name : (currentRole === 'admin' ? 'Administrator' : '');

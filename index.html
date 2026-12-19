@@ -17,8 +17,8 @@
   <script src="vendor/supabase.js"></script>
   <script src="vendor/pdf-lib.min.js"></script>
 
-  <link rel="stylesheet" href="tailwind.min.css?v=2026.12.17-5" />
-  <link rel="stylesheet" href="styles.css?v=2026.12.17-5" />
+  <link rel="stylesheet" href="tailwind.min.css?v=2026.12.18-1" />
+  <link rel="stylesheet" href="styles.css?v=2026.12.18-1" />
 
   <style>
     /* Responsive 5-Card Reconciler KPI Grid & Single-Row Action Bar */
@@ -398,6 +398,7 @@
           <div class="p-3.5 rounded-xl bg-slate-900 border border-slate-700 space-y-2">
             <label class="block text-xs font-bold text-emerald-300">Email Completed PDF To:</label>
             <input type="email" id="fillerRecipientEmail" placeholder="recipient@company.com" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-emerald-500" />
+            <p id="fillerRoutingHint" class="hidden text-[11px] font-semibold"></p>
             <p class="text-[11px] text-slate-400">Generates a flattened PDF copy with your inputs and signatures stamped directly onto the form.</p>
           </div>
 
@@ -431,8 +432,17 @@
               </div>
 
               <div>
-                <label class="block text-xs font-bold text-slate-300 mb-1">Default Email Recipient (Optional)</label>
-                <input type="email" id="adminTemplateEmail" placeholder="office@company.com" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono" />
+                <label class="block text-xs font-bold text-slate-300 mb-1">Email Routing</label>
+                <select id="adminTemplateEmailMode" onchange="updateAdminTemplateEmailModeUi()" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-semibold">
+                  <option value="fixed">Designated Email (Always send to email below)</option>
+                  <option value="pm">Assigned Project Manager (Auto-route by selected Job)</option>
+                </select>
+              </div>
+
+              <div>
+                <label id="adminTemplateEmailLabel" class="block text-xs font-bold text-slate-300 mb-1">Designated Email Recipient (Optional)</label>
+                <input type="email" id="adminTemplateEmail" placeholder="hr@company.com" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono" />
+                <p id="adminTemplateEmailHelp" class="text-[11px] text-slate-400 mt-1">Always pre-fills this recipient even when a Job is selected on the form.</p>
               </div>
             </div>
 
@@ -1445,23 +1455,23 @@
 
   <!-- ACT Application Modules (Unified release tag — matches APP_VERSION in sw.js) -->
   <span id="kpiTotalCards" class="hidden"></span>
-  <script src="error-logger.js?v=2026.12.17-5"></script>
-  <script src="app-core.js?v=2026.12.17-5"></script>
-  <script src="receipts-engine.js?v=2026.12.17-5"></script>
-  <script src="receipts-ui.js?v=2026.12.17-5"></script>
-  <script src="receipts-export.js?v=2026.12.17-5"></script>
-  <script src="pdf-forms.js?v=2026.12.17-5"></script>
-  <script src="pm-hub-roles.js?v=2026.12.17-5"></script>
-  <script src="blueprints.js?v=2026.12.17-5"></script>
-  <script src="blueprint-measure.js?v=2026.12.17-5"></script>
-  <script src="session-persist.js?v=2026.12.17-5"></script>
-  <script src="push-notify.js?v=2026.12.17-5"></script>
-  <script src="calendar.js?v=2026.12.17-5"></script>
-  <script src="documents.js?v=2026.12.17-5"></script>
-  <script src="calc.js?v=2026.12.17-5"></script>
-  <script src="timekeeping-engine.js?v=2026.12.17-5"></script>
-  <script src="timekeeping-ui.js?v=2026.12.17-5"></script>
-  <script src="ui-shell.js?v=2026.12.17-5"></script>
+  <script src="error-logger.js?v=2026.12.18-1"></script>
+  <script src="app-core.js?v=2026.12.18-1"></script>
+  <script src="receipts-engine.js?v=2026.12.18-1"></script>
+  <script src="receipts-ui.js?v=2026.12.18-1"></script>
+  <script src="receipts-export.js?v=2026.12.18-1"></script>
+  <script src="pdf-forms.js?v=2026.12.18-1"></script>
+  <script src="pm-hub-roles.js?v=2026.12.18-1"></script>
+  <script src="blueprints.js?v=2026.12.18-1"></script>
+  <script src="blueprint-measure.js?v=2026.12.18-1"></script>
+  <script src="session-persist.js?v=2026.12.18-1"></script>
+  <script src="push-notify.js?v=2026.12.18-1"></script>
+  <script src="calendar.js?v=2026.12.18-1"></script>
+  <script src="documents.js?v=2026.12.18-1"></script>
+  <script src="calc.js?v=2026.12.18-1"></script>
+  <script src="timekeeping-engine.js?v=2026.12.18-1"></script>
+  <script src="timekeeping-ui.js?v=2026.12.18-1"></script>
+  <script src="ui-shell.js?v=2026.12.18-1"></script>
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
