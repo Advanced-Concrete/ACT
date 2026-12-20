@@ -70,6 +70,9 @@
     // PTO, Field Log, Kiosk & Setup
     ptoSearch: '',
     logJobFilter: 'ALL',
+    logSearch: '',
+    logPeriodFilter: 'ALL',
+    expandedLogTrailId: null,
     kioskPendingEmpId: '',
     kioskPin: '',
     kioskVerifying: false,
@@ -1192,22 +1195,38 @@
     else if (tab === 'kiosk') html = viewKiosk();
     else if (tab === 'setup') html = viewSetup();
 
-    const pendingCount = Array.isArray(E()?.state?.outbox) ? E().state.outbox.length : 0;
+    const outboxSum = E()?.getOutboxSummary ? E().getOutboxSummary() : { total: (E()?.state?.outbox || []).length, punches: (E()?.state?.outbox || []).length, dailyLogs: 0, photos: 0, other: 0, failedCount: 0 };
+    const pendingCount = outboxSum.total;
     const onlineNow = Boolean(E()?.isOnline?.());
+    const queueParts = [];
+    if (outboxSum.punches > 0) queueParts.push(`${outboxSum.punches} punch${outboxSum.punches === 1 ? '' : 'es'}`);
+    if (outboxSum.dailyLogs > 0) queueParts.push(`${outboxSum.dailyLogs} daily log${outboxSum.dailyLogs === 1 ? '' : 's'}`);
+    if (outboxSum.photos > 0) queueParts.push(`${outboxSum.photos} photo batch${outboxSum.photos === 1 ? '' : 'es'}`);
+    if (outboxSum.other > 0) queueParts.push(`${outboxSum.other} update${outboxSum.other === 1 ? '' : 's'}`);
+    const queueSummaryText = queueParts.length ? queueParts.join(' • ') : `${pendingCount} update${pendingCount === 1 ? '' : 's'}`;
+    const hasFailedOps = outboxSum.failedCount > 0;
     const unsyncedBannerHtml = pendingCount > 0 ? `
-      <div class="rounded-2xl bg-amber-500/15 border border-amber-500/50 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+      <div class="rounded-2xl ${hasFailedOps ? 'bg-rose-500/15 border border-rose-500/50' : 'bg-amber-500/15 border border-amber-500/50'} px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
         <div class="min-w-0">
-          <div class="font-extrabold text-amber-200">
-            ${onlineNow ? '☁️' : '📴'} ${pendingCount} Unsynced Punch Update${pendingCount === 1 ? '' : 's'} Stored Safely on This Device
+          <div class="font-extrabold ${hasFailedOps ? 'text-rose-200' : 'text-amber-200'}">
+            ${hasFailedOps ? '⚠️' : (onlineNow ? '☁️' : '📴')} ${pendingCount} Queued Offline (${esc(queueSummaryText)})
           </div>
-          <div class="text-[11px] text-amber-200/80">
-            ${onlineNow ? 'Connection detected — tap Sync Now to upload immediately.' : 'Offline mode active. Keep this app installed; punches will auto-sync when Wi-Fi or hotspot reconnects.'}
+          <div class="text-[11px] ${hasFailedOps ? 'text-rose-200/85' : 'text-amber-200/80'}">
+            ${hasFailedOps
+              ? `${outboxSum.failedCount} item${outboxSum.failedCount === 1 ? '' : 's'} retrying after an error — tap Queue Details to inspect or retry.`
+              : (onlineNow ? 'Connection detected — tap Sync Now to upload immediately.' : 'Stored safely in device storage. Auto-syncs when Wi-Fi or hotspot reconnects.')}
           </div>
         </div>
-        <button type="button" data-tk-act="sync-now"
-          class="h-8 px-3.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-[11px] shrink-0 transition">
-          Sync Now
-        </button>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button type="button" data-tk-act="open-sync-queue"
+            class="h-8 px-3 rounded-xl bg-slate-900/80 hover:bg-slate-800 border border-slate-600 text-slate-100 font-bold text-[11px] transition">
+            Queue Details
+          </button>
+          <button type="button" data-tk-act="sync-now"
+            class="h-8 px-3.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-[11px] transition">
+            Sync Now
+          </button>
+        </div>
       </div>
     ` : '';
 
@@ -1967,40 +1986,83 @@
         }).join('');
   }
 
-  /* ---------- TAB 5: DAILY FIELD LOG (WITH PHOTOS, EDIT & DELETE) ---------- */
-  function viewFieldLog() {
-    const customJobs = E().getCustomJobsFromHistory ? E().getCustomJobsFromHistory() : [];
-    const filterJobs = [...E().getJobs(true), ...customJobs];
-    const logs = E().state.dailyLogs.filter((dl) =>
-      ui.logJobFilter === 'ALL' || dl.jobId === ui.logJobFilter
-    );
+  /* ---------- TAB 5: DAILY FIELD LOG (SEARCH, PERIOD FILTER, AUDIT TRAIL & CSV EXPORT) ---------- */
+  function getFilteredDailyLogs() {
+    const q = String(ui.logSearch || '').trim().toLowerCase();
+    const todayStr = getLocalDateStr(new Date());
+    const now = new Date();
+    const d7 = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6);
+    const d30 = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29);
+    const d7Str = getLocalDateStr(d7);
+    const d30Str = getLocalDateStr(d30);
+    const monthPrefix = todayStr.slice(0, 7);
 
-    return `
-      <div class="rounded-2xl bg-slate-900 border border-slate-800 p-3 flex flex-wrap items-center justify-between gap-2">
-        <select id="tkLogJobFilter" class="h-9 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white max-w-[240px]">
-          <option value="ALL">All Jobs (${E().state.dailyLogs.length} logs)</option>
-          ${filterJobs.map((j) => `<option value="${esc(j.id)}" ${ui.logJobFilter === j.id ? 'selected' : ''}>${esc(j.name)}${j.isCustom ? ' (Manual)' : ''}</option>`).join('')}
-        </select>
-        <button type="button" data-tk-act="open-add-log"
-          class="h-9 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-extrabold">
-          + New Daily Log
-        </button>
+    return (E().state.dailyLogs || []).filter((dl) => {
+      if (ui.logJobFilter !== 'ALL' && dl.jobId !== ui.logJobFilter) return false;
+      const d = String(dl.date || '');
+      if (ui.logPeriodFilter === 'TODAY' && d !== todayStr) return false;
+      if (ui.logPeriodFilter === '7D' && d < d7Str) return false;
+      if (ui.logPeriodFilter === '30D' && d < d30Str) return false;
+      if (ui.logPeriodFilter === 'MONTH' && !d.startsWith(monthPrefix)) return false;
+      if (q) {
+        const jobName = E().findJob(dl.jobId)?.name || dl.jobId || '';
+        const hay = `${jobName} ${dl.author || ''} ${dl.weather || ''} ${dl.notes || ''} ${d}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function buildFieldLogCardsHtml(logs) {
+    const outboxSum = E().getOutboxSummary ? E().getOutboxSummary() : { pendingLogIds: new Set(), pendingPhotoLogIds: new Set() };
+    const totalCy = logs.reduce((s, dl) => s + (Number(dl.concreteYards) || 0), 0);
+    const totalPhotos = logs.reduce((s, dl) => s + (E().normalizeDailyLogPhotos ? E().normalizeDailyLogPhotos(dl.photos).length : 0), 0);
+    const queuedCount = logs.filter((dl) => outboxSum.pendingLogIds.has(dl.id) || outboxSum.pendingPhotoLogIds.has(dl.id)).length;
+
+    const summaryStrip = `
+      <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+        <div class="rounded-xl bg-slate-900 border border-slate-800 px-3 py-2">
+          <div class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Matching Logs</div>
+          <div class="text-base font-mono font-black text-white">${logs.length}</div>
+        </div>
+        <div class="rounded-xl bg-slate-900 border border-slate-800 px-3 py-2">
+          <div class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Total Concrete</div>
+          <div class="text-base font-mono font-black text-emerald-300">${totalCy.toFixed(1)} CY</div>
+        </div>
+        <div class="rounded-xl bg-slate-900 border border-slate-800 px-3 py-2">
+          <div class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Field Photos</div>
+          <div class="text-base font-mono font-black text-sky-300">${totalPhotos}</div>
+        </div>
+        <div class="rounded-xl bg-slate-900 border border-slate-800 px-3 py-2">
+          <div class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Sync Status</div>
+          <div class="text-sm font-extrabold ${queuedCount > 0 ? 'text-amber-300' : 'text-emerald-400'}">${queuedCount > 0 ? `${queuedCount} Queued` : 'All Synced'}</div>
+        </div>
       </div>
+    `;
 
+    const listHtml = `
       <div class="rounded-2xl bg-slate-900 border border-slate-800 divide-y divide-slate-800 overflow-hidden">
         ${logs.length === 0
-          ? `<div class="p-6 text-center text-xs text-slate-500">No daily field logs recorded yet.</div>`
+          ? `<div class="p-6 text-center text-xs text-slate-500">No daily field logs match your current filters.</div>`
           : logs.map((dl) => {
               const job = E().findJob(dl.jobId);
               const canEdit = E().canEditDailyLog?.(dl) ?? roleInfo().isLead;
               const canDel = E().canDeleteDailyLog?.(dl) ?? roleInfo().isLead;
               const photos = E().normalizeDailyLogPhotos ? E().normalizeDailyLogPhotos(dl.photos) : [];
+              const isQueuedLog = outboxSum.pendingLogIds.has(dl.id);
+              const isQueuedPhotos = !isQueuedLog && outboxSum.pendingPhotoLogIds.has(dl.id);
+              const trail = E().getDailyLogAuditTrail ? E().getDailyLogAuditTrail(dl.id) : [];
+              const trailOpen = ui.expandedLogTrailId === dl.id;
 
               return `
                 <div class="p-4 space-y-2.5 text-xs">
                   <div class="flex items-start justify-between gap-2">
                     <div class="min-w-0">
-                      <div class="font-extrabold text-white truncate">${esc(job ? job.name : dl.jobId)}${job?.isCustom ? ' <span class="text-emerald-400 text-[10px]">(Manual)</span>' : ''}</div>
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="font-extrabold text-white truncate">${esc(job ? job.name : dl.jobId)}${job?.isCustom ? ' <span class="text-emerald-400 text-[10px]">(Manual)</span>' : ''}</span>
+                        ${isQueuedLog ? `<span class="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/50 text-amber-300 text-[10px] font-extrabold">Queued Offline</span>` : ''}
+                        ${isQueuedPhotos ? `<span class="px-2 py-0.5 rounded-full bg-sky-500/20 border border-sky-500/50 text-sky-300 text-[10px] font-extrabold">Photos Queued</span>` : ''}
+                      </div>
                       <div class="flex flex-wrap items-center gap-2 text-[11px] text-sky-300 font-semibold mt-0.5">
                         <span class="font-mono text-slate-400">${esc(dl.date)}</span>
                         <span>• ${esc(dl.author)}</span>
@@ -2010,22 +2072,26 @@
                         ${photos.length > 0 ? `<span class="px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30 font-mono font-bold">${photos.length} Photo${photos.length === 1 ? '' : 's'}</span>` : ''}
                       </div>
                     </div>
-                    ${(canEdit || canDel) ? `
-                      <div class="flex items-center gap-1.5 shrink-0">
-                        ${canEdit ? `
-                          <button type="button" data-tk-act="edit-log" data-id="${esc(dl.id)}"
-                            class="h-7 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-[11px] font-bold text-slate-200 transition">
-                            Edit
-                          </button>
-                        ` : ''}
-                        ${canDel ? `
-                          <button type="button" data-tk-act="delete-log" data-id="${esc(dl.id)}"
-                            class="h-7 px-2.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-[11px] font-bold text-rose-300 transition">
-                            Delete
-                          </button>
-                        ` : ''}
-                      </div>
-                    ` : ''}
+                    <div class="flex items-center gap-1.5 shrink-0">
+                      ${trail.length > 0 ? `
+                        <button type="button" data-tk-act="toggle-log-trail" data-id="${esc(dl.id)}"
+                          class="h-7 px-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-[10px] font-bold text-slate-300 transition">
+                          Trail (${trail.length})
+                        </button>
+                      ` : ''}
+                      ${canEdit ? `
+                        <button type="button" data-tk-act="edit-log" data-id="${esc(dl.id)}"
+                          class="h-7 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-[11px] font-bold text-slate-200 transition">
+                          Edit
+                        </button>
+                      ` : ''}
+                      ${canDel ? `
+                        <button type="button" data-tk-act="delete-log" data-id="${esc(dl.id)}"
+                          class="h-7 px-2.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-[11px] font-bold text-rose-300 transition">
+                          Delete
+                        </button>
+                      ` : ''}
+                    </div>
                   </div>
                   ${dl.notes ? `<p class="text-slate-300 leading-relaxed whitespace-pre-line">${esc(dl.notes)}</p>` : ''}
                   ${photos.length > 0 ? `
@@ -2039,10 +2105,155 @@
                       `).join('')}
                     </div>
                   ` : ''}
+                  ${trailOpen && trail.length > 0 ? `
+                    <div class="rounded-xl bg-slate-950 border border-slate-800 p-2.5 space-y-1">
+                      <div class="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">Daily Log Audit Trail</div>
+                      ${trail.map((a) => `
+                        <div class="text-[11px] text-slate-300 flex flex-wrap items-baseline justify-between gap-1">
+                          <span><strong class="text-white">${esc(a.actor || 'System')}</strong> — ${esc(a.summary || a.action)}</span>
+                          <span class="font-mono text-[10px] text-slate-500">${esc(a.ts ? new Date(a.ts).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '')}</span>
+                        </div>
+                      `).join('')}
+                    </div>
+                  ` : ''}
                 </div>`;
             }).join('')}
       </div>
+      ${!E().state.loadedOlderDailyLogs ? `
+        <div class="text-center pt-1">
+          <button type="button" data-tk-act="load-older-logs"
+            class="h-8 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-[11px] font-bold transition">
+            Load Logs Older Than 180 Days
+          </button>
+        </div>
+      ` : ''}
     `;
+
+    return summaryStrip + listHtml;
+  }
+
+  function renderFieldLogListOnly() {
+    const box = document.getElementById('tkFieldLogListBox');
+    if (!box) return;
+    box.innerHTML = buildFieldLogCardsHtml(getFilteredDailyLogs());
+  }
+
+  function viewFieldLog() {
+    const customJobs = E().getCustomJobsFromHistory ? E().getCustomJobsFromHistory() : [];
+    const filterJobs = [...E().getJobs(true), ...customJobs];
+    const logs = getFilteredDailyLogs();
+
+    return `
+      <div class="rounded-2xl bg-slate-900 border border-slate-800 p-3 space-y-2.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2 flex-1 min-w-[220px]">
+            <input id="tkLogSearch" type="search" value="${esc(ui.logSearch)}" placeholder="Search job, author, weather, notes..."
+              class="h-9 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white flex-1 min-w-[180px]" />
+            <select id="tkLogJobFilter" class="h-9 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white max-w-[220px]">
+              <option value="ALL">All Jobs (${E().state.dailyLogs.length} logs)</option>
+              ${filterJobs.map((j) => `<option value="${esc(j.id)}" ${ui.logJobFilter === j.id ? 'selected' : ''}>${esc(j.name)}${j.isCustom ? ' (Manual)' : ''}</option>`).join('')}
+            </select>
+            <select id="tkLogPeriodFilter" class="h-9 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white">
+              <option value="ALL" ${ui.logPeriodFilter === 'ALL' ? 'selected' : ''}>All Loaded</option>
+              <option value="TODAY" ${ui.logPeriodFilter === 'TODAY' ? 'selected' : ''}>Today</option>
+              <option value="7D" ${ui.logPeriodFilter === '7D' ? 'selected' : ''}>Last 7 Days</option>
+              <option value="30D" ${ui.logPeriodFilter === '30D' ? 'selected' : ''}>Last 30 Days</option>
+              <option value="MONTH" ${ui.logPeriodFilter === 'MONTH' ? 'selected' : ''}>This Month</option>
+            </select>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <button type="button" data-tk-act="export-daily-logs"
+              class="h-9 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold">
+              ⬇ Export CSV
+            </button>
+            <button type="button" data-tk-act="open-add-log"
+              class="h-9 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-extrabold">
+              + New Daily Log
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div id="tkFieldLogListBox" class="space-y-3">
+        ${buildFieldLogCardsHtml(logs)}
+      </div>
+    `;
+  }
+
+  function openSyncQueueModal() {
+    const outbox = Array.isArray(E()?.state?.outbox) ? E().state.outbox : [];
+    const r = roleInfo();
+    const bodyHtml = outbox.length === 0
+      ? `<div class="py-6 text-center text-xs text-emerald-300 font-bold">All timekeeping updates are synced to the cloud.</div>`
+      : `
+        <p class="text-xs text-slate-300">
+          Items below are safely saved in this device's persistent IndexedDB storage and auto-sync when online.
+        </p>
+        <div class="space-y-2 max-h-[52vh] overflow-y-auto custom-scroll pr-1">
+          ${outbox.map((op) => {
+            const attempts = Number(op.attempts) || 0;
+            const labelMap = {
+              UPSERT_ACTIVE_CLOCK: 'Active Clock Punch',
+              DELETE_ACTIVE_CLOCK: 'Clock-Out Clear',
+              UPSERT_TIME_ENTRY: 'Timecard Entry',
+              DELETE_TIME_ENTRY: 'Delete Timecard Entry',
+              UPLOAD_PUNCH_PHOTOS: 'Punch Verification Photo(s)',
+              UPSERT_DAILY_LOG: 'Daily Field Log',
+              UPLOAD_DAILY_LOG_PHOTOS: 'Daily Log Photo(s)',
+              DELETE_DAILY_LOG: 'Delete Daily Log',
+              UPSERT_AUDIT: 'Audit Trail Entry'
+            };
+            const niceLabel = labelMap[op.type] || op.type;
+            return `
+              <div class="rounded-xl bg-slate-950 border ${attempts >= 2 ? 'border-rose-500/50' : 'border-slate-800'} p-3 space-y-1 text-xs">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="font-extrabold text-white">${esc(niceLabel)}</span>
+                  <span class="font-mono text-[10px] text-slate-400">${esc(op.createdAt ? new Date(op.createdAt).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '')}</span>
+                </div>
+                ${attempts > 0 ? `<div class="text-[11px] text-rose-300 font-semibold">Retry #${attempts}${op.lastError ? ` — ${esc(op.lastError)}` : ''}</div>` : `<div class="text-[11px] text-amber-300">Waiting for sync...</div>`}
+                ${(r.isAdmin || r.isLead) && attempts >= 2 ? `
+                  <div class="pt-1 flex justify-end">
+                    <button type="button" data-tk-queue-dismiss="${esc(op.opId)}"
+                      class="h-7 px-2.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-200 text-[10px] font-bold">
+                      Remove Stuck Item
+                    </button>
+                  </div>
+                ` : ''}
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `;
+    openModal({
+      title: `Offline Sync Queue (${outbox.length})`,
+      bodyHtml,
+      footerHtml: `
+        <button type="button" id="tkQueueCloseBtn" class="h-9 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold">Close</button>
+        ${outbox.length > 0 ? `<button type="button" id="tkQueueRetryAllBtn" class="h-9 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold">Retry All Now</button>` : ''}
+      `
+    });
+    const closeBtn = document.getElementById('tkQueueCloseBtn');
+    if (closeBtn) closeBtn.onclick = closeModal;
+    const retryBtn = document.getElementById('tkQueueRetryAllBtn');
+    if (retryBtn) {
+      retryBtn.onclick = async () => {
+        retryBtn.disabled = true;
+        retryBtn.textContent = 'Syncing...';
+        await E().flushOutbox({ silent: false, force: true });
+        await E().syncFromSupabase({ includeAll: false, includeDailyLogs: true });
+        closeModal();
+        renderBody();
+      };
+    }
+    document.querySelectorAll('[data-tk-queue-dismiss]').forEach((b) => {
+      b.onclick = async () => {
+        const opId = b.getAttribute('data-tk-queue-dismiss');
+        if (!confirm('Remove this stuck queued item from this device? Only remove if it is permanently failing and no longer needed.')) return;
+        await E().dismissOutboxOp(opId);
+        openSyncQueueModal();
+        renderBody();
+      };
+    });
   }
 
   /* ---------- TAB 6: KIOSK MODE (SERVER-VERIFIED SSN-LAST-4 PIN) ---------- */
@@ -3425,6 +3636,9 @@
       ui.crewAtDate = e.target.value;
     } else if (id === 'tkCrewAtTime') {
       ui.crewAtTime = e.target.value;
+    } else if (id === 'tkLogSearch') {
+      ui.logSearch = e.target.value;
+      renderFieldLogListOnly();
     } else if (id === 'tkCrewCustomJob' || id === 'tkCrewCustomCostCode') {
       captureCrewFormDrafts();
     }
@@ -3440,6 +3654,7 @@
     else if (id === 'tkTcJob') { ui.tcFilterJob = e.target.value; renderBody(); }
     else if (id === 'tkTcStatus') { ui.tcFilterStatus = e.target.value; renderBody(); }
     else if (id === 'tkLogJobFilter') { ui.logJobFilter = e.target.value; renderBody(); }
+    else if (id === 'tkLogPeriodFilter') { ui.logPeriodFilter = e.target.value; renderBody(); }
     else if (id === 'tkWcScope') { ui.wcScopeJobId = e.target.value; renderBody(); }
     else if (id === 'tkKioskEmpSelect') { ui.kioskPendingEmpId = e.target.value; ui.kioskPin = ''; renderBody(); }
     else if (id === 'tkCrewAtDate') { ui.crewAtDate = e.target.value; }
@@ -4147,11 +4362,50 @@
       return;
     }
 
+    if (act === 'open-sync-queue') {
+      openSyncQueueModal();
+      return;
+    }
+
+    if (act === 'toggle-log-trail') {
+      const id = btn.getAttribute('data-id');
+      ui.expandedLogTrailId = ui.expandedLogTrailId === id ? null : id;
+      renderFieldLogListOnly();
+      return;
+    }
+
+    if (act === 'export-daily-logs') {
+      const filtered = getFilteredDailyLogs();
+      if (!filtered.length) {
+        toast('No daily logs match the current filter.', true);
+        return;
+      }
+      E().exportDailyLogsCsv(filtered);
+      toast(`Exported ${filtered.length} daily field log(s) to CSV.`, false);
+      return;
+    }
+
+    if (act === 'load-older-logs') {
+      btn.disabled = true;
+      btn.textContent = 'Loading...';
+      await E().loadOlderDailyLogs();
+      renderBody();
+      return;
+    }
+
     if (act === 'sync-now') {
       btn.disabled = true;
-      await E().flushOutbox({ silent: false });
-      await E().syncFromSupabase({ includeAll: true });
-      toast('Timekeeping synced.', false);
+      const res = await E().flushOutbox({ silent: false, force: true });
+      if (res?.busy) {
+        toast('Sync already in progress...', false);
+      } else {
+        await E().syncFromSupabase({ includeAll: true });
+        if (E().state.outbox.length === 0) {
+          toast('Timekeeping synced.', false);
+        } else {
+          toast(`${E().state.outbox.length} item(s) still queued — tap Queue Details to inspect.`, true);
+        }
+      }
       btn.disabled = false;
       renderBody();
     }
