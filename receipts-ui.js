@@ -204,9 +204,171 @@
       }
       targetedStatementId = stmtId;
       document.getElementById('appModal')?.classList.add('hidden');
-      const inputId = source === 'camera' ? 'cameraInput' : 'singleFileInput';
-      const el = document.getElementById(inputId);
+      if (source === 'camera') {
+        openActReceiptCamera();
+        return;
+      }
+      const el = document.getElementById('singleFileInput');
       if (el) el.click();
+    }
+
+    // =========================================================================
+    // IN-APP LIGHTWEIGHT RECEIPT CAMERA (Prevents Android/Motorola LMK Reloads)
+    // =========================================================================
+    let actReceiptCameraStream = null;
+    let actReceiptCameraClosing = false;
+
+    function closeActReceiptCamera() {
+      actReceiptCameraClosing = true;
+      if (actReceiptCameraStream) {
+        try {
+          actReceiptCameraStream.getTracks().forEach((t) => {
+            try { t.stop(); } catch (e) {}
+          });
+        } catch (e) {}
+        actReceiptCameraStream = null;
+      }
+      const overlay = document.getElementById('actReceiptCameraModal');
+      if (overlay) {
+        const vid = overlay.querySelector('video');
+        if (vid) {
+          try { vid.pause(); } catch (e) {}
+          try { vid.srcObject = null; } catch (e) {}
+        }
+        overlay.remove();
+      }
+    }
+
+    async function openActReceiptCamera() {
+      const triggerNativeCamera = () => {
+        const el = document.getElementById('cameraInput');
+        if (el) el.click();
+      };
+
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+        triggerNativeCamera();
+        return;
+      }
+
+      closeActReceiptCamera();
+      actReceiptCameraClosing = false;
+
+      const overlay = document.createElement('div');
+      overlay.id = 'actReceiptCameraModal';
+      overlay.className = 'fixed inset-0 z-[9999] bg-black flex flex-col select-none';
+      overlay.style.cssText = 'height:100dvh;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);';
+      overlay.innerHTML = `
+        <div class="flex items-center justify-between gap-2 px-4 py-3 bg-slate-950/90 border-b border-slate-800 shrink-0">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse shrink-0"></span>
+            <span class="text-sm font-bold text-white truncate">Scan Receipt</span>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <button type="button" id="actCamNativeFallbackBtn" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 transition">
+              Phone Camera
+            </button>
+            <button type="button" id="actCamCancelBtn" class="px-3 py-1.5 rounded-lg bg-red-950/80 hover:bg-red-900 text-red-200 text-xs font-bold border border-red-500/40 transition">
+              Cancel
+            </button>
+          </div>
+        </div>
+
+        <div class="relative flex-1 bg-black overflow-hidden flex items-center justify-center">
+          <video id="actReceiptCamVideo" autoplay playsinline muted class="w-full h-full object-cover"></video>
+          <div id="actReceiptCamStatus" class="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/90 text-slate-300 text-xs font-semibold gap-2 px-6 text-center">
+            <div class="animate-pulse">Starting rear camera...</div>
+          </div>
+          <!-- Receipt Framing Guide -->
+          <div class="pointer-events-none absolute inset-6 sm:inset-10 border-2 border-emerald-400/40 rounded-2xl"></div>
+        </div>
+
+        <div class="px-4 py-5 bg-slate-950/95 border-t border-slate-800 flex flex-col items-center gap-2 shrink-0">
+          <button type="button" id="actCamSnapBtn" disabled
+            class="w-16 h-16 rounded-full bg-white disabled:bg-slate-600 border-4 border-emerald-500 active:scale-95 transition flex items-center justify-center shadow-lg">
+            <span class="w-12 h-12 rounded-full bg-emerald-500/20 border-2 border-slate-900 block"></span>
+          </button>
+          <div class="text-[11px] text-slate-400 font-medium">Hold steady over receipt and tap to capture</div>
+        </div>
+      `;
+      document.body.appendChild(overlay);
+
+      const videoEl = overlay.querySelector('#actReceiptCamVideo');
+      const statusEl = overlay.querySelector('#actReceiptCamStatus');
+      const snapBtn = overlay.querySelector('#actCamSnapBtn');
+      const cancelBtn = overlay.querySelector('#actCamCancelBtn');
+      const nativeBtn = overlay.querySelector('#actCamNativeFallbackBtn');
+
+      cancelBtn.onclick = () => closeActReceiptCamera();
+      nativeBtn.onclick = () => {
+        closeActReceiptCamera();
+        triggerNativeCamera();
+      };
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 1920 },
+            height: { ideal: 1080 }
+          },
+          audio: false
+        });
+
+        if (actReceiptCameraClosing || !document.getElementById('actReceiptCameraModal')) {
+          stream.getTracks().forEach((t) => { try { t.stop(); } catch (e) {} });
+          return;
+        }
+
+        actReceiptCameraStream = stream;
+        videoEl.srcObject = stream;
+        await videoEl.play();
+
+        if (statusEl) statusEl.classList.add('hidden');
+        snapBtn.disabled = false;
+      } catch (err) {
+        closeActReceiptCamera();
+        showSimpleToast('Opening phone camera...', false);
+        triggerNativeCamera();
+        return;
+      }
+
+      snapBtn.onclick = async () => {
+        if (!videoEl || !videoEl.videoWidth || !videoEl.videoHeight) return;
+        snapBtn.disabled = true;
+
+        try {
+          const maxDim = 1600;
+          let w = videoEl.videoWidth;
+          let h = videoEl.videoHeight;
+          if (w > maxDim || h > maxDim) {
+            if (w >= h) { h = Math.round((h * maxDim) / w); w = maxDim; }
+            else { w = Math.round((w * maxDim) / h); h = maxDim; }
+          }
+
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          canvas.getContext('2d').drawImage(videoEl, 0, 0, w, h);
+
+          // Free camera stream & GPU memory BEFORE encoding / OCR
+          closeActReceiptCamera();
+
+          const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.84));
+          releaseCanvas(canvas);
+
+          if (!blob || !blob.size) {
+            showSimpleToast('Could not capture photo. Try again.', true);
+            return;
+          }
+
+          const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+          const file = new File([blob], `receipt-${stamp}.jpg`, { type: 'image/jpeg' });
+          await handleCrewReceiptFile(file);
+        } catch (capErr) {
+          closeActReceiptCamera();
+          showSimpleToast(`Camera capture error: ${capErr?.message || capErr}`, true);
+        }
+      };
     }
 
     function clearTargetedStatementLink() {
@@ -264,6 +426,15 @@
     async function handleCrewSingleFile(event) {
       const inputEl = event.target;
       const file = inputEl?.files?.[0];
+      try {
+        if (!file) return;
+        await handleCrewReceiptFile(file);
+      } finally {
+        try { if (inputEl) inputEl.value = ''; } catch (e) {}
+      }
+    }
+
+    async function handleCrewReceiptFile(file) {
       if (!file) return;
 
       if (currentRole !== 'admin') targetedStatementId = null;
@@ -294,8 +465,6 @@
         processed = await processFileToDataUrl(file);
       } catch (err) {
         processed = { ok: false, error: err?.message || 'Unexpected error reading file.' };
-      } finally {
-        try { inputEl.value = ''; } catch (e) {}
       }
 
       if (!processed || !processed.ok) {
@@ -344,6 +513,14 @@
       container.innerHTML = `<div class="p-6 text-center text-xs text-slate-400">Reading printed values via Gemini 4 Hydrogen...</div>`;
 
       const splitItems = await splitAndScanReceipts(processed);
+
+      // Release high-res sourceCanvas once OCR completes for single-receipt captures
+      // so mobile browsers (especially Motorola/Android Chrome) don't hold 10-20 MB
+      // of idle canvas memory while the user selects Job / Cost Code and submits.
+      if (splitItems.length <= 1 && processed?.sourceCanvas) {
+        releaseCanvas(processed.sourceCanvas);
+        processed.sourceCanvas = null;
+      }
 
       const knownSet = getKnownCardSet(state.cards);
       const activeEmpCard = activeCrewEmployeeId
@@ -2098,3 +2275,6 @@
       window.postLoadReceiptsCleanup(state);
       if (typeof renderAll === 'function') renderAll();
     }
+
+    window.openActReceiptCamera = openActReceiptCamera;
+    window.closeActReceiptCamera = closeActReceiptCamera;

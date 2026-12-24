@@ -706,7 +706,52 @@
       return 'unknown';
     }
 
-    function decodeBlobToCanvas(blob, maxDim = 2400) {
+    function isLowMemMobileDevice() {
+      try {
+        const ua = navigator.userAgent || '';
+        const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+        const lowRam = typeof navigator.deviceMemory === 'number' && navigator.deviceMemory <= 6;
+        return isMobile || lowRam;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    async function decodeBlobToCanvas(blob, maxDim = 2400) {
+      if (typeof createImageBitmap === 'function') {
+        const lowMem = isLowMemMobileDevice();
+        const isLargePhoto = (blob?.size || 0) > (lowMem ? 800 * 1024 : 1.5 * 1024 * 1024);
+        const attemptDecodeBitmap = async (opts) => {
+          const bmp = opts ? await createImageBitmap(blob, opts) : await createImageBitmap(blob);
+          try {
+            if (!bmp || !bmp.width || !bmp.height) {
+              throw new Error('Bitmap decoded with zero dimensions');
+            }
+            return scaleCanvasMax(bmp, maxDim);
+          } finally {
+            try { bmp.close(); } catch (e) {}
+          }
+        };
+
+        try {
+          if (isLargePhoto) {
+            // Pass only resizeWidth (omit resizeHeight) so Android Chrome preserves
+            // EXIF aspect ratio/orientation without stretching while slashing RAM usage.
+            return await attemptDecodeBitmap({
+              resizeWidth: Math.min(maxDim, lowMem ? 1600 : maxDim),
+              resizeQuality: 'high'
+            });
+          }
+          return await attemptDecodeBitmap(null);
+        } catch (bmpErr) {
+          if (isLargePhoto) {
+            try {
+              return await attemptDecodeBitmap(null);
+            } catch (bmpFallbackErr) {}
+          }
+        }
+      }
+
       return new Promise((resolve, reject) => {
         const objUrl = URL.createObjectURL(blob);
         const img = new Image();
@@ -911,14 +956,18 @@
         }
       }
 
+      const lowMem = isLowMemMobileDevice();
+      const masterMaxDim = lowMem ? 1600 : 2200;
+      const displayJpegQuality = lowMem ? 0.82 : 0.86;
+
       let masterCanvas = null;
       try {
-        masterCanvas = await decodeBlobToCanvas(workingBlob, 2200);
+        masterCanvas = await decodeBlobToCanvas(workingBlob, masterMaxDim);
       } catch (firstErr) {
         if (!triedHeicConvert) {
           try {
             const converted = await window.actConvertHeicToJpegBlob(file, 0.90);
-            masterCanvas = await decodeBlobToCanvas(converted, 2200);
+            masterCanvas = await decodeBlobToCanvas(converted, masterMaxDim);
           } catch (retryErr) {
             return { ok: false, error: `Image "${file.name}" could not be decoded as a valid photo.` };
           }
@@ -927,7 +976,7 @@
         }
       }
 
-      const displayDataUrl = masterCanvas.toDataURL('image/jpeg', 0.86);
+      const displayDataUrl = masterCanvas.toDataURL('image/jpeg', displayJpegQuality);
       const ocrCanvas = scaleCanvasMax(masterCanvas, 1024);
       const ocrBase64 = ocrCanvas.toDataURL('image/jpeg', 0.70).split(',')[1];
       releaseCanvas(ocrCanvas);
