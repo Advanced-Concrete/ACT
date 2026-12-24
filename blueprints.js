@@ -1938,9 +1938,10 @@
     const aspectRatio = unscaled.width / Math.max(1, unscaled.height);
     const isDenseSheet = aspectRatio >= 1.32 || unscaled.width >= 1800 || siblingCatalog.length >= 12;
 
-    const maxDim = isCoarseMobile ? 2800 : (isDenseSheet ? 3400 : 3000);
-    const renderScale = Math.min(2.6, maxDim / Math.max(unscaled.width, unscaled.height));
-    const vp = page.getViewport({ scale: Math.max(1, renderScale) });
+    const iosDevice = isIosMobileDevice();
+    const maxDim = iosDevice ? 2048 : (isCoarseMobile ? 2400 : (isDenseSheet ? 3400 : 3000));
+    const renderScale = Math.min(2.6, maxDim / Math.max(1, Math.max(unscaled.width, unscaled.height)));
+    const vp = page.getViewport({ scale: Math.max(0.35, renderScale) });
 
     const fullCanvas = document.createElement('canvas');
     fullCanvas.width = Math.floor(vp.width);
@@ -2130,11 +2131,12 @@ STRICT RULES:
     };
 
     try {
-      for (let i = 0; i < tiles.length; i += 2) {
-        const pair = tiles.slice(i, i + 2);
-        await Promise.all(pair.map((t) => scanSingleTile(t)));
-        if (i + 2 < tiles.length) {
-          await new Promise((r) => setTimeout(r, 350));
+      const batchSize = (iosDevice || isCoarseMobile) ? 1 : 2;
+      for (let i = 0; i < tiles.length; i += batchSize) {
+        const batch = tiles.slice(i, i + batchSize);
+        await Promise.all(batch.map((t) => scanSingleTile(t)));
+        if (i + batchSize < tiles.length) {
+          await new Promise((r) => setTimeout(r, 300));
         }
       }
     } finally {
@@ -2403,10 +2405,21 @@ STRICT RULES:
     map.set(key, value);
   }
 
+  function isIosMobileDevice() {
+    try {
+      const ua = navigator.userAgent || '';
+      const isIos = /iPhone|iPod|iPad/i.test(ua) ||
+        (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
+      return isIos;
+    } catch {
+      return false;
+    }
+  }
+
   function evictPdfMemoryCaches(keepDocId = null) {
     const mobile = isMobileBlueprintViewport();
-    const maxProxies = mobile ? 3 : 6;
-    const maxBlobs = mobile ? 4 : 8;
+    const maxProxies = mobile ? 2 : 6;
+    const maxBlobs = mobile ? 2 : 8;
     const activeId = keepDocId || bpState.activeDoc?.docId || null;
 
     while (bpState.pdfProxies.size > maxProxies) {
@@ -2548,7 +2561,14 @@ STRICT RULES:
         prefetchAdjacentSheets();
       }).catch(() => {});
       if (isAppOnline()) {
-        scanActivePageForCallouts({ isManualRescan: false }).catch(() => {});
+        const openedDocId = meta.docId;
+        const openedPageNum = bpState.activePage;
+        const delayMs = isMobileBlueprintViewport() ? 350 : 0;
+        setTimeout(() => {
+          if (!bpState.isOpen) return;
+          if (bpState.activeDoc?.docId !== openedDocId || bpState.activePage !== openedPageNum) return;
+          scanActivePageForCallouts({ isManualRescan: false }).catch(() => {});
+        }, delayMs);
       }
     }
   }
@@ -2596,9 +2616,10 @@ STRICT RULES:
     else applyStageTransform();
 
     const mobile = isMobileBlueprintViewport();
-    const dpr = Math.min(window.devicePixelRatio || 1, mobile ? 1.5 : 2);
-    const maxSide = mobile ? 2048 : 3072;
-    const maxPixels = mobile ? 4200000 : 9500000;
+    const iosPhone = isIosMobileDevice() && mobile;
+    const dpr = Math.min(window.devicePixelRatio || 1, iosPhone ? 1.35 : (mobile ? 1.5 : 2));
+    const maxSide = iosPhone ? 1600 : (mobile ? 2048 : 3072);
+    const maxPixels = iosPhone ? 2600000 : (mobile ? 4200000 : 9500000);
     const sideCapScale = maxSide / Math.max(1, Math.max(bpState.stageW, bpState.stageH));
     const pixelCapScale = Math.sqrt(maxPixels / Math.max(1, bpState.stageW * bpState.stageH));
     const targetScale = Math.min(
@@ -2606,7 +2627,7 @@ STRICT RULES:
       sideCapScale,
       pixelCapScale
     );
-    const vp = page.getViewport({ scale: Math.max(0.75, targetScale) });
+    const vp = page.getViewport({ scale: Math.max(0.25, targetScale) });
 
     baseCanvas.width = Math.max(1, Math.floor(vp.width));
     baseCanvas.height = Math.max(1, Math.floor(vp.height));
@@ -2682,9 +2703,10 @@ STRICT RULES:
     const cropH = bottomStage - topStage;
     if (cropW <= 10 || cropH <= 10) return;
 
-    const dpr = Math.min(window.devicePixelRatio || 1, mobile ? 1.75 : 2);
-    const maxSide = mobile ? 2400 : 3600;
-    const maxPixels = mobile ? 5000000 : 12000000;
+    const iosPhone = isIosMobileDevice() && mobile;
+    const dpr = Math.min(window.devicePixelRatio || 1, iosPhone ? 1.5 : (mobile ? 1.75 : 2));
+    const maxSide = iosPhone ? 1800 : (mobile ? 2400 : 3600);
+    const maxPixels = iosPhone ? 3000000 : (mobile ? 5000000 : 12000000);
     const effScale = Math.min(
       bpState.zoom * dpr * bpState.qualityMultiplier,
       maxSide / Math.max(cropW, cropH),
