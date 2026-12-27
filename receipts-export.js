@@ -247,6 +247,9 @@
       let grossCharges = 0; // Positive sum of debits/charges
       let totalRefunds = 0; // Negative sum of refunds/credits
       let netTotal = 0;
+      let grossCents = 0;
+      let refundCents = 0;
+      let netCents = 0;
       let withPhotos = 0;
       const stageCounts = { matched: 0, unlinked_ready: 0, linked_missing: 0, missing: 0, unmatched_image: 0 };
       const byEmployee = new Map();
@@ -254,28 +257,39 @@
 
       for (const e of entries) {
         const amt = e.amtNum || 0;
-        if (amt >= 0) grossCharges += amt;
-        else totalRefunds += amt;
-        netTotal += amt;
+        const cents = Math.round(amt * 100);
+        if (cents >= 0) grossCents += cents;
+        else refundCents += cents;
+        netCents += cents;
         if (e.line.receipt_image) withPhotos++;
         stageCounts[e.adminStage] = (stageCounts[e.adminStage] || 0) + 1;
 
         const empKey = e.emp
           ? `${e.emp.full_name} (.... ${e.fields.last4 || '----'})`
           : (e.fields.last4 ? `Unassigned Card (.... ${e.fields.last4})` : 'No Card Assigned');
-        const empStat = byEmployee.get(empKey) || { count: 0, total: 0 };
+        const empStat = byEmployee.get(empKey) || { count: 0, totalCents: 0, total: 0 };
         empStat.count++;
-        empStat.total += amt;
+        empStat.totalCents += cents;
+        empStat.total = empStat.totalCents / 100;
         byEmployee.set(empKey, empStat);
 
         const jobKey = e.job ? e.job.name : 'Unassigned Job';
-        const jobStat = byJob.get(jobKey) || { count: 0, total: 0 };
+        const jobStat = byJob.get(jobKey) || { count: 0, totalCents: 0, total: 0 };
         jobStat.count++;
-        jobStat.total += amt;
+        jobStat.totalCents += cents;
+        jobStat.total = jobStat.totalCents / 100;
         byJob.set(jobKey, jobStat);
       }
 
-      return { grossCharges, totalRefunds, netTotal, withPhotos, stageCounts, byEmployee, byJob };
+      return {
+        grossCharges: grossCents / 100,
+        totalRefunds: refundCents / 100,
+        netTotal: netCents / 100,
+        withPhotos,
+        stageCounts,
+        byEmployee,
+        byJob
+      };
     }
 
     function computeMonthMissingPreview(statementMonth) {
@@ -307,10 +321,12 @@
           employeeId: empId,
           name: emp ? emp.full_name : empId,
           count: 0,
+          totalCents: 0,
           total: 0
         };
         stat.count++;
-        stat.total += Number(l.amount || 0);
+        stat.totalCents += Math.round(Number(l.amount || 0) * 100);
+        stat.total = stat.totalCents / 100;
         byEmp.set(empId, stat);
       }
 
@@ -337,11 +353,11 @@
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      setTimeout(() => URL.revokeObjectURL(url), 15000);
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
     }
 
     // =========================================================================
-    // 2. SAGE 300 CRE CSV BUILDER (CLEAN COLUMNS + OPTIONAL Equipment_Number)
+    // 2. SAGE 300 CRE CSV BUILDER (CLEAN COLUMNS + FORMULA INJECTION PROTECTION)
     // =========================================================================
     function buildSageCsvText(entries) {
       const headers = [
@@ -359,7 +375,12 @@
         'Statement_Month'
       ];
 
-      const csvText = (val) => `"${String(val ?? '').replace(/[\r\n]+/g, ' ').trim().replace(/"/g, '""')}"`;
+      const csvText = (val) => {
+        let s = String(val ?? '').replace(/[\r\n]+/g, ' ').trim();
+        // Neutralize Excel / spreadsheet formula injection (=, +, -, @, tab) on text cells
+        if (/^[=+\-@\t]/.test(s)) s = `'${s}`;
+        return `"${s.replace(/"/g, '""')}"`;
+      };
 
       const rows = entries.map(e => [
         csvText(e.fields.date || 'MISSING'),
@@ -376,7 +397,7 @@
         csvText(e.statementMonth || '')
       ].join(','));
 
-      return [headers.join(','), ...rows].join('\n');
+      return '\uFEFF' + [headers.join(','), ...rows].join('\r\n');
     }
 
     function exportReconciledCsv() {
@@ -415,7 +436,19 @@
 
     async function rasterizeImageUrlToJpegBytes(imgSrc) {
       return new Promise((resolve, reject) => {
+        let settled = false;
+        const done = (fn, val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          fn(val);
+        };
         const img = new Image();
+        const timer = setTimeout(() => {
+          img.onload = null;
+          img.onerror = null;
+          done(reject, new Error('Image load timed out'));
+        }, 25000);
         img.crossOrigin = 'anonymous';
         img.onload = () => {
           try {
@@ -423,15 +456,19 @@
             const c = isTall ? scaleCanvasBounds(img, 1400, 4200) : scaleCanvasMax(img, 1600);
             c.toBlob(async blob => {
               safeReleaseExportCanvas(c);
-              if (!blob) return reject(new Error('Canvas JPEG encode returned empty blob'));
-              const buf = await blob.arrayBuffer();
-              resolve({ bytes: new Uint8Array(buf), format: 'jpg' });
+              if (!blob) return done(reject, new Error('Canvas JPEG encode returned empty blob'));
+              try {
+                const buf = await blob.arrayBuffer();
+                done(resolve, { bytes: new Uint8Array(buf), format: 'jpg' });
+              } catch (blobErr) {
+                done(reject, blobErr);
+              }
             }, 'image/jpeg', 0.84);
           } catch (err) {
-            reject(err);
+            done(reject, err);
           }
         };
-        img.onerror = () => reject(new Error('Image element could not load URL'));
+        img.onerror = () => done(reject, new Error('Image element could not load URL'));
         img.src = imgSrc;
       });
     }
@@ -1032,7 +1069,7 @@
       document.getElementById('btnProceedZipConfirm').onclick = async () => {
         if (typeof closeModal === 'function') closeModal();
         else modal.classList.add('hidden');
-        await runMonthlyAuditZipExport(period, scope, isMonth && !existingCloseout);
+        await runMonthlyAuditZipExport(period, scope, isMonth && scope === 'all' && !existingCloseout);
       };
     }
 
@@ -1057,8 +1094,8 @@
 
         setExportProgressUi('Packing Audit ZIP binder (CSV + Searchable PDF + JPEGs)...', true);
         const zip = new JSZipLib();
-        zip.file(`01_Sage_Reconciled_${tag}.csv`, buildSageCsvText(entries));
-        zip.file(`02_Searchable_Receipt_Binder_${tag}.pdf`, pdfBytes);
+        zip.file(`01_Sage_Reconciled_${tag}.csv`, buildSageCsvText(entries), { compression: 'DEFLATE' });
+        zip.file(`02_Searchable_Receipt_Binder_${tag}.pdf`, pdfBytes, { compression: 'STORE' });
 
         const imgFolder = zip.folder('receipts');
         let packedImgs = 0;
@@ -1069,11 +1106,12 @@
           const fileName = imgData.format === 'png'
             ? e.archiveFileName.replace(/\.jpg$/i, '.png')
             : e.archiveFileName;
-          imgFolder.file(fileName, imgData.bytes);
+          imgFolder.file(fileName, imgData.bytes, { compression: 'STORE' });
           packedImgs++;
         }
 
-        const zipBlob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 5 } });
+        const zipBlob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
+        imageCache.clear();
         triggerBlobDownload(zipBlob, `ACT_Audit_Binder_${tag}.zip`);
 
         if (shouldCloseoutMonth) {
@@ -1106,9 +1144,9 @@
         : [];
       window.renderReceiptsExportControls();
       if (unloaded.includes(selectedExportPeriod) && typeof window.loadArchivedStatementMonth === 'function') {
-        setExportProgress(`Loading archived ${formatExportPeriodDisplay(selectedExportPeriod)} records...`);
+        setExportProgressUi(`Loading archived ${formatExportPeriodDisplay(selectedExportPeriod)} records...`, true);
         window.loadArchivedStatementMonth(selectedExportPeriod).finally(() => {
-          setExportProgress('');
+          setExportProgressUi('', false);
           window.renderReceiptsExportControls();
         });
       }
@@ -1142,7 +1180,7 @@
       if (topCountEl) topCountEl.textContent = entries.length;
 
       const periodOpts = `<option value="ALL" ${selectedExportPeriod === 'ALL' ? 'selected' : ''}>All Statement Months (${(state.statementLines || []).length} total)</option>` +
-        periods.map(p => `<option value="${p.value}" ${selectedExportPeriod === p.value ? 'selected' : ''}>${escCoreHtml(p.label)}</option>`).join('');
+        periods.map(p => `<option value="${escCoreHtml(p.value)}" ${selectedExportPeriod === p.value ? 'selected' : ''}>${escCoreHtml(p.label)}</option>`).join('');
 
       panel.innerHTML = `
         <div class="flex flex-wrap items-center justify-between gap-2">

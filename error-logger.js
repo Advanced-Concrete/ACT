@@ -13,9 +13,11 @@
   const QUEUE_KEY = 'act_pending_error_logs_v1';
   const MAX_QUEUE = 30;
   const DEDUPE_MS = 5000;
+  const MAX_LOGS_PER_MIN = 20;
 
-  let lastSig = '';
-  let lastTime = 0;
+  const recentSigs = new Map();
+  let minuteWindowStart = 0;
+  let minuteWindowCount = 0;
   let isFlushing = false;
   let bootPollCount = 0;
 
@@ -187,6 +189,20 @@
         const sentIds = new Set(snapshot.map((entry) => entry._qid).filter(Boolean));
         const remaining = readQueue().filter((entry) => entry._qid && !sentIds.has(entry._qid));
         writeQueue(remaining);
+      } else if (rows.length > 1) {
+        // Isolate any single malformed row so it doesn't poison the rest of the queue
+        const handledIds = new Set();
+        for (let i = 0; i < rows.length; i++) {
+          const singleRes = await sb.from(TABLE_NAME).insert(rows[i]);
+          const code = String(singleRes?.error?.code || '');
+          if (!singleRes.error || code.startsWith('22') || code.startsWith('23')) {
+            if (snapshot[i]._qid) handledIds.add(snapshot[i]._qid);
+          }
+        }
+        if (handledIds.size > 0) {
+          const remaining = readQueue().filter((entry) => entry._qid && !handledIds.has(entry._qid));
+          writeQueue(remaining);
+        }
       }
     } catch {
       // Retry on next online event or app boot
@@ -205,12 +221,23 @@
       const { message, stack } = extractErrorDetails(err);
       const cleanMessage = String(message || 'Unknown error').slice(0, 500);
 
-      // Dedupe tight error loops
+      // Dedupe tight error loops (including alternating A/B loops) + per-minute ceiling
       const sig = `${mod}|${act}|${cleanMessage}`;
       const now = Date.now();
-      if (sig === lastSig && now - lastTime < DEDUPE_MS) return;
-      lastSig = sig;
-      lastTime = now;
+      const prevAt = recentSigs.get(sig) || 0;
+      if (now - prevAt < DEDUPE_MS) return;
+      if (now - minuteWindowStart > 60000) {
+        minuteWindowStart = now;
+        minuteWindowCount = 0;
+      }
+      if (minuteWindowCount >= MAX_LOGS_PER_MIN) return;
+      minuteWindowCount += 1;
+      recentSigs.set(sig, now);
+      if (recentSigs.size > 25) {
+        for (const [k, ts] of recentSigs) {
+          if (now - ts >= DEDUPE_MS) recentSigs.delete(k);
+        }
+      }
 
       const userCtx = getActiveUserContext();
       const payload = {

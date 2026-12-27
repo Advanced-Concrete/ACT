@@ -253,7 +253,8 @@
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   // =========================================================================
@@ -454,6 +455,7 @@
       type,
       key: key || '',
       payload,
+      attempts: 0,
       queuedAt: new Date().toISOString()
     });
     writeMeasureQueue(ops);
@@ -521,33 +523,61 @@
 
     measureQueueFlushInFlight = true;
     const succeededIds = new Set();
+    const droppedPoisonIds = new Set();
+    const attemptUpdates = new Map();
+    const MAX_QUEUE_ATTEMPTS = 8;
+
     try {
       for (const op of snapshot) {
+        const nextAttempts = (Number(op.attempts) || 0) + 1;
         try {
+          let failed = false;
+          let errCode = '';
           if (op.type === 'upsert_scale' && op.payload) {
             const { data: rpcRes, error } = await sb.rpc('act_upsert_blueprint_page_scale', {
               p_session_token: token,
               p_row: op.payload
             });
-            if (error || (rpcRes && rpcRes.ok === false)) continue;
-            succeededIds.add(op.opId);
+            if (error || (rpcRes && rpcRes.ok === false)) {
+              failed = true;
+              errCode = String(error?.code || rpcRes?.code || '');
+            } else {
+              succeededIds.add(op.opId);
+            }
           } else if (op.type === 'upsert_measurements' && Array.isArray(op.payload) && op.payload.length) {
             const { data: rpcRes, error } = await sb.rpc('act_upsert_blueprint_measurements', {
               p_session_token: token,
               p_rows: op.payload
             });
-            if (error || (rpcRes && rpcRes.ok === false)) continue;
-            succeededIds.add(op.opId);
+            if (error || (rpcRes && rpcRes.ok === false)) {
+              failed = true;
+              errCode = String(error?.code || rpcRes?.code || '');
+            } else {
+              succeededIds.add(op.opId);
+            }
           } else if (op.type === 'delete_measurements' && op.payload && Array.isArray(op.payload.ids) && op.payload.ids.length) {
             const { data: rpcRes, error } = await sb.rpc('act_delete_blueprint_measurements', {
               p_session_token: token,
               p_ids: op.payload.ids,
               p_user_id: op.payload.userId || getCurrentUserId()
             });
-            if (error || (rpcRes && rpcRes.ok === false)) continue;
-            succeededIds.add(op.opId);
+            if (error || (rpcRes && rpcRes.ok === false)) {
+              failed = true;
+              errCode = String(error?.code || rpcRes?.code || '');
+            } else {
+              succeededIds.add(op.opId);
+            }
           } else {
             succeededIds.add(op.opId);
+          }
+
+          if (failed) {
+            const isPermanentSql = /^(22|23|42)/.test(errCode);
+            if (isPermanentSql || nextAttempts >= MAX_QUEUE_ATTEMPTS) {
+              droppedPoisonIds.add(op.opId);
+            } else {
+              attemptUpdates.set(op.opId, nextAttempts);
+            }
           }
         } catch {
           // Stop early on network drop; remaining ops stay queued
@@ -555,11 +585,13 @@
         }
       }
 
-      if (succeededIds.size > 0) {
+      if (succeededIds.size > 0 || droppedPoisonIds.size > 0 || attemptUpdates.size > 0) {
         const latest = readMeasureQueue();
-        const remaining = latest.filter((op) => !succeededIds.has(op.opId));
+        const remaining = latest
+          .filter((op) => !succeededIds.has(op.opId) && !droppedPoisonIds.has(op.opId))
+          .map((op) => (attemptUpdates.has(op.opId) ? { ...op, attempts: attemptUpdates.get(op.opId) } : op));
         writeMeasureQueue(remaining);
-        if (showToast) {
+        if (showToast && succeededIds.size > 0) {
           toast(
             succeededIds.size === 1
               ? 'Synced 1 queued blueprint update!'
@@ -1193,6 +1225,9 @@
         z-index: 88;
         width: 244px;
         max-width: calc(100vw - 16px);
+        max-height: calc(100vh - 96px);
+        max-height: calc(100dvh - 96px);
+        overflow-y: auto;
         padding: 6px;
         border-radius: 10px;
         background-color: #0f172a;
@@ -1330,7 +1365,9 @@
       }
       body.bp-focus-fullscreen #viewBlueprints {
         top: 0 !important;
+        height: 100vh !important;
         height: 100dvh !important;
+        max-height: 100vh !important;
         max-height: 100dvh !important;
       }
       body.bp-focus-fullscreen .bp-fs-chrome {
@@ -1445,6 +1482,7 @@
           border-radius: 6px !important;
         }
         #bpMeasureTotalsWrap .bp-totals-scroll {
+          max-height: 46vh !important;
           max-height: 46dvh !important;
         }
         #bpMeasureTopBanner {
@@ -1650,9 +1688,15 @@
       const s = getViewerState();
       if (!s || mState.calPoints.length < 2) return;
 
-      const feetVal = parseFloat(document.getElementById('bpCalFeetInput').value || '0');
-      const inchesVal = parseFloat(document.getElementById('bpCalInchesInput').value || '0');
-      const totalFeet = (isNaN(feetVal) ? 0 : feetVal) + (isNaN(inchesVal) ? 0 : inchesVal) / 12;
+      const rawFeet = String(document.getElementById('bpCalFeetInput').value || '').trim();
+      const rawInches = String(document.getElementById('bpCalInchesInput').value || '').trim();
+      const feetVal = rawFeet === '' ? 0 : parseFloat(rawFeet);
+      const inchesVal = rawInches === '' ? 0 : parseFloat(rawInches);
+      if (!isFinite(feetVal) || !isFinite(inchesVal) || feetVal < 0 || inchesVal < 0) {
+        toast('Feet and inches must be non-negative numbers.', 'warning');
+        return;
+      }
+      const totalFeet = feetVal + inchesVal / 12;
       if (totalFeet <= 0) {
         toast('Enter a length greater than 0.', 'warning');
         return;
@@ -1662,8 +1706,8 @@
       const dxPx = (p2.x - p1.x) * (s.stageW || 1);
       const dyPx = (p2.y - p1.y) * (s.stageH || 1);
       const distPx = Math.hypot(dxPx, dyPx);
-      if (distPx < 4) {
-        toast('Those two points are too close together. Pick across a longer dimension.', 'warning');
+      if (distPx < 12) {
+        toast('Those two points are too close together. Pick across a longer printed dimension for accurate scale.', 'warning');
         return;
       }
 
@@ -1754,8 +1798,9 @@
         </div>
       `;
     } else {
-      const paperWIn = (s.stageW / 72).toFixed(1);
-      const paperHIn = (s.stageH / 72).toFixed(1);
+      const userUnit = Math.max(0.01, Number(s.pageUserUnit) || 1);
+      const paperWIn = ((s.stageW * userUnit) / 72).toFixed(1);
+      const paperHIn = ((s.stageH * userUnit) / 72).toFixed(1);
       const renderButtons = (list) =>
         list
           .map(
@@ -1812,8 +1857,9 @@
         const ftPerIn = parseFloat(btn.getAttribute('data-preset-ftperin'));
         const cur = getViewerState();
         if (!cur || !isFinite(ftPerIn)) return;
-        const widthFt = (cur.stageW / 72) * ftPerIn;
-        const heightFt = (cur.stageH / 72) * ftPerIn;
+        const userUnit = Math.max(0.01, Number(cur.pageUserUnit) || 1);
+        const widthFt = ((cur.stageW * userUnit) / 72) * ftPerIn;
+        const heightFt = ((cur.stageH * userUnit) / 72) * ftPerIn;
         const saved = await saveScaleForActivePage({
           scaleLabel: label,
           mode: 'preset',
@@ -1838,6 +1884,85 @@
   function getActiveShape() {
     if (!mState.activeShapeId) return null;
     return mState.shapes.find((sh) => sh.id === mState.activeShapeId) || null;
+  }
+
+  function startWindowVertexDrag(pointerId, meta, startClientX, startClientY, origX, origY) {
+    if (mState.draggingHandle && typeof mState.draggingHandle.cleanup === 'function') {
+      mState.draggingHandle.cleanup();
+    }
+    const cur = getViewerState();
+    const drag = {
+      pointerId,
+      meta,
+      startClientX,
+      startClientY,
+      origX,
+      origY,
+      zoom: cur?.zoom || 1,
+      stageW: cur?.stageW || 1,
+      stageH: cur?.stageH || 1,
+      moved: false,
+      cleanup: null
+    };
+
+    const onMove = (ev) => {
+      if (mState.draggingHandle !== drag || ev.pointerId !== drag.pointerId) return;
+      ev.stopPropagation();
+      const dxScreen = ev.clientX - drag.startClientX;
+      const dyScreen = ev.clientY - drag.startClientY;
+
+      if (!drag.moved) {
+        if (Math.hypot(dxScreen, dyScreen) <= 6) return;
+        drag.moved = true;
+      }
+
+      const nextX = Math.max(0, Math.min(1, drag.origX + dxScreen / (drag.zoom * drag.stageW)));
+      const nextY = Math.max(0, Math.min(1, drag.origY + dyScreen / (drag.zoom * drag.stageH)));
+
+      if (drag.meta.kind === 'cal') {
+        if (mState.calPoints[drag.meta.idx]) {
+          mState.calPoints[drag.meta.idx] = { x: nextX, y: nextY };
+        }
+      } else {
+        const shape = mState.shapes.find((sh) => sh.id === drag.meta.shapeId);
+        if (shape && shape.points[drag.meta.idx]) {
+          shape.points[drag.meta.idx] = { x: nextX, y: nextY };
+        }
+      }
+      renderOverlayGraphics();
+      renderTopTotalsDropdown();
+      renderDock();
+    };
+
+    const finishDrag = (ev) => {
+      if (mState.draggingHandle !== drag) return;
+      if (ev && ev.pointerId !== undefined && ev.pointerId !== drag.pointerId) return;
+      if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+      cleanup();
+      mState.draggingHandle = null;
+
+      if (drag.moved && drag.meta.kind === 'shape') {
+        const shape = mState.shapes.find((sh) => sh.id === drag.meta.shapeId);
+        if (shape && shape.saved) {
+          saveShapesToSupabase([shape], { silent: true });
+        }
+      }
+      renderOverlayGraphics();
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', finishDrag, true);
+      window.removeEventListener('pointercancel', finishDrag, true);
+      window.removeEventListener('blur', finishDrag);
+    };
+
+    drag.cleanup = cleanup;
+    mState.draggingHandle = drag;
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', finishDrag, true);
+    window.addEventListener('pointercancel', finishDrag, true);
+    window.addEventListener('blur', finishDrag);
   }
 
   function renderOverlayGraphics() {
@@ -1886,6 +2011,16 @@
       if (meta.isCloseTarget) classes.push('is-close-target');
       if (meta.isDimmed) classes.push('is-dimmed');
       if (meta.isHighlighted) classes.push('is-highlighted');
+      const activeDrag = mState.draggingHandle;
+      if (
+        activeDrag &&
+        activeDrag.moved &&
+        activeDrag.meta.kind === meta.kind &&
+        activeDrag.meta.idx === meta.idx &&
+        activeDrag.meta.shapeId === meta.shapeId
+      ) {
+        classes.push('is-dragging');
+      }
       h.className = classes.join(' ');
       h.style.left = `${(nx * 100).toFixed(4)}%`;
       h.style.top = `${(ny * 100).toFixed(4)}%`;
@@ -1912,71 +2047,9 @@
       h.addEventListener('pointerdown', (e) => {
         e.stopPropagation();
         e.preventDefault();
-        h.setPointerCapture(e.pointerId);
-        const cur = getViewerState();
-        mState.draggingHandle = {
-          pointerId: e.pointerId,
-          el: h,
-          meta,
-          startClientX: e.clientX,
-          startClientY: e.clientY,
-          origX: nx,
-          origY: ny,
-          zoom: cur?.zoom || 1,
-          stageW: cur?.stageW || 1,
-          stageH: cur?.stageH || 1,
-          moved: false
-        };
+        startWindowVertexDrag(e.pointerId, meta, e.clientX, e.clientY, nx, ny);
       });
 
-      h.addEventListener('pointermove', (e) => {
-        const d = mState.draggingHandle;
-        if (!d || d.pointerId !== e.pointerId) return;
-        e.stopPropagation();
-        const dxScreen = e.clientX - d.startClientX;
-        const dyScreen = e.clientY - d.startClientY;
-
-        if (!d.moved) {
-          if (Math.hypot(dxScreen, dyScreen) <= 6) return;
-          d.moved = true;
-          d.el.classList.add('is-dragging');
-        }
-
-        const nextX = Math.max(0, Math.min(1, d.origX + dxScreen / (d.zoom * d.stageW)));
-        const nextY = Math.max(0, Math.min(1, d.origY + dyScreen / (d.zoom * d.stageH)));
-
-        if (d.meta.kind === 'cal') {
-          if (mState.calPoints[d.meta.idx]) {
-            mState.calPoints[d.meta.idx] = { x: nextX, y: nextY };
-          }
-        } else {
-          const shape = mState.shapes.find((sh) => sh.id === d.meta.shapeId);
-          if (shape && shape.points[d.meta.idx]) {
-            shape.points[d.meta.idx] = { x: nextX, y: nextY };
-          }
-        }
-        renderOverlayGraphics();
-        renderTopTotalsDropdown();
-        renderDock();
-      });
-
-      const finishDrag = (e) => {
-        const d = mState.draggingHandle;
-        if (!d || d.pointerId !== e.pointerId) return;
-        e.stopPropagation();
-        d.el.classList.remove('is-dragging');
-
-        if (d.moved && d.meta.kind === 'shape') {
-          const shape = mState.shapes.find((sh) => sh.id === d.meta.shapeId);
-          if (shape && shape.saved) {
-            saveShapesToSupabase([shape], { silent: true });
-          }
-        }
-        mState.draggingHandle = null;
-      };
-
-      h.addEventListener('pointerup', finishDrag);
-      h.addEventListener('pointercancel', finishDrag);
       htmlLayer.appendChild(h);
     };
 
@@ -2915,6 +2988,21 @@
 
     viewport.addEventListener('pointerup', (e) => handleEnd(e, false));
     viewport.addEventListener('pointercancel', (e) => handleEnd(e, true));
+    viewport.addEventListener('lostpointercapture', (e) => handleEnd(e, true));
+
+    const resetStuckMeasurePointers = () => {
+      mState.activePointerIds.clear();
+      mState.tapCandidate = null;
+      mState.multiTouchSeen = false;
+      if (mState.draggingHandle && typeof mState.draggingHandle.cleanup === 'function') {
+        mState.draggingHandle.cleanup();
+        mState.draggingHandle = null;
+      }
+    };
+    window.addEventListener('blur', resetStuckMeasurePointers);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') resetStuckMeasurePointers();
+    });
   }
 
   function onCanvasTap(clientX, clientY) {
@@ -3036,6 +3124,10 @@
     }
     mState.active = next;
     if (!next) {
+      if (mState.draggingHandle && typeof mState.draggingHandle.cleanup === 'function') {
+        mState.draggingHandle.cleanup();
+        mState.draggingHandle = null;
+      }
       mState.calPoints = [];
       mState.selectedShapeId = null;
       mState.totalsDropdownOpen = false;
@@ -3090,6 +3182,11 @@
     },
     onViewerClosed() {
       closeToolsPopover();
+      if (mState.draggingHandle && typeof mState.draggingHandle.cleanup === 'function') {
+        mState.draggingHandle.cleanup();
+        mState.draggingHandle = null;
+      }
+      mState.activePointerIds.clear();
       mState.currentUserPageKey = '';
       mState.shapes = [];
       mState.activeShapeId = null;
@@ -3099,6 +3196,17 @@
       syncToolbarEmptyState();
     }
   };
+
+  window.addEventListener('act:logout', () => {
+    try { window.ACTBlueprintMeasure?.onViewerClosed?.(); } catch {}
+    mState.savedCache = {};
+    mState.scaleCache = {};
+    mState.pageScale = null;
+    mState.currentDocKey = '';
+    mState.currentUserPageKey = '';
+    try { localStorage.removeItem(LOCAL_MEASURES_CACHE_KEY); } catch {}
+    try { localStorage.removeItem(LOCAL_MEASURE_QUEUE_KEY); } catch {}
+  });
 
   window.addEventListener('online', () => {
     flushBlueprintMeasureQueue(true);

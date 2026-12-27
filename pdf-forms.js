@@ -269,10 +269,13 @@ function showFormsSubView(subView) {
 
 function extractFormsStoragePath(publicUrl) {
   if (!publicUrl || typeof publicUrl !== 'string') return null;
-  const marker = '/storage/v1/object/public/forms/';
-  const idx = publicUrl.indexOf(marker);
-  if (idx === -1) return null;
-  return decodeURIComponent(publicUrl.slice(idx + marker.length).split('?')[0]);
+  const m = publicUrl.match(/\/storage\/v1\/object\/(?:public|sign|authenticated)\/forms\/([^?#]+)/i);
+  if (!m || !m[1]) return null;
+  try {
+    return decodeURIComponent(m[1]);
+  } catch {
+    return m[1];
+  }
 }
 
 function escapeFormHtml(str) {
@@ -280,7 +283,8 @@ function escapeFormHtml(str) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 // =========================================================================
@@ -1205,14 +1209,27 @@ function getTextareaMetrics(f) {
 }
 
 function sanitizeForPdfWinAnsi(raw) {
-  return String(raw || '')
+  let s = String(raw || '');
+  try {
+    if (typeof s.normalize === 'function') s = s.normalize('NFC');
+  } catch {}
+  return s
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
-    .replace(/[\u2018\u2019\u201A\u201B]/g, "'")
-    .replace(/[\u201C\u201D\u201E\u201F]/g, '"')
-    .replace(/[\u2013\u2014]/g, '-')
+    .replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+    .replace(/[\u2013\u2014\u2212]/g, '-')
     .replace(/\u2026/g, '...')
     .replace(/\u2022/g, '-')
+    .replace(/\u00BC/g, '1/4')
+    .replace(/\u00BD/g, '1/2')
+    .replace(/\u00BE/g, '3/4')
+    .replace(/\u215B/g, '1/8')
+    .replace(/\u215C/g, '3/8')
+    .replace(/\u215D/g, '5/8')
+    .replace(/\u215E/g, '7/8')
+    .replace(/\u00D7/g, 'x')
+    .replace(/\u00B0/g, ' deg')
     .replace(/\u00A0/g, ' ')
     .replace(/\t/g, '  ')
     .replace(/[^\x0A\x20-\x7E\xA0-\xFF]/g, '');
@@ -1287,6 +1304,9 @@ function autoFitWrappedLines(rawText, font, baseFontSize, maxWidth, maxLines) {
 // =========================================================================
 function resetTemplateBuilder() {
   editingTemplateId = null;
+  if (builderPdfDoc) {
+    try { builderPdfDoc.destroy?.(); } catch {}
+  }
   builderPdfDoc = null;
   builderPdfBytes = null;
   builderPdfDataUrl = null;
@@ -1305,7 +1325,9 @@ function resetTemplateBuilder() {
   const canvas = document.getElementById('pdfBuilderCanvas');
   if (canvas) {
     const ctx = canvas.getContext('2d');
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+    canvas.width = 0;
+    canvas.height = 0;
   }
   applyBuilderZoomStyle();
   renderBuilderPinsAndList();
@@ -1342,7 +1364,10 @@ async function openEditFormTemplate(templateId) {
       return r.arrayBuffer();
     });
     if (window.pdfjsLib) {
-      builderPdfDoc = await window.pdfjsLib.getDocument({ data: builderPdfBytes.slice(0) }).promise;
+      if (builderPdfDoc) {
+        try { await builderPdfDoc.destroy?.(); } catch {}
+      }
+      builderPdfDoc = await window.pdfjsLib.getDocument({ data: builderPdfBytes.slice(0), isEvalSupported: false }).promise;
       builderTotalPages = builderPdfDoc.numPages;
       builderCurrentPage = 1;
       await renderBuilderPdfPage(1);
@@ -1373,7 +1398,10 @@ async function handleAdminTemplatePdfUpload(event) {
   });
 
   if (window.pdfjsLib) {
-    builderPdfDoc = await window.pdfjsLib.getDocument({ data: builderPdfBytes.slice(0) }).promise;
+    if (builderPdfDoc) {
+      try { await builderPdfDoc.destroy?.(); } catch {}
+    }
+    builderPdfDoc = await window.pdfjsLib.getDocument({ data: builderPdfBytes.slice(0), isEvalSupported: false }).promise;
     builderTotalPages = builderPdfDoc.numPages;
     builderCurrentPage = 1;
     builderFields = [];
@@ -1574,16 +1602,18 @@ function renderBuilderPinsOnly() {
   if (!overlay) return;
   const pageFields = builderFields.filter(f => f.page === builderCurrentPage);
   const fontPx = Math.max(9, Math.round(10.5 * (builderZoom || 1)));
+  const escJs = (v) => (typeof escCoreJsArg === 'function' ? escCoreJsArg(v) : escapeFormHtml(v));
 
   overlay.innerHTML = pageFields.map(f => {
     const globalIdx = builderFields.indexOf(f) + 1;
-    const safeLabel = (f.label || `Field ${globalIdx}`).replace(/"/g, '&quot;');
+    const safeLabel = escapeFormHtml(f.label || `Field ${globalIdx}`);
+    const safeFid = escJs(f.id);
 
     if (f.type === 'signature') {
       return `
         <div
-          onmousedown="startPinDrag(event, '${f.id}')"
-          ontouchstart="startPinDrag(event, '${f.id}')"
+          onmousedown="startPinDrag(event, '${safeFid}')"
+          ontouchstart="startPinDrag(event, '${safeFid}')"
           style="position:absolute; left:${f.x / 10}%; top:${f.y / 10}%; width:18%; height:4.2%; transform:translateY(-70%); font-size:${fontPx}px;"
           title="Drag to move #${globalIdx} ${safeLabel}"
           class="pointer-events-auto cursor-move select-none flex items-center justify-center rounded border-2 border-dashed border-indigo-500 bg-indigo-500/15 hover:bg-indigo-500/30 text-indigo-950 font-bold shadow-sm overflow-hidden whitespace-nowrap px-1"
@@ -1596,8 +1626,8 @@ function renderBuilderPinsOnly() {
     if (f.type === 'checkbox') {
       return `
         <div
-          onmousedown="startPinDrag(event, '${f.id}')"
-          ontouchstart="startPinDrag(event, '${f.id}')"
+          onmousedown="startPinDrag(event, '${safeFid}')"
+          ontouchstart="startPinDrag(event, '${safeFid}')"
           style="position:absolute; left:${f.x / 10}%; top:${f.y / 10}%; transform:translateY(-85%); font-size:${fontPx}px;"
           title="Drag to move #${globalIdx} ${safeLabel}"
           class="pointer-events-auto cursor-move select-none inline-flex items-center gap-1 px-1 py-0.5 rounded border-2 border-emerald-600 bg-emerald-500/20 hover:bg-emerald-500/35 text-slate-900 font-extrabold shadow-sm whitespace-nowrap"
@@ -1623,8 +1653,8 @@ function renderBuilderPinsOnly() {
 
       return `
         <div
-          onmousedown="startPinDrag(event, '${f.id}')"
-          ontouchstart="startPinDrag(event, '${f.id}')"
+          onmousedown="startPinDrag(event, '${safeFid}')"
+          ontouchstart="startPinDrag(event, '${safeFid}')"
           style="position:absolute; left:${f.x / 10}%; top:${f.y / 10}%; width:${m.w / 10}%; height:${totalSpanY / 10}%; font-size:${fontPx}px;"
           title="Drag so L1 sits on the first printed line, then adjust Width & Line Spacing below"
           class="pointer-events-auto cursor-move select-none border-x border-dashed border-emerald-600/70 bg-emerald-400/10 hover:bg-emerald-400/20"
@@ -1639,8 +1669,8 @@ function renderBuilderPinsOnly() {
 
     return `
       <div
-        onmousedown="startPinDrag(event, '${f.id}')"
-        ontouchstart="startPinDrag(event, '${f.id}')"
+        onmousedown="startPinDrag(event, '${safeFid}')"
+        ontouchstart="startPinDrag(event, '${safeFid}')"
         style="position:absolute; left:${f.x / 10}%; top:${f.y / 10}%; transform:translateY(-100%); font-size:${fontPx}px; line-height:1.15;"
         title="Drag to move #${globalIdx} ${safeLabel} (Bottom-left corner = exact text start)"
         class="pointer-events-auto cursor-move select-none inline-flex items-baseline gap-1 px-1 pt-0.5 pb-0 rounded-t border-b-2 border-l-2 border-emerald-600 bg-emerald-400/20 hover:bg-emerald-400/35 text-slate-900 font-bold whitespace-nowrap"
@@ -1974,6 +2004,7 @@ function initSignaturePad(fieldId) {
   const canvas = document.getElementById(`sigCanvas_${fieldId}`);
   if (!canvas) return;
   const ctx = canvas.getContext('2d');
+  if (!ctx) return;
   ctx.strokeStyle = '#0f172a';
   ctx.lineWidth = 2.6;
   ctx.lineCap = 'round';
@@ -1981,22 +2012,27 @@ function initSignaturePad(fieldId) {
 
   let drawing = false;
   let hasInk = false;
+  let startPt = null;
+  let loadSerial = 0;
 
   const getPos = e => {
     const r = canvas.getBoundingClientRect();
-    const clientX = e.touches ? e.touches[0].clientX : e.clientX;
-    const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+    const rw = r.width || canvas.width || 1;
+    const rh = r.height || canvas.height || 1;
+    const touch = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]);
+    const clientX = touch ? touch.clientX : e.clientX;
+    const clientY = touch ? touch.clientY : e.clientY;
     return {
-      x: ((clientX - r.left) / r.width) * canvas.width,
-      y: ((clientY - r.top) / r.height) * canvas.height
+      x: ((clientX - r.left) / rw) * canvas.width,
+      y: ((clientY - r.top) / rh) * canvas.height
     };
   };
 
   const start = e => {
     e.preventDefault();
     drawing = true;
-    hasInk = true;
     const p = getPos(e);
+    startPt = p;
     ctx.beginPath();
     ctx.moveTo(p.x, p.y);
   };
@@ -2004,13 +2040,17 @@ function initSignaturePad(fieldId) {
     if (!drawing) return;
     e.preventDefault();
     const p = getPos(e);
+    if (startPt && Math.hypot(p.x - startPt.x, p.y - startPt.y) >= 2) {
+      hasInk = true;
+    }
     ctx.lineTo(p.x, p.y);
     ctx.stroke();
   };
   const end = () => {
     if (!drawing) return;
     drawing = false;
-    scheduleFormDraftAutosave();
+    startPt = null;
+    if (hasInk) scheduleFormDraftAutosave();
   };
 
   canvas.addEventListener('mousedown', start);
@@ -2019,27 +2059,41 @@ function initSignaturePad(fieldId) {
   canvas.addEventListener('touchstart', start, { passive: false });
   canvas.addEventListener('touchmove', move, { passive: false });
   canvas.addEventListener('touchend', end);
+  canvas.addEventListener('touchcancel', end);
 
   signaturePads[fieldId] = {
     canvas,
     hasInk: () => hasInk,
     loadDataUrl: (dataUrl) => {
       if (!dataUrl) return;
-      hasInk = true;
+      const mySerial = ++loadSerial;
       const img = new Image();
       img.onload = () => {
+        if (mySerial !== loadSerial) return;
         ctx.clearRect(0, 0, canvas.width, canvas.height);
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        hasInk = true;
+      };
+      img.onerror = () => {
+        if (mySerial === loadSerial) hasInk = false;
       };
       img.src = dataUrl;
     },
     clear: () => {
+      loadSerial += 1;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       hasInk = false;
       scheduleFormDraftAutosave();
     },
     destroy: () => {
+      loadSerial += 1;
+      canvas.removeEventListener('mousedown', start);
+      canvas.removeEventListener('mousemove', move);
       window.removeEventListener('mouseup', end);
+      canvas.removeEventListener('touchstart', start);
+      canvas.removeEventListener('touchmove', move);
+      canvas.removeEventListener('touchend', end);
+      canvas.removeEventListener('touchcancel', end);
     }
   };
 }
@@ -2088,10 +2142,26 @@ async function generateAndSendFilledPdf(mode) {
   }
 
   const btn = document.getElementById('btnGenerateAndEmailPdf');
-  btn.disabled = true;
-  btn.textContent = mode === 'share_or_email'
-    ? 'Stamping PDF & Emailing in Background...'
-    : 'Stamping & Saving PDF...';
+  const actionButtons = Array.from(document.querySelectorAll('#fieldFormsWorkspace button[onclick*="generateAndSendFilledPdf"]'));
+  if (btn && btn.disabled) return;
+  actionButtons.forEach((b) => { b.disabled = true; });
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = mode === 'share_or_email'
+      ? 'Stamping PDF & Emailing in Background...'
+      : 'Stamping & Saving PDF...';
+  }
+
+  const triggerPdfBlobDownload = (blob, filename) => {
+    const blobUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+  };
 
   try {
     const resolvedFillerUrl = typeof window.actResolvePrivateStorageUrl === 'function'
@@ -2102,7 +2172,7 @@ async function generateAndSendFilledPdf(mode) {
       if (!r.ok) throw new Error(`HTTP ${r.status} ${r.statusText || ''}`.trim());
       return r.arrayBuffer();
     });
-    const pdfDoc = await window.PDFLib.PDFDocument.load(existingPdfBytes);
+    const pdfDoc = await window.PDFLib.PDFDocument.load(existingPdfBytes, { ignoreEncryption: true });
     const font = await pdfDoc.embedFont(window.PDFLib.StandardFonts.HelveticaBold);
     const pages = pdfDoc.getPages();
 
@@ -2228,6 +2298,11 @@ async function generateAndSendFilledPdf(mode) {
         .map(([k, v]) => `<tr><td style="padding:4px 8px;border:1px solid #cbd5e1;font-weight:bold;">${escapeFormHtml(k)}</td><td style="padding:4px 8px;border:1px solid #cbd5e1;">${escapeFormHtml(v)}</td></tr>`)
         .join('');
       const emailSubject = `${activeFillerTemplate.title}${detectedJobName ? ' — ' + detectedJobName : ''} (${submitterName})`;
+      // Private Supabase buckets return 400 on /object/public/forms/ links; rely on attached PDF & in-app archive instead
+      const isBrokenPrivatePublicLink = Boolean(pdfUrlForBody && /\/storage\/v1\/object\/public\/forms\//i.test(pdfUrlForBody));
+      const safeHref = pdfUrlForBody && !isBrokenPrivatePublicLink && /^https?:\/\//i.test(pdfUrlForBody)
+        ? escapeFormHtml(pdfUrlForBody)
+        : '';
       const htmlBody = `
         <div style="font-family:Arial,sans-serif;font-size:13px;color:#0f172a;">
           <h3 style="margin:0 0 8px 0;color:#059669;">ACT Completed Field Form: ${escapeFormHtml(activeFillerTemplate.title)}</h3>
@@ -2235,7 +2310,7 @@ async function generateAndSendFilledPdf(mode) {
             <strong>Submitted By:</strong> ${escapeFormHtml(submitterName)}<br>
             ${detectedJobName ? `<strong>Job:</strong> ${escapeFormHtml(detectedJobName)}<br>` : ''}
             <strong>Date:</strong> ${new Date().toLocaleString()}<br>
-            ${pdfUrlForBody ? `<strong>Cloud PDF Link:</strong> <a href="${pdfUrlForBody}">View / Download PDF</a>` : ''}
+            ${safeHref ? `<strong>Cloud PDF Link:</strong> <a href="${safeHref}">View / Download PDF</a>` : `<strong>Archive:</strong> Saved in ACT Field Forms (signed copy attached)`}
           </p>
           <table style="border-collapse:collapse;width:100%;max-width:540px;font-size:12px;">
             ${summaryRows}
@@ -2254,13 +2329,26 @@ async function generateAndSendFilledPdf(mode) {
       };
     };
 
+    const shareOrDownloadFallback = async () => {
+      const pdfFile = new File([pdfBlob], safeFileName, { type: 'application/pdf' });
+      if (navigator.canShare && navigator.canShare({ files: [pdfFile] })) {
+        try {
+          await navigator.share({
+            title: `${activeFillerTemplate.title} — ${submitterName}`,
+            text: `Completed form "${activeFillerTemplate.title}" submitted by ${submitterName}.`,
+            files: [pdfFile]
+          });
+          return true;
+        } catch (shareErr) {
+          if (shareErr && shareErr.name === 'AbortError') return false;
+        }
+      }
+      triggerPdfBlobDownload(pdfBlob, safeFileName);
+      return true;
+    };
+
     if (mode === 'download_only') {
-      const blobUrl = URL.createObjectURL(pdfBlob);
-      const a = document.createElement('a');
-      a.href = blobUrl;
-      a.download = safeFileName;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+      triggerPdfBlobDownload(pdfBlob, safeFileName);
       if (!uploadedToCloud || !savedToDb) {
         await window.enqueueOfflineFormSubmission?.({
           id: subId,
@@ -2313,21 +2401,7 @@ async function generateAndSendFilledPdf(mode) {
           showSimpleToast(`✉ PDF Emailed to ${recipientEmail}!`, false);
         } else {
           // Neither email-proxy nor direct webhook configured: fall back to native share/download
-          const pdfFile = new File([pdfBlob], safeFileName, { type: 'application/pdf' });
-          if (navigator.canShare && navigator.canShare({ files: [pdfFile] })) {
-            await navigator.share({
-              title: `${activeFillerTemplate.title} — ${submitterName}`,
-              text: `Completed form "${activeFillerTemplate.title}" submitted by ${submitterName}.`,
-              files: [pdfFile]
-            });
-          } else {
-            const blobUrl = URL.createObjectURL(pdfBlob);
-            const a = document.createElement('a');
-            a.href = blobUrl;
-            a.download = safeFileName;
-            a.click();
-            setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
-          }
+          await shareOrDownloadFallback();
           showSimpleToast('Saved! (Configure Auto-Email Proxy/Webhook for silent sending)', false);
         }
       } catch (mailErr) {
@@ -2345,21 +2419,7 @@ async function generateAndSendFilledPdf(mode) {
         showSimpleToast(`Saved & queued for auto-retry (${mailErr.message})`, true);
       }
     } else {
-      const pdfFile = new File([pdfBlob], safeFileName, { type: 'application/pdf' });
-      if (navigator.canShare && navigator.canShare({ files: [pdfFile] })) {
-        await navigator.share({
-          title: `${activeFillerTemplate.title} — ${submitterName}`,
-          text: `Completed form "${activeFillerTemplate.title}" submitted by ${submitterName}.`,
-          files: [pdfFile]
-        });
-      } else {
-        const blobUrl = URL.createObjectURL(pdfBlob);
-        const a = document.createElement('a');
-        a.href = blobUrl;
-        a.download = safeFileName;
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
-      }
+      await shareOrDownloadFallback();
       showSimpleToast('Saved!', false);
     }
 
@@ -2370,8 +2430,11 @@ async function generateAndSendFilledPdf(mode) {
   } catch (err) {
     showSimpleToast(`Email / PDF Error: ${err.message}`, true);
   } finally {
-    btn.disabled = false;
-    btn.textContent = '✉ Complete & Email PDF';
+    actionButtons.forEach((b) => { b.disabled = false; });
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '✉ Complete & Email PDF';
+    }
   }
 }
 
@@ -2403,6 +2466,9 @@ window.openPrivateFormPdf = async function openPrivateFormPdf(event, rawUrl) {
     const resolved = typeof window.actResolvePrivateStorageUrl === 'function'
       ? await window.actResolvePrivateStorageUrl(rawUrl)
       : rawUrl;
+    if (!/^https?:\/\//i.test(String(resolved || ''))) {
+      throw new Error('Blocked unsafe PDF URL');
+    }
     if (tab && !tab.closed) {
       tab.location.href = resolved;
     } else {
@@ -2419,8 +2485,13 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
   window._actPdfFormsLogoutHookInstalled = true;
   window.addEventListener('act:logout', () => {
     try {
+      cleanupSignaturePads();
+      if (typeof resetTemplateBuilder === 'function') {
+        try { resetTemplateBuilder(); } catch {}
+      }
       formDraftsCache = [];
       formDraftsReadyPromise = null;
+      if (Array.isArray(formSubmissions)) formSubmissions.length = 0;
       if (typeof draftState === 'object' && draftState) {
         draftState.activeTemplateId = null;
         draftState.activeDraftId = null;
@@ -2429,6 +2500,12 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
       }
       if (typeof indexedDB !== 'undefined') {
         const req = indexedDB.open(DRAFTS_IDB_NAME, 1);
+        req.onupgradeneeded = (e) => {
+          const db = e.target.result;
+          if (!db.objectStoreNames.contains(DRAFTS_IDB_STORE)) {
+            db.createObjectStore(DRAFTS_IDB_STORE, { keyPath: 'id' });
+          }
+        };
         req.onsuccess = () => {
           try {
             const db = req.result;
@@ -2451,12 +2528,18 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
 (function initActOfflineFormQueue() {
   const FORM_QUEUE_DB = 'ACT_OfflineFormQueue_v1';
   const FORM_QUEUE_STORE = 'pending';
+  const MAX_FORM_QUEUE_ATTEMPTS = 5;
   let formsFlushInFlight = false;
+  let _queueDb = null;
+  let _queueDbOpening = null;
   window._actQueuedFormIds = new Set();
 
   function openFormQueueDb() {
-    return new Promise((resolve, reject) => {
+    if (_queueDb) return Promise.resolve(_queueDb);
+    if (_queueDbOpening) return _queueDbOpening;
+    _queueDbOpening = new Promise((resolve, reject) => {
       if (typeof indexedDB === 'undefined') {
+        _queueDbOpening = null;
         reject(new Error('IndexedDB unavailable'));
         return;
       }
@@ -2467,9 +2550,29 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
           db.createObjectStore(FORM_QUEUE_STORE, { keyPath: 'id' });
         }
       };
-      req.onsuccess = (e) => resolve(e.target.result);
-      req.onerror = (e) => reject(e.target.error);
+      req.onblocked = () => {
+        _queueDbOpening = null;
+        reject(new Error('Form queue database blocked'));
+      };
+      req.onsuccess = (e) => {
+        const db = e.target.result;
+        _queueDb = db;
+        _queueDbOpening = null;
+        db.onversionchange = () => {
+          try { db.close(); } catch {}
+          if (_queueDb === db) _queueDb = null;
+        };
+        db.onclose = () => {
+          if (_queueDb === db) _queueDb = null;
+        };
+        resolve(db);
+      };
+      req.onerror = (e) => {
+        _queueDbOpening = null;
+        reject(e.target.error);
+      };
     });
+    return _queueDbOpening;
   }
 
   window.sendFormEmailViaProxyOrWebhook = async function sendFormEmailViaProxyOrWebhook(emailPayload) {
@@ -2520,6 +2623,9 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       body: JSON.stringify(emailPayload)
     });
+    if (!response.ok) {
+      throw new Error(`Email webhook HTTP ${response.status}`);
+    }
     const resJson = await response.json();
     if (!resJson || !resJson.ok) {
       throw new Error(resJson?.error || 'Email webhook rejected request');
@@ -2533,9 +2639,10 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
       const db = await openFormQueueDb();
       await new Promise((resolve, reject) => {
         const tx = db.transaction(FORM_QUEUE_STORE, 'readwrite');
-        tx.objectStore(FORM_QUEUE_STORE).put({ ...job, queuedAt: Date.now() });
+        tx.objectStore(FORM_QUEUE_STORE).put({ ...job, attempts: Number(job.attempts) || 0, queuedAt: Date.now() });
         tx.oncomplete = () => resolve();
-        tx.onerror = (e) => reject(e.target.error);
+        tx.onerror = (e) => reject(e.target.error || tx.error);
+        tx.onabort = (e) => reject(e.target.error || tx.error || new Error('Form queue write aborted'));
       });
       window._actQueuedFormIds.add(job.id);
       return true;
@@ -2555,6 +2662,7 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
         tx.objectStore(FORM_QUEUE_STORE).delete(id);
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
       });
     } catch {}
   };
@@ -2567,6 +2675,7 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
         const req = tx.objectStore(FORM_QUEUE_STORE).getAll();
         req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
         req.onerror = () => resolve([]);
+        tx.onabort = () => resolve([]);
       });
       window._actQueuedFormIds = new Set(jobs.map(j => j.id).filter(Boolean));
       const existingIds = new Set((formSubmissions || []).map(s => s.id));
@@ -2593,11 +2702,15 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
         const req = tx.objectStore(FORM_QUEUE_STORE).getAll();
         req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
         req.onerror = () => resolve([]);
+        tx.onabort = () => resolve([]);
       });
       if (!jobs.length) return;
 
       let completedCount = 0;
       for (const job of jobs) {
+        const attempts = Number(job.attempts) || 0;
+        if (attempts >= MAX_FORM_QUEUE_ATTEMPTS) continue;
+
         let needsUpload = Boolean(job.needsUpload);
         let needsDb = Boolean(job.needsDb);
         let needsEmail = Boolean(job.needsEmail);
@@ -2638,9 +2751,28 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
           } catch {}
         }
 
-        const tx = db.transaction(FORM_QUEUE_STORE, 'readwrite');
-        if (!needsUpload && !needsDb && !needsEmail) {
-          tx.objectStore(FORM_QUEUE_STORE).delete(job.id);
+        const done = !needsUpload && !needsDb && !needsEmail;
+        await new Promise((resolve) => {
+          const tx = db.transaction(FORM_QUEUE_STORE, 'readwrite');
+          if (done) {
+            tx.objectStore(FORM_QUEUE_STORE).delete(job.id);
+          } else {
+            tx.objectStore(FORM_QUEUE_STORE).put({
+              ...job,
+              submissionRecord: rec,
+              needsUpload,
+              needsDb,
+              needsEmail,
+              attempts: attempts + 1,
+              lastAttemptAt: Date.now()
+            });
+          }
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
+        });
+
+        if (done) {
           window._actQueuedFormIds.delete(job.id);
           const idx = (formSubmissions || []).findIndex(s => s.id === job.id);
           if (idx >= 0) {
@@ -2651,14 +2783,6 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
           completedCount++;
         } else {
           window._actQueuedFormIds.add(job.id);
-          tx.objectStore(FORM_QUEUE_STORE).put({
-            ...job,
-            submissionRecord: rec,
-            needsUpload,
-            needsDb,
-            needsEmail,
-            lastAttemptAt: Date.now()
-          });
         }
       }
 
@@ -2675,6 +2799,36 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
       formsFlushInFlight = false;
     }
   };
+
+  window.addEventListener('act:logout', () => {
+    try {
+      const hasPending = window._actQueuedFormIds && window._actQueuedFormIds.size > 0;
+      if (_queueDb) {
+        try { _queueDb.close(); } catch {}
+        _queueDb = null;
+      }
+      _queueDbOpening = null;
+      if (!hasPending && typeof indexedDB !== 'undefined') {
+        const req = indexedDB.open(FORM_QUEUE_DB, 1);
+        req.onupgradeneeded = (e) => {
+          const db = e.target.result;
+          if (!db.objectStoreNames.contains(FORM_QUEUE_STORE)) {
+            db.createObjectStore(FORM_QUEUE_STORE, { keyPath: 'id' });
+          }
+        };
+        req.onsuccess = () => {
+          try {
+            const db = req.result;
+            if (db.objectStoreNames.contains(FORM_QUEUE_STORE)) {
+              const tx = db.transaction(FORM_QUEUE_STORE, 'readwrite');
+              tx.objectStore(FORM_QUEUE_STORE).clear();
+            }
+            db.close();
+          } catch {}
+        };
+      }
+    } catch {}
+  });
 
   window.addEventListener('online', () => {
     window.flushOfflineFormQueue(true).catch(() => {});

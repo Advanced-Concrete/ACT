@@ -3,6 +3,8 @@ name: Build Tailwind & Deploy ACT
 on:
   push:
     branches: [ main ]
+  pull_request:
+    branches: [ main ]
   workflow_dispatch:
 
 permissions:
@@ -22,16 +24,23 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: "24"
 
-      - name: Syntax-check all JS files
+      - name: Syntax-check all JS files and validate manifest.json
         run: |
           for f in *.js; do
             echo "Checking $f"
             node --check "$f"
           done
+          node -e "JSON.parse(require('fs').readFileSync('manifest.json', 'utf8')); console.log('manifest.json valid');"
+
+      - name: Run automated regression tests
+        run: |
+          if [ -f tests/run-tests.js ]; then
+            node tests/run-tests.js
+          fi
 
       - name: Auto-sync index.html ?v= tags from sw.js APP_VERSION
         run: |
@@ -55,17 +64,17 @@ jobs:
           console.log(`Synced all ${matches.length} ?v= tags in index.html to sw.js APP_VERSION (${swVer})`);
           EOF
 
-      - name: Download Tailwind CSS v3.4.19 Standalone CLI
+      - name: Download & Verify Tailwind CSS v3.4.19 Standalone CLI
         run: |
           curl -fsSL https://github.com/tailwindlabs/tailwindcss/releases/download/v3.4.19/tailwindcss-linux-x64 -o /tmp/tailwindcss
+          echo "4af3198c015616ea7d6617974ec3d70d987ecc00c1ca8463b0a30fd65cc7c06e  /tmp/tailwindcss" | sha256sum -c -
           chmod +x /tmp/tailwindcss
-          sha256sum /tmp/tailwindcss
           /tmp/tailwindcss --help >/dev/null
 
       - name: Compile minified Tailwind CSS
         run: /tmp/tailwindcss -c ./tailwind.config.js -i ./tailwind.input.css -o ./tailwind.min.css --minify
 
-      - name: Stage public runtime assets only (exclude maintenance.md & build configs)
+      - name: Stage public runtime assets only (exclude maintenance.md, tests, unused source art & build configs)
         run: |
           mkdir -p _site
           cp index.html manifest.json sw.js styles.css tailwind.min.css _site/
@@ -73,20 +82,44 @@ jobs:
           rm -f _site/tailwind.config.js
           cp -r vendor _site/
           [ -d assets ] && cp -r assets _site/ || true
-          cp "ACT Master App Icon.png" _site/
           [ -f icon-192.png ] && cp icon-192.png _site/ || true
           [ -f icon-512.png ] && cp icon-512.png _site/ || true
 
+      - name: Verify all sw.js precache entries exist in _site
+        run: |
+          node << 'EOF'
+          const fs = require('fs');
+          const path = require('path');
+          const sw = fs.readFileSync('_site/sw.js', 'utf8');
+          const arrays = ['VENDOR_FILES', 'STATIC_SHELL_FILES', 'VERSIONED_APP_FILES'];
+          for (const name of arrays) {
+            const m = sw.match(new RegExp(`const\\s+${name}\\s*=\\s*\\[([\\s\\S]*?)\\]`));
+            if (!m) { console.error(`Missing ${name}`); process.exit(1); }
+            const items = [...m[1].matchAll(/['"]([^'"]*)['"]/g)].map(x => x[1]).filter(Boolean);
+            for (const rel of items) {
+              const p = path.join('_site', rel);
+              if (!fs.existsSync(p)) {
+                console.error(`Missing precache file in _site: ${rel}`);
+                process.exit(1);
+              }
+            }
+          }
+          console.log('All sw.js precache entries verified in _site/');
+          EOF
+
       - name: Setup Pages
+        if: github.event_name != 'pull_request'
         uses: actions/configure-pages@v6
 
       - name: Upload artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v5
         with:
           path: './_site'
 
   deploy:
     needs: build
+    if: github.event_name != 'pull_request'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

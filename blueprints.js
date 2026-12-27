@@ -229,7 +229,8 @@
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function formatBytes(bytes) {
@@ -260,8 +261,10 @@
     dbName: 'ProDrawOfflineDB',
     version: 5,
     db: null,
+    _openingPromise: null,
     async open() {
       if (this.db) return this.db;
+      if (this._openingPromise) return this._openingPromise;
       const openWithVersion = (ver) =>
         new Promise((resolve, reject) => {
           const req = ver ? indexedDB.open(this.dbName, ver) : indexedDB.open(this.dbName);
@@ -277,74 +280,88 @@
               db.createObjectStore('overlays', { keyPath: 'docId' });
             }
           };
-          req.onsuccess = (e) => {
-            this.db = e.target.result;
-            resolve(this.db);
+          req.onblocked = () => {
+            reject(new Error('Offline Blueprints storage is blocked by another open tab.'));
           };
-          req.onerror = (e) => reject(e.target.error);
+          req.onsuccess = (e) => {
+            const db = e.target.result;
+            db.onversionchange = () => {
+              try { db.close(); } catch {}
+              if (this.db === db) this.db = null;
+            };
+            db.onclose = () => {
+              if (this.db === db) this.db = null;
+            };
+            this.db = db;
+            resolve(db);
+          };
+          req.onerror = (e) => reject(e.target.error || new Error('IndexedDB open failed'));
         });
 
-      try {
-        return await openWithVersion(this.version);
-      } catch (err) {
-        if (err && err.name === 'VersionError') {
-          return await openWithVersion(null);
+      this._openingPromise = (async () => {
+        try {
+          return await openWithVersion(this.version);
+        } catch (err) {
+          if (err && err.name === 'VersionError') {
+            return await openWithVersion(null);
+          }
+          throw err;
+        } finally {
+          this._openingPromise = null;
         }
-        throw err;
-      }
+      })();
+      return this._openingPromise;
     },
     async getAllDocuments() {
       try {
-        await this.open();
-        if (!this.db.objectStoreNames.contains('documents')) return [];
+        const db = await this.open();
+        if (!db.objectStoreNames.contains('documents')) return [];
         return await new Promise((resolve) => {
-          const tx = this.db.transaction('documents', 'readonly');
+          const tx = db.transaction('documents', 'readonly');
           const req = tx.objectStore('documents').getAll();
           req.onsuccess = () => resolve(req.result || []);
           req.onerror = () => resolve([]);
+          tx.onabort = () => resolve([]);
         });
       } catch {
         return [];
       }
     },
     async saveDocument(meta, arrayBuffer) {
-      await this.open();
-      await new Promise((resolve, reject) => {
-        const tx = this.db.transaction('blobs', 'readwrite');
-        const req = tx.objectStore('blobs').put(arrayBuffer, meta.docId);
-        req.onsuccess = () => resolve();
-        req.onerror = (e) => reject(e.target.error);
-      });
+      const db = await this.open();
       return new Promise((resolve, reject) => {
-        const tx = this.db.transaction('documents', 'readwrite');
-        const req = tx.objectStore('documents').put(meta);
-        req.onsuccess = () => resolve();
-        req.onerror = (e) => reject(e.target.error);
+        const tx = db.transaction(['blobs', 'documents'], 'readwrite');
+        tx.objectStore('blobs').put(arrayBuffer, meta.docId);
+        tx.objectStore('documents').put(meta);
+        tx.oncomplete = () => resolve();
+        tx.onerror = (e) => reject(tx.error || e.target.error || new Error('Failed to save offline PDF'));
+        tx.onabort = (e) => reject(tx.error || e.target.error || new Error('Offline PDF save aborted (device storage full?)'));
       });
     },
     async removeDocument(docId) {
       try {
-        await this.open();
-        for (const store of ['blobs', 'documents', 'overlays']) {
-          if (!this.db.objectStoreNames.contains(store)) continue;
-          await new Promise((resolve) => {
-            const tx = this.db.transaction(store, 'readwrite');
-            tx.objectStore(store).delete(docId);
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => resolve();
-          });
-        }
+        const db = await this.open();
+        const stores = ['blobs', 'documents', 'overlays'].filter((s) => db.objectStoreNames.contains(s));
+        if (!stores.length) return;
+        await new Promise((resolve) => {
+          const tx = db.transaction(stores, 'readwrite');
+          stores.forEach((store) => tx.objectStore(store).delete(docId));
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
+        });
       } catch {}
     },
     async getBlob(docId) {
       try {
-        await this.open();
-        if (!this.db.objectStoreNames.contains('blobs')) return null;
+        const db = await this.open();
+        if (!db.objectStoreNames.contains('blobs')) return null;
         return await new Promise((resolve) => {
-          const tx = this.db.transaction('blobs', 'readonly');
+          const tx = db.transaction('blobs', 'readonly');
           const req = tx.objectStore('blobs').get(docId);
           req.onsuccess = () => resolve(req.result || null);
           req.onerror = () => resolve(null);
+          tx.onabort = () => resolve(null);
         });
       } catch {
         return null;
@@ -352,10 +369,10 @@
     },
     async saveOverlays(docId, links) {
       try {
-        await this.open();
-        if (!this.db.objectStoreNames.contains('overlays')) return;
+        const db = await this.open();
+        if (!db.objectStoreNames.contains('overlays')) return;
         await new Promise((resolve) => {
-          const tx = this.db.transaction('overlays', 'readwrite');
+          const tx = db.transaction('overlays', 'readwrite');
           tx.objectStore('overlays').put({
             docId,
             links: Array.isArray(links) ? links : [],
@@ -363,18 +380,20 @@
           });
           tx.oncomplete = () => resolve();
           tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
         });
       } catch {}
     },
     async getOverlays(docId) {
       try {
-        await this.open();
-        if (!this.db.objectStoreNames.contains('overlays')) return null;
+        const db = await this.open();
+        if (!db.objectStoreNames.contains('overlays')) return null;
         return await new Promise((resolve) => {
-          const tx = this.db.transaction('overlays', 'readonly');
+          const tx = db.transaction('overlays', 'readonly');
           const req = tx.objectStore('overlays').get(docId);
           req.onsuccess = () => resolve(req.result ? req.result.links : null);
           req.onerror = () => resolve(null);
+          tx.onabort = () => resolve(null);
         });
       } catch {
         return null;
@@ -382,13 +401,14 @@
     },
     async getAllOverlays() {
       try {
-        await this.open();
-        if (!this.db.objectStoreNames.contains('overlays')) return [];
+        const db = await this.open();
+        if (!db.objectStoreNames.contains('overlays')) return [];
         return await new Promise((resolve) => {
-          const tx = this.db.transaction('overlays', 'readonly');
+          const tx = db.transaction('overlays', 'readonly');
           const req = tx.objectStore('overlays').getAll();
           req.onsuccess = () => resolve(req.result || []);
           req.onerror = () => resolve([]);
+          tx.onabort = () => resolve([]);
         });
       } catch {
         return [];
@@ -753,6 +773,7 @@
       SafeStorage.set('bp_dbx_client_id_draft', clientId);
       const verifier = this.generateCodeVerifier();
       const challenge = await this.generateCodeChallenge(verifier);
+      try { sessionStorage.setItem('bp_dbx_pkce_verifier', verifier); } catch {}
       SafeStorage.set('bp_dbx_pkce_verifier', verifier);
 
       const params = new URLSearchParams({
@@ -774,7 +795,12 @@
       SafeStorage.set('bp_dbx_client_id_draft', clientId);
       const verifier = this.generateCodeVerifier();
       const challenge = await this.generateCodeChallenge(verifier);
-      const oauthState = this.generateCodeVerifier().slice(0, 24);
+      const oauthState = this.generateCodeVerifier().slice(0, 32);
+      try {
+        sessionStorage.setItem('bp_dbx_pkce_verifier', verifier);
+        sessionStorage.setItem('bp_dbx_oauth_state', oauthState);
+        sessionStorage.setItem('bp_dbx_used_redirect', 'true');
+      } catch {}
       SafeStorage.set('bp_dbx_pkce_verifier', verifier);
       SafeStorage.set('bp_dbx_oauth_state', oauthState);
       SafeStorage.set('bp_dbx_used_redirect', 'true');
@@ -800,7 +826,9 @@
         SafeStorage.get('bp_dbx_client_id_draft', '') ||
         bpState.dbxClientId
       ).trim();
-      const verifier = SafeStorage.get('bp_dbx_pkce_verifier', '');
+      let verifier = '';
+      try { verifier = sessionStorage.getItem('bp_dbx_pkce_verifier') || ''; } catch {}
+      if (!verifier) verifier = SafeStorage.get('bp_dbx_pkce_verifier', '');
 
       if (!sessionToken) throw new Error('Active Admin session required. Please sign in again.');
       if (!clientId) throw new Error('Enter your Dropbox App Key (Client ID).');
@@ -816,6 +844,11 @@
         sessionToken
       });
 
+      try {
+        sessionStorage.removeItem('bp_dbx_pkce_verifier');
+        sessionStorage.removeItem('bp_dbx_oauth_state');
+        sessionStorage.removeItem('bp_dbx_used_redirect');
+      } catch {}
       SafeStorage.remove('bp_dbx_pkce_verifier');
       SafeStorage.remove('bp_dbx_oauth_state');
       SafeStorage.remove('bp_dbx_used_redirect');
@@ -849,6 +882,7 @@
       try {
         const url = new URL(window.location.href);
         const code = url.searchParams.get('code');
+        const returnedState = url.searchParams.get('state') || '';
         const err = url.searchParams.get('error_description') || url.searchParams.get('error');
         if (!code && !err) return;
 
@@ -859,6 +893,21 @@
         window.history.replaceState({}, document.title, url.toString());
 
         if (code) {
+          let expectedState = '';
+          try { expectedState = sessionStorage.getItem('bp_dbx_oauth_state') || ''; } catch {}
+          if (!expectedState) expectedState = SafeStorage.get('bp_dbx_oauth_state', '');
+          if (!expectedState || returnedState !== expectedState) {
+            try {
+              sessionStorage.removeItem('bp_dbx_oauth_state');
+              sessionStorage.removeItem('bp_dbx_pkce_verifier');
+              sessionStorage.removeItem('bp_dbx_used_redirect');
+            } catch {}
+            SafeStorage.remove('bp_dbx_oauth_state');
+            SafeStorage.remove('bp_dbx_pkce_verifier');
+            SafeStorage.remove('bp_dbx_used_redirect');
+            notify('Dropbox OAuth state mismatch — connection rejected for security. Please start again.', 'error');
+            return;
+          }
           bpState.pendingRedirectCode = code;
           notify('Dropbox redirect code received. Open Admin → Dropbox Blueprints Setup and click Connect to finish.', 'info');
         } else if (err) {
@@ -1048,7 +1097,7 @@
     }
   };
 
-  function mergeLinksIntoState(incomingLinks, replaceSourceDocId = null) {
+  function mergeLinksIntoState(incomingLinks, replaceSourceDocId = null, skipPersist = false) {
     if (!Array.isArray(incomingLinks)) return;
     const map = new Map();
     bpState.calloutLinks.forEach((l) => {
@@ -1059,7 +1108,9 @@
       if (l && l.id) map.set(l.id, l);
     });
     bpState.calloutLinks = Array.from(map.values());
-    SafeStorage.setJSON('prodraw_callout_links', bpState.calloutLinks);
+    if (!skipPersist) {
+      SafeStorage.setJSON('prodraw_callout_links', bpState.calloutLinks);
+    }
   }
 
   async function syncDocOverlays(docId) {
@@ -1914,7 +1965,7 @@
     return recovered.length > 0 ? { callouts: recovered, _partialRecovered: true } : null;
   }
 
-  async function scanPageGeminiVisionTiled(page, siblingIndex, onProgress) {
+  async function scanPageGeminiVisionTiled(page, siblingIndex, onProgress, shouldAbort = null) {
     if (typeof callGeminiWithFallback !== 'function') {
       return {
         ok: false,
@@ -1925,29 +1976,45 @@
       };
     }
 
+    const isAborted = () => Boolean(typeof shouldAbort === 'function' && shouldAbort());
+    if (isAborted()) {
+      return { ok: false, aborted: true, reason: 'Scan cancelled', detections: [], failedTiles: [], modelUsed: '' };
+    }
+
     const siblingCatalog = siblingIndex.siblingDocs.map((doc) => ({
       filename: doc.name,
       codes: extractSheetCodesFromFilename(doc.name).map((c) => c.replace(/^NUM:/, ''))
     }));
 
-    const isCoarseMobile = Boolean(
-      (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
-      window.innerWidth <= 900
-    );
+    const isCoarseMobile = isMobileBlueprintViewport();
     const unscaled = page.getViewport({ scale: 1 });
     const aspectRatio = unscaled.width / Math.max(1, unscaled.height);
     const isDenseSheet = aspectRatio >= 1.32 || unscaled.width >= 1800 || siblingCatalog.length >= 12;
 
     const iosDevice = isIosMobileDevice();
     const maxDim = iosDevice ? 2048 : (isCoarseMobile ? 2400 : (isDenseSheet ? 3400 : 3000));
-    const renderScale = Math.min(2.6, maxDim / Math.max(1, Math.max(unscaled.width, unscaled.height)));
-    const vp = page.getViewport({ scale: Math.max(0.35, renderScale) });
+    const maxPixels = iosDevice ? 4000000 : (isCoarseMobile ? 5500000 : 10000000);
+    const renderScale = Math.min(
+      2.6,
+      maxDim / Math.max(1, Math.max(unscaled.width, unscaled.height)),
+      Math.sqrt(maxPixels / Math.max(1, unscaled.width * unscaled.height))
+    );
+    const vp = page.getViewport({ scale: Math.max(0.1, renderScale) });
 
     const fullCanvas = document.createElement('canvas');
-    fullCanvas.width = Math.floor(vp.width);
-    fullCanvas.height = Math.floor(vp.height);
+    fullCanvas.width = Math.max(1, Math.floor(vp.width));
+    fullCanvas.height = Math.max(1, Math.floor(vp.height));
     const fullCtx = fullCanvas.getContext('2d', { alpha: false });
-    await page.render({ canvasContext: fullCtx, viewport: vp }).promise;
+    if (!fullCtx) {
+      releaseBpCanvas(fullCanvas);
+      return { ok: false, reason: 'Low device memory — could not allocate canvas for callout scan.', detections: [], failedTiles: [], modelUsed: '' };
+    }
+    try {
+      await page.render({ canvasContext: fullCtx, viewport: vp }).promise;
+    } catch (renderErr) {
+      releaseBpCanvas(fullCanvas);
+      return { ok: false, reason: `Could not render page for scan: ${renderErr?.message || renderErr}`, detections: [], failedTiles: [], modelUsed: '' };
+    }
 
     const overlap = 0.08;
     const cols = isDenseSheet ? 3 : 2;
@@ -2039,17 +2106,29 @@ STRICT RULES:
     };
 
     const scanSingleTile = async (tile) => {
+      if (isAborted()) return;
       const sx = Math.floor(tile.x0 * fullCanvas.width);
       const sy = Math.floor(tile.y0 * fullCanvas.height);
-      const sw = Math.max(100, Math.floor((tile.x1 - tile.x0) * fullCanvas.width));
-      const sh = Math.max(100, Math.floor((tile.y1 - tile.y0) * fullCanvas.height));
+      const sw = Math.max(1, Math.min(fullCanvas.width - sx, Math.max(100, Math.floor((tile.x1 - tile.x0) * fullCanvas.width))));
+      const sh = Math.max(1, Math.min(fullCanvas.height - sy, Math.max(100, Math.floor((tile.y1 - tile.y0) * fullCanvas.height))));
 
       const tileCanvas = document.createElement('canvas');
       tileCanvas.width = sw;
       tileCanvas.height = sh;
-      tileCanvas.getContext('2d', { alpha: false }).drawImage(fullCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
-      const b64 = tileCanvas.toDataURL('image/jpeg', 0.88).split(',')[1];
+      const tileCtx = tileCanvas.getContext('2d', { alpha: false });
+      if (!tileCtx) {
+        releaseBpCanvas(tileCanvas);
+        failedTiles.push({ name: tile.name, reason: 'Low memory allocating tile canvas' });
+        return;
+      }
+      tileCtx.drawImage(fullCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+      const tileDataUrl = tileCanvas.toDataURL('image/jpeg', 0.88);
       releaseBpCanvas(tileCanvas);
+      if (!tileDataUrl || tileDataUrl === 'data:,') {
+        failedTiles.push({ name: tile.name, reason: 'Tile image encoding failed' });
+        return;
+      }
+      const b64 = tileDataUrl.split(',')[1];
 
       const contents = [
         {
@@ -2066,17 +2145,22 @@ STRICT RULES:
       let hitTokenCap = false;
 
       for (let attempt = 0; attempt < 3; attempt++) {
+        if (isAborted()) return;
         if (attempt > 0) {
           if (typeof onProgress === 'function') {
             onProgress(completedTiles, totalPlannedTiles, modelUsed, `retrying ${tile.name}`);
           }
           const backoffMs = (attempt === 1 ? 1200 : 2600) + Math.round(Math.random() * 450);
           await new Promise((r) => setTimeout(r, backoffMs));
+          if (isAborted()) return;
         }
 
         const res = await callGeminiForBlueprints(contents);
         if (!res.ok) {
           tileErr = res.errorReason || 'Gemini Vision scan failed.';
+          if (/API Key|not available|rejected|401|403|429|quota|exhausted/i.test(tileErr)) {
+            break;
+          }
           continue;
         }
 
@@ -2097,6 +2181,8 @@ STRICT RULES:
         }
         tileErr = hitTokenCap ? 'Dense tile hit output token limit.' : 'Malformed or truncated JSON response.';
       }
+
+      if (isAborted()) return;
 
       // If a dense tile hit MAX_TOKENS on depth 0, split it into two overlapping sub-tiles to capture every callout
       if (hitTokenCap && tile.depth === 0) {
@@ -2133,14 +2219,28 @@ STRICT RULES:
     try {
       const batchSize = (iosDevice || isCoarseMobile) ? 1 : 2;
       for (let i = 0; i < tiles.length; i += batchSize) {
+        if (isAborted()) break;
         const batch = tiles.slice(i, i + batchSize);
         await Promise.all(batch.map((t) => scanSingleTile(t)));
+        if (isAborted()) break;
         if (i + batchSize < tiles.length) {
           await new Promise((r) => setTimeout(r, 300));
         }
       }
     } finally {
       releaseBpCanvas(fullCanvas);
+    }
+
+    if (isAborted()) {
+      return {
+        ok: false,
+        aborted: true,
+        reason: 'Scan cancelled because viewer navigated away.',
+        detections: [],
+        failedTiles: [],
+        partialFailure: false,
+        modelUsed: ''
+      };
     }
 
     if (succeededTiles === 0) {
@@ -2195,7 +2295,9 @@ STRICT RULES:
 
     const busy = document.getElementById('bpPdfBusyIndicator');
     const busyText = document.getElementById('bpPdfBusyText');
+    const isStaleNavigation = () => !bpState.isOpen || bpState.activeDoc?.docId !== docMeta.docId || bpState.activePage !== pageNum;
     const setBusy = (msg) => {
+      if (isStaleNavigation()) return;
       if (busyText) busyText.textContent = msg;
       busy?.classList.remove('hidden');
     };
@@ -2221,23 +2323,33 @@ STRICT RULES:
         .filter((d) => d && d.docId !== docMeta.docId);
 
       if (siblingDocs.length === 0) {
-        await CalloutRepo.markPageScanned({
-          docId: docMeta.docId,
-          pageNum,
-          sourcePath: docMeta.dropboxPath || '',
-          folderPath,
-          scanMethod: 'skipped_no_siblings',
-          linksFound: 0
-        });
+        if (docMeta.source === 'dropbox' && bpState.dropboxConnected) {
+          await CalloutRepo.markPageScanned({
+            docId: docMeta.docId,
+            pageNum,
+            sourcePath: docMeta.dropboxPath || '',
+            folderPath,
+            scanMethod: 'skipped_no_siblings',
+            linksFound: 0
+          });
+        }
         if (isManualRescan) {
-          notify('No other PDF drawings found in this folder to link to.', 'info');
+          notify(
+            bpState.dropboxConnected
+              ? 'No other PDF drawings found in this folder to link to.'
+              : 'Dropbox is not connected — connect Dropbox to scan sibling drawings.',
+            'info'
+          );
         }
         return;
       }
 
+      if (isStaleNavigation()) return;
+
       const siblingIndex = buildSiblingSheetIndex(docMeta, siblingDocs);
       const proxy = await getOrLoadPdfProxy(docMeta.docId);
       const page = await proxy.getPage(pageNum);
+      if (isStaleNavigation()) return;
       const scanMode = getBlueprintScanMode();
 
       let vectorDetections = [];
@@ -2252,6 +2364,8 @@ STRICT RULES:
         vectorDetections = vectorResult.detections || [];
       }
 
+      if (isStaleNavigation()) return;
+
       const shouldRunVision =
         scanMode === 'combined' ||
         scanMode === 'vision_only' ||
@@ -2260,11 +2374,17 @@ STRICT RULES:
 
       if (shouldRunVision) {
         setBusy('Running Gemini Vision callout scan (tile 0/4)...');
-        const ocrResult = await scanPageGeminiVisionTiled(page, siblingIndex, (done, total, activeModel, note) => {
-          const tag = activeModel ? ` [${activeModel}]` : '';
-          const noteSuffix = note ? ` — ${note}` : '';
-          setBusy(`Gemini Vision callout scan${tag} (tile ${done}/${total}${noteSuffix})...`);
-        });
+        const ocrResult = await scanPageGeminiVisionTiled(
+          page,
+          siblingIndex,
+          (done, total, activeModel, note) => {
+            const tag = activeModel ? ` [${activeModel}]` : '';
+            const noteSuffix = note ? ` — ${note}` : '';
+            setBusy(`Gemini Vision callout scan${tag} (tile ${done}/${total}${noteSuffix})...`);
+          },
+          isStaleNavigation
+        );
+        if (ocrResult.aborted) return;
         failedTiles = Array.isArray(ocrResult.failedTiles) ? ocrResult.failedTiles : [];
         if (ocrResult.ok) {
           ocrDetections = ocrResult.detections || [];
@@ -2280,10 +2400,10 @@ STRICT RULES:
 
       const combinedDetections = [...vectorDetections, ...ocrDetections];
 
-      const manualLinksOnPage = bpState.calloutLinks.filter(
-        (l) => l.sourceDocId === docMeta.docId && Number(l.sourcePage) === Number(pageNum) && !l.isAutoScanned
+      const existingLinksOnPage = bpState.calloutLinks.filter(
+        (l) => l.sourceDocId === docMeta.docId && Number(l.sourcePage) === Number(pageNum) && (!isManualRescan || !l.isAutoScanned)
       );
-      const finalDetections = deduplicateDetections(combinedDetections, manualLinksOnPage);
+      const finalDetections = deduplicateDetections(combinedDetections, existingLinksOnPage);
 
       if (isManualRescan) {
         try {
@@ -2344,6 +2464,9 @@ STRICT RULES:
           scanMethod,
           linksFound: newLinkObjects.length
         });
+      } else {
+        // Prevent runaway Gemini Vision loops within this session when a dense sheet fails tiles; Admin can still tap Re-Scan Links
+        bpState.scannedPagesCache.add(scanKey);
       }
 
       if (bpState.activeDoc?.docId === docMeta.docId && bpState.activePage === pageNum) {
@@ -2395,6 +2518,7 @@ STRICT RULES:
   // -----------------------------------------------------------------------
   function isMobileBlueprintViewport() {
     return Boolean(
+      isIosMobileDevice() ||
       (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
       window.innerWidth <= 900
     );
@@ -2489,7 +2613,7 @@ STRICT RULES:
     const buf = await getDocumentBuffer(meta);
     if (!buf) throw new Error(`Could not retrieve PDF data for "${meta.name}".`);
 
-    const loadingTask = window.pdfjsLib.getDocument({ data: buf.slice(0) });
+    const loadingTask = window.pdfjsLib.getDocument({ data: buf.slice(0), isEvalSupported: false });
     const proxy = await loadingTask.promise;
     meta.numPages = proxy.numPages || 1;
     touchLruMap(bpState.pdfProxies, docId, proxy);
@@ -2599,6 +2723,16 @@ STRICT RULES:
     }
 
     const serial = ++bpState.renderSerial;
+
+    // Cancel and await previous base canvas render BEFORE resizing baseCanvas
+    if (bpState.activeBaseRenderTask) {
+      const prevTask = bpState.activeBaseRenderTask;
+      bpState.activeBaseRenderTask = null;
+      try { prevTask.cancel(); } catch {}
+      try { await prevTask.promise; } catch {}
+      if (serial !== bpState.renderSerial) return;
+    }
+
     const proxy = await getOrLoadPdfProxy(bpState.activeDoc.docId);
     if (serial !== bpState.renderSerial) return;
 
@@ -2608,6 +2742,7 @@ STRICT RULES:
     const unscaled = page.getViewport({ scale: 1 });
     bpState.stageW = unscaled.width;
     bpState.stageH = unscaled.height;
+    bpState.pageUserUnit = Number(page.userUnit) || 1;
 
     stage.style.width = `${bpState.stageW}px`;
     stage.style.height = `${bpState.stageH}px`;
@@ -2627,18 +2762,27 @@ STRICT RULES:
       sideCapScale,
       pixelCapScale
     );
-    const vp = page.getViewport({ scale: Math.max(0.25, targetScale) });
+    const vp = page.getViewport({ scale: Math.max(0.05, targetScale) });
+
+    if (serial !== bpState.renderSerial) return;
+    if (bpState.activeBaseRenderTask) {
+      const prevTask2 = bpState.activeBaseRenderTask;
+      bpState.activeBaseRenderTask = null;
+      try { prevTask2.cancel(); } catch {}
+      try { await prevTask2.promise; } catch {}
+      if (serial !== bpState.renderSerial) return;
+    }
 
     baseCanvas.width = Math.max(1, Math.floor(vp.width));
     baseCanvas.height = Math.max(1, Math.floor(vp.height));
     baseCanvas.style.width = `${bpState.stageW}px`;
     baseCanvas.style.height = `${bpState.stageH}px`;
 
-    if (bpState.activeBaseRenderTask) {
-      try { bpState.activeBaseRenderTask.cancel(); } catch {}
-    }
-
     const ctx = baseCanvas.getContext('2d', { alpha: false });
+    if (!ctx) {
+      notify('Device ran out of graphics memory rendering this sheet.', 'error');
+      return;
+    }
     const renderTask = page.render({ canvasContext: ctx, viewport: vp });
     bpState.activeBaseRenderTask = renderTask;
 
@@ -2653,6 +2797,7 @@ STRICT RULES:
       }
     }
 
+    if (serial !== bpState.renderSerial) return;
     renderCalloutOverlays();
     window.ACTBlueprintMeasure?.onPageRendered?.();
     updateViewerHeaderBar();
@@ -2719,6 +2864,11 @@ STRICT RULES:
     const offscreen = document.createElement('canvas');
     offscreen.width = outW;
     offscreen.height = outH;
+    const offCtx = offscreen.getContext('2d', { alpha: false });
+    if (!offCtx) {
+      releaseBpCanvas(offscreen);
+      return;
+    }
 
     const vp = page.getViewport({
       scale: effScale,
@@ -2726,7 +2876,7 @@ STRICT RULES:
       offsetY: -topStage * effScale
     });
 
-    const task = page.render({ canvasContext: offscreen.getContext('2d', { alpha: false }), viewport: vp });
+    const task = page.render({ canvasContext: offCtx, viewport: vp });
     bpState.activeDetailRenderTask = task;
 
     try {
@@ -2739,7 +2889,12 @@ STRICT RULES:
       detailCanvas.style.top = `${topStage}px`;
       detailCanvas.style.width = `${cropW}px`;
       detailCanvas.style.height = `${cropH}px`;
-      detailCanvas.getContext('2d').drawImage(offscreen, 0, 0);
+      const detailCtx = detailCanvas.getContext('2d');
+      if (!detailCtx) {
+        releaseBpCanvas(detailCanvas);
+        return;
+      }
+      detailCtx.drawImage(offscreen, 0, 0);
       detailCanvas.classList.remove('hidden');
     } catch {
       return;
@@ -3080,39 +3235,41 @@ STRICT RULES:
       }
     });
 
-    const endPointer = (e) => {
+    const endPointer = (e, isCancelled = false) => {
       bpState.activePointers.delete(e.pointerId);
       if (bpState.isDrawingCallout) {
         bpState.isDrawingCallout = false;
         rubberband?.classList.add('hidden');
-        const pt = clientToNorm(e.clientX, e.clientY);
-        const rawW = Math.abs(pt.x - bpState.drawStartNormX);
-        const rawH = Math.abs(pt.y - bpState.drawStartNormY);
-        const STANDARD_W = 0.018;
-        const STANDARD_H = 0.026;
+        if (!isCancelled) {
+          const pt = clientToNorm(e.clientX, e.clientY);
+          const rawW = Math.abs(pt.x - bpState.drawStartNormX);
+          const rawH = Math.abs(pt.y - bpState.drawStartNormY);
+          const STANDARD_W = 0.018;
+          const STANDARD_H = 0.026;
 
-        let rect;
-        if (rawW < 0.005 && rawH < 0.005) {
-          rect = {
-            x: Math.max(0, Math.min(1 - STANDARD_W, pt.x - STANDARD_W / 2)),
-            y: Math.max(0, Math.min(1 - STANDARD_H, pt.y - STANDARD_H / 2)),
-            w: STANDARD_W,
-            h: STANDARD_H
-          };
-        } else {
-          rect = {
-            x: Math.min(bpState.drawStartNormX, pt.x),
-            y: Math.min(bpState.drawStartNormY, pt.y),
-            w: Math.max(0.005, rawW),
-            h: Math.max(0.005, rawH)
-          };
+          let rect;
+          if (rawW < 0.005 && rawH < 0.005) {
+            rect = {
+              x: Math.max(0, Math.min(1 - STANDARD_W, pt.x - STANDARD_W / 2)),
+              y: Math.max(0, Math.min(1 - STANDARD_H, pt.y - STANDARD_H / 2)),
+              w: STANDARD_W,
+              h: STANDARD_H
+            };
+          } else {
+            rect = {
+              x: Math.min(bpState.drawStartNormX, pt.x),
+              y: Math.min(bpState.drawStartNormY, pt.y),
+              w: Math.max(0.005, rawW),
+              h: Math.max(0.005, rawH)
+            };
+          }
+          openCalloutModalForNewLink(rect);
         }
-        openCalloutModalForNewLink(rect);
       }
 
       if (bpState.activePointers.size === 0) {
         const sg = bpState.swipeGesture;
-        const shouldFlip = Boolean(sg && sg.committed && sg.target && sg.direction);
+        const shouldFlip = Boolean(!isCancelled && sg && sg.committed && sg.target && sg.direction);
         const flipDir = sg?.direction || null;
         bpState.swipeGesture = null;
         hideSwipePreviewPill();
@@ -3127,8 +3284,24 @@ STRICT RULES:
       }
     };
 
-    viewport.addEventListener('pointerup', endPointer);
-    viewport.addEventListener('pointercancel', endPointer);
+    const resetViewportPointers = () => {
+      bpState.activePointers.clear();
+      bpState.isDrawingCallout = false;
+      rubberband?.classList.add('hidden');
+      bpState.swipeGesture = null;
+      hideSwipePreviewPill();
+      bpState.isDraggingPan = false;
+      bpState.isInteracting = false;
+      viewport.classList.replace('cursor-grabbing', 'cursor-grab');
+    };
+
+    viewport.addEventListener('pointerup', (e) => endPointer(e, false));
+    viewport.addEventListener('pointercancel', (e) => endPointer(e, true));
+    viewport.addEventListener('lostpointercapture', (e) => endPointer(e, true));
+    window.addEventListener('blur', resetViewportPointers);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') resetViewportPointers();
+    });
 
     window.addEventListener('resize', () => {
       if (bpState.isOpen) {
@@ -3634,7 +3807,14 @@ STRICT RULES:
     if (!target) return;
     if (target.type === 'page') {
       bpState.activePage = target.page;
-      await renderActivePageBase(true);
+      try {
+        await renderActivePageBase(true);
+      } catch (err) {
+        if (err?.name !== 'RenderingCancelledException') {
+          notify(`Failed to render page: ${err?.message || 'Unknown error'}`, 'error');
+        }
+        return;
+      }
       updateViewerHeaderBar();
       if (bpState.viewerSearch.active && bpState.viewerSearch.query) {
         runViewerTextSearch(bpState.viewerSearch.query, { allowCrossPage: false }).catch(() => {});
@@ -4156,28 +4336,37 @@ STRICT RULES:
     for (let i = 0; i < docsToScan.length; i++) {
       const doc = docsToScan[i];
       if (progEl) progEl.textContent = `Scanning ${i + 1} / ${docsToScan.length}: ${doc.name}...`;
+      let pdf = null;
       try {
         const buf = await ProDrawOfflineDB.getBlob(doc.docId);
         if (!buf) continue;
-        const task = window.pdfjsLib.getDocument({ data: buf.slice(0) });
-        const pdf = await task.promise;
+        const task = window.pdfjsLib.getDocument({ data: buf.slice(0), isEvalSupported: false });
+        pdf = await task.promise;
         const maxPg = Math.min(pdf.numPages || 1, 20);
         let firstPage = 0;
         let hitCount = 0;
         for (let p = 1; p <= maxPg; p++) {
           const pg = await pdf.getPage(p);
-          const tc = await pg.getTextContent();
-          const txt = (tc?.items || []).map((it) => it.str || '').join(' ').replace(/\s+/g, ' ').toLowerCase();
-          if (txt.includes(qLower)) {
-            if (!firstPage) firstPage = p;
-            hitCount += 1;
+          try {
+            const tc = await pg.getTextContent();
+            const txt = (tc?.items || []).map((it) => it.str || '').join(' ').replace(/\s+/g, ' ').toLowerCase();
+            if (txt.includes(qLower)) {
+              if (!firstPage) firstPage = p;
+              hitCount += 1;
+            }
+          } finally {
+            try { pg.cleanup?.(); } catch {}
           }
         }
-        try { await pdf.destroy(); } catch {}
         if (firstPage > 0) {
           hits.push({ doc, firstPage, matchedPages: hitCount });
         }
-      } catch {}
+      } catch {
+      } finally {
+        if (pdf) {
+          try { await pdf.destroy(); } catch {}
+        }
+      }
     }
 
     listWrap.innerHTML = '';
@@ -5202,7 +5391,22 @@ STRICT RULES:
     clearTimeout(bpState.detailDebounceTimer);
     if (bpState.activeBaseRenderTask) {
       try { bpState.activeBaseRenderTask.cancel(); } catch {}
+      bpState.activeBaseRenderTask = null;
     }
+    if (bpState.activeDetailRenderTask) {
+      try { bpState.activeDetailRenderTask.cancel(); } catch {}
+      bpState.activeDetailRenderTask = null;
+    }
+    if (bpState.activePointers && typeof bpState.activePointers.clear === 'function') {
+      bpState.activePointers.clear();
+    }
+    bpState.isDragging = false;
+    bpState.isDrawingLink = false;
+    bpState.pinchStartDist = 0;
+    const baseCanvas = document.getElementById('bpPdfBaseCanvas');
+    const detailCanvas = document.getElementById('bpPdfDetailCanvas');
+    if (baseCanvas) releaseBpCanvas(baseCanvas);
+    if (detailCanvas) releaseBpCanvas(detailCanvas);
   }
 
   function openAdminDropboxSetupPage() {
@@ -5417,7 +5621,14 @@ STRICT RULES:
     document.getElementById('bpPrevPageBtn')?.addEventListener('click', async () => {
       if (!bpState.activeDoc || bpState.activePage <= 1) return;
       bpState.activePage -= 1;
-      await renderActivePageBase(true);
+      try {
+        await renderActivePageBase(true);
+      } catch (err) {
+        if (err?.name !== 'RenderingCancelledException') {
+          notify(`Failed to render page: ${err?.message || 'Unknown error'}`, 'error');
+        }
+        return;
+      }
       if (isAppOnline()) {
         scanActivePageForCallouts({ isManualRescan: false }).catch(() => {});
       }
@@ -5425,7 +5636,14 @@ STRICT RULES:
     document.getElementById('bpNextPageBtn')?.addEventListener('click', async () => {
       if (!bpState.activeDoc || bpState.activePage >= (bpState.activeDoc.numPages || 1)) return;
       bpState.activePage += 1;
-      await renderActivePageBase(true);
+      try {
+        await renderActivePageBase(true);
+      } catch (err) {
+        if (err?.name !== 'RenderingCancelledException') {
+          notify(`Failed to render page: ${err?.message || 'Unknown error'}`, 'error');
+        }
+        return;
+      }
       if (isAppOnline()) {
         scanActivePageForCallouts({ isManualRescan: false }).catch(() => {});
       }
@@ -5447,8 +5665,14 @@ STRICT RULES:
       bpState.zoom = prev.zoom;
       bpState.panX = prev.panX;
       bpState.panY = prev.panY;
-      await renderActivePageBase(false);
-      applyStageTransform();
+      try {
+        await renderActivePageBase(false);
+        applyStageTransform();
+      } catch (err) {
+        if (err?.name !== 'RenderingCancelledException') {
+          notify(`Failed to restore previous sheet: ${err?.message || 'Unknown error'}`, 'error');
+        }
+      }
     });
 
     // Callout Link Modal Folder Navigation
@@ -5668,37 +5892,71 @@ STRICT RULES:
   // -----------------------------------------------------------------------
   // 13. INITIALIZATION & CLEAN ACT HOOK WRAPPERS
   // -----------------------------------------------------------------------
+  let initPromise = null;
   async function ensureInitialized() {
     if (bpState.initialized) return;
-    bpState.initialized = true;
+    if (initPromise) return initPromise;
+    initPromise = (async () => {
+      bpState.calloutLinks = SafeStorage.getJSON('prodraw_callout_links', []);
+      loadPinnedSets();
+      bindViewportInteractions();
+      bindUIEvents();
+      ensureDropboxBackButton();
+      DropboxProxy.captureRedirectCodeOnBoot();
 
-    bpState.calloutLinks = SafeStorage.getJSON('prodraw_callout_links', []);
-    loadPinnedSets();
-    bindViewportInteractions();
-    bindUIEvents();
-    ensureDropboxBackButton();
-    DropboxProxy.captureRedirectCodeOnBoot();
+      const [offlineDocs, offlineOverlays] = await Promise.all([
+        ProDrawOfflineDB.getAllDocuments(),
+        ProDrawOfflineDB.getAllOverlays()
+      ]);
 
-    const [offlineDocs, offlineOverlays] = await Promise.all([
-      ProDrawOfflineDB.getAllDocuments(),
-      ProDrawOfflineDB.getAllOverlays()
-    ]);
-
-    offlineDocs.forEach((d) => {
-      d.isOffline = true;
-      bpState.offlineSets.set(d.docId, d);
-      bpState.projectFiles.set(d.docId, d);
-    });
-    offlineOverlays.forEach((entry) => {
-      if (Array.isArray(entry.links)) {
-        mergeLinksIntoState(entry.links);
+      offlineDocs.forEach((d) => {
+        d.isOffline = true;
+        bpState.offlineSets.set(d.docId, d);
+        bpState.projectFiles.set(d.docId, d);
+      });
+      let mergedAnyOverlay = false;
+      offlineOverlays.forEach((entry) => {
+        if (Array.isArray(entry.links) && entry.links.length > 0) {
+          mergeLinksIntoState(entry.links, null, true);
+          mergedAnyOverlay = true;
+        }
+      });
+      if (mergedAnyOverlay) {
+        SafeStorage.setJSON('prodraw_callout_links', bpState.calloutLinks);
       }
-    });
 
-    updateConnectionBadges();
-    updateViewerHeaderBar();
-    renderOfflineModalList();
-    updateDropboxBackButton();
+      bpState.initialized = true;
+      updateConnectionBadges();
+      updateViewerHeaderBar();
+      renderOfflineModalList();
+      updateDropboxBackButton();
+    })().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
+    return initPromise;
+  }
+
+  function clearBlueprintSensitiveSessionCaches() {
+    closeBlueprintsView();
+    bpState.activeDoc = null;
+    bpState.activePage = 1;
+    bpState.historyStack = [];
+    bpState.dbxEntries = [];
+    bpState.folderCache.clear();
+    bpState.pendingRedirectCode = '';
+    bpState.memoryBlobs.clear();
+    for (const proxy of bpState.pdfProxies.values()) {
+      try { proxy?.destroy?.(); } catch {}
+    }
+    bpState.pdfProxies.clear();
+    try {
+      sessionStorage.removeItem('bp_dbx_pkce_verifier');
+      sessionStorage.removeItem('bp_dbx_oauth_state');
+    } catch {}
+    SafeStorage.remove('bp_dbx_pkce_verifier');
+    SafeStorage.remove('bp_dbx_oauth_state');
+    SafeStorage.remove('bp_dbx_used_redirect');
   }
 
   function installActNavigationHooks() {
@@ -5742,7 +6000,7 @@ STRICT RULES:
     const prevLogout = window.logoutUser;
     if (typeof prevLogout === 'function') {
       window.logoutUser = function () {
-        closeBlueprintsView();
+        clearBlueprintSensitiveSessionCaches();
         return prevLogout.apply(this, arguments);
       };
     }
@@ -5785,6 +6043,7 @@ STRICT RULES:
       getState: () => ({
         activeDoc: bpState.activeDoc,
         activePage: bpState.activePage,
+        pageUserUnit: bpState.pageUserUnit || 1,
         stageW: bpState.stageW,
         stageH: bpState.stageH,
         zoom: bpState.zoom,
@@ -5800,6 +6059,10 @@ STRICT RULES:
       notify: (msg, type) => notify(msg, type)
     }
   };
+
+  window.addEventListener('act:logout', () => {
+    clearBlueprintSensitiveSessionCaches();
+  });
 
   window.addEventListener('online', () => {
     updateConnectionBadges();

@@ -27,7 +27,20 @@
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function escPmJsArg(str) {
+      if (typeof escCoreJsArg === 'function') return escCoreJsArg(str);
+      return String(str ?? '')
+        .replace(/\\/g, '\\\\')
+        .replace(/'/g, "\\'")
+        .replace(/"/g, '&quot;')
+        .replace(/</g, '\\x3c')
+        .replace(/>/g, '\\x3e')
+        .replace(/\r/g, '\\r')
+        .replace(/\n/g, '\\n');
     }
 
     function getJobPmName(job) {
@@ -238,62 +251,76 @@
       document.getElementById('pmAdminManageMenu')?.classList.add('hidden');
     };
 
+    let _pmPortalLoadPromise = null;
+
     async function loadPmPortalData() {
-      try {
-        const cached = localStorage.getItem('fieldops_job_time_entries');
-        if (cached) jobTimeEntries = JSON.parse(cached);
-      } catch (e) {}
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      if (!token) return;
+      const effRole = getActiveUserEffectiveRole();
+      if (effRole !== 'admin' && effRole !== 'pm') return;
 
-      if (supabaseClient && isOnline) {
+      if (_pmPortalLoadPromise) return _pmPortalLoadPromise;
+
+      _pmPortalLoadPromise = (async () => {
         try {
-          const safeCols = window.SAFE_EMPLOYEE_COLUMNS || 'id, sage_emp_id, full_name, sage_name, username, role, active, app_status_override, email, can_self_clock, default_work_class_id, hire_date, pto_bal, pto_override, last_anniversary_grant_year';
-          const fetchRows = typeof window.fetchAllSupabaseRows === 'function' ? window.fetchAllSupabaseRows : null;
-
-          const [jobsRes, empRes, timeRes] = await Promise.all([
-            fetchRows
-              ? fetchRows('jobs', {
-                  filter: q => q.eq('active', true),
-                  orders: [{ column: 'name', ascending: true }]
-                })
-              : supabaseClient.from('jobs').select('*').eq('active', true).order('name'),
-            fetchRows
-              ? fetchRows('employees', {
-                  select: safeCols,
-                  orders: [{ column: 'full_name', ascending: true }]
-                })
-              : supabaseClient.from('employees').select(safeCols).order('full_name'),
-            fetchRows
-              ? fetchRows('job_time_entries', {
-                  orders: [{ column: 'work_date', ascending: false, nullsFirst: false }]
-                })
-              : supabaseClient.from('job_time_entries').select('*').order('work_date', { ascending: false })
-          ]);
-
-          if (!jobsRes.error && Array.isArray(jobsRes.data)) {
-            state.jobs = jobsRes.data;
-            if (!Array.isArray(state.allJobs) || state.allJobs.length === 0) {
-              state.allJobs = jobsRes.data.map(j => ({ ...j, active: j.active !== false }));
-            } else {
-              const activeMap = new Map(jobsRes.data.map(j => [j.id, { ...j, active: true }]));
-              state.allJobs = state.allJobs.map(j => activeMap.get(j.id) || j);
-              jobsRes.data.forEach(j => {
-                if (!state.allJobs.some(aj => aj.id === j.id)) {
-                  state.allJobs.push({ ...j, active: true });
-                }
-              });
-            }
-          }
-          if (!empRes.error && Array.isArray(empRes.data)) {
-            state.employees = empRes.data;
-          }
-          if (!timeRes.error && Array.isArray(timeRes.data)) {
-            jobTimeEntries = timeRes.data;
-            try { localStorage.setItem('fieldops_job_time_entries', JSON.stringify(jobTimeEntries)); } catch (e) {}
-          }
+          const cached = localStorage.getItem('fieldops_job_time_entries');
+          if (cached) jobTimeEntries = JSON.parse(cached);
         } catch (e) {}
-      }
 
-      refreshRoleUiVisibility();
+        if (supabaseClient && isOnline) {
+          try {
+            const safeCols = window.SAFE_EMPLOYEE_COLUMNS || 'id, sage_emp_id, full_name, sage_name, username, role, active, app_status_override, email, can_self_clock, default_work_class_id, hire_date, pto_bal, pto_override, last_anniversary_grant_year';
+            const fetchRows = typeof window.fetchAllSupabaseRows === 'function' ? window.fetchAllSupabaseRows : null;
+
+            const [jobsRes, empRes, timeRes] = await Promise.all([
+              fetchRows
+                ? fetchRows('jobs', {
+                    filter: q => q.eq('active', true),
+                    orders: [{ column: 'name', ascending: true }]
+                  })
+                : supabaseClient.from('jobs').select('*').eq('active', true).order('name'),
+              fetchRows
+                ? fetchRows('employees', {
+                    select: safeCols,
+                    orders: [{ column: 'full_name', ascending: true }]
+                  })
+                : supabaseClient.from('employees').select(safeCols).order('full_name'),
+              fetchRows
+                ? fetchRows('job_time_entries', {
+                    orders: [{ column: 'work_date', ascending: false, nullsFirst: false }]
+                  })
+                : supabaseClient.from('job_time_entries').select('*').order('work_date', { ascending: false })
+            ]);
+
+            if (!jobsRes.error && Array.isArray(jobsRes.data)) {
+              state.jobs = jobsRes.data;
+              if (!Array.isArray(state.allJobs) || state.allJobs.length === 0) {
+                state.allJobs = jobsRes.data.map(j => ({ ...j, active: j.active !== false }));
+              } else {
+                const activeMap = new Map(jobsRes.data.map(j => [j.id, { ...j, active: true }]));
+                state.allJobs = state.allJobs.map(j => activeMap.get(j.id) || j);
+                jobsRes.data.forEach(j => {
+                  if (!state.allJobs.some(aj => aj.id === j.id)) {
+                    state.allJobs.push({ ...j, active: true });
+                  }
+                });
+              }
+            }
+            if (!empRes.error && Array.isArray(empRes.data)) {
+              state.employees = empRes.data;
+            }
+            if (!timeRes.error && Array.isArray(timeRes.data)) {
+              jobTimeEntries = timeRes.data;
+              try { localStorage.setItem('fieldops_job_time_entries', JSON.stringify(jobTimeEntries)); } catch (e) {}
+            }
+          } catch (e) {}
+        }
+
+        refreshRoleUiVisibility();
+      })().finally(() => {
+        _pmPortalLoadPromise = null;
+      });
+      return _pmPortalLoadPromise;
     }
 
     // Legacy safety redirect (User Levels are edited directly inside Employees & Cards)
@@ -536,14 +563,12 @@
 
     const _baseOpenSideMenu = window.openSideMenu;
     window.openSideMenu = function() {
-      refreshRoleUiVisibility();
       if (_baseOpenSideMenu) _baseOpenSideMenu();
       refreshRoleUiVisibility();
     };
 
     const _baseRenderAll = window.renderAll;
     window.renderAll = function() {
-      refreshRoleUiVisibility();
       if (_baseRenderAll) _baseRenderAll();
       refreshRoleUiVisibility();
       if (adminViewingPersonalCard && getActiveUserEffectiveRole() === 'admin' && activeCrewEmployeeId) {
@@ -671,12 +696,6 @@
       ensureCleanPmPortalLayout();
       stripPayrollUiFromPmHub();
       refreshRoleUiVisibility();
-      setTimeout(async () => {
-        await loadPmPortalData();
-        ensureCleanPmPortalLayout();
-        stripPayrollUiFromPmHub();
-        refreshRoleUiVisibility();
-      }, 300);
     })();
 
     // =========================================================================
@@ -791,7 +810,7 @@
               (e.sage_name || '').trim().toLowerCase() === pmName.toLowerCase()
             )
           : null;
-        const nextEmpId = matchedEmp ? matchedEmp.id : (pmName ? (j.pm_employee_id || null) : null);
+        const nextEmpId = matchedEmp ? matchedEmp.id : (pmName && pmName === prevName ? (j.pm_employee_id || null) : null);
 
         if (pmName !== prevName || pmEmail !== prevEmail || nextEmpId !== (j.pm_employee_id || null)) {
           j.pm_name = pmName || null;
@@ -874,6 +893,15 @@
         emailInp.parentNode.appendChild(badgeEl);
       }
 
+      // Respect templates explicitly configured for a fixed recipient email
+      if (typeof activeFillerTemplate !== 'undefined' && activeFillerTemplate && typeof parseTemplateEmailRouting === 'function') {
+        const routing = parseTemplateEmailRouting(activeFillerTemplate.default_email);
+        if (routing && routing.mode === 'fixed' && routing.email) {
+          if (badgeEl) badgeEl.textContent = '';
+          return;
+        }
+      }
+
       const matchedJob = (state.jobs || []).find(
         j => (j.name || '').trim().toLowerCase() === (selectedJobName || '').trim().toLowerCase()
       );
@@ -904,7 +932,7 @@
       const tpl = formTemplates.find(t => t.id === templateId);
       if (tpl && Array.isArray(tpl.fields)) {
         tpl.fields.forEach(f => {
-          if (f.type === 'text' && /\b(job\s*name|project\s*name|job\s*#?)\b/i.test(f.label || '')) {
+          if (f.type === 'text' && /(\b(?:job\s*name|project\s*name|job\s*number)\b|\bjob\s*#)/i.test(f.label || '')) {
             f.type = 'job';
           }
         });
@@ -1092,6 +1120,7 @@
             <div class="divide-y divide-slate-800">
               ${docs.map(d => {
                 const jInfo = resolveRecordJobInfo(d);
+                const hasSafeUrl = Boolean(d.filled_pdf_url && /^https?:\/\//i.test(String(d.filled_pdf_url).trim()));
                 return `
                   <div class="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div class="min-w-0 flex-1">
@@ -1103,7 +1132,7 @@
                         ${d.recipient_email ? ` • ${escPmHtml(d.recipient_email)}` : ''}
                       </div>
                     </div>
-                    ${d.filled_pdf_url ? `<a href="${escPmHtml(d.filled_pdf_url)}" target="_blank" rel="noopener" class="h-8 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-bold text-xs inline-flex items-center shrink-0">View PDF</a>` : ''}
+                    ${hasSafeUrl ? `<button type="button" onclick="openPrivateFormPdf(event, '${escPmJsArg(d.filled_pdf_url)}')" class="h-8 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-bold text-xs inline-flex items-center shrink-0">View PDF</button>` : ''}
                   </div>
                 `;
               }).join('') || `<p class="text-xs text-slate-500 py-6 text-center">No completed PDF documents for this filter.</p>`}
@@ -1146,7 +1175,7 @@
                         <span class="font-mono">${escPmHtml(ccLabel)}</span> • •••• ${escPmHtml(card4)}${dateLabel ? ` • ${escPmHtml(dateLabel)}` : ''}
                       </div>
                     </div>
-                    ${r.receipt_image ? `<button onclick="viewReceiptModal('${r.id}')" class="h-8 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 font-bold text-xs shrink-0">View</button>` : `<span class="text-[10px] text-slate-500 shrink-0">No img</span>`}
+                    ${r.receipt_image ? `<button onclick="viewReceiptModal('${escPmJsArg(r.id)}')" class="h-8 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 font-bold text-xs shrink-0">View</button>` : `<span class="text-[10px] text-slate-500 shrink-0">No img</span>`}
                   </div>
                 `;
               }).join('') || `<p class="text-xs text-slate-500 py-6 text-center">No receipts linked to this filter yet.</p>`}
@@ -1177,10 +1206,10 @@
                     </div>
                   </div>
                   <div class="flex items-center gap-1.5 shrink-0">
-                    <button onclick="toggleApproveTimeEntry('${t.id}')" class="h-8 px-2.5 rounded-lg font-bold text-[11px] border ${t.approved_by_pm ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' : 'bg-slate-800 text-slate-300 border-slate-700'}">
+                    <button onclick="toggleApproveTimeEntry('${escPmJsArg(t.id)}')" class="h-8 px-2.5 rounded-lg font-bold text-[11px] border ${t.approved_by_pm ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' : 'bg-slate-800 text-slate-300 border-slate-700'}">
                       ${t.approved_by_pm ? '✓ Approved' : 'Approve'}
                     </button>
-                    <button onclick="deleteTimeEntry('${t.id}')" title="Delete entry" class="w-8 h-8 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 font-bold text-xs flex items-center justify-center">✕</button>
+                    <button onclick="deleteTimeEntry('${escPmJsArg(t.id)}')" title="Delete entry" class="w-8 h-8 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 font-bold text-xs flex items-center justify-center">✕</button>
                   </div>
                 </div>
               `).join('') || `<p class="text-xs text-slate-500 py-6 text-center">No hours logged for this filter yet.</p>`}

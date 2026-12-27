@@ -3,7 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://vvrhtbhpzkvslwqrhsam.supabase.co; font-src 'self' data:; connect-src 'self' blob: data: https://vvrhtbhpzkvslwqrhsam.supabase.co wss://vvrhtbhpzkvslwqrhsam.supabase.co https://*.dropboxapi.com https://*.dropboxusercontent.com https://*.dl.dropboxusercontent.com https://script.google.com https://script.googleusercontent.com; worker-src 'self' blob:; frame-src 'self' blob: https://vvrhtbhpzkvslwqrhsam.supabase.co; object-src 'none'; base-uri 'self'; form-action 'self';" />  <title>ACT</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://vvrhtbhpzkvslwqrhsam.supabase.co; font-src 'self' data:; connect-src 'self' blob: data: https://vvrhtbhpzkvslwqrhsam.supabase.co wss://vvrhtbhpzkvslwqrhsam.supabase.co https://*.dropboxapi.com https://*.dropboxusercontent.com https://*.dl.dropboxusercontent.com https://script.google.com https://script.googleusercontent.com; worker-src 'self' blob:; frame-src 'self' blob: https://vvrhtbhpzkvslwqrhsam.supabase.co; object-src 'none'; base-uri 'self'; form-action 'self';" />
+  <title>ACT</title>
   <meta name="application-name" content="ACT" />
   <meta name="apple-mobile-web-app-title" content="ACT" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -17,8 +18,8 @@
   <script src="vendor/supabase.js"></script>
   <script src="vendor/pdf-lib.min.js"></script>
 
-  <link rel="stylesheet" href="tailwind.min.css?v=2026.12.24-2" />
-  <link rel="stylesheet" href="styles.css?v=2026.12.24-2" />
+  <link rel="stylesheet" href="tailwind.min.css?v=2026.12.27-1" />
+  <link rel="stylesheet" href="styles.css?v=2026.12.27-1" />
 
   <style>
     /* Responsive 5-Card Reconciler KPI Grid & Single-Row Action Bar */
@@ -826,7 +827,7 @@
             <p class="text-[11px] text-slate-400">Monthly CSV, Audit PDF, and ZIP exports filter strictly by this assigned statement month instead of transaction dates.</p>
           </div>
 
-          <input type="file" id="statementFileDrop" accept="*" multiple class="hidden" onchange="handleStatementImport(event)" />
+          <input type="file" id="statementFileDrop" accept=".csv,text/csv,text/plain" multiple class="hidden" onchange="handleStatementImport(event)" />
           <button type="button" onclick="triggerStatementCsvUpload()" class="w-full py-4 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow transition">
             Select Statement CSV File
           </button>
@@ -1455,23 +1456,23 @@
 
   <!-- ACT Application Modules (Unified release tag — matches APP_VERSION in sw.js) -->
   <span id="kpiTotalCards" class="hidden"></span>
-  <script src="error-logger.js?v=2026.12.24-2"></script>
-  <script src="app-core.js?v=2026.12.24-2"></script>
-  <script src="receipts-engine.js?v=2026.12.24-2"></script>
-  <script src="receipts-ui.js?v=2026.12.24-2"></script>
-  <script src="receipts-export.js?v=2026.12.24-2"></script>
-  <script src="pdf-forms.js?v=2026.12.24-2"></script>
-  <script src="pm-hub-roles.js?v=2026.12.24-2"></script>
-  <script src="blueprints.js?v=2026.12.24-2"></script>
-  <script src="blueprint-measure.js?v=2026.12.24-2"></script>
-  <script src="session-persist.js?v=2026.12.24-2"></script>
-  <script src="push-notify.js?v=2026.12.24-2"></script>
-  <script src="calendar.js?v=2026.12.24-2"></script>
-  <script src="documents.js?v=2026.12.24-2"></script>
-  <script src="calc.js?v=2026.12.24-2"></script>
-  <script src="timekeeping-engine.js?v=2026.12.24-2"></script>
-  <script src="timekeeping-ui.js?v=2026.12.24-2"></script>
-  <script src="ui-shell.js?v=2026.12.24-2"></script>
+  <script src="error-logger.js?v=2026.12.27-1"></script>
+  <script src="app-core.js?v=2026.12.27-1"></script>
+  <script src="receipts-engine.js?v=2026.12.27-1"></script>
+  <script src="receipts-ui.js?v=2026.12.27-1"></script>
+  <script src="receipts-export.js?v=2026.12.27-1"></script>
+  <script src="pdf-forms.js?v=2026.12.27-1"></script>
+  <script src="pm-hub-roles.js?v=2026.12.27-1"></script>
+  <script src="blueprints.js?v=2026.12.27-1"></script>
+  <script src="blueprint-measure.js?v=2026.12.27-1"></script>
+  <script src="session-persist.js?v=2026.12.27-1"></script>
+  <script src="push-notify.js?v=2026.12.27-1"></script>
+  <script src="calendar.js?v=2026.12.27-1"></script>
+  <script src="documents.js?v=2026.12.27-1"></script>
+  <script src="calc.js?v=2026.12.27-1"></script>
+  <script src="timekeeping-engine.js?v=2026.12.27-1"></script>
+  <script src="timekeeping-ui.js?v=2026.12.27-1"></script>
+  <script src="ui-shell.js?v=2026.12.27-1"></script>
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
@@ -1503,8 +1504,9 @@
         function handleWaitingWorker(reg, worker) {
           const target = reg?.waiting || worker;
           if (!target || !navigator.serviceWorker.controller || refreshing) return;
-          // Guard against reload loops on the same worker script
-          const lastAutoAt = Number(sessionStorage.getItem('act_sw_auto_reload_at') || 0);
+          // Guard against reload loops on the same worker script (safe in Private Mode)
+          let lastAutoAt = 0;
+          try { lastAutoAt = Number(sessionStorage.getItem('act_sw_auto_reload_at') || 0); } catch (_) {}
           const isColdBoot = !userInteracted && (Date.now() - pageLoadedAt) < 3500 && (Date.now() - lastAutoAt) > 30000;
           if (isColdBoot) {
             try { sessionStorage.setItem('act_sw_auto_reload_at', String(Date.now())); } catch (_) {}
@@ -1545,6 +1547,20 @@
           window.location.reload();
         });
 
+        navigator.serviceWorker.addEventListener('message', (event) => {
+          const msg = event && event.data;
+          if (!msg || typeof msg !== 'object') return;
+          if (msg.type === 'ACT_NOTIFICATION_CLICK') {
+            if (msg.mode === 'receipts' || /receipt/i.test(String(msg.mode || ''))) {
+              if (typeof window.ACTMissingReceiptAlert?.checkOnOpen === 'function') {
+                window.ACTMissingReceiptAlert.checkOnOpen('open');
+              }
+            }
+          } else if (msg.type === 'ACT_PUSH_SUBSCRIPTION_CHANGED') {
+            window.dispatchEvent(new CustomEvent('act:push-subscription-changed', { detail: msg }));
+          }
+        });
+
         navigator.serviceWorker
           .register('./sw.js', { scope: './', updateViaCache: 'none' })
           .then((reg) => {
@@ -1563,6 +1579,11 @@
             document.addEventListener('visibilitychange', () => {
               if (document.visibilityState !== 'visible') return;
               if (Date.now() - lastSwCheckAt < 30 * 60 * 1000) return;
+              lastSwCheckAt = Date.now();
+              reg.update().catch(() => {});
+            });
+            window.addEventListener('online', () => {
+              if (Date.now() - lastSwCheckAt < 5 * 60 * 1000) return;
               lastSwCheckAt = Date.now();
               reg.update().catch(() => {});
             });

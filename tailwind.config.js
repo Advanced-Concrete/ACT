@@ -7,6 +7,7 @@ module.exports = {
     '!./tailwind.config.js',
     '!./sw.js',
     '!./vendor/**',
+    '!./tests/**',
     '!./.git/**'
   ],
   theme: {
