@@ -28,7 +28,10 @@
       if (!url || typeof url !== 'string') return '';
       const trimmed = url.trim();
       if (/^(?:https?:\/\/|data:image\/(?:jpeg|jpg|png|webp|gif);base64,|blob:|\.?\/)/i.test(trimmed)) {
-        return escCoreHtml(trimmed);
+        const resolved = typeof window.actGetCachedPrivateStorageUrl === 'function'
+          ? window.actGetCachedPrivateStorageUrl(trimmed)
+          : trimmed;
+        return escCoreHtml(resolved);
       }
       return '';
     }

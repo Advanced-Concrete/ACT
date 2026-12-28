@@ -315,10 +315,15 @@
     if (!isAppOnline()) throw new Error('Device is offline.');
 
     const empId = getActiveEmployeeId();
-    if (!empId) throw new Error('Sign in to access calendars.');
+    const sessionToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : '';
+    if (!empId || !sessionToken) throw new Error('Sign in to access calendars.');
 
     const { data, error } = await sb.functions.invoke(PROXY_FN, {
-      body: { ...payload, employee_id: empId }
+      body: { ...payload, employee_id: empId, sessionToken },
+      headers: {
+        'x-act-session': sessionToken,
+        'x-act-session-token': sessionToken
+      }
     });
 
     if (error) {
@@ -370,7 +375,8 @@
     calState.crewHasAccess = Boolean(loadJSON(getAccessKeyForUser(), false));
     ensureMenuButton();
 
-    if (!isAppOnline() || !getSupabase()) return;
+    const sessionToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : '';
+    if (!isAppOnline() || !getSupabase() || !sessionToken) return;
     if (calState.checkingAccessKey === userKey) return;
     calState.checkingAccessKey = userKey;
 

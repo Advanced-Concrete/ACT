@@ -664,12 +664,26 @@
     return error.message || 'Dropbox proxy request failed';
   }
 
+  function getDropboxSessionHeaders() {
+    const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : '';
+    if (!token) return null;
+    return {
+      'x-act-session': token,
+      'x-act-session-token': token
+    };
+  }
+
   async function invokeDropboxProxy(payload) {
     const sb = getSupabase();
     if (!sb) throw new Error('Supabase client is not configured.');
     if (!isAppOnline()) throw new Error('Device is offline.');
+    const headers = getDropboxSessionHeaders();
+    if (!headers) throw new Error('Active ACT session required. Please sign in again.');
 
-    const { data, error } = await sb.functions.invoke(PROXY_FN, { body: payload });
+    const { data, error } = await sb.functions.invoke(PROXY_FN, {
+      body: payload,
+      headers
+    });
     if (error) {
       throw new Error(await extractFunctionError(error));
     }
@@ -695,7 +709,7 @@
     },
 
     async refreshStatus() {
-      if (!getSupabase() || !isAppOnline()) {
+      if (!getSupabase() || !isAppOnline() || !getDropboxSessionHeaders()) {
         updateConnectionBadges();
         return null;
       }
@@ -754,8 +768,11 @@
       } catch {}
 
       const sb = getSupabase();
+      const headers = getDropboxSessionHeaders();
+      if (!headers) throw new Error('Active ACT session required. Please sign in again.');
       const { data, error } = await sb.functions.invoke(PROXY_FN, {
-        body: { action: 'download_file', path: target }
+        body: { action: 'download_file', path: target },
+        headers
       });
       if (error) {
         throw new Error(await extractFunctionError(error));
@@ -6060,6 +6077,10 @@ STRICT RULES:
     }
   };
 
+  window.addEventListener('act:login', () => {
+    DropboxProxy.refreshStatus().catch(() => {});
+  });
+
   window.addEventListener('act:logout', () => {
     clearBlueprintSensitiveSessionCaches();
   });
@@ -6076,7 +6097,11 @@ STRICT RULES:
   ensureInitialized()
     .then(() => {
       setTimeout(() => {
-        DropboxProxy.refreshStatus().catch(() => {});
+        if (getDropboxSessionHeaders()) {
+          DropboxProxy.refreshStatus().catch(() => {});
+        } else {
+          updateConnectionBadges();
+        }
       }, 350);
     })
     .catch((err) => console.error('ACT Blueprints init error:', err));

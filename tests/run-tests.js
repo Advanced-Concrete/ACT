@@ -340,5 +340,67 @@ test('calendar.js extractAllDayYmdBounds preserves UTC-midnight all-day bounds w
   });
 });
 
+test('timekeeping-engine.js toDbTimeEntry and fromDbTimeEntry round-trip exact UTC clock_in_iso/clock_out_iso', () => {
+  const { toDbTimeEntry, fromDbTimeEntry } = loadFunctions(
+    'timekeeping-engine.js',
+    ['toDbTimeEntry', 'fromDbTimeEntry'],
+    {
+      normalizePunchPhotos: (v) => (Array.isArray(v) ? v : []),
+      getDeviceId: () => 'dev_test',
+      computeClockDriftFlag: () => ''
+    }
+  );
+  const dbRow = toDbTimeEntry({
+    id: 'te_dst_1',
+    employeeId: 'emp_1',
+    date: '2026-11-01',
+    startTime: '01:30',
+    endTime: '01:30',
+    clockInIso: '2026-11-01T05:30:00.000Z',
+    clockOutIso: '2026-11-01T06:30:00.000Z',
+    jobId: 'job_1'
+  });
+  assert.strictEqual(dbRow.clock_in_iso, '2026-11-01T05:30:00.000Z');
+  assert.strictEqual(dbRow.clock_out_iso, '2026-11-01T06:30:00.000Z');
+
+  const hydrated = fromDbTimeEntry(dbRow);
+  assert.strictEqual(hydrated.clockInIso, '2026-11-01T05:30:00.000Z');
+  assert.strictEqual(hydrated.clockOutIso, '2026-11-01T06:30:00.000Z');
+
+  // Manual entry without ISO timestamps serializes cleanly to null -> ''
+  const manualDb = toDbTimeEntry({ id: 'te_man_1', employeeId: 'emp_1', date: '2026-12-28', startTime: '07:00', endTime: '15:30', jobId: 'job_1' });
+  assert.strictEqual(manualDb.clock_in_iso, null);
+  assert.strictEqual(manualDb.clock_out_iso, null);
+  assert.strictEqual(fromDbTimeEntry(manualDb).clockInIso, '');
+});
+
+test('All Edge Function client callers forward ACT session headers and gate pre-login status calls', () => {
+  for (const file of ['app-core.js', 'blueprints.js', 'calendar.js', 'push-notify.js', 'pdf-forms.js']) {
+    const src = readRoot(file);
+    assert(src.includes('x-act-session-token'), `${file} must send x-act-session-token header`);
+    assert(src.includes('x-act-session'), `${file} must send x-act-session header`);
+  }
+  const appCore = readRoot('app-core.js');
+  assert(appCore.includes("new CustomEvent('act:login'"), 'app-core.js must dispatch act:login on sign-in');
+  const bpSrc = readRoot('blueprints.js');
+  assert(bpSrc.includes("addEventListener('act:login'"), 'blueprints.js must refresh Dropbox status on act:login');
+  assert(bpSrc.includes('getDropboxSessionHeaders()'), 'blueprints.js must gate Dropbox calls on active session');
+});
+
+test('10-year scaling guards: PM Hub 365d window, Form pagination, and batch signed-URL caching', () => {
+  const pmSrc = readRoot('pm-hub-roles.js');
+  assert(pmSrc.includes('PM_JOB_TIME_WINDOW_DAYS = 365'), 'pm-hub-roles.js must window job_time_entries by default');
+  assert(pmSrc.includes('window.loadAllPmJobTimeHistory'), 'pm-hub-roles.js must provide on-demand full history loader');
+  assert(pmSrc.includes('persistJobTimeEntriesCache'), 'pm-hub-roles.js must cap localStorage snapshot size');
+
+  const formsSrc = readRoot('pdf-forms.js');
+  assert(formsSrc.includes('window.loadMoreFormSubmissions'), 'pdf-forms.js must paginate older form_submissions');
+
+  const coreSrc = readRoot('app-core.js');
+  assert(coreSrc.includes('window.actPreSignPrivateStorageUrls'), 'app-core.js must provide batch signed URL pre-signing');
+  assert(coreSrc.includes('window.actGetCachedPrivateStorageUrl'), 'app-core.js must provide synchronous cached signed URL lookup');
+  assert(coreSrc.includes("cacheControl: '31536000'"), 'app-core.js must set 1-year cacheControl on receipt uploads');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);

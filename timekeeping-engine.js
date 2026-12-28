@@ -1754,6 +1754,8 @@
       work_date: te.date,
       start_time: te.startTime,
       end_time: te.endTime,
+      clock_in_iso: te.clockInIso || null,
+      clock_out_iso: te.clockOutIso || null,
       unpaid_break_min: Number(te.unpaidBreakMin) || 0,
       paid_break_min: Number(te.paidBreakMin) || 0,
       pay_id: te.payId || 'REG',
@@ -1792,6 +1794,8 @@
       date: r.work_date,
       startTime: r.start_time,
       endTime: r.end_time,
+      clockInIso: r.clock_in_iso || '',
+      clockOutIso: r.clock_out_iso || '',
       unpaidBreakMin: Number(r.unpaid_break_min) || 0,
       paidBreakMin: Number(r.paid_break_min) || 0,
       payId: r.pay_id === 'VAC' || r.pay_id === 'SICK' ? 'PTO' : (r.pay_id || 'REG'),
@@ -2405,6 +2409,27 @@
           });
           tkState.dailyLogs = Array.from(mergedLogs.values());
           sortDailyLogsInPlace();
+        }
+
+        if (typeof window.actPreSignPrivateStorageUrls === 'function') {
+          const recentPhotoUrls = [];
+          for (const te of tkState.timeEntries) {
+            for (const ph of te.punchPhotos || []) {
+              if (ph?.url && ph.url.includes('/storage/v1/object/')) recentPhotoUrls.push(ph.url);
+              if (recentPhotoUrls.length >= 25) break;
+            }
+            if (recentPhotoUrls.length >= 25) break;
+          }
+          for (const dl of tkState.dailyLogs) {
+            for (const ph of dl.photos || []) {
+              if (ph?.url && ph.url.includes('/storage/v1/object/')) recentPhotoUrls.push(ph.url);
+              if (recentPhotoUrls.length >= 50) break;
+            }
+            if (recentPhotoUrls.length >= 50) break;
+          }
+          if (recentPhotoUrls.length > 0) {
+            window.actPreSignPrivateStorageUrls(recentPhotoUrls, 7200).catch(() => {});
+          }
         }
 
         if (includeAll) {
@@ -3139,13 +3164,18 @@
     }
 
     const prevVersion = Number(entry.version) || 1;
+    const timingChanged =
+      nextPay === 'PTO' ||
+      nextDate !== entry.date ||
+      nextStart !== entry.startTime ||
+      nextEnd !== entry.endTime;
     Object.assign(entry, {
       employeeId: nextEmpId,
       date: nextDate,
       startTime: nextStart,
       endTime: nextEnd,
-      clockInIso: '',
-      clockOutIso: '',
+      clockInIso: timingChanged ? '' : (entry.clockInIso || ''),
+      clockOutIso: timingChanged ? '' : (entry.clockOutIso || ''),
       unpaidBreakMin: nextPay === 'PTO' ? 0 : Math.max(0, Number(updates.unpaidBreakMin) || 0),
       payId: nextPay,
       jobId: nextPay === 'PTO' ? 'PTO' : nextJobId,

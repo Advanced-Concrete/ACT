@@ -186,7 +186,7 @@
           ? String(options.preferredModel || options.model).trim()
           : undefined;
         const proxyUrl = getGeminiProxyUrl();
-        const timeoutMs = strictHydrogen ? 30000 : 60000;
+        const timeoutMs = strictHydrogen ? 32000 : 60000;
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -204,7 +204,8 @@
               'Content-Type': 'application/json',
               'apikey': _sbActiveKey,
               'x-fieldops-code': FIELDOPS_SHOP_CODE,
-              'x-act-session': sessionToken
+              'x-act-session': sessionToken,
+              'x-act-session-token': sessionToken
             },
             body: JSON.stringify(reqBody),
             signal: controller.signal
@@ -271,12 +272,71 @@
       return { bucket, path, cacheKey: `${bucket}/${path}` };
     }
 
+    const MAX_SIGNED_URL_CACHE = 800;
+
+    function storePrivateSignedUrl(cacheKey, signedUrl, ttlSeconds) {
+      if (_privateSignedUrlCache.size >= MAX_SIGNED_URL_CACHE && !_privateSignedUrlCache.has(cacheKey)) {
+        const oldestKey = _privateSignedUrlCache.keys().next().value;
+        if (oldestKey !== undefined) _privateSignedUrlCache.delete(oldestKey);
+      }
+      _privateSignedUrlCache.set(cacheKey, {
+        signedUrl,
+        expiresAt: Date.now() + ttlSeconds * 1000
+      });
+    }
+
     window.actClearPrivateStorageUrlCache = function actClearPrivateStorageUrlCache() {
       _privateSignedUrlCache.clear();
       _privateSignedUrlInFlight.clear();
     };
 
-    window.actResolvePrivateStorageUrl = async function actResolvePrivateStorageUrl(rawUrl, ttlSeconds = 3600) {
+    window.actGetCachedPrivateStorageUrl = function actGetCachedPrivateStorageUrl(rawUrl) {
+      const target = parsePrivateStorageTarget(rawUrl);
+      if (!target) return rawUrl;
+      const cached = _privateSignedUrlCache.get(target.cacheKey);
+      if (cached && cached.expiresAt > Date.now() + 120000) {
+        return cached.signedUrl;
+      }
+      return rawUrl;
+    };
+
+    window.actPreSignPrivateStorageUrls = async function actPreSignPrivateStorageUrls(rawUrls, ttlSeconds = 7200) {
+      if (!Array.isArray(rawUrls) || rawUrls.length === 0) return;
+      if (!initSupabaseClient() || !supabaseClient || !isOnline) return;
+
+      const now = Date.now();
+      const byBucket = new Map();
+      for (const raw of rawUrls) {
+        const target = parsePrivateStorageTarget(raw);
+        if (!target) continue;
+        const cached = _privateSignedUrlCache.get(target.cacheKey);
+        if (cached && cached.expiresAt > now + 120000) continue;
+        if (!byBucket.has(target.bucket)) byBucket.set(target.bucket, new Set());
+        byBucket.get(target.bucket).add(target.path);
+      }
+
+      for (const [bucket, pathSet] of byBucket.entries()) {
+        const paths = Array.from(pathSet);
+        const bucketApi = supabaseClient.storage.from(bucket);
+        if (!bucketApi || typeof bucketApi.createSignedUrls !== 'function') continue;
+        for (let i = 0; i < paths.length; i += 50) {
+          const slice = paths.slice(i, i + 50);
+          try {
+            const { data, error } = await bucketApi.createSignedUrls(slice, ttlSeconds);
+            if (!error && Array.isArray(data)) {
+              data.forEach((entry, idx) => {
+                const p = entry?.path || slice[idx];
+                if (p && entry?.signedUrl) {
+                  storePrivateSignedUrl(`${bucket}/${p}`, entry.signedUrl, ttlSeconds);
+                }
+              });
+            }
+          } catch (_) {}
+        }
+      }
+    };
+
+    window.actResolvePrivateStorageUrl = async function actResolvePrivateStorageUrl(rawUrl, ttlSeconds = 7200) {
       const target = parsePrivateStorageTarget(rawUrl);
       if (!target) return rawUrl;
 
@@ -297,10 +357,7 @@
             .from(target.bucket)
             .createSignedUrl(target.path, ttlSeconds);
           if (!error && data && data.signedUrl) {
-            _privateSignedUrlCache.set(target.cacheKey, {
-              signedUrl: data.signedUrl,
-              expiresAt: Date.now() + ttlSeconds * 1000
-            });
+            storePrivateSignedUrl(target.cacheKey, data.signedUrl, ttlSeconds);
             return data.signedUrl;
           }
         } catch (_) {}
@@ -821,6 +878,9 @@
                     init.headers || (input instanceof Request ? input.headers : undefined)
                   );
                   headers.set('x-act-session-token', token);
+                  if (/\/functions\/v1\//.test(reqUrl)) {
+                    headers.set('x-act-session', token);
+                  }
                   fetchInit.headers = headers;
                 }
                 return window.fetchWithTimeout(input, fetchInit, timeoutMs);
@@ -1161,10 +1221,12 @@
       try {
         const res = await fetch(imageStr);
         const blob = await res.blob();
-        const filePath = `receipt_${itemId}_${Date.now()}.jpg`;
+        const mime = (blob && blob.type && /^image\/(jpeg|png|webp)$/i.test(blob.type)) ? blob.type : 'image/jpeg';
+        const ext = mime === 'image/webp' ? 'webp' : (mime === 'image/png' ? 'png' : 'jpg');
+        const filePath = `receipt_${itemId}_${Date.now()}.${ext}`;
         const { error } = await supabaseClient.storage
           .from('receipts')
-          .upload(filePath, blob, { contentType: 'image/jpeg', upsert: true });
+          .upload(filePath, blob, { contentType: mime, cacheControl: '31536000', upsert: true });
         if (error) return imageStr;
 
         const { data: pub } = supabaseClient.storage.from('receipts').getPublicUrl(filePath);
@@ -1422,6 +1484,13 @@
               ocr_amount: row.ocr_amount !== null && row.ocr_amount !== undefined ? Number(row.ocr_amount) : null,
               equipment_number: row.equipment_number ? String(row.equipment_number).trim() : null
             }));
+            const recentImgs = localState.statementLines
+              .map(r => r.receipt_image)
+              .filter(u => typeof u === 'string' && u.includes('/storage/v1/object/'))
+              .slice(0, 50);
+            if (recentImgs.length && typeof window.actPreSignPrivateStorageUrls === 'function') {
+              window.actPreSignPrivateStorageUrls(recentImgs, 7200).catch(() => {});
+            }
           }
           if (!syncRes.error && syncRes.data) {
             localState.sageSyncStatus = syncRes.data;
@@ -2029,6 +2098,12 @@
           window.ACTMissingReceiptAlert?.checkOnOpen?.('login');
         }, 200);
       }
+
+      try {
+        window.dispatchEvent(new CustomEvent('act:login', {
+          detail: { employeeId: cleanEmp.id, role: effRole, isRestore: Boolean(options.isRestore) }
+        }));
+      } catch (_) {}
 
       return true;
     };

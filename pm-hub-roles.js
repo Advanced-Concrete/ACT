@@ -7,12 +7,29 @@
 // - Reads canonical `pm_name` with fallback to Sage `project_manager`
 // - Respects per-device custom landing page (ACTNavPrefs)
 // =========================================================================
+    const PM_JOB_TIME_WINDOW_DAYS = 365;
+    const PM_JOB_TIME_LS_CAP = 500;
     let jobTimeEntries = [];
+    let pmLoadedAllJobTimeHistory = false;
+    let pmLoadingAllJobTimeHistory = false;
     let activePmPortalTab = 'docs';
     let adminViewingPersonalCard = false;
     let lastLoggedInUserSessionKey = null;
     // Flip to false when Time Cards is ready to roll out to non-admin users
     window.ACT_TIME_CARDS_ADMIN_ONLY = true;
+
+    function persistJobTimeEntriesCache() {
+      try {
+        const snapshot = Array.isArray(jobTimeEntries) ? jobTimeEntries.slice(0, PM_JOB_TIME_LS_CAP) : [];
+        localStorage.setItem('fieldops_job_time_entries', JSON.stringify(snapshot));
+      } catch (e) {}
+    }
+
+    function getPmJobTimeCutoffYmd() {
+      const d = new Date();
+      d.setDate(d.getDate() - PM_JOB_TIME_WINDOW_DAYS);
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    }
 
     const USER_ROLE_LABELS = {
       admin:      { label: 'Administrator',   short: 'Admin',      badgeClass: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40', textClass: 'text-emerald-400' },
@@ -253,24 +270,28 @@
 
     let _pmPortalLoadPromise = null;
 
-    async function loadPmPortalData() {
+    async function loadPmPortalData(opts = {}) {
       const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
       if (!token) return;
       const effRole = getActiveUserEffectiveRole();
       if (effRole !== 'admin' && effRole !== 'pm') return;
 
-      if (_pmPortalLoadPromise) return _pmPortalLoadPromise;
+      const wantAllHistory = Boolean(opts.loadAllHistory || pmLoadedAllJobTimeHistory);
+      if (_pmPortalLoadPromise && !opts.loadAllHistory) return _pmPortalLoadPromise;
 
       _pmPortalLoadPromise = (async () => {
         try {
           const cached = localStorage.getItem('fieldops_job_time_entries');
-          if (cached) jobTimeEntries = JSON.parse(cached);
+          if (cached && (!Array.isArray(jobTimeEntries) || jobTimeEntries.length === 0)) {
+            jobTimeEntries = JSON.parse(cached);
+          }
         } catch (e) {}
 
         if (supabaseClient && isOnline) {
           try {
             const safeCols = window.SAFE_EMPLOYEE_COLUMNS || 'id, sage_emp_id, full_name, sage_name, username, role, active, app_status_override, email, can_self_clock, default_work_class_id, hire_date, pto_bal, pto_override, last_anniversary_grant_year';
             const fetchRows = typeof window.fetchAllSupabaseRows === 'function' ? window.fetchAllSupabaseRows : null;
+            const cutoffYmd = getPmJobTimeCutoffYmd();
 
             const [jobsRes, empRes, timeRes] = await Promise.all([
               fetchRows
@@ -287,9 +308,12 @@
                 : supabaseClient.from('employees').select(safeCols).order('full_name'),
               fetchRows
                 ? fetchRows('job_time_entries', {
+                    filter: wantAllHistory ? null : (q => q.gte('work_date', cutoffYmd)),
                     orders: [{ column: 'work_date', ascending: false, nullsFirst: false }]
                   })
-                : supabaseClient.from('job_time_entries').select('*').order('work_date', { ascending: false })
+                : (wantAllHistory
+                    ? supabaseClient.from('job_time_entries').select('*').order('work_date', { ascending: false })
+                    : supabaseClient.from('job_time_entries').select('*').gte('work_date', cutoffYmd).order('work_date', { ascending: false }))
             ]);
 
             if (!jobsRes.error && Array.isArray(jobsRes.data)) {
@@ -311,7 +335,8 @@
             }
             if (!timeRes.error && Array.isArray(timeRes.data)) {
               jobTimeEntries = timeRes.data;
-              try { localStorage.setItem('fieldops_job_time_entries', JSON.stringify(jobTimeEntries)); } catch (e) {}
+              if (wantAllHistory) pmLoadedAllJobTimeHistory = true;
+              persistJobTimeEntriesCache();
             }
           } catch (e) {}
         }
@@ -322,6 +347,22 @@
       });
       return _pmPortalLoadPromise;
     }
+
+    window.loadAllPmJobTimeHistory = async function loadAllPmJobTimeHistory() {
+      if (pmLoadedAllJobTimeHistory || pmLoadingAllJobTimeHistory) return;
+      if (!supabaseClient || !isOnline) {
+        if (typeof showSimpleToast === 'function') showSimpleToast('Connect to the internet to load full hours archive.', true);
+        return;
+      }
+      pmLoadingAllJobTimeHistory = true;
+      renderPmPortalContent();
+      try {
+        await loadPmPortalData({ loadAllHistory: true });
+      } finally {
+        pmLoadingAllJobTimeHistory = false;
+        renderPmPortalContent();
+      }
+    };
 
     // Legacy safety redirect (User Levels are edited directly inside Employees & Cards)
     window.openUserRolesManagerModal = function openUserRolesManagerModal() {
@@ -1186,10 +1227,16 @@
       }
 
       if (activePmPortalTab === 'hours') {
+        const windowBtnHtml = !pmLoadedAllJobTimeHistory
+          ? `<button type="button" onclick="window.loadAllPmJobTimeHistory && window.loadAllPmJobTimeHistory()" ${pmLoadingAllJobTimeHistory ? 'disabled' : ''} class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-bold text-slate-300 transition">${pmLoadingAllJobTimeHistory ? 'Loading...' : 'Last 12 mo • Load All'}</button>`
+          : `<span class="text-[10px] font-mono text-slate-500 uppercase">All History</span>`;
         body.innerHTML = `
           <div class="space-y-2.5">
-            <div class="flex items-center justify-between gap-2 pb-2 border-b border-slate-800">
-              <h2 class="text-xs font-bold uppercase tracking-wider text-slate-300">Crew Hours (${hoursList.length})</h2>
+            <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800">
+              <div class="flex items-center gap-2">
+                <h2 class="text-xs font-bold uppercase tracking-wider text-slate-300">Crew Hours (${hoursList.length})</h2>
+                ${windowBtnHtml}
+              </div>
               <span class="text-xs font-mono font-bold text-sky-400">${totalHours.toFixed(1)} hrs</span>
             </div>
             <div class="divide-y divide-slate-800">
@@ -1223,7 +1270,7 @@
       const item = jobTimeEntries.find(t => t.id === id);
       if (!item) return;
       item.approved_by_pm = !item.approved_by_pm;
-      try { localStorage.setItem('fieldops_job_time_entries', JSON.stringify(jobTimeEntries)); } catch (e) {}
+      persistJobTimeEntriesCache();
       if (supabaseClient && isOnline) {
         try {
           const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
@@ -1244,7 +1291,7 @@
       if (!confirm(`Delete time entry for ${label}? This cannot be undone.`)) return;
 
       jobTimeEntries = jobTimeEntries.filter(t => t.id !== id);
-      try { localStorage.setItem('fieldops_job_time_entries', JSON.stringify(jobTimeEntries)); } catch (e) {}
+      persistJobTimeEntriesCache();
       if (supabaseClient && isOnline) {
         try {
           const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
@@ -1255,4 +1302,8 @@
       showSimpleToast('Time Entry Removed', true);
     }
 
-window.addEventListener('act:logout', () => { jobTimeEntries = []; });
+window.addEventListener('act:logout', () => {
+  jobTimeEntries = [];
+  pmLoadedAllJobTimeHistory = false;
+  pmLoadingAllJobTimeHistory = false;
+});

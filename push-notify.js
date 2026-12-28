@@ -801,16 +801,30 @@
     const client = getSupabaseClient();
     const session = getActiveSession();
     if (!client) throw new Error('Supabase client not found.');
+    const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : '';
+    if (!token) throw new Error('Active Admin session required. Please sign in again.');
 
     const { data, error } = await client.functions.invoke('send-receipt-alerts', {
       body: {
         ...payload,
+        sessionToken: token,
         admin_employee_id: session.employeeId || 'admin'
+      },
+      headers: {
+        'x-act-session': token,
+        'x-act-session-token': token
       }
     });
 
     if (error) {
-      throw new Error(error.message || 'Edge Function request failed.');
+      let detail = error.message || 'Edge Function request failed.';
+      try {
+        if (error.context && typeof error.context.json === 'function') {
+          const errBody = await error.context.json();
+          if (errBody?.error || errBody?.message) detail = errBody.error || errBody.message;
+        }
+      } catch {}
+      throw new Error(detail);
     }
     if (data && data.error) {
       throw new Error(data.error);
