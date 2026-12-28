@@ -1399,6 +1399,9 @@
     if (isVisible(document.getElementById('viewConstructionCalc'))) {
       return isHomeFeature('menuFeatCalc') ? 'home' : 'calc';
     }
+    if (isVisible(document.getElementById('viewTimekeeping'))) {
+      return isHomeFeature('menuFeatTimecards') ? 'home' : 'timekeeping';
+    }
     if (isVisible(document.getElementById('viewOtherModule'))) {
       return isHomeFeature('menuFeatForms') ? 'home' : 'other';
     }
@@ -1418,7 +1421,7 @@
 
   function captureHomeSnapshotIfAtBase() {
     const activeMod = getActiveTopModule();
-    if (activeMod === 'blueprints' || activeMod === 'calendar' || activeMod === 'documents') return;
+    if (activeMod === 'blueprints' || activeMod === 'calendar' || activeMod === 'documents' || activeMod === 'timekeeping') return;
 
     const role = getEffectiveRole();
     const baseIds = ['viewAdmin', 'viewPmPortal', 'viewOtherModule', 'roleWorkspaceQuickBar'];
@@ -1451,6 +1454,7 @@
     window.ACTCalendar?.close?.();
     window.ACTDocuments?.close?.();
     window.ACTCalc?.close?.();
+    window.ACTTimekeeping?.close?.();
 
     const baseIds = ['viewCrew', 'viewAdmin', 'viewOtherModule', 'viewPmPortal', 'roleWorkspaceQuickBar'];
     baseIds.forEach((id) => document.getElementById(id)?.classList.add('hidden'));
@@ -1772,18 +1776,11 @@
       if (!TEXT_ENTRY_INPUT_TYPES.has(rawType)) return;
 
       if (rawType === 'password') {
-        if (supportsCssTextSecurity) {
-          el.setAttribute('type', 'text');
-          el.classList.add('act-masked-input');
-          el.dataset.actMaskedPwd = '1';
-          el.setAttribute('autocapitalize', 'none');
-          el.setAttribute('autocorrect', 'off');
-          el.setAttribute('spellcheck', 'false');
-        } else {
-          el.setAttribute('autocomplete', 'new-password');
-        }
+        el.setAttribute('autocomplete', 'new-password');
+        el.setAttribute('autocapitalize', 'none');
+        el.setAttribute('autocorrect', 'off');
+        el.setAttribute('spellcheck', 'false');
       } else if (rawType === 'email') {
-        el.setAttribute('type', 'text');
         if (!el.getAttribute('inputmode')) el.setAttribute('inputmode', 'email');
         el.setAttribute('autocapitalize', 'none');
         el.setAttribute('autocorrect', 'off');
@@ -1792,24 +1789,13 @@
     }
 
     if (el.getAttribute('autocomplete') !== 'new-password') {
-      el.setAttribute('autocomplete', 'act-no-autofill');
+      el.setAttribute('autocomplete', 'off');
     }
     el.setAttribute('aria-autocomplete', 'none');
     el.setAttribute('data-lpignore', 'true');
     el.setAttribute('data-1p-ignore', 'true');
     el.setAttribute('data-bwignore', 'true');
     el.setAttribute('data-form-type', 'other');
-
-    if (
-      el.dataset.actNofillRo !== '1' &&
-      !el.disabled &&
-      !el.readOnly &&
-      !el.hasAttribute('readonly') &&
-      document.activeElement !== el
-    ) {
-      el.dataset.actNofillRo = '1';
-      el.readOnly = true;
-    }
   }
 
   function hardenManualInputsInTree(root) {
@@ -1818,20 +1804,6 @@
 
     hardenManualInput(root);
     root.querySelectorAll('form, input, textarea').forEach(hardenManualInput);
-  }
-
-  function unlockManagedInput(el) {
-    if (el && el.dataset && el.dataset.actNofillRo === '1' && el.readOnly) {
-      el.readOnly = false;
-    }
-  }
-
-  function unlockManagedFormForSubmit(triggerEl) {
-    const form = triggerEl?.closest?.('form');
-    if (!form || isInsideMainLogin(form)) return;
-    form.querySelectorAll('[data-act-nofill-ro="1"]').forEach((inp) => {
-      inp.readOnly = false;
-    });
   }
 
   function installNoAutofillGuard() {
@@ -1845,57 +1817,6 @@
     injectTopBarStyles();
     syncLoginScreenInputsEnabled();
     hardenManualInputsInTree(document.body);
-
-    if (typeof window.toggleSbKeyVisibility === 'function' && !window.toggleSbKeyVisibility._actMaskWrapped) {
-      const origToggleSb = window.toggleSbKeyVisibility;
-      const wrappedToggleSb = function () {
-        const inputEl = document.getElementById('sbKeyInput');
-        const btnEl = document.getElementById('btnToggleSbKeyVis');
-        if (inputEl && btnEl && inputEl.dataset.actMaskedPwd === '1') {
-          const isNowMasked = inputEl.classList.toggle('act-masked-input');
-          btnEl.textContent = isNowMasked ? 'Show' : 'Hide';
-          return;
-        }
-        return origToggleSb.apply(this, arguments);
-      };
-      wrappedToggleSb._actMaskWrapped = true;
-      window.toggleSbKeyVisibility = wrappedToggleSb;
-    }
-
-    const handlePreFocusInteraction = (e) => {
-      const target = e.target;
-      if (!target || target.nodeType !== 1) return;
-      unlockManagedInput(target);
-
-      const labelControl = target.closest?.('label')?.control;
-      if (labelControl) unlockManagedInput(labelControl);
-
-      const submitTrigger = target.closest?.('button[type="submit"], input[type="submit"]');
-      if (submitTrigger) unlockManagedFormForSubmit(submitTrigger);
-    };
-
-    document.addEventListener('pointerdown', handlePreFocusInteraction, true);
-    document.addEventListener('touchstart', handlePreFocusInteraction, { capture: true, passive: true });
-    document.addEventListener('mousedown', handlePreFocusInteraction, true);
-
-    document.addEventListener(
-      'focusin',
-      (e) => {
-        unlockManagedInput(e.target);
-      },
-      true
-    );
-
-    document.addEventListener(
-      'focusout',
-      (e) => {
-        const el = e.target;
-        if (el && el.dataset && el.dataset.actNofillRo === '1') {
-          el.readOnly = true;
-        }
-      },
-      true
-    );
 
     const inputObserver = new MutationObserver((mutations) => {
       for (const m of mutations) {
@@ -2405,6 +2326,7 @@
       if (buttonId !== 'menuFeatCalendar') window.ACTCalendar?.close?.();
       if (buttonId !== 'menuFeatDocuments') window.ACTDocuments?.close?.();
       if (buttonId !== 'menuFeatCalc') window.ACTCalc?.close?.();
+      if (buttonId !== 'menuFeatTimecards') window.ACTTimekeeping?.close?.();
       btn.click();
     } finally {
       nav.isHandlingPop = prevHandling;
@@ -2427,6 +2349,7 @@
         window.ACTCalendar?.close?.();
         window.ACTDocuments?.close?.();
         window.ACTCalc?.close?.();
+        window.ACTTimekeeping?.close?.();
         if (typeof window.openAdminPage === 'function') {
           window.openAdminPage(target.pageKey || 'reconcile');
           return true;
@@ -2704,6 +2627,7 @@
       window.ACTCalendar?.close?.();
       window.ACTDocuments?.close?.();
       window.ACTCalc?.close?.();
+      window.ACTTimekeeping?.close?.();
 
       if (getEffectiveRole() === 'admin' && typeof window.openMyPersonalCardView === 'function') {
         window.openMyPersonalCardView();

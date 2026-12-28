@@ -23,10 +23,13 @@
   let autoRestoreCompleted = false;
   let autoRestoreRunning = false;
   let loggedOutManually = false;
+  let manualLoginStarted = false;
   let needsOnlineRevalidation = false;
   let restoreFallbackTimer = null;
   let liveVerifyRunning = false;
   let lastLiveCheckMs = 0;
+  let _sessionDb = null;
+  let _sessionDbOpening = null;
 
   // Remove legacy v1 PIN-hash session key if present
   try {
@@ -42,8 +45,11 @@
   }
 
   function openSessionIdb() {
-    return new Promise((resolve, reject) => {
+    if (_sessionDb) return Promise.resolve(_sessionDb);
+    if (_sessionDbOpening) return _sessionDbOpening;
+    _sessionDbOpening = new Promise((resolve, reject) => {
       if (typeof indexedDB === 'undefined') {
+        _sessionDbOpening = null;
         reject(new Error('IndexedDB unavailable'));
         return;
       }
@@ -54,9 +60,29 @@
           db.createObjectStore(SESSION_IDB_STORE);
         }
       };
-      req.onsuccess = (e) => resolve(e.target.result);
-      req.onerror = (e) => reject(e.target.error);
+      req.onblocked = () => {
+        _sessionDbOpening = null;
+        reject(new Error('Session IndexedDB blocked'));
+      };
+      req.onsuccess = (e) => {
+        const db = e.target.result;
+        _sessionDb = db;
+        _sessionDbOpening = null;
+        db.onversionchange = () => {
+          try { db.close(); } catch {}
+          if (_sessionDb === db) _sessionDb = null;
+        };
+        db.onclose = () => {
+          if (_sessionDb === db) _sessionDb = null;
+        };
+        resolve(db);
+      };
+      req.onerror = (e) => {
+        _sessionDbOpening = null;
+        reject(e.target.error);
+      };
     });
+    return _sessionDbOpening;
   }
 
   async function idbReadSession() {
@@ -67,8 +93,10 @@
         const req = tx.objectStore(SESSION_IDB_STORE).get(SESSION_IDB_KEY);
         req.onsuccess = () => resolve(req.result || null);
         req.onerror = () => resolve(null);
+        tx.onabort = () => resolve(null);
       });
     } catch {
+      _sessionDb = null;
       return null;
     }
   }
@@ -81,8 +109,11 @@
         tx.objectStore(SESSION_IDB_STORE).put(record, SESSION_IDB_KEY);
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
       });
-    } catch {}
+    } catch {
+      _sessionDb = null;
+    }
   }
 
   async function idbDeleteSession() {
@@ -93,8 +124,11 @@
         tx.objectStore(SESSION_IDB_STORE).delete(SESSION_IDB_KEY);
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
       });
-    } catch {}
+    } catch {
+      _sessionDb = null;
+    }
   }
 
   function sanitizeCachedEmployee(emp) {
@@ -189,19 +223,31 @@
     ]);
   }
 
-  async function validateTokenWithServer(sessionToken) {
+  async function validateTokenWithServer(sessionToken, timeoutMs = 8000) {
     const sb = typeof supabaseClient !== 'undefined' ? supabaseClient : null;
     if (!sb || navigator.onLine === false) {
       return { status: 'offline' };
     }
     try {
-      const { data, error } = await sb.rpc('act_validate_session', {
+      const rpcPromise = sb.rpc('act_validate_session', {
         p_session_token: sessionToken
       });
+      const timeoutPromise = new Promise((resolve) =>
+        setTimeout(() => resolve({ __timedOut: true }), timeoutMs)
+      );
+      const res = await Promise.race([rpcPromise, timeoutPromise]);
+      if (res && res.__timedOut) {
+        return { status: 'network_error', error: new Error('Session validation timed out') };
+      }
+      const { data, error } = res || {};
       if (error) {
         return { status: 'network_error', error };
       }
-      if (data && data.ok === true && data.employee && data.employee.id && data.employee.active !== false) {
+      if (!data || typeof data !== 'object' || typeof data.ok !== 'boolean') {
+        // Malformed gateway/proxy response: treat as transient network glitch rather than wiping session
+        return { status: 'network_error', error: new Error('Malformed validation response') };
+      }
+      if (data.ok === true && data.employee && data.employee.id && data.employee.active !== false) {
         return { status: 'valid', employee: sanitizeCachedEmployee(data.employee) };
       }
       return { status: 'invalid' };
@@ -211,7 +257,7 @@
   }
 
   async function tryAutoRestore() {
-    if (autoRestoreCompleted || autoRestoreRunning || loggedOutManually) return;
+    if (autoRestoreCompleted || autoRestoreRunning || loggedOutManually || manualLoginStarted) return;
 
     const loginScreen = document.getElementById('loginScreen');
     if (!loginScreen) return;
@@ -232,13 +278,13 @@
 
       setRestoringUi(true);
 
-      // Run initial app data boot and server session check concurrently for fast startup
+      // Run initial app data boot and bounded 6.5s server session check concurrently for fast startup
       const [validation] = await Promise.all([
-        validateTokenWithServer(saved.sessionToken),
+        validateTokenWithServer(saved.sessionToken, 6500),
         waitWithTimeout(window._actBootReadyPromise, 6000)
       ]);
 
-      if (loggedOutManually) {
+      if (loggedOutManually || manualLoginStarted || loginScreen.classList.contains('hidden')) {
         autoRestoreCompleted = true;
         setRestoringUi(false);
         return;
@@ -350,6 +396,7 @@
     },
     markManualLogin: () => {
       loggedOutManually = false;
+      manualLoginStarted = true;
       autoRestoreCompleted = true;
       needsOnlineRevalidation = false;
       lastLiveCheckMs = Date.now();
@@ -357,6 +404,12 @@
   };
 
   requestPersistentStorage();
+
+  document.addEventListener('input', (e) => {
+    if (e.target && (e.target.id === 'loginUsernameInput' || e.target.id === 'loginPasswordInput')) {
+      manualLoginStarted = true;
+    }
+  }, true);
 
   if (readSavedSessionSync()) {
     setRestoringUi(true);

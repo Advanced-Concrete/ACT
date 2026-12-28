@@ -1,0 +1,344 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const assert = require('assert');
+const { execFileSync } = require('child_process');
+
+const ROOT = path.resolve(__dirname, '..');
+let passed = 0;
+let failed = 0;
+
+function test(name, fn) {
+  try {
+    fn();
+    passed += 1;
+    console.log(`  PASS  ${name}`);
+  } catch (err) {
+    failed += 1;
+    console.error(`  FAIL  ${name}`);
+    console.error(`        ${err && err.stack ? err.stack : err}`);
+  }
+}
+
+function readRoot(rel) {
+  return fs.readFileSync(path.join(ROOT, rel), 'utf8');
+}
+
+// Extracts a top-level or indented function declaration by matching its closing brace at the same indentation.
+function extractFunctionSource(src, fnName) {
+  const lines = src.split(/\r?\n/);
+  const startRe = new RegExp(`^([ \\t]*)(?:async\\s+)?function\\s+${fnName}\\s*\\(`);
+  const startIdx = lines.findIndex((line) => startRe.test(line));
+  if (startIdx === -1) {
+    throw new Error(`Could not locate function ${fnName}`);
+  }
+  const indent = lines[startIdx].match(startRe)[1];
+  const endRe = new RegExp(`^${indent}\\}\\s*$`);
+  for (let i = startIdx + 1; i < lines.length; i++) {
+    if (endRe.test(lines[i])) {
+      return lines.slice(startIdx, i + 1).join('\n');
+    }
+  }
+  throw new Error(`Could not locate closing brace for function ${fnName}`);
+}
+
+function loadFunctions(relFile, fnNames, extraContext = {}) {
+  const src = readRoot(relFile);
+  const code = fnNames.map((n) => extractFunctionSource(src, n)).join('\n\n');
+  const ctx = Object.assign({ console }, extraContext);
+  vm.createContext(ctx);
+  vm.runInContext(code, ctx, { filename: relFile });
+  return ctx;
+}
+
+console.log('Running ACT reliability & regression test suite...\n');
+
+// ---------------------------------------------------------------------------
+// 1. JS Syntax, Manifest, Service Worker & Asset Integrity
+// ---------------------------------------------------------------------------
+test('All root JavaScript files pass node --check syntax validation', () => {
+  const jsFiles = fs.readdirSync(ROOT).filter((f) => f.endsWith('.js'));
+  assert(jsFiles.length >= 19, `Expected >= 19 root JS files, found ${jsFiles.length}`);
+  for (const file of jsFiles) {
+    execFileSync(process.execPath, ['--check', path.join(ROOT, file)], { stdio: 'pipe' });
+  }
+});
+
+test('manifest.json is valid JSON with stable PWA id and intact icon declarations', () => {
+  const raw = readRoot('manifest.json');
+  assert(!raw.includes('\r\n'), 'manifest.json should use LF line endings');
+  const m = JSON.parse(raw);
+  assert.strictEqual(m.id, './', 'manifest.json must pin stable id "./"');
+  assert(m.start_url && m.scope, 'manifest.json must declare start_url and scope');
+  assert(Array.isArray(m.icons) && m.icons.length >= 2, 'manifest.json must declare app icons');
+  for (const icon of m.icons) {
+    assert.strictEqual(icon.type, 'image/png', `Icon ${icon.src} must have clean type "image/png"`);
+    assert(fs.existsSync(path.join(ROOT, icon.src)), `Icon file missing on disk: ${icon.src}`);
+  }
+});
+
+test('sw.js APP_VERSION matches all index.html ?v= cache-busting tags and precache assets exist', () => {
+  const sw = readRoot('sw.js');
+  const html = readRoot('index.html');
+  const verMatch = sw.match(/const\s+APP_VERSION\s*=\s*['"]([^'"]+)['"]/);
+  assert(verMatch, 'APP_VERSION not found in sw.js');
+  const appVer = verMatch[1];
+
+  const vTags = [...html.matchAll(/\?v=([0-9A-Za-z._-]+)/g)].map((m) => m[1]);
+  assert(vTags.length >= 19, `Expected >= 19 ?v= tags in index.html, found ${vTags.length}`);
+  for (const tag of vTags) {
+    assert.strictEqual(tag, appVer, `index.html has mismatched ?v=${tag} (expected ${appVer})`);
+  }
+
+  for (const arrName of ['VENDOR_FILES', 'STATIC_SHELL_FILES', 'VERSIONED_APP_FILES']) {
+    const m = sw.match(new RegExp(`const\\s+${arrName}\\s*=\\s*\\[([\\s\\S]*?)\\]`));
+    assert(m, `Missing ${arrName} in sw.js`);
+    const items = [...m[1].matchAll(/['"]([^'"]*)['"]/g)].map((x) => x[1]).filter(Boolean);
+    for (const rel of items) {
+      if (rel === 'tailwind.min.css') continue; // Compiled in CI before staging _site/
+      assert(fs.existsSync(path.join(ROOT, rel)), `SW precache entry missing on disk: ${rel}`);
+    }
+    if (arrName === 'VERSIONED_APP_FILES') {
+      assert.strictEqual(items.length, 19, 'Step 1 bridge must preserve all 19 versioned app shell filenames');
+      for (const rel of items) {
+        assert(html.includes(`${rel}?v=${appVer}`), `index.html missing reference to ${rel}?v=${appVer}`);
+      }
+    }
+  }
+});
+
+test('sw.js includes strict vendor precaching, notificationclick routing, and pushsubscriptionchange recovery', () => {
+  const sw = readRoot('sw.js');
+  assert(sw.includes('precacheMissingVendorFiles'), 'sw.js must use strict vendor precaching');
+  assert(sw.includes('ACT_NOTIFICATION_CLICK'), 'sw.js must forward notification clicks via postMessage');
+  assert(sw.includes('pushsubscriptionchange'), 'sw.js must handle pushsubscriptionchange');
+});
+
+// ---------------------------------------------------------------------------
+// 2. Security, Cost-Leak & Compatibility Static Invariants
+// ---------------------------------------------------------------------------
+test('Every pdfjsLib.getDocument call sets isEvalSupported: false (CVE-2024-4367)', () => {
+  const jsFiles = fs.readdirSync(ROOT).filter((f) => f.endsWith('.js'));
+  let totalCalls = 0;
+  for (const file of jsFiles) {
+    const src = readRoot(file);
+    const re = /pdfjsLib\.getDocument\(/g;
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      totalCalls += 1;
+      const snippet = src.slice(m.index, m.index + 240);
+      assert(
+        /isEvalSupported\s*:\s*false/.test(snippet),
+        `${file} calls pdfjsLib.getDocument without isEvalSupported: false -> ${snippet.split('\n')[0]}`
+      );
+    }
+  }
+  assert(totalCalls >= 7, `Expected >= 7 pdfjsLib.getDocument sites, verified ${totalCalls}`);
+});
+
+test('Zero broken setExportProgress() typos remain across codebase', () => {
+  const jsFiles = fs.readdirSync(ROOT).filter((f) => f.endsWith('.js'));
+  for (const file of jsFiles) {
+    const src = readRoot(file);
+    assert(!/\bsetExportProgress\s*\(/.test(src), `Broken setExportProgress( call found in ${file}`);
+  }
+});
+
+test('Cost & battery leak guards stay removed (no 5s push poll, no boot-time PM egress scan)', () => {
+  const pushSrc = readRoot('push-notify.js');
+  assert(!/setInterval\s*\(/.test(pushSrc), 'push-notify.js must not run a background setInterval loop');
+  const pmSrc = readRoot('pm-hub-roles.js');
+  assert(!/setTimeout\s*\(\s*loadPmPortalData/.test(pmSrc), 'pm-hub-roles.js must not eager-scan job_time_entries on boot');
+});
+
+test('styles.css pairs every dvh declaration with a vh fallback for older iOS/Android', () => {
+  const css = readRoot('styles.css');
+  const lines = css.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const dvhMatch = lines[i].match(/:[^;{}]*\d+dvh\b/);
+    if (dvhMatch) {
+      const prev = lines[i - 1] || '';
+      const beforeOnSameLine = lines[i].slice(0, dvhMatch.index);
+      const hasVhFallback = /\d+vh\b/.test(prev) || /\d+vh\b/.test(beforeOnSameLine);
+      assert(hasVhFallback, `styles.css line ${i + 1} uses dvh without preceding vh fallback: ${lines[i].trim()}`);
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3. Behavioral Unit Tests on Production Functions
+// ---------------------------------------------------------------------------
+test('app-core.js normalizeOcrDate rejects invalid calendar dates like Feb 31 and non-leap Feb 29', () => {
+  const { normalizeOcrDate } = loadFunctions('app-core.js', ['isValidCalendarYmd', 'normalizeOcrDate']);
+  assert.strictEqual(normalizeOcrDate('2026-02-28'), '2026-02-28');
+  assert.strictEqual(normalizeOcrDate('2024-02-29'), '2024-02-29');
+  assert.strictEqual(normalizeOcrDate('02/15/2026'), '2026-02-15');
+  assert.strictEqual(normalizeOcrDate('2026-02-31'), null);
+  assert.strictEqual(normalizeOcrDate('2026-02-29'), null);
+  assert.strictEqual(normalizeOcrDate('2026-04-31'), null);
+  assert.strictEqual(normalizeOcrDate('13/45/2026'), null);
+});
+
+test('receipts-export.js buildSageCsvText neutralizes spreadsheet formula injection and adds UTF-8 BOM + CRLF', () => {
+  const { buildSageCsvText } = loadFunctions('receipts-export.js', ['buildSageCsvText']);
+  const csv = buildSageCsvText([
+    {
+      fields: { date: '2026-12-27', last4: '1234', vendor: '=CMD|"/C calc"!A0' },
+      emp: { full_name: '+Admin' },
+      amtNum: 42.5,
+      exportStatus: 'MATCHED',
+      sageJobNum: '-100',
+      job: { name: '@HYPERLINK("http://evil")' },
+      sageCcNum: '03-300',
+      cc: { name: 'Concrete' },
+      equipmentNumber: '',
+      statementMonth: '2026-12'
+    }
+  ]);
+  assert(csv.startsWith('\uFEFF'), 'CSV should include UTF-8 BOM for Excel');
+  assert(csv.includes('\r\n'), 'CSV should use CRLF line endings');
+  assert(csv.includes('"\'=CMD|""/C calc""!A0"'), 'Leading = must be neutralized with leading single quote');
+  assert(csv.includes('"\'+Admin"'), 'Leading + must be neutralized');
+  assert(csv.includes('"\'-100"'), 'Leading - must be neutralized');
+  assert(csv.includes('"\'@HYPERLINK(""http://evil"")"'), 'Leading @ must be neutralized');
+  assert(csv.includes('"Concrete"'), 'Normal text must not gain a stray quote prefix');
+});
+
+test('timekeeping-engine.js calcEntryHours uses exact UTC ISO delta (DST & >24h) and hoursToPtoWindow avoids 24:00', () => {
+  const { calcEntryHours, hoursToPtoWindow, escSafeCsvCell } = loadFunctions('timekeeping-engine.js', [
+    'pad2',
+    'parseTimeToMinutes',
+    'isPtoPayId',
+    'calcEntryHours',
+    'hoursToPtoWindow',
+    'escSafeCsvCell'
+  ]);
+  // Fall-back DST: wall clock 01:30 -> 01:30 can be 1.00 hour in UTC (or 2.00 hours across 01:00->02:00)
+  const dstShift = calcEntryHours({
+    payId: 'REG',
+    startTime: '01:30',
+    endTime: '01:30',
+    clockInIso: '2026-11-01T05:30:00.000Z',
+    clockOutIso: '2026-11-01T06:30:00.000Z',
+    unpaidBreakMin: 0
+  });
+  assert.strictEqual(dstShift, 1);
+
+  // >24h continuous shift
+  const longShift = calcEntryHours({
+    payId: 'REG',
+    startTime: '07:00',
+    endTime: '08:00',
+    clockInIso: '2026-12-26T12:00:00.000Z',
+    clockOutIso: '2026-12-27T13:00:00.000Z',
+    unpaidBreakMin: 30
+  });
+  assert.strictEqual(longShift, 24.5);
+
+  // Manual entry without ISO timestamps falls back to startTime/endTime
+  const manualShift = calcEntryHours({ payId: 'REG', startTime: '07:00', endTime: '15:30', unpaidBreakMin: 30 });
+  assert.strictEqual(manualShift, 8);
+
+  // 16h PTO window must never produce invalid "24:00"
+  const pto16 = hoursToPtoWindow(16);
+  assert.notStrictEqual(pto16.endTime, '24:00', 'hoursToPtoWindow(16) must not emit invalid 24:00');
+  assert.strictEqual(calcEntryHours({ payId: 'PTO', startTime: pto16.startTime, endTime: pto16.endTime }), 16);
+
+  // Payroll CSV neutralization
+  assert.strictEqual(escSafeCsvCell('=1+1'), '"\'=1+1"');
+  assert.strictEqual(escSafeCsvCell('Regular'), '"Regular"');
+});
+
+test('pdf-forms.js sanitizeForPdfWinAnsi normalizes NFC and replaces fractions/primes cleanly', () => {
+  const { sanitizeForPdfWinAnsi } = loadFunctions('pdf-forms.js', ['sanitizeForPdfWinAnsi']);
+  const out = sanitizeForPdfWinAnsi('3½" × 4¼" — slab’s edge');
+  assert(out.includes('31/2') || out.includes('3 1/2') || out.includes('1/2'), `Expected fraction replacement, got: ${out}`);
+  assert(out.includes('1/4'), `Expected 1/4 replacement, got: ${out}`);
+  assert(!/[\u00bd\u00bc\u2014\u2019]/.test(out), `Unsafe characters remained: ${out}`);
+});
+
+test('pm-hub-roles.js job auto-fill regex targets Job Name/Number/# without overwriting Job Description/Notes', () => {
+  const pmSrc = readRoot('pm-hub-roles.js');
+  const m = pmSrc.match(/f\.type\s*===\s*'text'\s*&&\s*(\/[^/]+\/[a-z]*)\.test/);
+  assert(m, 'Could not locate job-field regex in pm-hub-roles.js');
+  const re = vm.runInNewContext(m[1]);
+  assert(re.test('Job Name'), 'Should match Job Name');
+  assert(re.test('Project Name'), 'Should match Project Name');
+  assert(re.test('Job Number'), 'Should match Job Number');
+  assert(re.test('Job #'), 'Should match Job #');
+  assert(!re.test('Job Description'), 'Must NOT match Job Description');
+  assert(!re.test('Job Notes'), 'Must NOT match Job Notes');
+  assert(!re.test('Job Location'), 'Must NOT match Job Location');
+});
+
+test('calc.js parseNumericValue handles US thousands commas and computeHiltiEpoxy never under-fills', () => {
+  const { parseNumericValue, computeHiltiEpoxy } = loadFunctions('calc.js', [
+    'parseNumericValue',
+    'computeHiltiEpoxy'
+  ]);
+  assert.strictEqual(parseNumericValue('1,200'), 1200);
+  assert.strictEqual(parseNumericValue('1,250.75'), 1250.75);
+  assert.strictEqual(parseNumericValue(''), 0);
+  assert.strictEqual(parseNumericValue('-4'), 0);
+
+  // Structural safety: dial setting * 2.5 mL must be >= mlPerPull (never rounded down!)
+  const ep = computeHiltiEpoxy({
+    holeDia: '0.625',
+    barDia: '0.500',
+    embedIn: '5',
+    holes: '1,000',
+    overfillPct: 10
+  });
+  assert.strictEqual(ep.valid, true);
+  assert.strictEqual(ep.qty, 1000);
+  const dispensedPerPull = ep.wholeNum * 5 + ep.smallClicks * 2.5;
+  assert(
+    dispensedPerPull >= ep.mlPerPull - 1e-9,
+    `Dispensed ${dispensedPerPull} mL/pull is less than required ${ep.mlPerPull.toFixed(2)} mL/pull`
+  );
+
+  // Overflow & invalid diameter guards
+  assert.strictEqual(
+    computeHiltiEpoxy({ holeDia: '1', barDia: '0.5', embedIn: '1e308', holes: '1', overfillPct: 10 }).valid,
+    false
+  );
+  const badHole = computeHiltiEpoxy({ holeDia: '0.5', barDia: '0.625', embedIn: '5', holes: '1', overfillPct: 10 });
+  assert.strictEqual(badHole.valid, false);
+  assert.strictEqual(badHole.holeError, true);
+});
+
+test('calendar.js extractAllDayYmdBounds preserves UTC-midnight all-day bounds without local timezone shift', () => {
+  const { extractAllDayYmdBounds } = loadFunctions('calendar.js', [
+    'pad2',
+    'toYmd',
+    'parseYmdLocal',
+    'shiftDaysYmd',
+    'extractAllDayYmdBounds'
+  ]);
+  const single = extractAllDayYmdBounds({
+    allDay: true,
+    startIso: '2026-07-04T00:00:00.000Z',
+    endIso: '2026-07-05T00:00:00.000Z'
+  });
+  assert.deepStrictEqual({ ...single }, {
+    startYmd: '2026-07-04',
+    endExclYmd: '2026-07-05',
+    endInclYmd: '2026-07-04'
+  });
+
+  const multi = extractAllDayYmdBounds({
+    allDay: true,
+    startDate: '2026-07-04',
+    endDateExclusive: '2026-07-07'
+  });
+  assert.deepStrictEqual({ ...multi }, {
+    startYmd: '2026-07-04',
+    endExclYmd: '2026-07-07',
+    endInclYmd: '2026-07-06'
+  });
+});
+
+console.log(`\nResults: ${passed} passed, ${failed} failed.`);
+if (failed > 0) process.exit(1);

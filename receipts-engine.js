@@ -300,6 +300,8 @@
     window.flushOfflineReceiptsQueue = async function flushOfflineReceiptsQueue(showToast = false) {
       if (receiptsFlushInFlight || !isOnline || !Array.isArray(state.offlineQueue) || state.offlineQueue.length === 0) return;
       receiptsFlushInFlight = true;
+      const prevBulkInFlight = bulkOperationInFlight;
+      bulkOperationInFlight = true;
       try {
         const pending = state.offlineQueue.slice();
         const touched = [];
@@ -348,23 +350,34 @@
             if (!res.employee_id && item.employee_id) res.employee_id = item.employee_id;
             touched.push(res);
           }
-          itemResults.push({ item, targetId: res?.id || null });
+          itemResults.push({ item, targetLine: res || null, targetId: res?.id || null });
         }
 
         const syncResult = await persistBatchStatementLines(touched, []);
         const failedSet = new Set(syncResult?.failedIds || []);
-        const remaining = itemResults
-          .filter(({ targetId }) => targetId && failedSet.has(targetId))
-          .map(({ item }) => item);
+        const remaining = [];
+        for (const { item, targetLine, targetId } of itemResults) {
+          if (targetId && failedSet.has(targetId)) {
+            // Preserve uploaded Storage URL on queued item so retries never upload duplicate files
+            if (targetLine && targetLine.receipt_image && !/^data:/i.test(targetLine.receipt_image)) {
+              item.receipt_image = targetLine.receipt_image;
+            }
+            remaining.push(item);
+          }
+        }
 
         const pendingSet = new Set(pending);
         const newlyAddedDuringSync = state.offlineQueue.filter(q => !pendingSet.has(q));
         state.offlineQueue = [...newlyAddedDuringSync, ...remaining];
 
-        try {
-          const db = await openDatabase();
-          db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
-        } catch (e) {}
+        if (typeof persistStateToIndexedDb === 'function') {
+          await persistStateToIndexedDb();
+        } else {
+          try {
+            const db = await openDatabase();
+            db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
+          } catch (e) {}
+        }
 
         const syncedCount = pending.length - remaining.length;
         if (showToast) {
@@ -375,6 +388,7 @@
           }
         }
       } finally {
+        bulkOperationInFlight = prevBulkInFlight;
         receiptsFlushInFlight = false;
       }
     };
@@ -384,13 +398,27 @@
     // =========================================================================
     function initReceiptsRealtime() {
       if (!supabaseClient || !isOnline || receiptsBroadcastChannel) return;
+      const activeToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      if (!activeToken) return;
       try {
-        receiptsBroadcastChannel = supabaseClient
+        const ch = supabaseClient
           .channel('act-receipts-broadcast', { config: { broadcast: { self: false } } })
           .on('broadcast', { event: 'receipts_updated' }, () => {
             scheduleReceiptsLivePull(450);
-          })
-          .subscribe();
+          });
+        receiptsBroadcastChannel = ch;
+        ch.subscribe((status) => {
+          if (status === 'CLOSED' || status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+            if (receiptsBroadcastChannel === ch) {
+              receiptsBroadcastChannel = null;
+            }
+            try {
+              if (supabaseClient && typeof supabaseClient.removeChannel === 'function') {
+                supabaseClient.removeChannel(ch);
+              }
+            } catch (_) {}
+          }
+        });
       } catch (e) {
         receiptsBroadcastChannel = null;
       }
@@ -418,15 +446,18 @@
     }
 
     function scheduleReceiptsLivePull(delayMs = 500) {
-      if (bulkOperationInFlight) return;
+      if (bulkOperationInFlight || receiptsFlushInFlight) return;
       if (Date.now() - lastLocalReceiptWriteAt < 1400) return;
       clearTimeout(receiptsLivePullTimer);
       receiptsLivePullTimer = setTimeout(pullStatementLinesRealtime, delayMs);
     }
 
     async function pullStatementLinesRealtime() {
-      if (!supabaseClient || !isOnline || receiptsLivePullInFlight || bulkOperationInFlight) return;
+      if (!supabaseClient || !isOnline || receiptsLivePullInFlight || bulkOperationInFlight || receiptsFlushInFlight) return;
+      const activeToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      if (!activeToken) return;
       if (typeof pendingSingleLineSaveTimer !== 'undefined' && pendingSingleLineSaveTimer) return;
+      if (typeof pendingSingleLineItems !== 'undefined' && pendingSingleLineItems && pendingSingleLineItems.size > 0) return;
       if (typeof pendingSingleLineItem !== 'undefined' && pendingSingleLineItem) return;
 
       receiptsLivePullInFlight = true;
@@ -458,10 +489,14 @@
         scrubBogusStatementCardNumbers(nextLines, state.cards);
         state.statementLines = nextLines;
 
-        try {
-          const db = await openDatabase();
-          db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
-        } catch (e) {}
+        if (typeof persistStateToIndexedDb === 'function') {
+          await persistStateToIndexedDb();
+        } else {
+          try {
+            const db = await openDatabase();
+            db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
+          } catch (e) {}
+        }
 
         const activeTag = document.activeElement?.tagName;
         const isTyping = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
@@ -480,24 +515,31 @@
     }
 
     function handleAppFocusSync() {
-      if (!isOnline || !supabaseClient || bulkOperationInFlight) return;
+      if (!isOnline || !supabaseClient || bulkOperationInFlight || receiptsFlushInFlight) return;
       if (document.visibilityState === 'hidden') return;
+      const activeToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      if (!activeToken) return;
       const now = Date.now();
       if (now - lastFocusSyncAt < 8000) return;
       lastFocusSyncAt = now;
+      initReceiptsRealtime();
       scheduleReceiptsLivePull(250);
     }
 
     window.addEventListener('online', () => {
       initReceiptsRealtime();
-      scheduleReceiptsLivePull(400);
+      if (Array.isArray(state.offlineQueue) && state.offlineQueue.length > 0 && typeof window.flushOfflineReceiptsQueue === 'function') {
+        window.flushOfflineReceiptsQueue(true).then(() => scheduleReceiptsLivePull(400)).catch(() => {});
+      } else {
+        scheduleReceiptsLivePull(400);
+      }
     });
     document.addEventListener('visibilitychange', handleAppFocusSync);
     window.addEventListener('focus', handleAppFocusSync);
 
     function extractReceiptStoragePath(imageUrl) {
       if (!imageUrl || typeof imageUrl !== 'string') return null;
-      const m = imageUrl.match(/\/storage\/v1\/object\/public\/receipts\/(.+?)(?:\?|$)/i);
+      const m = imageUrl.match(/\/storage\/v1\/object\/(?:public|sign|authenticated)\/receipts\/(.+?)(?:\?|$)/i);
       return m ? decodeURIComponent(m[1]) : null;
     }
 
@@ -540,6 +582,7 @@
     async function persistBatchStatementLines(touchedItems = [], deletedIds = [], onStatus = null) {
       lastLocalReceiptWriteAt = Date.now();
       const failedIds = new Set();
+      let deleteFailed = false;
       const liveIds = new Set(state.statementLines.map(s => s.id));
       const uniqueMap = new Map();
       (touchedItems || []).forEach(item => {
@@ -548,26 +591,35 @@
       const uniqueTouched = Array.from(uniqueMap.values());
       const cleanDeleted = [...new Set((deletedIds || []).filter(Boolean))];
 
-      // 1. Upload any new base64 receipt JPEGs to Supabase Storage 6 in parallel
+      // 1. Upload any new base64 receipt JPEGs to Supabase Storage (bounded concurrency, per-item fault isolation)
       if (supabaseClient && isOnline) {
         const toUpload = uniqueTouched.filter(
           item => item.receipt_image && /^data:image\/(jpeg|jpg|png|webp);base64,/i.test(item.receipt_image)
         );
         if (toUpload.length > 0) {
           let uploaded = 0;
-          await runWorkerPool(toUpload, 6, async item => {
-            item.receipt_image = await ensureReceiptUploadedToStorage(item.id, item.receipt_image);
+          const uploadConcurrency = isLowMemMobileDevice() ? 2 : 4;
+          await runWorkerPool(toUpload, uploadConcurrency, async item => {
+            try {
+              item.receipt_image = await ensureReceiptUploadedToStorage(item.id, item.receipt_image);
+            } catch (uploadErr) {
+              console.warn('[Receipts] Storage upload failed for item:', item.id, uploadErr);
+            }
             uploaded++;
             if (onStatus) onStatus(`Uploading receipt photos ${uploaded}/${toUpload.length}...`);
           });
         }
       }
 
-      // 2. Write local IndexedDB snapshot once
-      try {
-        const db = await openDatabase();
-        db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
-      } catch (e) {}
+      // 2. Write local IndexedDB snapshot once (awaited so crash/close doesn't drop state)
+      if (typeof persistStateToIndexedDb === 'function') {
+        await persistStateToIndexedDb();
+      } else {
+        try {
+          const db = await openDatabase();
+          db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
+        } catch (e) {}
+      }
 
       if (!supabaseClient || !isOnline) {
         uniqueTouched.forEach(item => { if (item?.id) failedIds.add(item.id); });
@@ -582,24 +634,7 @@
         return { ok: false, failedIds: Array.from(failedIds) };
       }
 
-      // 3. Delete merged/removed rows in chunks of 50 via session-verified RPC
-      if (cleanDeleted.length > 0) {
-        if (onStatus) onStatus(`Syncing ${uniqueTouched.length} record(s) to cloud...`);
-        for (let i = 0; i < cleanDeleted.length; i += 50) {
-          const slice = cleanDeleted.slice(i, i + 50);
-          try {
-            const { data: delRes, error: delErr } = await supabaseClient.rpc('act_delete_statement_lines', {
-              p_session_token: sessionToken,
-              p_ids: slice
-            });
-            if (delErr || (delRes && delRes.ok === false)) {
-              console.warn('Batch statement_lines delete warning:', delErr || delRes?.error);
-            }
-          } catch (e) {}
-        }
-      }
-
-      // 4. Upsert ONLY touched statement_lines in chunks of 50 via session-verified RPC
+      // 3. Upsert touched statement_lines FIRST (before deleting replaced/merged rows to prevent permanent data loss on failure)
       if (uniqueTouched.length > 0) {
         if (onStatus) onStatus(`Saving ${uniqueTouched.length} record(s) to Supabase...`);
         const mapped = uniqueTouched.map(item => ({
@@ -625,8 +660,31 @@
         }
       }
 
+      // 4. Delete merged/removed rows ONLY if all upserts succeeded
+      if (cleanDeleted.length > 0 && failedIds.size === 0) {
+        if (onStatus) onStatus(`Finalizing ${cleanDeleted.length} removed record(s)...`);
+        for (let i = 0; i < cleanDeleted.length; i += 50) {
+          const slice = cleanDeleted.slice(i, i + 50);
+          try {
+            const { data: delRes, error: delErr } = await supabaseClient.rpc('act_delete_statement_lines', {
+              p_session_token: sessionToken,
+              p_ids: slice
+            });
+            if (delErr || (delRes && delRes.ok === false)) {
+              deleteFailed = true;
+              console.warn('Batch statement_lines delete warning:', delErr || delRes?.error);
+            }
+          } catch (e) {
+            deleteFailed = true;
+            console.warn('Batch statement_lines delete warning:', e);
+          }
+        }
+      } else if (cleanDeleted.length > 0 && failedIds.size > 0) {
+        console.warn('[Receipts] Aborting delete step because upsert failed for', failedIds.size, 'row(s)');
+      }
+
       broadcastReceiptsChange();
-      return { ok: failedIds.size === 0, failedIds: Array.from(failedIds) };
+      return { ok: failedIds.size === 0 && !deleteFailed, failedIds: Array.from(failedIds) };
     }
 
     // =========================================================================
@@ -636,13 +694,15 @@
       let w = sourceEl.width || sourceEl.naturalWidth || 1000;
       let h = sourceEl.height || sourceEl.naturalHeight || 1000;
       if (w > maxDim || h > maxDim) {
-        if (w > h) { h = Math.round((h * maxDim) / w); w = maxDim; }
-        else { w = Math.round((w * maxDim) / h); h = maxDim; }
+        if (w > h) { h = Math.max(1, Math.round((h * maxDim) / w)); w = maxDim; }
+        else { w = Math.max(1, Math.round((w * maxDim) / h)); h = maxDim; }
       }
       const c = document.createElement('canvas');
-      c.width = w;
-      c.height = h;
-      c.getContext('2d').drawImage(sourceEl, 0, 0, w, h);
+      c.width = Math.max(1, Math.round(w));
+      c.height = Math.max(1, Math.round(h));
+      const ctx = c.getContext('2d');
+      if (!ctx) throw new Error('Canvas 2D context unavailable (low device memory)');
+      ctx.drawImage(sourceEl, 0, 0, c.width, c.height);
       return c;
     }
 
@@ -655,7 +715,9 @@
       const c = document.createElement('canvas');
       c.width = w;
       c.height = h;
-      c.getContext('2d').drawImage(sourceEl, 0, 0, w, h);
+      const ctx = c.getContext('2d');
+      if (!ctx) throw new Error('Canvas 2D context unavailable (low device memory)');
+      ctx.drawImage(sourceEl, 0, 0, w, h);
       return c;
     }
 
@@ -670,15 +732,17 @@
       ymax = Math.min(1000, ymax + padY);
       xmax = Math.min(1000, xmax + padX);
 
-      const sx = Math.floor((xmin / 1000) * sw);
-      const sy = Math.floor((ymin / 1000) * sh);
-      const cw = Math.max(60, Math.floor(((xmax - xmin) / 1000) * sw));
-      const ch = Math.max(60, Math.floor(((ymax - ymin) / 1000) * sh));
+      const sx = Math.max(0, Math.min(sw - 1, Math.floor((xmin / 1000) * sw)));
+      const sy = Math.max(0, Math.min(sh - 1, Math.floor((ymin / 1000) * sh)));
+      const cw = Math.max(1, Math.min(sw - sx, Math.max(60, Math.floor(((xmax - xmin) / 1000) * sw))));
+      const ch = Math.max(1, Math.min(sh - sy, Math.max(60, Math.floor(((ymax - ymin) / 1000) * sh))));
 
       const c = document.createElement('canvas');
       c.width = cw;
       c.height = ch;
-      c.getContext('2d').drawImage(sourceEl, sx, sy, cw, ch, 0, 0, cw, ch);
+      const ctx = c.getContext('2d');
+      if (!ctx) throw new Error('Canvas 2D context unavailable (low device memory)');
+      ctx.drawImage(sourceEl, sx, sy, cw, ch, 0, 0, cw, ch);
       return c;
     }
 
@@ -710,8 +774,9 @@
       try {
         const ua = navigator.userAgent || '';
         const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+        const isIPadOS = navigator.platform === 'MacIntel' && Number(navigator.maxTouchPoints || 0) > 1;
         const lowRam = typeof navigator.deviceMemory === 'number' && navigator.deviceMemory <= 6;
-        return isMobile || lowRam;
+        return isMobile || isIPadOS || lowRam;
       } catch (e) {
         return false;
       }
@@ -720,7 +785,7 @@
     async function decodeBlobToCanvas(blob, maxDim = 2400) {
       if (typeof createImageBitmap === 'function') {
         const lowMem = isLowMemMobileDevice();
-        const isLargePhoto = (blob?.size || 0) > (lowMem ? 800 * 1024 : 1.5 * 1024 * 1024);
+        const isLargePhoto = (blob?.size || 0) > (lowMem ? 900 * 1024 : 2 * 1024 * 1024);
         const attemptDecodeBitmap = async (opts) => {
           const bmp = opts ? await createImageBitmap(blob, opts) : await createImageBitmap(blob);
           try {
@@ -778,8 +843,12 @@
     window.actConvertHeicToJpegBlob = async function actConvertHeicToJpegBlob(file, quality = 0.90) {
       try {
         const nativeCanvas = await decodeBlobToCanvas(file, 2400);
-        const nativeBlob = await new Promise(res => nativeCanvas.toBlob(res, 'image/jpeg', quality));
-        releaseCanvas(nativeCanvas);
+        let nativeBlob = null;
+        try {
+          nativeBlob = await new Promise(res => nativeCanvas.toBlob(res, 'image/jpeg', quality));
+        } finally {
+          releaseCanvas(nativeCanvas);
+        }
         if (nativeBlob && nativeBlob.size > 0) return nativeBlob;
       } catch (e) {}
 
@@ -831,99 +900,143 @@
       }
 
       const rawBytes = new Uint8Array(await file.arrayBuffer());
-      let pdf;
-      try {
-        pdf = await window.pdfjsLib.getDocument({ data: rawBytes.slice() }).promise;
-      } catch (workerErr) {
-        console.warn('[PDF] Worker load failed, retrying inline without worker:', workerErr);
-        pdf = await window.pdfjsLib.getDocument({ data: rawBytes.slice(), disableWorker: true }).promise;
-      }
-
-      const totalPages = Math.max(1, pdf.numPages || 1);
-      const pageNums = [];
-      if (totalPages <= 6) {
-        for (let p = 1; p <= totalPages; p++) pageNums.push(p);
-      } else {
-        pageNums.push(1, 2, 3, 4, 5, totalPages);
-      }
-
-      const targetWidth = pageNums.length === 1 ? 1800 : (pageNums.length <= 3 ? 1400 : 1150);
-      const separatorH = 26;
+      let pdf = null;
       const renderedPages = [];
-      let maxW = 0;
-      let totalH = 0;
+      let stitched = null;
 
-      for (const pNum of pageNums) {
-        const page = await pdf.getPage(pNum);
-        const baseVp = page.getViewport({ scale: 1 });
-        const scale = Math.min(2.2, Math.max(0.85, targetWidth / (baseVp.width || 612)));
-        const vp = page.getViewport({ scale });
-        const pc = document.createElement('canvas');
-        pc.width = Math.round(vp.width);
-        pc.height = Math.round(vp.height);
-        const pCtx = pc.getContext('2d');
-        pCtx.fillStyle = '#ffffff';
-        pCtx.fillRect(0, 0, pc.width, pc.height);
-        await page.render({ canvasContext: pCtx, viewport: vp }).promise;
-
-        renderedPages.push({ pageNum: pNum, canvas: pc });
-        if (pc.width > maxW) maxW = pc.width;
-        totalH += pc.height;
-      }
-
-      if (renderedPages.length > 1) {
-        totalH += separatorH * (renderedPages.length - 1);
-      }
-
-      const safeMaxHeight = 5600;
-      const downscale = totalH > safeMaxHeight ? (safeMaxHeight / totalH) : 1;
-      const stitched = document.createElement('canvas');
-      stitched.width = Math.max(1, Math.round(maxW * downscale));
-      stitched.height = Math.max(1, Math.round(totalH * downscale));
-
-      const ctx = stitched.getContext('2d');
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, stitched.width, stitched.height);
-
-      let cursorY = 0;
-      renderedPages.forEach((entry, idx) => {
-        if (idx > 0) {
-          const sepPx = Math.round(separatorH * downscale);
-          ctx.fillStyle = '#e2e8f0';
-          ctx.fillRect(0, cursorY, stitched.width, sepPx);
-          ctx.fillStyle = '#334155';
-          ctx.font = `bold ${Math.max(11, Math.round(13 * downscale))}px sans-serif`;
-          ctx.textBaseline = 'middle';
-          const skippedNote = (entry.pageNum > renderedPages[idx - 1].pageNum + 1) ? ' (Final Page)' : '';
-          ctx.fillText(`--- Page ${entry.pageNum} of ${totalPages}${skippedNote} ---`, 14, cursorY + sepPx / 2);
-          cursorY += sepPx;
+      try {
+        try {
+          pdf = await window.pdfjsLib.getDocument({ data: rawBytes.slice(), isEvalSupported: false }).promise;
+        } catch (workerErr) {
+          console.warn('[PDF] Worker load failed, retrying inline without worker:', workerErr);
+          pdf = await window.pdfjsLib.getDocument({ data: rawBytes.slice(), disableWorker: true, isEvalSupported: false }).promise;
         }
-        const drawW = Math.round(entry.canvas.width * downscale);
-        const drawH = Math.round(entry.canvas.height * downscale);
-        const offsetX = Math.floor((stitched.width - drawW) / 2);
-        ctx.drawImage(entry.canvas, offsetX, cursorY, drawW, drawH);
-        cursorY += drawH;
-        releaseCanvas(entry.canvas);
-      });
 
-      const isMulti = renderedPages.length > 1;
-      const displayCanvas = scaleCanvasBounds(stitched, 1800, 5600);
-      const displayDataUrl = displayCanvas.toDataURL('image/jpeg', isMulti ? 0.84 : 0.88);
-      releaseCanvas(displayCanvas);
+        const lowMem = isLowMemMobileDevice();
+        const totalPages = Math.max(1, pdf.numPages || 1);
+        const pageNums = [];
+        if (totalPages <= 6) {
+          for (let p = 1; p <= totalPages; p++) pageNums.push(p);
+        } else {
+          pageNums.push(1, 2, 3, 4, 5, totalPages);
+        }
 
-      const ocrCanvas = scaleCanvasBounds(stitched, 1450, 4800);
-      const ocrBase64 = ocrCanvas.toDataURL('image/jpeg', 0.80).split(',')[1];
-      releaseCanvas(ocrCanvas);
+        const targetWidth = lowMem
+          ? (pageNums.length === 1 ? 1400 : (pageNums.length <= 3 ? 1150 : 950))
+          : (pageNums.length === 1 ? 1800 : (pageNums.length <= 3 ? 1400 : 1150));
+        const separatorH = 26;
+        let maxW = 0;
+        let totalH = 0;
 
-      return {
-        ok: true,
-        isMultiPagePdf: isMulti,
-        pageCount: totalPages,
-        sourceCanvas: stitched,
-        displayDataUrl,
-        ocrBase64,
-        mimeType: 'image/jpeg'
-      };
+        for (const pNum of pageNums) {
+          const page = await pdf.getPage(pNum);
+          try {
+            const baseVp = page.getViewport({ scale: 1 });
+            const scale = Math.min(2.2, Math.max(0.85, targetWidth / (baseVp.width || 612)));
+            const vp = page.getViewport({ scale });
+            const pc = document.createElement('canvas');
+            pc.width = Math.max(1, Math.round(vp.width));
+            pc.height = Math.max(1, Math.round(vp.height));
+            const pCtx = pc.getContext('2d');
+            if (!pCtx) {
+              releaseCanvas(pc);
+              throw new Error('Canvas 2D context unavailable while rendering PDF page');
+            }
+            pCtx.fillStyle = '#ffffff';
+            pCtx.fillRect(0, 0, pc.width, pc.height);
+            await page.render({ canvasContext: pCtx, viewport: vp }).promise;
+
+            renderedPages.push({ pageNum: pNum, canvas: pc });
+            if (pc.width > maxW) maxW = pc.width;
+            totalH += pc.height;
+          } finally {
+            try { if (typeof page.cleanup === 'function') page.cleanup(); } catch (_) {}
+          }
+        }
+
+        if (renderedPages.length > 1) {
+          totalH += separatorH * (renderedPages.length - 1);
+        }
+
+        const safeMaxHeight = lowMem ? 4200 : 5600;
+        const downscale = totalH > safeMaxHeight ? (safeMaxHeight / totalH) : 1;
+        stitched = document.createElement('canvas');
+        stitched.width = Math.max(1, Math.round(maxW * downscale));
+        stitched.height = Math.max(1, Math.round(totalH * downscale));
+
+        const ctx = stitched.getContext('2d');
+        if (!ctx) throw new Error('Canvas 2D context unavailable while stitching PDF');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, stitched.width, stitched.height);
+
+        let cursorY = 0;
+        renderedPages.forEach((entry, idx) => {
+          if (idx > 0) {
+            const sepPx = Math.round(separatorH * downscale);
+            ctx.fillStyle = '#e2e8f0';
+            ctx.fillRect(0, cursorY, stitched.width, sepPx);
+            ctx.fillStyle = '#334155';
+            ctx.font = `bold ${Math.max(11, Math.round(13 * downscale))}px sans-serif`;
+            ctx.textBaseline = 'middle';
+            const skippedNote = (entry.pageNum > renderedPages[idx - 1].pageNum + 1) ? ' (Final Page)' : '';
+            ctx.fillText(`--- Page ${entry.pageNum} of ${totalPages}${skippedNote} ---`, 14, cursorY + sepPx / 2);
+            cursorY += sepPx;
+          }
+          const drawW = Math.round(entry.canvas.width * downscale);
+          const drawH = Math.round(entry.canvas.height * downscale);
+          const offsetX = Math.floor((stitched.width - drawW) / 2);
+          ctx.drawImage(entry.canvas, offsetX, cursorY, drawW, drawH);
+          cursorY += drawH;
+          releaseCanvas(entry.canvas);
+          entry.canvas = null;
+        });
+
+        const isMulti = renderedPages.length > 1;
+        const displayCanvas = scaleCanvasBounds(stitched, lowMem ? 1450 : 1800, safeMaxHeight);
+        let displayDataUrl = '';
+        try {
+          displayDataUrl = displayCanvas.toDataURL('image/jpeg', isMulti ? 0.84 : 0.88);
+        } finally {
+          releaseCanvas(displayCanvas);
+        }
+        if (!displayDataUrl || displayDataUrl === 'data:,') {
+          throw new Error('Device ran out of canvas memory encoding PDF preview.');
+        }
+
+        const ocrCanvas = scaleCanvasBounds(stitched, lowMem ? 1280 : 1450, lowMem ? 3800 : 4800);
+        let ocrDataUrl = '';
+        try {
+          ocrDataUrl = ocrCanvas.toDataURL('image/jpeg', 0.80);
+        } finally {
+          releaseCanvas(ocrCanvas);
+        }
+        if (!ocrDataUrl || ocrDataUrl === 'data:,') {
+          throw new Error('Device ran out of canvas memory encoding PDF for OCR.');
+        }
+
+        const resultStitched = stitched;
+        stitched = null; // Ownership transferred to caller
+        return {
+          ok: true,
+          isMultiPagePdf: isMulti,
+          pageCount: totalPages,
+          sourceCanvas: resultStitched,
+          displayDataUrl,
+          ocrBase64: ocrDataUrl.split(',')[1],
+          mimeType: 'image/jpeg'
+        };
+      } finally {
+        renderedPages.forEach(entry => {
+          if (entry && entry.canvas) {
+            releaseCanvas(entry.canvas);
+            entry.canvas = null;
+          }
+        });
+        if (stitched) releaseCanvas(stitched);
+        if (pdf && typeof pdf.destroy === 'function') {
+          try { await pdf.destroy(); } catch (_) {}
+        }
+      }
     }
 
     async function processFileToDataUrl(file) {
@@ -977,9 +1090,23 @@
       }
 
       const displayDataUrl = masterCanvas.toDataURL('image/jpeg', displayJpegQuality);
+      if (!displayDataUrl || displayDataUrl === 'data:,') {
+        releaseCanvas(masterCanvas);
+        return { ok: false, error: `Could not encode "${file.name}" (low device memory).` };
+      }
+
+      let ocrBase64 = '';
       const ocrCanvas = scaleCanvasMax(masterCanvas, 1024);
-      const ocrBase64 = ocrCanvas.toDataURL('image/jpeg', 0.70).split(',')[1];
-      releaseCanvas(ocrCanvas);
+      try {
+        const ocrDataUrl = ocrCanvas.toDataURL('image/jpeg', 0.70);
+        if (!ocrDataUrl || ocrDataUrl === 'data:,') {
+          releaseCanvas(masterCanvas);
+          return { ok: false, error: `Could not encode "${file.name}" for OCR (low device memory).` };
+        }
+        ocrBase64 = ocrDataUrl.split(',')[1];
+      } finally {
+        releaseCanvas(ocrCanvas);
+      }
 
       return {
         ok: true,
@@ -1002,23 +1129,33 @@
           const img = new Image();
           img.crossOrigin = 'anonymous';
           img.onload = () => {
-            const isTallStitched = img.naturalHeight > img.naturalWidth * 2.1;
-            const masterCanvas = isTallStitched
-              ? scaleCanvasBounds(img, 1600, 5200)
-              : scaleCanvasMax(img, 1800);
-            const ocrCanvas = isTallStitched
-              ? scaleCanvasBounds(masterCanvas, 1450, 4800)
-              : scaleCanvasMax(masterCanvas, 1024);
-            const ocrBase64 = ocrCanvas.toDataURL('image/jpeg', isTallStitched ? 0.80 : 0.70).split(',')[1];
-            releaseCanvas(ocrCanvas);
-            resolve({
-              ok: true,
-              isMultiPagePdf: isTallStitched,
-              sourceCanvas: masterCanvas,
-              displayDataUrl: imgSrc,
-              ocrBase64,
-              mimeType: 'image/jpeg'
-            });
+            try {
+              const isTallStitched = img.naturalHeight > img.naturalWidth * 2.1;
+              const masterCanvas = isTallStitched
+                ? scaleCanvasBounds(img, 1600, 5200)
+                : scaleCanvasMax(img, 1800);
+              const ocrCanvas = isTallStitched
+                ? scaleCanvasBounds(masterCanvas, 1450, 4800)
+                : scaleCanvasMax(masterCanvas, 1024);
+              let ocrBase64 = '';
+              try {
+                const ocrDataUrl = ocrCanvas.toDataURL('image/jpeg', isTallStitched ? 0.80 : 0.70);
+                if (!ocrDataUrl || ocrDataUrl === 'data:,') throw new Error('Canvas export failed');
+                ocrBase64 = ocrDataUrl.split(',')[1];
+              } finally {
+                releaseCanvas(ocrCanvas);
+              }
+              resolve({
+                ok: true,
+                isMultiPagePdf: isTallStitched,
+                sourceCanvas: masterCanvas,
+                displayDataUrl: imgSrc,
+                ocrBase64,
+                mimeType: 'image/jpeg'
+              });
+            } catch (err) {
+              reject(err);
+            }
           };
           img.onerror = () => reject(new Error('Image failed to load natively'));
           img.src = resolvedSrc;
@@ -1031,8 +1168,12 @@
           const jpegBlob = await window.actConvertHeicToJpegBlob(blob, 0.90);
           const masterCanvas = await decodeBlobToCanvas(jpegBlob, 2200);
           const ocrCanvas = scaleCanvasMax(masterCanvas, 1024);
-          const ocrBase64 = ocrCanvas.toDataURL('image/jpeg', 0.70).split(',')[1];
-          releaseCanvas(ocrCanvas);
+          let ocrBase64 = '';
+          try {
+            ocrBase64 = ocrCanvas.toDataURL('image/jpeg', 0.70).split(',')[1];
+          } finally {
+            releaseCanvas(ocrCanvas);
+          }
           return {
             ok: true,
             recovered: true,
@@ -1054,14 +1195,20 @@
     // =========================================================================
     function normalizeOcrAmount(raw) {
       if (raw === null || raw === undefined || raw === '') return null;
+      if (typeof raw === 'number') {
+        if (!Number.isFinite(raw) || raw === 0) return null;
+        return Math.round(raw * 100) / 100;
+      }
       const str = String(raw).trim();
       if (!str || str.toLowerCase() === 'null') return null;
       const isNeg = /^\(.*\)$/.test(str) || str.startsWith('-') || str.endsWith('-') || /\b(?:cr|credit|refund)\b/i.test(str);
-      const cleaned = str.replace(/[^0-9.]/g, '');
-      if (!cleaned) return null;
-      const val = parseFloat(cleaned);
-      if (isNaN(val) || val === 0) return null;
-      return isNeg ? -Math.abs(val) : Math.abs(val);
+      // Extract the first valid monetary number so multi-number OCR strings like "12.34 ($12.34)" don't mash digits
+      const match = str.match(/\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?/);
+      if (!match) return null;
+      const val = parseFloat(match[0].replace(/,/g, ''));
+      if (!Number.isFinite(val) || val === 0) return null;
+      const rounded = Math.round(Math.abs(val) * 100) / 100;
+      return isNeg ? -rounded : rounded;
     }
 
     function applyReceiptAccountingSign(rawAmount, isRefundFlag) {
@@ -1086,7 +1233,7 @@
         if (res.ok) return res;
         lastRes = res;
         const msg = String(res.errorReason || '');
-        const isTransient = /429|quota|rate|exhausted|503|502|500|overloaded|timed out|network/i.test(msg);
+        const isTransient = /429|quota|rate|exhausted|503|502|500|overloaded|timed out|timeout|network|failed to fetch|load failed|abort/i.test(msg);
         if (!isTransient || attempt === maxRetries) break;
         const waitMs = Math.round((1100 * Math.pow(2, attempt)) + Math.random() * 450);
         await new Promise(r => setTimeout(r, waitMs));
@@ -1222,13 +1369,19 @@ RULES:
         batchApiError = e.message;
       }
 
+      // Never fan out into 4x individual retry loops when the batch already hit quota/429/503/network/auth errors
+      const shouldAbortIndividualFallback = Boolean(
+        batchApiError &&
+        /API Key|not available|rejected|429|quota|rate|exhausted|503|502|500|overloaded|timed out|timeout|network|failed to fetch|load failed/i.test(String(batchApiError))
+      );
+
       const finalOutputs = new Array(mediaList.length);
       for (let i = 0; i < mediaList.length; i++) {
         const media = mediaList[i];
         const entry = byIndex.get(i + 1);
 
         if (!entry) {
-          if (batchApiError && /API Key|not available|rejected/i.test(batchApiError)) {
+          if (shouldAbortIndividualFallback) {
             finalOutputs[i] = [{
               index: 1,
               totalSplit: 1,
@@ -1712,7 +1865,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       for (const rcpt of standaloneReceipts) {
         const payload = {
           vendor: rcpt.ocr_vendor || rcpt.vendor,
-          amount: rcpt.ocr_amount !== undefined ? rcpt.ocr_amount : rcpt.amount,
+          amount: (rcpt.ocr_amount !== undefined && rcpt.ocr_amount !== null) ? rcpt.ocr_amount : rcpt.amount,
           post_date: rcpt.ocr_post_date || rcpt.post_date,
           last_four: rcpt.ocr_last_four || rcpt.last_four,
           job_id: rcpt.job_id,
@@ -1802,9 +1955,12 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
       const prog = document.getElementById('reconcileRescanProgress');
       const btn = document.getElementById('btnRescanAllReceipts');
+      const lowMem = isLowMemMobileDevice();
+      const BATCH_SIZE = lowMem ? 2 : 4;
+      const WORKER_COUNT = lowMem ? 1 : 3;
       if (prog) {
         prog.classList.remove('hidden');
-        prog.textContent = `Preparing ${targetItems.length} photo(s) for 4× batched Gemini 4 Hydrogen scan...`;
+        prog.textContent = `Preparing ${targetItems.length} photo(s) for ${BATCH_SIZE}× batched Gemini 4 Hydrogen scan...`;
       }
       if (btn) btn.disabled = true;
       bulkOperationInFlight = true;
@@ -1812,8 +1968,6 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       try {
         const scrubbed = scrubBogusStatementCardNumbers(state.statementLines, state.cards);
         const total = targetItems.length;
-        const BATCH_SIZE = 4;
-        const WORKER_COUNT = 4;
 
         const batches = [];
         for (let i = 0; i < targetItems.length; i += BATCH_SIZE) {
@@ -1822,7 +1976,9 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             receipt_image: item.receipt_image,
             job_id: item.job_id,
             cost_code_id: item.cost_code_id,
-            equipment_number: item.equipment_number || null
+            equipment_number: item.equipment_number || null,
+            statement_month: item.statement_month || null,
+            employee_id: item.employee_id || null
           })));
         }
 
@@ -1836,47 +1992,56 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             media: await loadExistingReceiptImageToMedia(photo.receipt_image)
           })));
 
-          const standardGroup = [];
-          const pdfGroup = [];
-          for (const entry of loaded) {
-            if (!entry.media || !entry.media.ok) {
-              failedCount++;
-              scannedCount++;
-              continue;
+          try {
+            const standardGroup = [];
+            const pdfGroup = [];
+            for (const entry of loaded) {
+              if (!entry.media || !entry.media.ok) {
+                failedCount++;
+                scannedCount++;
+                continue;
+              }
+              if (entry.media.isMultiPagePdf) pdfGroup.push(entry);
+              else standardGroup.push(entry);
             }
-            if (entry.media.isMultiPagePdf) pdfGroup.push(entry);
-            else standardGroup.push(entry);
-          }
 
-          if (standardGroup.length > 0) {
-            const batchResults = await batchScanReceiptsMultiImage(standardGroup.map(g => g.media));
-            standardGroup.forEach((g, idx) => {
-              releaseCanvas(g.media.sourceCanvas);
-              g.media.sourceCanvas = null;
-              const parts = batchResults[idx] || [];
-              const hasHardErr = parts.length === 1 && parts[0].ocr?.errorReason;
-              if (hasHardErr) failedCount++;
-              else scannedRecords.push({ photo: g.photo, splitResults: parts });
-              scannedCount++;
-            });
-          }
-
-          for (const g of pdfGroup) {
-            const ocr = await extractReceiptOcrStrict(g.media);
-            releaseCanvas(g.media.sourceCanvas);
-            g.media.sourceCanvas = null;
-            if (ocr.errorReason) failedCount++;
-            else {
-              scannedRecords.push({
-                photo: g.photo,
-                splitResults: [{ index: 1, totalSplit: 1, displayDataUrl: g.media.displayDataUrl, ocr }]
+            if (standardGroup.length > 0) {
+              const batchResults = await batchScanReceiptsMultiImage(standardGroup.map(g => g.media));
+              standardGroup.forEach((g, idx) => {
+                releaseCanvas(g.media.sourceCanvas);
+                g.media.sourceCanvas = null;
+                const parts = batchResults[idx] || [];
+                const hasHardErr = parts.length === 1 && parts[0].ocr?.errorReason;
+                if (hasHardErr) failedCount++;
+                else scannedRecords.push({ photo: g.photo, splitResults: parts });
+                scannedCount++;
               });
             }
-            scannedCount++;
-          }
 
-          if (prog) {
-            prog.textContent = `Fast-scanned ${scannedCount} of ${total} photo(s) (4× Gemini 4 Hydrogen)...`;
+            for (const g of pdfGroup) {
+              const ocr = await extractReceiptOcrStrict(g.media);
+              releaseCanvas(g.media.sourceCanvas);
+              g.media.sourceCanvas = null;
+              if (ocr.errorReason) failedCount++;
+              else {
+                scannedRecords.push({
+                  photo: g.photo,
+                  splitResults: [{ index: 1, totalSplit: 1, displayDataUrl: g.media.displayDataUrl, ocr }]
+                });
+              }
+              scannedCount++;
+            }
+
+            if (prog) {
+              prog.textContent = `Fast-scanned ${scannedCount} of ${total} photo(s) (${BATCH_SIZE}× Gemini 4 Hydrogen)...`;
+            }
+          } finally {
+            loaded.forEach(entry => {
+              if (entry?.media?.sourceCanvas) {
+                releaseCanvas(entry.media.sourceCanvas);
+                entry.media.sourceCanvas = null;
+              }
+            });
           }
         });
 
@@ -1901,6 +2066,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             const merged = integrateUploadedReceipt({
               id: `rescan-${Date.now()}-${rIdx}-${pIdx}`,
               post_date: part.ocr.post_date,
+              statement_month: photo.statement_month || null,
               card_id: card ? card.id : null,
               last_four: part.ocr.last_four,
               vendor: part.ocr.vendor,
@@ -1910,17 +2076,27 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
               equipment_number: photo.equipment_number || null,
               receipt_image: part.displayDataUrl
             });
-            if (merged) touched.push(merged);
+            if (merged) {
+              if (!merged.employee_id && photo.employee_id) merged.employee_id = photo.employee_id;
+              touched.push(merged);
+            }
           });
         });
 
-        await persistBatchStatementLines(touched, deletedIds, msg => {
+        const syncRes = await persistBatchStatementLines(touched, deletedIds, msg => {
           if (prog) prog.textContent = msg;
         });
 
         renderAll();
         const failSuffix = failedCount > 0 ? ` (${failedCount} skipped/error)` : '';
-        showSimpleToast(`Rescanned ${scannedRecords.length} Photo(s)${failSuffix}`, failedCount > 0);
+        if (syncRes && !syncRes.ok) {
+          showSimpleToast(`Rescanned ${scannedRecords.length} Photo(s), but cloud sync had warnings${failSuffix}`, true);
+        } else {
+          showSimpleToast(`Rescanned ${scannedRecords.length} Photo(s)${failSuffix}`, failedCount > 0);
+        }
+      } catch (err) {
+        console.warn('[Receipts] Bulk rescan error:', err);
+        showSimpleToast(`Bulk rescan failed: ${err?.message || 'Unexpected error'}`, true);
       } finally {
         bulkOperationInFlight = false;
         if (prog) prog.classList.add('hidden');
@@ -1936,54 +2112,85 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const savedJob = item.job_id;
       const savedCc = item.cost_code_id;
       const savedEquip = item.equipment_number || null;
+      const savedStmtMonth = item.statement_month || null;
+      const savedEmpId = item.employee_id || null;
 
-      document.getElementById('modalBody').innerHTML = `<div class="p-6 text-center text-indigo-300 font-bold animate-pulse">Running Gemini 4 Hydrogen Blind OCR & re-comparing against statement lines...</div>`;
+      const modalBody = document.getElementById('modalBody');
+      if (modalBody) {
+        modalBody.innerHTML = `<div class="p-6 text-center text-indigo-300 font-bold animate-pulse">Running Gemini 4 Hydrogen Blind OCR & re-comparing against statement lines...</div>`;
+      }
 
-      const media = await loadExistingReceiptImageToMedia(savedImg);
-      if (!media.ok) {
+      const prevBulk = bulkOperationInFlight;
+      bulkOperationInFlight = true;
+      let media = null;
+      try {
+        media = await loadExistingReceiptImageToMedia(savedImg);
+        if (!media || !media.ok) {
+          closeModal();
+          showSimpleToast(media?.error || 'Could not decode receipt image', true);
+          return;
+        }
+
+        const ocr = await extractReceiptOcrStrict(media);
+        if (media.sourceCanvas) {
+          releaseCanvas(media.sourceCanvas);
+          media.sourceCanvas = null;
+        }
+        if (ocr.errorReason) {
+          if (typeof viewReceiptModal === 'function') viewReceiptModal(itemId);
+          showSimpleToast(ocr.errorReason, true);
+          return;
+        }
+
+        const touched = [];
+        const deletedIds = [];
+        if (item.is_statement_row || item.reconciled_with_statement) {
+          detachReceiptFromStatementRow(item);
+          touched.push(item);
+        } else {
+          state.statementLines = state.statementLines.filter(x => x.id !== itemId);
+          deletedIds.push(itemId);
+        }
+
+        const card = ocr.last_four ? state.cards.find(c => c.last_four === ocr.last_four) : null;
+        const updatedItem = integrateUploadedReceipt({
+          id: 'rcpt-single-' + Date.now(),
+          post_date: ocr.post_date,
+          statement_month: savedStmtMonth,
+          card_id: card ? card.id : null,
+          last_four: ocr.last_four,
+          vendor: ocr.vendor,
+          amount: ocr.amount,
+          job_id: savedJob,
+          cost_code_id: savedCc,
+          equipment_number: savedEquip,
+          receipt_image: media.displayDataUrl
+        });
+        if (updatedItem) {
+          if (!updatedItem.employee_id && savedEmpId) updatedItem.employee_id = savedEmpId;
+          touched.push(updatedItem);
+        }
+
+        renderAll();
         closeModal();
-        showSimpleToast(media.error, true);
-        return;
-      }
-
-      const ocr = await extractReceiptOcrStrict(media);
-      releaseCanvas(media.sourceCanvas);
-      if (ocr.errorReason) {
+        const syncRes = await persistBatchStatementLines(touched, deletedIds);
+        if (syncRes && syncRes.ok) {
+          if (media.recovered) await deleteReceiptStorageFile(savedImg);
+          showSimpleToast(media.recovered ? 'Recovered HEIC & Rescanned (4 Hydrogen)!' : 'Blind OCR Rescan Complete (4 Hydrogen)', false);
+        } else {
+          showSimpleToast('Rescanned locally, but cloud sync failed — photo preserved safely', true);
+        }
+      } catch (err) {
+        console.warn('[Receipts] Single rescan error:', err);
         if (typeof viewReceiptModal === 'function') viewReceiptModal(itemId);
-        showSimpleToast(ocr.errorReason, true);
-        return;
+        showSimpleToast(`Rescan failed: ${err?.message || 'Unexpected error'}`, true);
+      } finally {
+        if (media && media.sourceCanvas) {
+          releaseCanvas(media.sourceCanvas);
+          media.sourceCanvas = null;
+        }
+        bulkOperationInFlight = prevBulk;
       }
-
-      const touched = [];
-      const deletedIds = [];
-      if (item.is_statement_row || item.reconciled_with_statement) {
-        detachReceiptFromStatementRow(item);
-        touched.push(item);
-      } else {
-        state.statementLines = state.statementLines.filter(x => x.id !== itemId);
-        deletedIds.push(itemId);
-      }
-
-      const card = ocr.last_four ? state.cards.find(c => c.last_four === ocr.last_four) : null;
-      const updatedItem = integrateUploadedReceipt({
-        id: 'rcpt-single-' + Date.now(),
-        post_date: ocr.post_date,
-        card_id: card ? card.id : null,
-        last_four: ocr.last_four,
-        vendor: ocr.vendor,
-        amount: ocr.amount,
-        job_id: savedJob,
-        cost_code_id: savedCc,
-        equipment_number: savedEquip,
-        receipt_image: media.displayDataUrl
-      });
-      if (updatedItem) touched.push(updatedItem);
-
-      renderAll();
-      closeModal();
-      showSimpleToast(media.recovered ? 'Recovered HEIC & Rescanned (4 Hydrogen)!' : 'Blind OCR Rescan Complete (4 Hydrogen)', false);
-      await persistBatchStatementLines(touched, deletedIds);
-      if (media.recovered) deleteReceiptStorageFile(savedImg);
     }
 
     async function splitExistingReceiptModal(itemId) {
@@ -1992,57 +2199,88 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
       const originalImg = item.receipt_image;
       const savedEquip = item.equipment_number || null;
-      document.getElementById('modalBody').innerHTML = `<div class="p-6 text-center text-indigo-300 font-bold animate-pulse">Detecting multiple receipts via Gemini 4 Hydrogen, cropping, and scanning each individually...</div>`;
-
-      const processed = await loadExistingReceiptImageToMedia(originalImg);
-      if (!processed.ok) {
-        closeModal();
-        showSimpleToast(processed.error, true);
-        return;
-      }
-      processed.isMultiPagePdf = false;
-
-      const splitResults = await splitAndScanReceipts(processed);
-      releaseCanvas(processed.sourceCanvas);
-      if (splitResults.length === 1 && splitResults[0].ocr.errorReason) {
-        if (typeof viewReceiptModal === 'function') viewReceiptModal(itemId);
-        showSimpleToast(splitResults[0].ocr.errorReason, true);
-        return;
+      const savedStmtMonth = item.statement_month || null;
+      const savedEmpId = item.employee_id || null;
+      const modalBody = document.getElementById('modalBody');
+      if (modalBody) {
+        modalBody.innerHTML = `<div class="p-6 text-center text-indigo-300 font-bold animate-pulse">Detecting multiple receipts via Gemini 4 Hydrogen, cropping, and scanning each individually...</div>`;
       }
 
-      const touched = [];
-      const deletedIds = [];
+      const prevBulk = bulkOperationInFlight;
+      bulkOperationInFlight = true;
+      let processed = null;
+      try {
+        processed = await loadExistingReceiptImageToMedia(originalImg);
+        if (!processed || !processed.ok) {
+          closeModal();
+          showSimpleToast(processed?.error || 'Could not decode receipt image', true);
+          return;
+        }
+        processed.isMultiPagePdf = false;
 
-      if (item.is_statement_row || item.reconciled_with_statement) {
-        detachReceiptFromStatementRow(item);
-        touched.push(item);
-      } else {
-        state.statementLines = state.statementLines.filter(x => x.id !== itemId);
-        deletedIds.push(itemId);
-      }
+        const splitResults = await splitAndScanReceipts(processed);
+        if (processed.sourceCanvas) {
+          releaseCanvas(processed.sourceCanvas);
+          processed.sourceCanvas = null;
+        }
+        if (splitResults.length === 1 && splitResults[0].ocr.errorReason) {
+          if (typeof viewReceiptModal === 'function') viewReceiptModal(itemId);
+          showSimpleToast(splitResults[0].ocr.errorReason, true);
+          return;
+        }
 
-      splitResults.forEach((part, idx) => {
-        const card = part.ocr.last_four ? state.cards.find(c => c.last_four === part.ocr.last_four) : null;
-        const created = integrateUploadedReceipt({
-          id: `split-${Date.now()}-${idx}`,
-          post_date: part.ocr.post_date,
-          card_id: card ? card.id : null,
-          last_four: part.ocr.last_four,
-          vendor: part.ocr.vendor,
-          amount: part.ocr.amount,
-          job_id: item.job_id,
-          cost_code_id: item.cost_code_id,
-          equipment_number: savedEquip,
-          receipt_image: part.displayDataUrl
+        const touched = [];
+        const deletedIds = [];
+
+        if (item.is_statement_row || item.reconciled_with_statement) {
+          detachReceiptFromStatementRow(item);
+          touched.push(item);
+        } else {
+          state.statementLines = state.statementLines.filter(x => x.id !== itemId);
+          deletedIds.push(itemId);
+        }
+
+        splitResults.forEach((part, idx) => {
+          const card = part.ocr.last_four ? state.cards.find(c => c.last_four === part.ocr.last_four) : null;
+          const created = integrateUploadedReceipt({
+            id: `split-${Date.now()}-${idx}`,
+            post_date: part.ocr.post_date,
+            statement_month: savedStmtMonth,
+            card_id: card ? card.id : null,
+            last_four: part.ocr.last_four,
+            vendor: part.ocr.vendor,
+            amount: part.ocr.amount,
+            job_id: item.job_id,
+            cost_code_id: item.cost_code_id,
+            equipment_number: savedEquip,
+            receipt_image: part.displayDataUrl
+          });
+          if (created) {
+            if (!created.employee_id && savedEmpId) created.employee_id = savedEmpId;
+            touched.push(created);
+          }
         });
-        if (created) touched.push(created);
-      });
 
-      closeModal();
-      renderAll();
-      showSimpleToast(splitResults.length > 1 ? `Split into ${splitResults.length} Receipts` : 'Rescanned Receipt', false);
-      await persistBatchStatementLines(touched, deletedIds);
-      if (splitResults.length > 1) deleteReceiptStorageFile(originalImg);
+        closeModal();
+        renderAll();
+        const syncRes = await persistBatchStatementLines(touched, deletedIds);
+        if (syncRes && syncRes.ok) {
+          if (splitResults.length > 1) await deleteReceiptStorageFile(originalImg);
+          showSimpleToast(splitResults.length > 1 ? `Split into ${splitResults.length} Receipts` : 'Rescanned Receipt', false);
+        } else {
+          showSimpleToast('Split completed locally, but cloud sync failed — original photo preserved safely', true);
+        }
+      } catch (err) {
+        console.warn('[Receipts] Split receipt error:', err);
+        if (typeof viewReceiptModal === 'function') viewReceiptModal(itemId);
+        showSimpleToast(`Split failed: ${err?.message || 'Unexpected error'}`, true);
+      } finally {
+        if (processed && processed.sourceCanvas) {
+          releaseCanvas(processed.sourceCanvas);
+          processed.sourceCanvas = null;
+        }
+        bulkOperationInFlight = prevBulk;
+      }
     }
 
     // =========================================================================
@@ -2054,14 +2292,26 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     function parseStrictDateCell(str) {
       if (!str) return null;
       const s = String(str).trim();
-      let m = s.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
-      if (m) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
-      m = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/);
+      let yrNum = 0;
+      let moNum = 0;
+      let dyNum = 0;
+      let m = s.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})(?:\b|$|T|\s)/);
       if (m) {
-        let yr = m[3].length === 2 ? (parseInt(m[3], 10) > 50 ? '19' : '20') + m[3] : m[3];
-        return `${yr}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`;
+        yrNum = parseInt(m[1], 10);
+        moNum = parseInt(m[2], 10);
+        dyNum = parseInt(m[3], 10);
+      } else {
+        m = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})(?:\b|$|\s)/);
+        if (!m) return null;
+        const yrStr = m[3].length === 2 ? (parseInt(m[3], 10) > 50 ? '19' : '20') + m[3] : m[3];
+        yrNum = parseInt(yrStr, 10);
+        moNum = parseInt(m[1], 10);
+        dyNum = parseInt(m[2], 10);
       }
-      return null;
+      if (yrNum < 1990 || yrNum > 2100 || moNum < 1 || moNum > 12 || dyNum < 1 || dyNum > 31) return null;
+      const dt = new Date(Date.UTC(yrNum, moNum - 1, dyNum));
+      if (dt.getUTCFullYear() !== yrNum || dt.getUTCMonth() !== (moNum - 1) || dt.getUTCDate() !== dyNum) return null;
+      return `${String(yrNum).padStart(4, '0')}-${String(moNum).padStart(2, '0')}-${String(dyNum).padStart(2, '0')}`;
     }
 
     function parseStrictCurrencyCell(str) {
@@ -2142,13 +2392,20 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
                 if (colMap.postDate === -1 && (col.includes('posted date') || col.includes('post date'))) colMap.postDate = idx;
                 if (colMap.date === -1 && col === 'date') colMap.date = idx;
                 if (colMap.card === -1 && (col.includes('card') || col.includes('last 4') || col.includes('last four') || col.includes('account') || col.includes('acct'))) colMap.card = idx;
-                if (colMap.vendor === -1 && (col.includes('vendor') || col.includes('merchant') || col.includes('description') || col.includes('payee') || col.includes('name') || col.includes('memo'))) colMap.vendor = idx;
+                if (colMap.vendor === -1 && (col.includes('vendor') || col.includes('merchant') || col.includes('description') || col.includes('payee') || col.includes('memo'))) colMap.vendor = idx;
                 if (colMap.debit === -1 && col.includes('debit')) colMap.debit = idx;
                 if (colMap.credit === -1 && col.includes('credit') && !col.includes('card')) colMap.credit = idx;
                 if (colMap.amount === -1 && (col.includes('amount') || col.includes('total') || col.includes('charge')) && !col.includes('debit') && !col.includes('credit')) colMap.amount = idx;
                 if (colMap.category === -1 && col.includes('category')) colMap.category = idx;
                 if (colMap.type === -1 && (col === 'type' || col.includes('trans type') || col.includes('transaction type'))) colMap.type = idx;
               });
+              // Fallback to generic "name" column only if no specific merchant/description header existed and it isn't cardholder/employee name
+              if (colMap.vendor === -1) {
+                const nameIdx = lowerCols.findIndex(col =>
+                  col.includes('name') && !/(cardholder|employee|user|account|card|member)/.test(col)
+                );
+                if (nameIdx >= 0) colMap.vendor = nameIdx;
+              }
               // Always prefer Transaction Date over Posted Date regardless of column order
               if (colMap.transDate >= 0) {
                 colMap.date = colMap.transDate;
@@ -2362,6 +2619,9 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         if (backfilledCards > 0) summaryParts.push(`Fixed ${backfilledCards} Card #${backfilledCards === 1 ? '' : 's'}`);
         if (skippedPayments > 0) summaryParts.push(`Skipped ${skippedPayments} Payment${skippedPayments === 1 ? '' : 's'}`);
         showSimpleToast(summaryParts.join(' • '), added === 0 && backfilledCards === 0);
+      } catch (err) {
+        console.warn('[Receipts] Statement CSV import error:', err);
+        showSimpleToast(`Statement import failed: ${err?.message || 'Invalid CSV file'}`, true);
       } finally {
         bulkOperationInFlight = false;
         try { inputEl.value = ''; } catch (e) {}
@@ -2377,8 +2637,9 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
       const statusEl = document.getElementById('importBatchStatus');
       const totalFiles = files.length;
-      const BATCH_SIZE = 4;
-      const WORKER_COUNT = 4;
+      const lowMem = isLowMemMobileDevice();
+      const BATCH_SIZE = lowMem ? 2 : 4;
+      const WORKER_COUNT = lowMem ? 1 : 3;
 
       const fileBatches = [];
       for (let i = 0; i < files.length; i += BATCH_SIZE) {
@@ -2394,7 +2655,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       bulkOperationInFlight = true;
       try {
         if (statusEl) {
-          statusEl.textContent = `Converting & fast-scanning 0 of ${totalFiles} file(s) (4× Gemini 4 Hydrogen)...`;
+          statusEl.textContent = `Converting & fast-scanning 0 of ${totalFiles} file(s) (${BATCH_SIZE}× Gemini 4 Hydrogen)...`;
         }
 
         await runWorkerPool(fileBatches, WORKER_COUNT, async batch => {
@@ -2403,42 +2664,51 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             media: await processFileToDataUrl(file)
           })));
 
-          const standardGroup = [];
-          const pdfGroup = [];
-          for (const entry of decoded) {
-            if (!entry.media || !entry.media.ok) {
-              filesFailed++;
-              filesDone++;
-              console.warn('[Batch Import] Skipped unreadable file:', entry.file.name, entry.media?.error);
-              continue;
+          try {
+            const standardGroup = [];
+            const pdfGroup = [];
+            for (const entry of decoded) {
+              if (!entry.media || !entry.media.ok) {
+                filesFailed++;
+                filesDone++;
+                console.warn('[Batch Import] Skipped unreadable file:', entry.file.name, entry.media?.error);
+                continue;
+              }
+              if (entry.media.isMultiPagePdf) pdfGroup.push(entry);
+              else standardGroup.push(entry);
             }
-            if (entry.media.isMultiPagePdf) pdfGroup.push(entry);
-            else standardGroup.push(entry);
-          }
 
-          if (standardGroup.length > 0) {
-            const batchResults = await batchScanReceiptsMultiImage(standardGroup.map(g => g.media));
-            standardGroup.forEach((g, idx) => {
+            if (standardGroup.length > 0) {
+              const batchResults = await batchScanReceiptsMultiImage(standardGroup.map(g => g.media));
+              standardGroup.forEach((g, idx) => {
+                releaseCanvas(g.media.sourceCanvas);
+                g.media.sourceCanvas = null;
+                const parts = batchResults[idx] || [];
+                parts.forEach(part => collectedParts.push(part));
+                filesProcessed++;
+                filesDone++;
+              });
+            }
+
+            for (const g of pdfGroup) {
+              const ocr = await extractReceiptOcrStrict(g.media);
               releaseCanvas(g.media.sourceCanvas);
               g.media.sourceCanvas = null;
-              const parts = batchResults[idx] || [];
-              parts.forEach(part => collectedParts.push(part));
+              collectedParts.push({ index: 1, totalSplit: 1, displayDataUrl: g.media.displayDataUrl, ocr });
               filesProcessed++;
               filesDone++;
+            }
+
+            if (statusEl) {
+              statusEl.textContent = `Fast-scanned ${filesDone} of ${totalFiles} file(s) (${collectedParts.length} receipt(s) found)...`;
+            }
+          } finally {
+            decoded.forEach(entry => {
+              if (entry?.media?.sourceCanvas) {
+                releaseCanvas(entry.media.sourceCanvas);
+                entry.media.sourceCanvas = null;
+              }
             });
-          }
-
-          for (const g of pdfGroup) {
-            const ocr = await extractReceiptOcrStrict(g.media);
-            releaseCanvas(g.media.sourceCanvas);
-            g.media.sourceCanvas = null;
-            collectedParts.push({ index: 1, totalSplit: 1, displayDataUrl: g.media.displayDataUrl, ocr });
-            filesProcessed++;
-            filesDone++;
-          }
-
-          if (statusEl) {
-            statusEl.textContent = `Fast-scanned ${filesDone} of ${totalFiles} file(s) (${collectedParts.length} receipt(s) found)...`;
           }
         });
 
@@ -2483,6 +2753,10 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         }
         openAdminPage('reconcile');
         showSimpleToast(`Scanned ${addedCount} Receipt(s)${suffix}`, filesFailed > 0);
+      } catch (err) {
+        console.warn('[Receipts] Batch import error:', err);
+        if (statusEl) statusEl.textContent = `Batch import failed: ${err?.message || 'Unexpected error'}`;
+        showSimpleToast(`Batch import failed: ${err?.message || 'Unexpected error'}`, true);
       } finally {
         bulkOperationInFlight = false;
         try { inputEl.value = ''; } catch (e) {}

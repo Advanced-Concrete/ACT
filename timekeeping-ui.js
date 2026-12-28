@@ -133,7 +133,8 @@
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function toast(msg, isWarn = false) {
@@ -544,6 +545,7 @@
   }) {
     let capturedPhoto = null;
     let usingLiveStream = false;
+    let modalClosed = false;
 
     openModal({
       title,
@@ -559,14 +561,14 @@
         </div>
 
         <input id="tkPunchNativeInput" type="file" accept="image/*" capture="user" class="hidden" />
-        <div id="tkPunchFallbackBar" class="hidden text-center">
+        <div id="tkPunchFallbackBar" class="text-center">
           <button id="tkPunchNativeBtn" type="button"
             class="h-10 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-extrabold inline-flex items-center gap-2">
             <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z"/>
               <path stroke-linecap="round" stroke-linejoin="round" d="M15 13a3 3 0 11-6 0 3 3 0 016 0z"/>
             </svg>
-            <span>Open Device Camera</span>
+            <span>Use Device Camera</span>
           </button>
         </div>
       `,
@@ -589,9 +591,19 @@
     const snapBtn = document.getElementById('tkPunchSnap');
     const submitBtn = document.getElementById('tkPunchSubmit');
 
+    const releaseVideo = () => {
+      stopPunchCameraStream();
+      try {
+        if (videoEl) {
+          videoEl.pause();
+          videoEl.srcObject = null;
+        }
+      } catch {}
+    };
+
     const showCapturedState = (photoObj) => {
       capturedPhoto = photoObj;
-      stopPunchCameraStream();
+      releaseVideo();
       videoEl.classList.add('hidden');
       statusEl.classList.add('hidden');
       fallbackBar.classList.add('hidden');
@@ -600,11 +612,12 @@
       snapBtn.classList.add('hidden');
       retakeBtn.classList.remove('hidden');
       submitBtn.classList.remove('hidden');
+      submitBtn.disabled = false;
     };
 
     const showFallbackState = (reasonText) => {
       usingLiveStream = false;
-      stopPunchCameraStream();
+      releaseVideo();
       videoEl.classList.add('hidden');
       imgEl.classList.add('hidden');
       statusEl.innerHTML = `<div class="text-xs font-semibold text-slate-300">${esc(reasonText)}</div>`;
@@ -615,10 +628,33 @@
       submitBtn.classList.add('hidden');
     };
 
+    const waitForVideoReady = (timeoutMs = 5000) => new Promise((resolve, reject) => {
+      if (videoEl.readyState >= 2 && videoEl.videoWidth > 0) return resolve();
+      let settled = false;
+      const done = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(t);
+        videoEl.removeEventListener('loadeddata', onReady);
+        videoEl.removeEventListener('canplay', onReady);
+        if (err) reject(err);
+        else resolve();
+      };
+      const onReady = () => {
+        if (videoEl.readyState >= 2 && videoEl.videoWidth > 0) done(null);
+      };
+      const t = setTimeout(() => {
+        if (videoEl.videoWidth > 0) done(null);
+        else done(new Error('Camera video stream timed out'));
+      }, timeoutMs);
+      videoEl.addEventListener('loadeddata', onReady);
+      videoEl.addEventListener('canplay', onReady);
+    });
+
     const startLiveCamera = async () => {
       capturedPhoto = null;
       imgEl.classList.add('hidden');
-      fallbackBar.classList.add('hidden');
+      fallbackBar.classList.remove('hidden');
       retakeBtn.classList.add('hidden');
       submitBtn.classList.add('hidden');
       snapBtn.classList.remove('hidden');
@@ -631,12 +667,19 @@
         return;
       }
 
+      let timeoutId = null;
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: 'user', width: { ideal: 960 }, height: { ideal: 720 } },
-          audio: false
-        });
-        if (document.getElementById('tkModalBackdrop')?.classList.contains('hidden')) {
+        const stream = await Promise.race([
+          navigator.mediaDevices.getUserMedia({
+            video: { facingMode: 'user', width: { ideal: 960 }, height: { ideal: 720 } },
+            audio: false
+          }),
+          new Promise((_, reject) => {
+            timeoutId = setTimeout(() => reject(new Error('Camera start timed out')), 8000);
+          })
+        ]);
+        clearTimeout(timeoutId);
+        if (modalClosed || document.getElementById('tkModalBackdrop')?.classList.contains('hidden')) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
@@ -644,33 +687,62 @@
         usingLiveStream = true;
         videoEl.srcObject = stream;
         await videoEl.play();
+        await waitForVideoReady(5000);
+        if (modalClosed || document.getElementById('tkModalBackdrop')?.classList.contains('hidden')) {
+          releaseVideo();
+          return;
+        }
         statusEl.classList.add('hidden');
         videoEl.classList.remove('hidden');
         snapBtn.disabled = false;
       } catch {
+        clearTimeout(timeoutId);
         showFallbackState('Camera preview unavailable. Tap below to take a live photo.');
       }
     };
 
-    cancelBtn.onclick = closeModal;
+    cancelBtn.onclick = () => {
+      modalClosed = true;
+      releaseVideo();
+      closeModal();
+    };
 
     snapBtn.onclick = async () => {
-      if (!usingLiveStream || !videoEl.videoWidth) return;
-      const maxDim = 960;
-      let w = videoEl.videoWidth;
-      let h = videoEl.videoHeight;
-      if (w > maxDim || h > maxDim) {
-        if (w >= h) { h = Math.round((h * maxDim) / w); w = maxDim; }
-        else { w = Math.round((w * maxDim) / h); h = maxDim; }
+      if (!usingLiveStream || videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) {
+        return toast('Camera is still focusing — please wait a moment or use Device Camera.', true);
       }
+      snapBtn.disabled = true;
       const canvas = document.createElement('canvas');
-      canvas.width = w;
-      canvas.height = h;
-      const ctx = canvas.getContext('2d');
-      ctx.drawImage(videoEl, 0, 0, w, h);
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
-      const photoObj = await E().compressPunchPhoto(dataUrl, kind);
-      if (photoObj) showCapturedState(photoObj);
+      try {
+        const maxDim = 960;
+        let w = videoEl.videoWidth;
+        let h = videoEl.videoHeight;
+        if (w > maxDim || h > maxDim) {
+          if (w >= h) { h = Math.max(1, Math.round((h * maxDim) / w)); w = maxDim; }
+          else { w = Math.max(1, Math.round((w * maxDim) / h)); h = maxDim; }
+        }
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          toast('Camera capture failed on this device. Please tap Use Device Camera.', true);
+          return;
+        }
+        ctx.drawImage(videoEl, 0, 0, w, h);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
+        if (!dataUrl || dataUrl === 'data:,') {
+          toast('Captured photo was blank. Please try again or use Device Camera.', true);
+          return;
+        }
+        const photoObj = await E().compressPunchPhoto(dataUrl, kind);
+        if (photoObj) showCapturedState(photoObj);
+      } catch (err) {
+        toast(`Could not capture photo: ${err?.message || 'Unknown error'}`, true);
+      } finally {
+        canvas.width = 0;
+        canvas.height = 0;
+        if (!capturedPhoto) snapBtn.disabled = false;
+      }
     };
 
     if (nativeBtn && nativeInput) {
@@ -694,9 +766,12 @@
     };
 
     submitBtn.onclick = async () => {
+      if (submitBtn.disabled) return;
       if (!capturedPhoto) return toast('Take a verification photo first.', true);
       const chosen = { ...capturedPhoto };
       submitBtn.disabled = true;
+      modalClosed = true;
+      releaseVideo();
       closeModal();
       await onCaptured(chosen);
     };
@@ -978,8 +1053,15 @@
   // =========================================================================
   function renderHierarchyFields(prefix, selectedJobId = '', selectedWcId = '', selectedCcId = '') {
     const nlId = notListedId();
-    const jobs = E().getJobs(false);
+    const activeJobs = E().getJobs(false);
+    const jobs = [...activeJobs];
     const isNotListed = selectedJobId === nlId || isCustomId(selectedJobId) || (!selectedJobId && jobs.length === 0);
+    if (!isNotListed && selectedJobId && !jobs.some((j) => j.id === selectedJobId)) {
+      const inactiveJob = E().findJob(selectedJobId);
+      if (inactiveJob) {
+        jobs.unshift({ ...inactiveJob, _isInactiveSelection: true });
+      }
+    }
     const customJobVal = isCustomId(selectedJobId) ? customText(selectedJobId) : '';
     const customCcVal = isCustomId(selectedCcId) ? customText(selectedCcId) : '';
 
@@ -1006,7 +1088,7 @@
           </div>
           <select id="${prefix}Job" data-tk-hier-job="${prefix}"
             class="w-full h-10 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white focus:outline-none focus:border-sky-500">
-            ${jobs.map((j) => `<option value="${esc(j.id)}" ${!isNotListed && j.id === activeJobId ? 'selected' : ''}>${esc(j.name)}${j.is_prevailing_wage ? ' [PW]' : ''}</option>`).join('')}
+            ${jobs.map((j) => `<option value="${esc(j.id)}" ${!isNotListed && j.id === activeJobId ? 'selected' : ''}>${esc(j.name)}${j.is_prevailing_wage ? ' [PW]' : ''}${j._isInactiveSelection || j.active === false ? ' (Inactive)' : ''}</option>`).join('')}
             <option value="${esc(nlId)}" ${isNotListed ? 'selected' : ''}>Not Listed</option>
           </select>
           ${isNotListed ? `
@@ -2620,32 +2702,41 @@
     const canvas = document.getElementById('tkSigCanvas');
     if (canvas) {
       const ctx = canvas.getContext('2d');
-      ctx.strokeStyle = '#38bdf8';
-      ctx.lineWidth = 2.5;
-      ctx.lineCap = 'round';
-      let drawing = false;
-      const pt = (ev) => {
-        const rect = canvas.getBoundingClientRect();
-        return { x: (ev.clientX - rect.left) * (canvas.width / rect.width), y: (ev.clientY - rect.top) * (canvas.height / rect.height) };
-      };
-      canvas.addEventListener('pointerdown', (ev) => {
-        canvas.setPointerCapture(ev.pointerId);
-        drawing = true;
-        const p = pt(ev);
-        ctx.beginPath();
-        ctx.moveTo(p.x, p.y);
-      });
-      canvas.addEventListener('pointermove', (ev) => {
-        if (!drawing) return;
-        const p = pt(ev);
-        ctx.lineTo(p.x, p.y);
-        ctx.stroke();
-      });
-      canvas.addEventListener('pointerup', () => { drawing = false; });
-      document.getElementById('tkSigClear').onclick = () => ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (ctx) {
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 2.5;
+        ctx.lineCap = 'round';
+        let drawing = false;
+        const pt = (ev) => {
+          const rect = canvas.getBoundingClientRect();
+          const rw = rect.width || canvas.width || 1;
+          const rh = rect.height || canvas.height || 1;
+          return { x: (ev.clientX - rect.left) * (canvas.width / rw), y: (ev.clientY - rect.top) * (canvas.height / rh) };
+        };
+        canvas.addEventListener('pointerdown', (ev) => {
+          try { canvas.setPointerCapture(ev.pointerId); } catch {}
+          drawing = true;
+          const p = pt(ev);
+          ctx.beginPath();
+          ctx.moveTo(p.x, p.y);
+        });
+        canvas.addEventListener('pointermove', (ev) => {
+          if (!drawing) return;
+          const p = pt(ev);
+          ctx.lineTo(p.x, p.y);
+          ctx.stroke();
+        });
+        const stopDrawing = () => { drawing = false; };
+        canvas.addEventListener('pointerup', stopDrawing);
+        canvas.addEventListener('pointercancel', stopDrawing);
+        canvas.addEventListener('lostpointercapture', stopDrawing);
+        document.getElementById('tkSigClear').onclick = () => ctx.clearRect(0, 0, canvas.width, canvas.height);
+      }
     }
 
-    document.getElementById('tkCoSubmit').onclick = async () => {
+    const coSubmitBtn = document.getElementById('tkCoSubmit');
+    coSubmitBtn.onclick = async () => {
+      if (coSubmitBtn.disabled) return;
       const inj = document.querySelector('input[name="tkInj"]:checked')?.value === 'yes';
       let notes = document.getElementById('tkCoNotes')?.value.trim() || '';
       if (isSup) {
@@ -2658,27 +2749,39 @@
         if (!dlNotes && dlPhotos.length === 0) {
           return toast('Enter your Daily Field Log notes or attach a photo before clocking out.', true);
         }
-        await E().addDailyLog({
-          jobId: activeJobId,
-          authorId: emp.id,
-          author: emp.full_name,
-          weather: document.getElementById('tkCoWeather')?.value.trim() || '',
-          crewCount: parseInt(document.getElementById('tkCoCrew')?.value, 10) || 1,
-          concreteYards: cy,
-          notes: dlNotes,
-          photos: dlPhotos
-        });
-        notes = `Daily Log (${cy} CY${dlPhotos.length ? `, ${dlPhotos.length} photo${dlPhotos.length === 1 ? '' : 's'}` : ''})${dlNotes ? `: ${dlNotes}` : ''}`;
       }
-      await E().clockOut(empId, {
-        injuryReported: inj,
-        injuryNotes: document.getElementById('tkInjNotes')?.value.trim() || '',
-        notes,
-        signed: true
-      });
-      closeModal();
-      toast(inj ? 'Clocked out & injury noted.' : 'Clocked out.', inj);
-      renderBody();
+      coSubmitBtn.disabled = true;
+      try {
+        if (isSup) {
+          const dlNotes = document.getElementById('tkCoDlNotes')?.value.trim() || '';
+          const dlPhotos = coPhotoPicker ? coPhotoPicker.getPhotos() : [];
+          const cy = Math.max(0, parseFloat(document.getElementById('tkCoYards')?.value) || 0);
+          await E().addDailyLog({
+            jobId: activeJobId,
+            authorId: emp.id,
+            author: emp.full_name,
+            weather: document.getElementById('tkCoWeather')?.value.trim() || '',
+            crewCount: parseInt(document.getElementById('tkCoCrew')?.value, 10) || 1,
+            concreteYards: cy,
+            notes: dlNotes,
+            photos: dlPhotos
+          });
+          notes = `Daily Log (${cy} CY${dlPhotos.length ? `, ${dlPhotos.length} photo${dlPhotos.length === 1 ? '' : 's'}` : ''})${dlNotes ? `: ${dlNotes}` : ''}`;
+        }
+        await E().clockOut(empId, {
+          injuryReported: inj,
+          injuryNotes: document.getElementById('tkInjNotes')?.value.trim() || '',
+          notes,
+          signed: true
+        });
+        closeModal();
+        toast(inj ? 'Clocked out & injury noted.' : 'Clocked out.', inj);
+        renderBody();
+      } catch (err) {
+        toast(`Clock out failed: ${err?.message || 'Unknown error'}`, true);
+      } finally {
+        coSubmitBtn.disabled = false;
+      }
     };
   }
 
@@ -2783,7 +2886,9 @@
     };
 
     document.getElementById('tkDlCancel').onclick = closeModal;
-    document.getElementById('tkDlSave').onclick = async () => {
+    const dlSaveBtn = document.getElementById('tkDlSave');
+    dlSaveBtn.onclick = async () => {
+      if (dlSaveBtn.disabled) return;
       if (dlPhotoPicker.isBusy()) {
         return toast('Wait for photos to finish processing...', true);
       }
@@ -2837,21 +2942,28 @@
         return;
       }
 
-      await E().addDailyLog({
-        date: nextDate,
-        jobId: nextJobId,
-        authorId: author?.id || '',
-        author: author?.full_name || 'Supervisor',
-        weather,
-        crewCount,
-        concreteYards: cy,
-        notes,
-        photos: nextPhotos
-      });
-      closeModal();
-      const phSuffix = nextPhotos.length > 0 ? `, ${nextPhotos.length} photo${nextPhotos.length === 1 ? '' : 's'}` : '';
-      toast(`Daily log saved (${cy} CY${phSuffix}).`, false);
-      renderBody();
+      dlSaveBtn.disabled = true;
+      try {
+        await E().addDailyLog({
+          date: nextDate,
+          jobId: nextJobId,
+          authorId: author?.id || '',
+          author: author?.full_name || 'Supervisor',
+          weather,
+          crewCount,
+          concreteYards: cy,
+          notes,
+          photos: nextPhotos
+        });
+        closeModal();
+        const phSuffix = nextPhotos.length > 0 ? `, ${nextPhotos.length} photo${nextPhotos.length === 1 ? '' : 's'}` : '';
+        toast(`Daily log saved (${cy} CY${phSuffix}).`, false);
+        renderBody();
+      } catch (err) {
+        toast(`Failed to save daily log: ${err?.message || 'Unknown error'}`, true);
+      } finally {
+        dlSaveBtn.disabled = false;
+      }
     };
   }
 
@@ -3013,25 +3125,34 @@
     };
 
     document.getElementById('tkPrCancel').onclick = closeModal;
-    document.getElementById('tkPrSave').onclick = async () => {
+    const prSaveBtn = document.getElementById('tkPrSave');
+    prSaveBtn.onclick = async () => {
+      if (prSaveBtn.disabled) return;
       const customSingle = (!multiDay && singleHoursTouched) ? parseFloat(hrsEl.value) : null;
-      const res = await E().submitPtoBatch({
-        employeeId: emp.id,
-        startDate: startEl.value || today,
-        endDate: multiDay ? (endEl.value || startEl.value || today) : (startEl.value || today),
-        multiDay,
-        skipWeekends: Boolean(skipEl.checked),
-        customSingleDayHours: Number.isFinite(customSingle) ? customSingle : null,
-        notes: document.getElementById('tkPrNotes').value.trim(),
-        isRequest: true
-      });
-      if (!res.ok) return toast(res.error, true);
-      closeModal();
-      toast(
-        `Submitted PTO request (${res.totalHours.toFixed(2)}h across ${res.entries.length} day${res.entries.length === 1 ? '' : 's'}).`,
-        false
-      );
-      renderBody();
+      prSaveBtn.disabled = true;
+      try {
+        const res = await E().submitPtoBatch({
+          employeeId: emp.id,
+          startDate: startEl.value || today,
+          endDate: multiDay ? (endEl.value || startEl.value || today) : (startEl.value || today),
+          multiDay,
+          skipWeekends: Boolean(skipEl.checked),
+          customSingleDayHours: Number.isFinite(customSingle) ? customSingle : null,
+          notes: document.getElementById('tkPrNotes').value.trim(),
+          isRequest: true
+        });
+        if (!res.ok) return toast(res.error, true);
+        closeModal();
+        toast(
+          `Submitted PTO request (${res.totalHours.toFixed(2)}h across ${res.entries.length} day${res.entries.length === 1 ? '' : 's'}).`,
+          false
+        );
+        renderBody();
+      } catch (err) {
+        toast(`Failed to submit PTO request: ${err?.message || 'Unknown error'}`, true);
+      } finally {
+        prSaveBtn.disabled = false;
+      }
     };
 
     refreshPreview(true);
@@ -3042,6 +3163,12 @@
     const isEdit = Boolean(existing);
     const emps = sortByName(E().getEmployees(true));
     const empId = isEdit ? existing.employeeId : (E().getActiveEmployee()?.id || emps[0]?.id || '');
+    if (isEdit && empId && !emps.some((e) => e.id === empId)) {
+      const inactiveEmp = E().findEmployee(empId);
+      emps.unshift(inactiveEmp
+        ? { ...inactiveEmp, _isInactiveSelection: true }
+        : { id: empId, full_name: `${empId} (Inactive)`, _isInactiveSelection: true });
+    }
     const today = getLocalDateStr();
     const curPay = isEdit ? (existing.payId === 'PTO' ? 'PTO' : 'REG') : (defaultPayId === 'PTO' ? 'PTO' : 'REG');
     const existingPtoHrs = isEdit && curPay === 'PTO' ? E().calcEntryHours(existing) : 8;
@@ -3056,7 +3183,7 @@
           <div>
             <label class="block text-[11px] font-bold text-slate-300 mb-1">Employee</label>
             <select id="tkMeEmp" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white">
-              ${emps.map((e) => `<option value="${esc(e.id)}" ${e.id === empId ? 'selected' : ''}>${esc(e.full_name)}</option>`).join('')}
+              ${emps.map((e) => `<option value="${esc(e.id)}" ${e.id === empId ? 'selected' : ''}>${esc(e.full_name)}${e._isInactiveSelection && !String(e.full_name || '').includes('(Inactive)') ? ' (Inactive)' : ''}</option>`).join('')}
             </select>
           </div>
           <div>
@@ -3249,7 +3376,9 @@
 
     document.getElementById('tkMeCancel').onclick = closeModal;
 
-    document.getElementById('tkMeSave').onclick = async () => {
+    const meSaveBtn = document.getElementById('tkMeSave');
+    meSaveBtn.onclick = async () => {
+      if (meSaveBtn.disabled) return;
       const payId = payEl.value;
       const notes = document.getElementById('tkMeNotes').value.trim();
 
@@ -3262,88 +3391,108 @@
           if (!Number.isFinite(hrsNum) || hrsNum <= 0) {
             return toast('Enter valid PTO hours greater than 0.', true);
           }
+          meSaveBtn.disabled = true;
+          try {
+            const res = await E().updateTimeEntry(
+              existing.id,
+              {
+                employeeId: empEl.value,
+                payId: 'PTO',
+                date: ptoStartEl.value || existing.date,
+                ptoHours: hrsNum,
+                notes
+              },
+              reason
+            );
+            if (!res.ok) return toast(res.error, true);
+            closeModal();
+            toast('PTO entry updated.', false);
+            renderBody();
+          } finally {
+            meSaveBtn.disabled = false;
+          }
+          return;
+        }
+
+        const hier = readHierarchy('tkMe');
+        meSaveBtn.disabled = true;
+        try {
           const res = await E().updateTimeEntry(
             existing.id,
             {
               employeeId: empEl.value,
-              payId: 'PTO',
-              date: ptoStartEl.value || existing.date,
-              ptoHours: hrsNum,
+              payId: 'REG',
+              date: document.getElementById('tkMeDate').value,
+              startTime: document.getElementById('tkMeStart').value,
+              endTime: document.getElementById('tkMeEnd').value,
+              unpaidBreakMin: parseInt(document.getElementById('tkMeBreak').value, 10) || 0,
+              jobId: hier.jobId,
+              workClassId: hier.workClassId,
+              costCodeId: hier.costCodeId,
               notes
             },
             reason
           );
           if (!res.ok) return toast(res.error, true);
           closeModal();
-          toast('PTO entry updated.', false);
+          toast('Timecard updated.', false);
           renderBody();
-          return;
+        } finally {
+          meSaveBtn.disabled = false;
         }
-
-        const hier = readHierarchy('tkMe');
-        const res = await E().updateTimeEntry(
-          existing.id,
-          {
-            employeeId: empEl.value,
-            payId: 'REG',
-            date: document.getElementById('tkMeDate').value,
-            startTime: document.getElementById('tkMeStart').value,
-            endTime: document.getElementById('tkMeEnd').value,
-            unpaidBreakMin: parseInt(document.getElementById('tkMeBreak').value, 10) || 0,
-            jobId: hier.jobId,
-            workClassId: hier.workClassId,
-            costCodeId: hier.costCodeId,
-            notes
-          },
-          reason
-        );
-        if (!res.ok) return toast(res.error, true);
-        closeModal();
-        toast('Timecard updated.', false);
-        renderBody();
         return;
       }
 
       // Creating a new entry
       if (payId === 'PTO') {
         const customSingle = (!ptoMultiDay && ptoSingleTouched) ? parseFloat(ptoHrsEl.value) : null;
-        const res = await E().submitPtoBatch({
-          employeeId: empEl.value,
-          startDate: ptoStartEl.value || today,
-          endDate: ptoMultiDay && ptoEndEl ? (ptoEndEl.value || ptoStartEl.value || today) : (ptoStartEl.value || today),
-          multiDay: ptoMultiDay,
-          skipWeekends: ptoSkipEl ? Boolean(ptoSkipEl.checked) : true,
-          customSingleDayHours: Number.isFinite(customSingle) ? customSingle : null,
-          notes,
-          isRequest: false
-        });
-        if (!res.ok) return toast(res.error, true);
-        closeModal();
-        toast(
-          `Saved ${res.totalHours.toFixed(2)}h PTO (${res.entries.length} day${res.entries.length === 1 ? '' : 's'})${res.cappedByWeek ? ' — capped at 40h/wk' : ''}.`,
-          false
-        );
-        renderBody();
+        meSaveBtn.disabled = true;
+        try {
+          const res = await E().submitPtoBatch({
+            employeeId: empEl.value,
+            startDate: ptoStartEl.value || today,
+            endDate: ptoMultiDay && ptoEndEl ? (ptoEndEl.value || ptoStartEl.value || today) : (ptoStartEl.value || today),
+            multiDay: ptoMultiDay,
+            skipWeekends: ptoSkipEl ? Boolean(ptoSkipEl.checked) : true,
+            customSingleDayHours: Number.isFinite(customSingle) ? customSingle : null,
+            notes,
+            isRequest: false
+          });
+          if (!res.ok) return toast(res.error, true);
+          closeModal();
+          toast(
+            `Saved ${res.totalHours.toFixed(2)}h PTO (${res.entries.length} day${res.entries.length === 1 ? '' : 's'})${res.cappedByWeek ? ' — capped at 40h/wk' : ''}.`,
+            false
+          );
+          renderBody();
+        } finally {
+          meSaveBtn.disabled = false;
+        }
         return;
       }
 
       const hier = readHierarchy('tkMe');
-      const res = await E().addManualEntry({
-        employeeId: empEl.value,
-        payId: 'REG',
-        date: document.getElementById('tkMeDate').value,
-        startTime: document.getElementById('tkMeStart').value,
-        endTime: document.getElementById('tkMeEnd').value,
-        unpaidBreakMin: parseInt(document.getElementById('tkMeBreak').value, 10) || 0,
-        jobId: hier.jobId,
-        workClassId: hier.workClassId,
-        costCodeId: hier.costCodeId,
-        notes
-      });
-      if (!res.ok) return toast(res.error, true);
-      closeModal();
-      toast('Time entry saved.', false);
-      renderBody();
+      meSaveBtn.disabled = true;
+      try {
+        const res = await E().addManualEntry({
+          employeeId: empEl.value,
+          payId: 'REG',
+          date: document.getElementById('tkMeDate').value,
+          startTime: document.getElementById('tkMeStart').value,
+          endTime: document.getElementById('tkMeEnd').value,
+          unpaidBreakMin: parseInt(document.getElementById('tkMeBreak').value, 10) || 0,
+          jobId: hier.jobId,
+          workClassId: hier.workClassId,
+          costCodeId: hier.costCodeId,
+          notes
+        });
+        if (!res.ok) return toast(res.error, true);
+        closeModal();
+        toast('Time entry saved.', false);
+        renderBody();
+      } finally {
+        meSaveBtn.disabled = false;
+      }
     };
 
     if (curPay === 'PTO') {
@@ -3360,19 +3509,19 @@
         <div class="grid grid-cols-2 gap-2.5">
           <div>
             <label class="block text-[11px] font-bold text-slate-300 mb-1">Annual Grant (hrs)</label>
-            <input id="tkPpGrant" type="text" inputmode="decimal" value="${pol.annualGrantHours}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-bold" />
+            <input id="tkPpGrant" type="text" inputmode="decimal" value="${esc(pol.annualGrantHours)}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-bold" />
           </div>
           <div>
             <label class="block text-[11px] font-bold text-slate-300 mb-1">Tier 1 Max Years</label>
-            <input id="tkPpYears" type="text" inputmode="numeric" value="${pol.tier1MaxYears}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-bold" />
+            <input id="tkPpYears" type="text" inputmode="numeric" value="${esc(pol.tier1MaxYears)}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-bold" />
           </div>
           <div>
             <label class="block text-[11px] font-bold text-slate-300 mb-1">Tier 1 Rate (/hr worked)</label>
-            <input id="tkPpR1" type="text" inputmode="decimal" value="${pol.tier1Rate}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-bold" />
+            <input id="tkPpR1" type="text" inputmode="decimal" value="${esc(pol.tier1Rate)}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-bold" />
           </div>
           <div>
             <label class="block text-[11px] font-bold text-slate-300 mb-1">Tier 2 Rate (/hr worked)</label>
-            <input id="tkPpR2" type="text" inputmode="decimal" value="${pol.tier2Rate}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-bold" />
+            <input id="tkPpR2" type="text" inputmode="decimal" value="${esc(pol.tier2Rate)}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-bold" />
           </div>
         </div>
       `,
@@ -3407,14 +3556,14 @@
       title: `PTO Settings — ${emp.full_name}`,
       bodyHtml: `
         <div class="grid grid-cols-3 gap-2 p-3 rounded-xl bg-slate-950 border border-slate-800 text-center">
-          <div><div class="text-[10px] text-slate-500">Tenure</div><div class="font-bold text-white">${info.yearsOfService} yrs</div></div>
-          <div><div class="text-[10px] text-slate-500">Rate</div><div class="font-bold text-sky-400">${info.activeRate}/hr</div></div>
-          <div><div class="text-[10px] text-slate-500">Available</div><div class="font-bold text-emerald-400">${info.availableHours.toFixed(2)}h</div></div>
+          <div><div class="text-[10px] text-slate-500">Tenure</div><div class="font-bold text-white">${esc(info.yearsOfService)} yrs</div></div>
+          <div><div class="text-[10px] text-slate-500">Rate</div><div class="font-bold text-sky-400">${esc(info.activeRate)}/hr</div></div>
+          <div><div class="text-[10px] text-slate-500">Available</div><div class="font-bold text-emerald-400">${esc(info.availableHours.toFixed(2))}h</div></div>
         </div>
         <div class="grid grid-cols-2 gap-2.5">
           <div>
             <label class="block text-[11px] font-bold text-slate-300 mb-1">Base PTO Balance (hrs)</label>
-            <input id="tkEpBal" type="text" inputmode="decimal" value="${info.baseBalance}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-bold" />
+            <input id="tkEpBal" type="text" inputmode="decimal" value="${esc(info.baseBalance)}" class="w-full h-9 px-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-bold" />
           </div>
           <div>
             <label class="block text-[11px] font-bold text-slate-400 mb-1">Hire Date (Synced from Sage)</label>
@@ -3428,10 +3577,10 @@
           <span class="font-bold text-amber-200">Custom PTO Formula for ${esc(emp.full_name)}</span>
         </label>
         <div id="tkEpCustomBox" class="${info.isCustom ? '' : 'hidden'} grid grid-cols-2 gap-2.5 p-3 rounded-xl bg-slate-950 border border-slate-800">
-          <div><label class="block text-[10px] text-slate-400 mb-1">Annual Grant (hrs)</label><input id="tkEpGrant" type="text" inputmode="decimal" value="${pol.annualGrantHours}" class="w-full h-8 px-2 rounded-lg bg-slate-900 border border-slate-700 text-white" /></div>
-          <div><label class="block text-[10px] text-slate-400 mb-1">Tier 1 Years</label><input id="tkEpYears" type="text" inputmode="numeric" value="${pol.tier1MaxYears}" class="w-full h-8 px-2 rounded-lg bg-slate-900 border border-slate-700 text-white" /></div>
-          <div><label class="block text-[10px] text-slate-400 mb-1">Tier 1 Rate</label><input id="tkEpR1" type="text" inputmode="decimal" value="${pol.tier1Rate}" class="w-full h-8 px-2 rounded-lg bg-slate-900 border border-slate-700 text-white" /></div>
-          <div><label class="block text-[10px] text-slate-400 mb-1">Tier 2 Rate</label><input id="tkEpR2" type="text" inputmode="decimal" value="${pol.tier2Rate}" class="w-full h-8 px-2 rounded-lg bg-slate-900 border border-slate-700 text-white" /></div>
+          <div><label class="block text-[10px] text-slate-400 mb-1">Annual Grant (hrs)</label><input id="tkEpGrant" type="text" inputmode="decimal" value="${esc(pol.annualGrantHours)}" class="w-full h-8 px-2 rounded-lg bg-slate-900 border border-slate-700 text-white" /></div>
+          <div><label class="block text-[10px] text-slate-400 mb-1">Tier 1 Years</label><input id="tkEpYears" type="text" inputmode="numeric" value="${esc(pol.tier1MaxYears)}" class="w-full h-8 px-2 rounded-lg bg-slate-900 border border-slate-700 text-white" /></div>
+          <div><label class="block text-[10px] text-slate-400 mb-1">Tier 1 Rate</label><input id="tkEpR1" type="text" inputmode="decimal" value="${esc(pol.tier1Rate)}" class="w-full h-8 px-2 rounded-lg bg-slate-900 border border-slate-700 text-white" /></div>
+          <div><label class="block text-[10px] text-slate-400 mb-1">Tier 2 Rate</label><input id="tkEpR2" type="text" inputmode="decimal" value="${esc(pol.tier2Rate)}" class="w-full h-8 px-2 rounded-lg bg-slate-900 border border-slate-700 text-white" /></div>
         </div>
       `,
       footerHtml: `
@@ -3621,30 +3770,62 @@
   // =========================================================================
   // 6. SCOPED EVENT HANDLERS (STRICTLY INSIDE #viewTimekeeping)
   // =========================================================================
+  let _tkSearchDebounce = null;
+  let _kioskIdleTimer = null;
+
+  function clearKioskIdleTimer() {
+    if (_kioskIdleTimer) {
+      clearTimeout(_kioskIdleTimer);
+      _kioskIdleTimer = null;
+    }
+  }
+
+  function resetKioskIdleTimer() {
+    clearKioskIdleTimer();
+    if (ui.activeTab === 'kiosk' && ui.kioskEmpId) {
+      _kioskIdleTimer = setTimeout(() => {
+        _kioskIdleTimer = null;
+        if (ui.kioskEmpId) {
+          ui.kioskEmpId = null;
+          ui.kioskPendingEmpId = '';
+          ui.kioskPin = '';
+          toast('Kiosk signed out due to inactivity.', false);
+          renderBody();
+        }
+      }, 60000);
+    }
+  }
+
   function handleViewInput(e) {
+    if (ui.activeTab === 'kiosk' && ui.kioskEmpId) resetKioskIdleTimer();
     const id = e.target?.id;
     if (id === 'tkPtoSearch') {
       ui.ptoSearch = e.target.value;
-      renderPtoListOnly();
+      clearTimeout(_tkSearchDebounce);
+      _tkSearchDebounce = setTimeout(renderPtoListOnly, 200);
     } else if (id === 'tkSetupJobSearch') {
       ui.setupJobSearch = e.target.value;
-      renderSetupJobsListOnly();
+      clearTimeout(_tkSearchDebounce);
+      _tkSearchDebounce = setTimeout(renderSetupJobsListOnly, 200);
     } else if (id === 'tkSetupEmpSearch') {
       ui.setupEmpSearch = e.target.value;
-      renderSetupEmpsListOnly();
+      clearTimeout(_tkSearchDebounce);
+      _tkSearchDebounce = setTimeout(renderSetupEmpsListOnly, 200);
     } else if (id === 'tkCrewAtDate') {
       ui.crewAtDate = e.target.value;
     } else if (id === 'tkCrewAtTime') {
       ui.crewAtTime = e.target.value;
     } else if (id === 'tkLogSearch') {
       ui.logSearch = e.target.value;
-      renderFieldLogListOnly();
+      clearTimeout(_tkSearchDebounce);
+      _tkSearchDebounce = setTimeout(renderFieldLogListOnly, 200);
     } else if (id === 'tkCrewCustomJob' || id === 'tkCrewCustomCostCode') {
       captureCrewFormDrafts();
     }
   }
 
   function handleViewChange(e) {
+    if (ui.activeTab === 'kiosk' && ui.kioskEmpId) resetKioskIdleTimer();
     if (e.target?.getAttribute?.('data-tk-hier-job')) {
       handleHierarchyChange(e);
       return;
@@ -3663,11 +3844,13 @@
   }
 
   async function handleViewClick(e) {
+    if (ui.activeTab === 'kiosk' && ui.kioskEmpId) resetKioskIdleTimer();
     const tabBtn = e.target.closest('[data-tk-tab]');
     if (tabBtn) {
       ui.activeTab = tabBtn.getAttribute('data-tk-tab');
       ui.clockMenuOpen = false;
       ui.crewMenuOpen = false;
+      if (ui.activeTab !== 'kiosk') clearKioskIdleTimer();
       renderBody();
       return;
     }
@@ -3707,6 +3890,7 @@
     if (act === 'toggle-clock-menu') { ui.clockMenuOpen = !ui.clockMenuOpen; renderBody(); return; }
     if (act === 'cancel-clock-form') { ui.clockFormOpen = false; renderBody(); return; }
     if (act === 'self-action') {
+      if (!user) return toast('Please sign in first.', true);
       const mode = btn.getAttribute('data-mode');
       ui.clockMenuOpen = false;
       if (mode === 'clock_in') { ui.clockFormOpen = true; renderBody(); return; }
@@ -3723,7 +3907,9 @@
           `
         });
         document.getElementById('tkSwCancel').onclick = closeModal;
-        document.getElementById('tkSwOk').onclick = async () => {
+        const swOkBtn = document.getElementById('tkSwOk');
+        swOkBtn.onclick = async () => {
+          if (swOkBtn.disabled) return;
           const payload = readHierarchy('tkSw');
           const chk = E().validateHierarchy(payload);
           if (!chk.ok) return toast(chk.errors[0], true);
@@ -3744,11 +3930,16 @@
             return;
           }
 
-          const res = await E().switchJobCode(user.id, payload);
-          if (!res.ok) return toast(res.error, true);
-          closeModal();
-          toast('Switched job / cost code.', false);
-          renderBody();
+          swOkBtn.disabled = true;
+          try {
+            const res = await E().switchJobCode(user.id, payload);
+            if (!res.ok) return toast(res.error, true);
+            closeModal();
+            toast('Switched job / cost code.', false);
+            renderBody();
+          } finally {
+            swOkBtn.disabled = false;
+          }
         };
         return;
       }
@@ -3791,6 +3982,8 @@
       }
     }
     if (act === 'confirm-clock-in') {
+      if (!user) return toast('Please sign in first.', true);
+      if (btn.disabled) return;
       const payload = readHierarchy('tkClock');
       const chk = E().validateHierarchy(payload);
       if (!chk.ok) return toast(chk.errors[0], true);
@@ -3812,11 +4005,16 @@
         return;
       }
 
-      const res = await E().clockIn(user.id, payload);
-      if (!res.ok) return toast(res.error, true);
-      ui.clockFormOpen = false;
-      toast('Clocked in.', false);
-      renderBody();
+      btn.disabled = true;
+      try {
+        const res = await E().clockIn(user.id, payload);
+        if (!res.ok) return toast(res.error, true);
+        ui.clockFormOpen = false;
+        toast('Clocked in.', false);
+        renderBody();
+      } finally {
+        btn.disabled = false;
+      }
       return;
     }
 
@@ -4096,10 +4294,12 @@
         message: 'Hides app navigation and locks this screen to Kiosk Mode until an Admin enters their 4-digit Kiosk PIN (last 4 of SSN).',
         confirmLabel: 'Lock Kiosk',
         onConfirm: async () => {
+          clearKioskIdleTimer();
           ui.kioskEmpId = null;
           ui.kioskPendingEmpId = '';
           ui.kioskPin = '';
           await E().setKioskLocked(true);
+          try { window.history.pushState({ actKioskLock: true }, ''); } catch {}
           positionView();
           toast('Kiosk Mode locked.', false);
           renderBody();
@@ -4139,6 +4339,7 @@
       document.getElementById('tkExitCancel').onclick = closeModal;
       const unlockBtn = document.getElementById('tkExitOk');
       unlockBtn.onclick = async () => {
+        if (unlockBtn.disabled) return;
         const adminId = document.getElementById('tkExitAdmin')?.value || admins[0].id;
         const pin = (document.getElementById('tkExitPin')?.value || '').trim();
         if (!/^\d{4}$/.test(pin)) return toast('Enter a 4-digit Admin Kiosk PIN.', true);
@@ -4148,11 +4349,18 @@
 
         unlockBtn.disabled = true;
         unlockBtn.textContent = 'Checking...';
-        const res = await window.actVerifyKioskPin(adminId, pin);
-        unlockBtn.disabled = false;
-        unlockBtn.textContent = 'Unlock';
+        let res = { ok: false, error: 'PIN verification failed.' };
+        try {
+          res = await window.actVerifyKioskPin(adminId, pin);
+        } catch (err) {
+          res = { ok: false, error: err?.message || 'Network error verifying PIN.' };
+        } finally {
+          unlockBtn.disabled = false;
+          unlockBtn.textContent = 'Unlock';
+        }
 
         if (!res.ok) return toast(res.error || 'Invalid Admin Kiosk PIN.', true);
+        clearKioskIdleTimer();
         await E().setKioskLocked(false);
         ui.kioskEmpId = null;
         ui.kioskPendingEmpId = '';
@@ -4187,14 +4395,21 @@
         }
         ui.kioskVerifying = true;
         renderBody();
-        const res = await window.actVerifyKioskPin(ui.kioskPendingEmpId, ui.kioskPin);
-        ui.kioskVerifying = false;
+        let res = { ok: false, error: 'PIN verification failed.' };
+        try {
+          res = await window.actVerifyKioskPin(ui.kioskPendingEmpId, ui.kioskPin);
+        } catch (err) {
+          res = { ok: false, error: err?.message || 'Network error verifying PIN.' };
+        } finally {
+          ui.kioskVerifying = false;
+        }
         if (!res.ok) {
           toast(res.error || 'Invalid Kiosk PIN.', true);
           ui.kioskPin = '';
         } else {
           ui.kioskEmpId = ui.kioskPendingEmpId;
           ui.kioskPin = '';
+          resetKioskIdleTimer();
         }
         renderBody();
         return;
@@ -4206,6 +4421,7 @@
       return;
     }
     if (act === 'kiosk-logout') {
+      clearKioskIdleTimer();
       ui.kioskEmpId = null;
       ui.kioskPendingEmpId = '';
       ui.kioskPin = '';
@@ -4213,7 +4429,9 @@
       return;
     }
     if (act === 'kiosk-clock-in') {
+      if (btn.disabled) return;
       const kioskEmpId = ui.kioskEmpId;
+      if (!kioskEmpId) return;
       const payload = readHierarchy('tkKiosk');
       const chk = E().validateHierarchy(payload);
       if (!chk.ok) return toast(chk.errors[0], true);
@@ -4227,6 +4445,7 @@
           onCaptured: async (punchPhoto) => {
             const res = await E().clockIn(kioskEmpId, { ...payload, punchPhoto });
             if (!res.ok) return toast(res.error, true);
+            clearKioskIdleTimer();
             toast('Kiosk clock-in recorded.', false);
             ui.kioskEmpId = null;
             ui.kioskPendingEmpId = '';
@@ -4237,29 +4456,44 @@
         return;
       }
 
-      const res = await E().clockIn(kioskEmpId, payload);
-      if (!res.ok) return toast(res.error, true);
-      toast('Kiosk clock-in recorded.', false);
-      ui.kioskEmpId = null;
-      ui.kioskPendingEmpId = '';
-      ui.kioskPin = '';
-      renderBody();
+      btn.disabled = true;
+      try {
+        const res = await E().clockIn(kioskEmpId, payload);
+        if (!res.ok) return toast(res.error, true);
+        clearKioskIdleTimer();
+        toast('Kiosk clock-in recorded.', false);
+        ui.kioskEmpId = null;
+        ui.kioskPendingEmpId = '';
+        ui.kioskPin = '';
+        renderBody();
+      } finally {
+        btn.disabled = false;
+      }
       return;
     }
     if (act === 'kiosk-clock-out') {
-      const kEmp = E().findEmployee(ui.kioskEmpId);
-      const kJobId = E().state.activeClocks[ui.kioskEmpId]?.jobId || '';
-      await E().clockOut(ui.kioskEmpId, {
-        notes: E().state.rules.kioskRequirePhoto ? 'Kiosk clock-out (Photo Verified)' : 'Kiosk clock-out',
-        signed: true
-      });
-      toast('Kiosk clock-out saved.', false);
-      ui.kioskEmpId = null;
-      ui.kioskPendingEmpId = '';
-      ui.kioskPin = '';
-      renderBody();
-      if (kEmp && E().getEmployeeRole(kEmp) === 'supervisor') {
-        openDailyLogModal({ defaultJobId: kJobId, authorObj: kEmp, title: `${kEmp.full_name} — Daily Field Log` });
+      if (btn.disabled) return;
+      const kioskEmpId = ui.kioskEmpId;
+      if (!kioskEmpId) return;
+      const kEmp = E().findEmployee(kioskEmpId);
+      const kJobId = E().state.activeClocks[kioskEmpId]?.jobId || '';
+      btn.disabled = true;
+      try {
+        await E().clockOut(kioskEmpId, {
+          notes: E().state.rules.kioskRequirePhoto ? 'Kiosk clock-out (Photo Verified)' : 'Kiosk clock-out',
+          signed: true
+        });
+        clearKioskIdleTimer();
+        toast('Kiosk clock-out saved.', false);
+        ui.kioskEmpId = null;
+        ui.kioskPendingEmpId = '';
+        ui.kioskPin = '';
+        renderBody();
+        if (kEmp && E().getEmployeeRole(kEmp) === 'supervisor') {
+          openDailyLogModal({ defaultJobId: kJobId, authorObj: kEmp, title: `${kEmp.full_name} — Daily Field Log` });
+        }
+      } finally {
+        btn.disabled = false;
       }
       return;
     }
@@ -4537,6 +4771,7 @@
           toast('Unlock Kiosk Mode with an Admin PIN first.', true);
           return;
         }
+        clearKioskIdleTimer();
         ui.activeTab = 'clock';
         ui.kioskEmpId = null;
         ui.kioskPendingEmpId = '';
@@ -4602,6 +4837,11 @@
     startLiveTimer();
     if (E()) {
       E().subscribe(() => {
+        if (E().state.kioskLocked && !ui.isOpen) {
+          ui.activeTab = 'kiosk';
+          openTimekeepingView('kiosk');
+          return;
+        }
         if (ui.isOpen) {
           const activeId = document.activeElement?.id || '';
           const typingInInput = [
@@ -4617,12 +4857,29 @@
             'tkCrewCustomCostCode',
             'tkKioskCustomJob',
             'tkKioskCustomCostCode',
-            'tkKioskEmpSelect'
+            'tkKioskEmpSelect',
+            'tkClockJob',
+            'tkClockWorkClass',
+            'tkClockCostCode',
+            'tkCrewJob',
+            'tkCrewWorkClass',
+            'tkCrewCostCode',
+            'tkKioskJob',
+            'tkKioskWorkClass',
+            'tkKioskCostCode'
           ].includes(activeId);
-          const busyOnKioskPin = ui.activeTab === 'kiosk' && (ui.kioskPin.length > 0 || ui.kioskVerifying);
-          if (!typingInInput && !busyOnKioskPin) renderBody();
+          const busyOnKiosk = ui.activeTab === 'kiosk' && (ui.kioskPin.length > 0 || ui.kioskVerifying || Boolean(ui.kioskEmpId));
+          const busyOnActiveForm = (ui.activeTab === 'clock' && ui.clockFormOpen) || (ui.activeTab === 'crew' && Boolean(ui.crewMode));
+          if (!typingInInput && !busyOnKiosk && !busyOnActiveForm) renderBody();
         }
       });
+      // Re-enter locked kiosk mode immediately after reload if persisted
+      E().init?.().then(() => {
+        if (E().state.kioskLocked && !ui.isOpen) {
+          ui.activeTab = 'kiosk';
+          openTimekeepingView('kiosk');
+        }
+      }).catch(() => {});
     }
     if (window._actPendingTimecardsTab) {
       const pendingTab = window._actPendingTimecardsTab;

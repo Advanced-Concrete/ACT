@@ -14,7 +14,7 @@
 //   - Cross-origin (Supabase, Dropbox, Gemini): Passed straight through
 // =========================================================================
 
-const APP_VERSION = '2026.12.24-2';
+const APP_VERSION = '2026.12.27-1';
 const VENDOR_CACHE = 'act-vendor-v1';
 const SHELL_CACHE = `act-shell-${APP_VERSION}`;
 const ACTIVE_CACHES = [VENDOR_CACHE, SHELL_CACHE];
@@ -68,35 +68,43 @@ function resolveScopeUrls(paths) {
   return paths.map((p) => new URL(p, scope).href);
 }
 
-// Cache immutable vendor libs only if not already cached (prevents 6.6 MB re-downloads per release)
+// Run async tasks with bounded concurrency so weak LTE / budget phones don't stall on 27 simultaneous connections
+async function runInBatches(items, batchSize, workerFn) {
+  for (let i = 0; i < items.length; i += batchSize) {
+    const chunk = items.slice(i, i + batchSize);
+    await Promise.all(chunk.map(workerFn));
+  }
+}
+
+// Strict vendor precache: skips already-cached pinned libs, fails install if a missing required vendor lib cannot be downloaded
 async function precacheMissingVendorFiles(cacheName, urls) {
   const cache = await caches.open(cacheName);
-  await Promise.allSettled(
-    urls.map(async (url) => {
-      const existing = await cache.match(url, { ignoreSearch: true });
-      if (existing) return;
-      const res = await fetch(url, { cache: 'no-cache' });
-      if (res && res.status === 200) {
-        await cache.put(url, res.clone());
-      }
-    })
-  );
+  await runInBatches(urls, 3, async (url) => {
+    const existing = await cache.match(url, { ignoreSearch: true });
+    if (existing) return;
+    const res = await fetch(url, { cache: 'no-cache' });
+    if (!res || res.status !== 200) {
+      throw new Error(`Failed to precache vendor ${url} (HTTP ${res ? res.status : 'network'})`);
+    }
+    await cache.put(url, res.clone());
+  });
 }
 
 // Strict atomic shell precache: aborts install if any core file fails so old offline cache is never wiped
 async function atomicPrecacheShell(cacheName, urls) {
   const cache = await caches.open(cacheName);
-  const results = await Promise.all(
-    urls.map(async (url) => {
-      const res = await fetch(url, { cache: 'no-cache' });
-      if (!res || res.status !== 200) {
-        throw new Error(`Failed to precache ${url} (HTTP ${res ? res.status : 'network'})`);
-      }
-      await cache.put(url, res.clone());
-      return true;
-    })
-  );
-  return results;
+  await runInBatches(urls, 4, async (url) => {
+    const res = await fetch(url, { cache: 'no-cache' });
+    if (!res || res.status !== 200) {
+      throw new Error(`Failed to precache ${url} (HTTP ${res ? res.status : 'network'})`);
+    }
+    await cache.put(url, res.clone());
+  });
+}
+
+function htmlMatchesAppVersion(htmlText) {
+  if (typeof htmlText !== 'string') return false;
+  return htmlText.includes(`?v=${APP_VERSION}`);
 }
 
 self.addEventListener('install', (event) => {
@@ -146,32 +154,44 @@ self.addEventListener('fetch', (event) => {
 
   const scopeUrl = self.registration.scope || self.location.origin + '/';
   const vendorPrefix = new URL('vendor/', scopeUrl).pathname;
+  const assetsPrefix = new URL('assets/', scopeUrl).pathname;
 
-  // 1. Pinned /vendor/ libraries: Cache-First (including lazy-loaded HEIC decoders)
+  // 1. Pinned /vendor/ libraries: Cache-First with safe offline fallback (including lazy-loaded HEIC decoders)
   if (url.pathname.startsWith(vendorPrefix)) {
     event.respondWith(
       caches.open(VENDOR_CACHE).then(async (cache) => {
         const cached = await cache.match(req, { ignoreSearch: true });
         if (cached) return cached;
 
-        const netRes = await fetch(req);
-        if (netRes && netRes.status === 200) {
-          cache.put(req, netRes.clone()).catch(() => {});
+        try {
+          const netRes = await fetch(req);
+          if (netRes && netRes.status === 200) {
+            cache.put(req, netRes.clone()).catch(() => {});
+          }
+          return netRes;
+        } catch (_) {
+          return new Response('Offline — library not cached yet.', {
+            status: 503,
+            statusText: 'Offline',
+            headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+          });
         }
-        return netRes;
       })
     );
     return;
   }
 
-  // 2. Versioned App Shell Assets (?v=APP_VERSION) & Static Icons: Cache-First (zero stall on weak LTE)
-  const isVersionedAsset = url.searchParams.get('v') === APP_VERSION;
-  const isStaticIcon =
+  // 2. Versioned App Shell Assets (?v=APP_VERSION), Static Icons & Bundled /assets/: Cache-First (zero stall on weak LTE)
+  const reqVersion = url.searchParams.get('v');
+  const isVersionedAsset = reqVersion === APP_VERSION;
+  const isMismatchedVersionAsset = Boolean(reqVersion && reqVersion !== APP_VERSION);
+  const isStaticAsset =
     url.pathname.endsWith('/icon-192.png') ||
     url.pathname.endsWith('/icon-512.png') ||
-    url.pathname.endsWith('/manifest.json');
+    url.pathname.endsWith('/manifest.json') ||
+    url.pathname.startsWith(assetsPrefix);
 
-  if (isVersionedAsset || isStaticIcon) {
+  if (isVersionedAsset || isStaticAsset) {
     event.respondWith(
       caches.open(SHELL_CACHE).then(async (cache) => {
         const cached = await cache.match(req);
@@ -184,8 +204,10 @@ self.addEventListener('fetch', (event) => {
           }
           return netRes;
         } catch (_) {
-          const loose = await cache.match(req, { ignoreSearch: true });
-          if (loose) return loose;
+          if (isStaticAsset) {
+            const loose = await cache.match(req, { ignoreSearch: true });
+            if (loose) return loose;
+          }
           return new Response('Offline — resource not cached yet.', {
             status: 503,
             statusText: 'Offline',
@@ -197,22 +219,64 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 3. HTML / Navigation & Other Same-Origin Shell Requests: Network-First with 3.5s Timeout Fallback
+  // 3. HTML / Navigation: Atomic version-locked App Shell (prevents mixed V1/V2 Frankenstein boots!)
   const isNavOrHtml =
     req.mode === 'navigate' ||
     url.pathname.endsWith('/') ||
     url.pathname.endsWith('/index.html');
 
+  if (isNavOrHtml) {
+    event.respondWith(
+      (async () => {
+        const cache = await caches.open(SHELL_CACHE);
+        const cachedHtml =
+          (await cache.match(new URL('index.html', scopeUrl).href)) ||
+          (await cache.match(new URL('', scopeUrl).href));
+
+        // Serve exact version-matched cached shell immediately so all ?v=APP_VERSION scripts load atomically.
+        // The page's sw.js update check detects new releases in the background and upgrades cleanly.
+        if (cachedHtml) {
+          return cachedHtml;
+        }
+
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 4500) : null;
+        try {
+          const fetchOpts = { cache: 'no-cache' };
+          if (controller) fetchOpts.signal = controller.signal;
+          const netRes = await fetch(req, fetchOpts);
+          if (timer) clearTimeout(timer);
+          if (netRes && netRes.status === 200 && netRes.type === 'basic') {
+            const text = await netRes.clone().text();
+            if (htmlMatchesAppVersion(text)) {
+              cache.put(new URL('index.html', scopeUrl).href, netRes.clone()).catch(() => {});
+            }
+          }
+          return netRes;
+        } catch (_) {
+          if (timer) clearTimeout(timer);
+          return new Response('Offline — app shell not cached yet.', {
+            status: 503,
+            statusText: 'Offline',
+            headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+          });
+        }
+      })()
+    );
+    return;
+  }
+
+  // 4. Other same-origin requests: Network-First with timeout; never loosely mix mismatched ?v= scripts
   event.respondWith(
     (async () => {
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       const timer = controller ? setTimeout(() => controller.abort(), 3500) : null;
       try {
-        const fetchOpts = isNavOrHtml ? { cache: 'no-cache' } : {};
+        const fetchOpts = {};
         if (controller) fetchOpts.signal = controller.signal;
         const netRes = await fetch(req, fetchOpts);
         if (timer) clearTimeout(timer);
-        if (netRes && netRes.status === 200 && netRes.type === 'basic') {
+        if (!isMismatchedVersionAsset && netRes && netRes.status === 200 && netRes.type === 'basic') {
           const copy = netRes.clone();
           caches
             .open(SHELL_CACHE)
@@ -226,14 +290,9 @@ self.addEventListener('fetch', (event) => {
         const exact = await cache.match(req);
         if (exact) return exact;
 
-        const loose = await cache.match(req, { ignoreSearch: true });
-        if (loose) return loose;
-
-        if (req.mode === 'navigate') {
-          const indexFallback =
-            (await cache.match(new URL('index.html', scopeUrl).href)) ||
-            (await cache.match(new URL('', scopeUrl).href));
-          if (indexFallback) return indexFallback;
+        if (!isMismatchedVersionAsset) {
+          const loose = await cache.match(req, { ignoreSearch: true });
+          if (loose) return loose;
         }
 
         return new Response('Offline — resource not cached yet.', {
@@ -282,12 +341,20 @@ self.addEventListener('notificationclick', (event) => {
   event.notification.close();
 
   const scopeUrl = self.registration.scope || './';
-  const targetUrl = (event.notification.data && event.notification.data.url) || scopeUrl;
+  const data = event.notification.data || {};
+  const targetUrl = data.url || scopeUrl;
 
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
       for (const client of clientList) {
         if (client.url.startsWith(scopeUrl) && 'focus' in client) {
+          try {
+            client.postMessage({
+              type: 'ACT_NOTIFICATION_CLICK',
+              url: targetUrl,
+              mode: data.mode || 'general'
+            });
+          } catch (_) {}
           return client.focus();
         }
       }
@@ -295,5 +362,36 @@ self.addEventListener('notificationclick', (event) => {
         return self.clients.openWindow(targetUrl);
       }
     })
+  );
+});
+
+self.addEventListener('pushsubscriptionchange', (event) => {
+  event.waitUntil(
+    (async () => {
+      let newSub = null;
+      try {
+        const appServerKey = event.oldSubscription && event.oldSubscription.options
+          ? event.oldSubscription.options.applicationServerKey
+          : null;
+        if (appServerKey && self.registration && self.registration.pushManager) {
+          newSub = await self.registration.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: appServerKey
+          });
+        }
+      } catch (_) {}
+
+      try {
+        const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+        clients.forEach((client) => {
+          try {
+            client.postMessage({
+              type: 'ACT_PUSH_SUBSCRIPTION_CHANGED',
+              endpoint: newSub ? newSub.endpoint : null
+            });
+          } catch (_) {}
+        });
+      } catch (_) {}
+    })()
   );
 });

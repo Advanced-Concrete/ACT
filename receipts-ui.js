@@ -17,14 +17,52 @@
     let crewJobUserTouched = false;
     let crewAutoSelectedJobName = '';
     let lastCrewViewEmpId = null;
+    let crewSubmitInFlight = false;
+    let adminSearchDebounceTimer = null;
 
     // Preserves expanded/collapsed state of Statement Reconciler monthly folders across re-renders
     const reconcileFolderOpenState = new Map();
     let adminSearchQuery = '';
 
+    function sanitizeSafeReceiptImgUrl(url) {
+      if (!url || typeof url !== 'string') return '';
+      const trimmed = url.trim();
+      if (/^(?:https?:\/\/|data:image\/(?:jpeg|jpg|png|webp|gif);base64,|blob:|\.?\/)/i.test(trimmed)) {
+        return escCoreHtml(trimmed);
+      }
+      return '';
+    }
+
     window.onReceiptsModalClose = function onReceiptsModalClose() {
       modalNotListedItems.clear();
     };
+
+    window.addEventListener('act:logout', () => {
+      try { closeActReceiptCamera(); } catch (_) {}
+      try { resetCrewFormInputs(); } catch (_) {}
+      modalNotListedItems.clear();
+      reconcileFolderOpenState.clear();
+      adminSearchQuery = '';
+      lastCrewViewEmpId = null;
+      crewJobUserTouched = false;
+      crewAutoSelectedJobName = '';
+      crewSubmitInFlight = false;
+      if (adminSearchDebounceTimer) {
+        clearTimeout(adminSearchDebounceTimer);
+        adminSearchDebounceTimer = null;
+      }
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden' && actReceiptCameraStream) {
+        try { closeActReceiptCamera(); } catch (_) {}
+      }
+    });
+    window.addEventListener('pagehide', () => {
+      if (actReceiptCameraStream) {
+        try { closeActReceiptCamera(); } catch (_) {}
+      }
+    });
 
     // =========================================================================
     // 1. FAST LOOKUP MAPS & SHARED BADGE / STYLE HELPERS
@@ -157,6 +195,7 @@
       if (!stmt) return;
       const amtStr = formatSignedCurrency(stmt.amount || 0);
       const isRef = Number(stmt.amount) < 0;
+      const safeStmtIdJs = escCoreJsArg(stmt.id);
 
       document.getElementById('modalTitle').textContent = 'Upload Missing Receipt (Admin Direct Link)';
       document.getElementById('modalBody').innerHTML = `
@@ -177,11 +216,11 @@
           </p>
 
           <div class="grid grid-cols-2 gap-2.5">
-            <button type="button" onclick="triggerTargetedReceiptCapture('${stmt.id}', 'camera')"
+            <button type="button" onclick="triggerTargetedReceiptCapture('${safeStmtIdJs}', 'camera')"
               class="py-3.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition">
               📷 Take Picture
             </button>
-            <button type="button" onclick="triggerTargetedReceiptCapture('${stmt.id}', 'file')"
+            <button type="button" onclick="triggerTargetedReceiptCapture('${safeStmtIdJs}', 'file')"
               class="py-3.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-white border border-slate-600 font-bold text-xs transition">
               📎 Choose Photo / PDF
             </button>
@@ -256,7 +295,7 @@
       const overlay = document.createElement('div');
       overlay.id = 'actReceiptCameraModal';
       overlay.className = 'fixed inset-0 z-[9999] bg-black flex flex-col select-none';
-      overlay.style.cssText = 'height:100dvh;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);';
+      overlay.style.cssText = 'height:100vh;height:100dvh;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);';
       overlay.innerHTML = `
         <div class="flex items-center justify-between gap-2 px-4 py-3 bg-slate-950/90 border-b border-slate-800 shrink-0">
           <div class="flex items-center gap-2 min-w-0">
@@ -346,9 +385,16 @@
           }
 
           const canvas = document.createElement('canvas');
-          canvas.width = w;
-          canvas.height = h;
-          canvas.getContext('2d').drawImage(videoEl, 0, 0, w, h);
+          canvas.width = Math.max(1, w);
+          canvas.height = Math.max(1, h);
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            releaseCanvas(canvas);
+            closeActReceiptCamera();
+            showSimpleToast('Low device memory — try Phone Camera instead.', true);
+            return;
+          }
+          ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
 
           // Free camera stream & GPU memory BEFORE encoding / OCR
           closeActReceiptCamera();
@@ -388,6 +434,7 @@
       const card = fields.last4 ? state.cards.find(c => c.last_four === fields.last4) : null;
       const emp = card ? state.employees.find(e => e.id === card.assigned_employee_id) : null;
       const job = findJobAnywhere(item.job_id);
+      const safeImg = sanitizeSafeReceiptImgUrl(item.receipt_image);
 
       document.getElementById('modalTitle').textContent = 'Possible Duplicate Receipt';
       document.getElementById('modalBody').innerHTML = `
@@ -397,7 +444,7 @@
           </div>
 
           <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 flex items-center gap-3">
-            ${item.receipt_image ? `<img src="${item.receipt_image}" class="w-14 h-14 rounded-lg object-cover border border-slate-700 shrink-0" />` : ''}
+            ${safeImg ? `<img src="${safeImg}" loading="lazy" decoding="async" class="w-14 h-14 rounded-lg object-cover border border-slate-700 shrink-0" />` : ''}
             <div class="min-w-0 space-y-0.5">
               <div class="font-bold text-white truncate">${escCoreHtml(fields.vendor || 'Unknown Vendor')}</div>
               <div class="font-mono font-bold ${Number(fields.amount) < 0 ? 'text-sky-300' : 'text-emerald-400'}">${formatSignedCurrency(fields.amount)}</div>
@@ -484,6 +531,10 @@
             </div>
           `;
         }
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.textContent = 'Submit Receipt';
+        }
         showSimpleToast(errMsg, true);
         setTimeout(scrollCrewInspectionIntoView, 60);
         return;
@@ -493,7 +544,36 @@
         releaseCanvas(lastProcessedMedia.processed.sourceCanvas);
       }
       lastProcessedMedia = { file, processed };
-      await runOcrAndPopulateCrewStaged(file.name, processed);
+      try {
+        await runOcrAndPopulateCrewStaged(file.name, processed);
+      } catch (ocrFlowErr) {
+        console.warn('[Receipts] Unexpected OCR flow error:', ocrFlowErr);
+        const fallbackMsg = ocrFlowErr?.message || 'OCR failed — you can enter fields manually and submit.';
+        if (stagedReceiptsList.length === 0 && processed.displayDataUrl) {
+          stagedReceiptsList = [{
+            fileName: file.name,
+            receipt_image: processed.displayDataUrl,
+            vendor: null,
+            amount: null,
+            post_date: null,
+            last_four: null,
+            cardAutoFilled: false,
+            cardMismatchWarning: '',
+            errorReason: fallbackMsg,
+            pageCount: processed.pageCount || 1
+          }];
+          renderCrewStagedReceiptsUI();
+        }
+        if (statusBadge) {
+          statusBadge.textContent = 'Manual Entry Needed';
+          statusBadge.className = 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-red-500/20 text-red-300 border border-red-500/40';
+        }
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = 'Submit Receipt';
+        }
+        showSimpleToast(fallbackMsg, true);
+      }
     }
 
     async function retryCurrentReceiptOcr() {
@@ -508,9 +588,13 @@
       const submitBtn = document.getElementById('submitReceiptBtn');
 
       const pageNote = processed.isMultiPagePdf ? ` (${processed.pageCount}-page stitched PDF)` : '';
-      statusBadge.textContent = `Scanning via Gemini 4 Hydrogen${pageNote}...`;
-      statusBadge.className = 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-indigo-500/20 text-indigo-300 animate-pulse';
-      container.innerHTML = `<div class="p-6 text-center text-xs text-slate-400">Reading printed values via Gemini 4 Hydrogen...</div>`;
+      if (statusBadge) {
+        statusBadge.textContent = `Scanning via Gemini 4 Hydrogen${pageNote}...`;
+        statusBadge.className = 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-indigo-500/20 text-indigo-300 animate-pulse';
+      }
+      if (container) {
+        container.innerHTML = `<div class="p-6 text-center text-xs text-slate-400">Reading printed values via Gemini 4 Hydrogen...</div>`;
+      }
 
       const splitItems = await splitAndScanReceipts(processed);
 
@@ -576,27 +660,31 @@
       const totalCount = stagedReceiptsList.length;
       const anyMissing = stagedReceiptsList.some(r => !r.vendor || r.amount === null || !r.post_date || !r.last_four);
 
-      if (firstErr) {
-        statusBadge.textContent = 'Hydrogen OCR Error';
-        statusBadge.className = 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-red-500/20 text-red-300 border border-red-500/40';
-        showSimpleToast(firstErr, true);
-      } else if (totalCount > 1) {
-        statusBadge.textContent = `Split into ${totalCount} Receipts • ${anyMissing ? 'Review Highlighted Fields' : 'All Complete'}`;
-        statusBadge.className = anyMissing
-          ? 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40'
-          : 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-emerald-500/20 text-emerald-300';
-      } else {
-        statusBadge.textContent = anyMissing ? 'OCR Incomplete' : `OCR Complete (4 Hydrogen${pageNote})`;
-        statusBadge.className = anyMissing
-          ? 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-red-500/20 text-red-300 border border-red-500/40'
-          : 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-emerald-500/20 text-emerald-300';
+      if (statusBadge) {
+        if (firstErr) {
+          statusBadge.textContent = 'Hydrogen OCR Error';
+          statusBadge.className = 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-red-500/20 text-red-300 border border-red-500/40';
+        } else if (totalCount > 1) {
+          statusBadge.textContent = `Split into ${totalCount} Receipts • ${anyMissing ? 'Review Highlighted Fields' : 'All Complete'}`;
+          statusBadge.className = anyMissing
+            ? 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40'
+            : 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-emerald-500/20 text-emerald-300';
+        } else {
+          statusBadge.textContent = anyMissing ? 'OCR Incomplete' : `OCR Complete (4 Hydrogen${pageNote})`;
+          statusBadge.className = anyMissing
+            ? 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-red-500/20 text-red-300 border border-red-500/40'
+            : 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-emerald-500/20 text-emerald-300';
+        }
       }
+      if (firstErr) showSimpleToast(firstErr, true);
 
-      submitBtn.disabled = false;
-      submitBtn.className = 'w-full py-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white font-bold text-sm shadow-lg transition cursor-pointer';
-      submitBtn.textContent = targetStmt
-        ? 'Submit & Link Directly to Statement'
-        : (totalCount > 1 ? `Submit All ${totalCount} Split Receipts` : 'Submit Receipt');
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.className = 'w-full py-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white font-bold text-sm shadow-lg transition cursor-pointer';
+        submitBtn.textContent = targetStmt
+          ? 'Submit & Link Directly to Statement'
+          : (totalCount > 1 ? `Submit All ${totalCount} Split Receipts` : 'Submit Receipt');
+      }
 
       setTimeout(scrollCrewInspectionIntoView, 80);
     }
@@ -623,6 +711,7 @@
 
       container.innerHTML = targetBannerHtml + stagedReceiptsList.map((r, idx) => {
         const isRefund = r.amount !== null && r.amount < 0;
+        const safeImg = sanitizeSafeReceiptImgUrl(r.receipt_image);
         const vClass = r.vendor !== null
           ? 'w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-white font-semibold'
           : 'w-full bg-red-950/90 border-2 border-red-500 rounded-lg px-2.5 py-2 text-xs text-red-100 placeholder-red-300 font-bold';
@@ -643,7 +732,7 @@
             ${r.errorReason ? `<div class="p-2 rounded-lg bg-red-950 border border-red-500/60 text-[11px] text-red-200 font-semibold">${escCoreHtml(r.errorReason)}</div>` : ''}
             ${r.cardMismatchWarning ? `<div class="p-2 rounded-lg bg-amber-950/80 border border-amber-500/50 text-[11px] text-amber-200 font-semibold">⚠ ${escCoreHtml(r.cardMismatchWarning)}</div>` : ''}
             <div onclick="openFullscreenZoom(stagedReceiptsList[${idx}].receipt_image)" class="relative cursor-pointer rounded-xl overflow-auto border border-slate-800 bg-black flex items-center justify-center max-h-72">
-              <img src="${r.receipt_image}" class="w-auto h-auto max-h-64 object-contain mx-auto" alt="Receipt Preview" />
+              ${safeImg ? `<img src="${safeImg}" decoding="async" class="w-auto h-auto max-h-64 object-contain mx-auto" alt="Receipt Preview" />` : ''}
               <div class="sticky bottom-2 right-2 bg-black/80 text-white text-[11px] font-semibold px-2.5 py-1 rounded-lg pointer-events-none border border-slate-700">Tap to Full-Screen Zoom</div>
             </div>
             <div class="grid grid-cols-3 gap-2 pt-1">
@@ -664,13 +753,13 @@
             <div class="grid grid-cols-2 gap-2">
               <div>
                 <label class="block text-[11px] text-slate-400 mb-0.5">Transaction Date</label>
-                <input type="date" value="${r.post_date || ''}" onchange="handleStagedFieldFix(${idx}, 'post_date', this)" class="${dClass}" />
+                <input type="date" value="${escCoreHtml(r.post_date || '')}" onchange="handleStagedFieldFix(${idx}, 'post_date', this)" class="${dClass}" />
               </div>
               <div>
                 <label class="block text-[11px] text-slate-400 mb-0.5">
                   Card Last 4 ${r.cardAutoFilled ? '<span class="text-emerald-400 font-semibold">(Auto)</span>' : ''}
                 </label>
-                <input type="text" maxlength="4" value="${r.last_four || ''}" placeholder="Missing" oninput="handleStagedFieldFix(${idx}, 'last_four', this)" class="${cClass}" />
+                <input type="text" maxlength="4" value="${escCoreHtml(r.last_four || '')}" placeholder="Missing" oninput="handleStagedFieldFix(${idx}, 'last_four', this)" class="${cClass}" />
               </div>
             </div>
           </div>
@@ -707,7 +796,8 @@
     }
 
     async function submitCrewReceipt(forceOverrideDuplicate = false) {
-      if (!stagedReceiptsList.length) return;
+      if (!stagedReceiptsList.length || crewSubmitInFlight) return;
+      const submitBtn = document.getElementById('submitReceiptBtn');
       const jobSelectVal = document.getElementById('crewJobSelect')?.value || '';
       let jobId = null;
       let costCodeId = null;
@@ -740,76 +830,117 @@
         }
       }
 
-      const targetStmt = effectiveTargetId
-        ? state.statementLines.find(s => s.id === effectiveTargetId && !s.receipt_image)
-        : null;
-
-      let targetReceiptIdx = -1;
-      if (targetStmt) {
-        if (stagedReceiptsList.length === 1) {
-          targetReceiptIdx = 0;
-        } else {
-          let bestDiff = Infinity;
-          stagedReceiptsList.forEach((r, idx) => {
-            if (r.amount !== null && targetStmt.amount !== null) {
-              const diff = Math.abs(Number(r.amount) - Number(targetStmt.amount));
-              if (diff < bestDiff) { bestDiff = diff; targetReceiptIdx = idx; }
-            }
-          });
-          if (targetReceiptIdx === -1) targetReceiptIdx = 0;
-        }
+      crewSubmitInFlight = true;
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Saving Receipt(s)...';
       }
 
-      const createdOrUpdated = [];
-      let linkedDirectly = false;
+      try {
+        const targetStmt = effectiveTargetId
+          ? state.statementLines.find(s => s.id === effectiveTargetId && !s.receipt_image)
+          : null;
 
-      for (let i = 0; i < stagedReceiptsList.length; i++) {
-        const r = stagedReceiptsList[i];
-        const matchedCard = r.last_four ? state.cards.find(c => c.last_four === r.last_four) : null;
-        const isDirectTarget = Boolean(targetStmt && i === targetReceiptIdx);
-        const payload = {
-          id: 'rcpt-' + Date.now() + '-' + i,
-          employee_id: activeCrewEmployeeId,
-          card_id: matchedCard ? matchedCard.id : null,
-          last_four: r.last_four,
-          post_date: r.post_date,
-          vendor: r.vendor,
-          amount: r.amount,
-          job_id: jobId,
-          cost_code_id: costCodeId,
-          equipment_number: equipmentNumber,
-          receipt_image: r.receipt_image,
-          target_statement_id: isDirectTarget ? targetStmt.id : null
-        };
-
-        if (!isOnline) {
-          state.offlineQueue.unshift(payload);
-        } else if (isDirectTarget) {
-          const updated = applyReceiptOntoStatementLine(targetStmt, payload);
-          if (updated) createdOrUpdated.push(updated);
-          linkedDirectly = true;
-        } else {
-          const item = integrateUploadedReceipt(payload);
-          if (item) {
-            item.employee_id = activeCrewEmployeeId;
-            createdOrUpdated.push(item);
+        let targetReceiptIdx = -1;
+        if (targetStmt) {
+          if (stagedReceiptsList.length === 1) {
+            targetReceiptIdx = 0;
+          } else {
+            let bestDiff = Infinity;
+            stagedReceiptsList.forEach((r, idx) => {
+              if (r.amount !== null && targetStmt.amount !== null) {
+                const diff = Math.abs(Number(r.amount) - Number(targetStmt.amount));
+                if (diff < bestDiff) { bestDiff = diff; targetReceiptIdx = idx; }
+              }
+            });
+            if (targetReceiptIdx === -1) targetReceiptIdx = 0;
           }
         }
-      }
 
-      resetCrewFormInputs();
-      renderAll();
-      showSimpleToast(
-        !isOnline
-          ? 'Upload Queued Offline'
-          : (linkedDirectly ? 'Receipt Linked to Statement!' : 'Upload Complete'),
-        !isOnline
-      );
+        const createdOrUpdated = [];
+        const payloadPairs = [];
+        let linkedDirectly = false;
 
-      if (!isOnline) {
-        saveState();
-      } else {
-        await persistBatchStatementLines(createdOrUpdated, []);
+        for (let i = 0; i < stagedReceiptsList.length; i++) {
+          const r = stagedReceiptsList[i];
+          const matchedCard = r.last_four ? state.cards.find(c => c.last_four === r.last_four) : null;
+          const isDirectTarget = Boolean(targetStmt && i === targetReceiptIdx);
+          const payload = {
+            id: 'rcpt-' + Date.now() + '-' + i,
+            employee_id: activeCrewEmployeeId,
+            card_id: matchedCard ? matchedCard.id : null,
+            last_four: r.last_four,
+            post_date: r.post_date,
+            vendor: r.vendor,
+            amount: r.amount,
+            job_id: jobId,
+            cost_code_id: costCodeId,
+            equipment_number: equipmentNumber,
+            receipt_image: r.receipt_image,
+            target_statement_id: isDirectTarget ? targetStmt.id : null
+          };
+
+          if (!isOnline) {
+            state.offlineQueue.unshift(payload);
+          } else if (isDirectTarget) {
+            const updated = applyReceiptOntoStatementLine(targetStmt, payload);
+            if (updated) {
+              createdOrUpdated.push(updated);
+              payloadPairs.push({ payload, targetLine: updated });
+            }
+            linkedDirectly = true;
+          } else {
+            const item = integrateUploadedReceipt(payload);
+            if (item) {
+              item.employee_id = activeCrewEmployeeId;
+              createdOrUpdated.push(item);
+              payloadPairs.push({ payload, targetLine: item });
+            }
+          }
+        }
+
+        resetCrewFormInputs();
+        renderAll();
+
+        if (!isOnline) {
+          if (typeof persistStateToIndexedDb === 'function') {
+            await persistStateToIndexedDb();
+          } else {
+            saveState();
+          }
+          showSimpleToast('Upload Queued Offline — will sync automatically', true);
+          return;
+        }
+
+        const syncRes = await persistBatchStatementLines(createdOrUpdated, []);
+        if (!syncRes || !syncRes.ok) {
+          const failedSet = new Set(syncRes?.failedIds || []);
+          let requeued = 0;
+          for (const { payload, targetLine } of payloadPairs) {
+            if (!failedSet.size || (targetLine && failedSet.has(targetLine.id))) {
+              if (targetLine && targetLine.receipt_image && !/^data:/i.test(targetLine.receipt_image)) {
+                payload.receipt_image = targetLine.receipt_image;
+              }
+              state.offlineQueue.unshift(payload);
+              requeued++;
+            }
+          }
+          if (typeof persistStateToIndexedDb === 'function') {
+            await persistStateToIndexedDb();
+          } else {
+            saveState();
+          }
+          showSimpleToast(
+            requeued > 0
+              ? `Cloud sync interrupted — ${requeued} receipt(s) saved offline and will auto-retry`
+              : 'Cloud sync interrupted — please verify connection',
+            true
+          );
+        } else {
+          showSimpleToast(linkedDirectly ? 'Receipt Linked to Statement!' : 'Upload Complete', false);
+        }
+      } finally {
+        crewSubmitInFlight = false;
       }
     }
 
@@ -998,32 +1129,35 @@
           const amtStr = s.amount !== null ? formatSignedCurrency(s.amount) : 'No Amt';
           const rawV = s.vendor || 'Unknown';
           const shortV = rawV.length > 24 ? rawV.slice(0, 24) + '…' : rawV;
-          const cardLabel = s.last_four ? `•••• ${s.last_four}${sEmp ? ' ' + escCoreHtml(sEmp.full_name) : ''}` : 'No Card #';
-          const smTag = s.statement_month ? `[${s.statement_month}] ` : '';
-          return `<option value="${s.id}">${smTag}${s.post_date || 'No Date'} • ${escCoreHtml(shortV)} • ${amtStr} (${cardLabel})</option>`;
+          const cardLabel = s.last_four ? `•••• ${escCoreHtml(s.last_four)}${sEmp ? ' ' + escCoreHtml(sEmp.full_name) : ''}` : 'No Card #';
+          const smTag = s.statement_month ? `[${escCoreHtml(s.statement_month)}] ` : '';
+          return `<option value="${escCoreHtml(s.id)}">${smTag}${escCoreHtml(s.post_date || 'No Date')} • ${escCoreHtml(shortV)} • ${escCoreHtml(amtStr)} (${cardLabel})</option>`;
         }).join('');
 
       const bannerCfg = getReceiptBannerConfig(item);
+      const safeIdAttr = escCoreHtml(item.id);
+      const safeIdJs = escCoreJsArg(item.id);
+      const safeItemImg = sanitizeSafeReceiptImgUrl(item.receipt_image);
 
       document.getElementById('modalTitle').textContent = 'Receipt, Coding & Statement Assignment';
       document.getElementById('modalBody').innerHTML = `
         <div class="space-y-3 min-w-0 overflow-x-hidden">
-          ${item.receipt_image
+          ${safeItemImg
             ? `<div class="space-y-2">
-                 <div onclick="openReceiptZoomById('${item.id}')" class="relative cursor-pointer rounded-xl overflow-auto border border-slate-700 bg-black max-h-[42vh] flex items-center justify-center p-1">
-                   <img src="${item.receipt_image}" class="w-auto h-auto max-h-[40vh] object-contain mx-auto rounded-lg" />
+                 <div onclick="openReceiptZoomById('${safeIdJs}')" class="relative cursor-pointer rounded-xl overflow-auto border border-slate-700 bg-black max-h-[42vh] flex items-center justify-center p-1">
+                   <img src="${safeItemImg}" decoding="async" class="w-auto h-auto max-h-[40vh] object-contain mx-auto rounded-lg" />
                    <div class="sticky bottom-2 right-2 bg-slate-900/90 text-emerald-300 border border-emerald-500/40 px-3 py-1.5 rounded-xl font-bold text-xs shadow-lg pointer-events-none">
                      🔍 Tap Image for Full-Screen Zoom
                    </div>
                  </div>
                  <div class="grid grid-cols-3 gap-2">
-                   <button onclick="openReceiptZoomById('${item.id}')" class="py-2 px-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold text-[11px] border border-slate-700">
+                   <button onclick="openReceiptZoomById('${safeIdJs}')" class="py-2 px-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold text-[11px] border border-slate-700">
                      Full-Screen Zoom
                    </button>
-                   <button onclick="rescanSingleExistingReceipt('${item.id}')" class="py-2 px-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] shadow">
+                   <button onclick="rescanSingleExistingReceipt('${safeIdJs}')" class="py-2 px-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] shadow">
                      Rescan Blind OCR
                    </button>
-                   <button onclick="splitExistingReceiptModal('${item.id}')" class="py-2 px-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-[11px] shadow">
+                   <button onclick="splitExistingReceiptModal('${safeIdJs}')" class="py-2 px-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-[11px] shadow">
                      Split Multi-Receipt
                    </button>
                  </div>
@@ -1031,8 +1165,8 @@
             : `<div class="p-6 bg-slate-950 border border-slate-800 rounded-xl text-center text-slate-500">No receipt image attached to this statement transaction yet.</div>`
           }
 
-          <div id="modalReconcileBanner_${item.id}" class="${bannerCfg.bannerClass}">
-            <span id="modalReconcileText_${item.id}" class="font-bold">${bannerCfg.text}</span>
+          <div id="modalReconcileBanner_${safeIdAttr}" class="${bannerCfg.bannerClass}">
+            <span id="modalReconcileText_${safeIdAttr}" class="font-bold">${escCoreHtml(bannerCfg.text)}</span>
             ${currentRole === 'admin' ? `<span class="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-black/30 shrink-0">${item.reconciled_with_statement ? 'Linked to Statement' : 'Unlinked'}</span>` : ''}
           </div>
 
@@ -1040,24 +1174,24 @@
             <div class="grid grid-cols-2 gap-2.5">
               <div>
                 <label class="text-slate-400 block mb-1">Vendor</label>
-                <input type="text" value="${escCoreHtml(displayVendor || '')}" placeholder="Enter Vendor" onchange="updateItemField('${item.id}', 'vendor', this.value)" class="w-full bg-slate-900 border ${displayVendor ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-bold" />
+                <input type="text" value="${escCoreHtml(displayVendor || '')}" placeholder="Enter Vendor" onchange="updateItemField('${safeIdJs}', 'vendor', this.value)" class="w-full bg-slate-900 border ${displayVendor ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-bold" />
               </div>
               <div>
                 <div class="flex items-center justify-between mb-1">
                   <label class="text-slate-400">Total ($)</label>
-                  <button type="button" onclick="toggleItemRefundSign('${item.id}')" class="text-[10px] font-bold px-1.5 py-0.5 rounded ${isRefund ? 'bg-sky-500/25 text-sky-300 border border-sky-400/50' : 'bg-slate-800 text-slate-400 border border-slate-700'}">
+                  <button type="button" onclick="toggleItemRefundSign('${safeIdJs}')" class="text-[10px] font-bold px-1.5 py-0.5 rounded ${isRefund ? 'bg-sky-500/25 text-sky-300 border border-sky-400/50' : 'bg-slate-800 text-slate-400 border border-slate-700'}">
                     ${isRefund ? 'Refund (−)' : 'Charge (+)'}
                   </button>
                 </div>
-                <input type="number" step="0.01" value="${displayAmount !== null && displayAmount !== undefined ? Number(displayAmount).toFixed(2) : ''}" placeholder="0.00" onchange="updateItemField('${item.id}', 'amount', this.value)" class="w-full bg-slate-900 border ${displayAmount !== null && displayAmount !== undefined ? (isRefund ? 'border-sky-500 text-sky-300' : 'border-slate-700 text-emerald-400') : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold" />
+                <input type="number" step="0.01" value="${displayAmount !== null && displayAmount !== undefined ? Number(displayAmount).toFixed(2) : ''}" placeholder="0.00" onchange="updateItemField('${safeIdJs}', 'amount', this.value)" class="w-full bg-slate-900 border ${displayAmount !== null && displayAmount !== undefined ? (isRefund ? 'border-sky-500 text-sky-300' : 'border-slate-700 text-emerald-400') : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold" />
               </div>
               <div>
                 <label class="text-slate-400 block mb-1">Transaction Date</label>
-                <input type="date" value="${displayDate || ''}" onchange="updateItemField('${item.id}', 'post_date', this.value)" class="w-full bg-slate-900 border ${displayDate ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono" />
+                <input type="date" value="${escCoreHtml(displayDate || '')}" onchange="updateItemField('${safeIdJs}', 'post_date', this.value)" class="w-full bg-slate-900 border ${displayDate ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono" />
               </div>
               <div>
                 <label class="text-slate-400 block mb-1">Card Last 4 ${emp ? `(${escCoreHtml(emp.full_name)})` : ''}</label>
-                <input type="text" maxlength="4" value="${displayLast4 || ''}" placeholder="1234" onchange="updateItemField('${item.id}', 'last_four', this.value)" class="w-full bg-slate-900 border ${displayLast4 ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold" />
+                <input type="text" maxlength="4" value="${escCoreHtml(displayLast4 || '')}" placeholder="1234" onchange="updateItemField('${safeIdJs}', 'last_four', this.value)" class="w-full bg-slate-900 border ${displayLast4 ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold" />
               </div>
             </div>
 
@@ -1068,11 +1202,11 @@
                   <span class="text-[10px] font-mono ${assignedSm ? 'text-emerald-400' : 'text-slate-500'}">${assignedSm ? escCoreHtml(formatStatementMonthLabel(assignedSm)) : 'Unassigned'}</span>
                 </div>
                 <div class="grid grid-cols-2 gap-2">
-                  <select id="modalStmtMonth_${item.id}" onchange="updateItemStatementMonth('${item.id}')"
+                  <select id="modalStmtMonth_${safeIdAttr}" onchange="updateItemStatementMonth('${safeIdJs}')"
                     class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white font-semibold">
                     ${buildModalStatementMonthOptions(smMonth)}
                   </select>
-                  <select id="modalStmtYear_${item.id}" onchange="updateItemStatementMonth('${item.id}')"
+                  <select id="modalStmtYear_${safeIdAttr}" onchange="updateItemStatementMonth('${safeIdJs}')"
                     class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono font-bold">
                     ${buildModalStatementYearOptions(smYear)}
                   </select>
@@ -1083,32 +1217,32 @@
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-800/80">
               <div>
                 <label class="text-slate-300 font-semibold block mb-1">Job Name <span class="text-red-400">*</span></label>
-                <select onchange="updateItemCoding('${item.id}', 'job_id', this.value)" class="w-full bg-slate-900 border ${item.job_id || isNotListed ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2 py-2 text-xs">
+                <select onchange="updateItemCoding('${safeIdJs}', 'job_id', this.value)" class="w-full bg-slate-900 border ${item.job_id || isNotListed ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2 py-2 text-xs">
                   ${jobOptions}
                 </select>
                 ${isNotListed ? `
-                  <input type="text" id="modalCustomJobInput_${item.id}" value="${escCoreHtml(customJobText)}" placeholder="Enter Job Name..."
-                    oninput="updateModalCustomCoding('${item.id}', 'job_id', this, false)"
-                    onchange="updateModalCustomCoding('${item.id}', 'job_id', this, true)"
+                  <input type="text" id="modalCustomJobInput_${safeIdAttr}" value="${escCoreHtml(customJobText)}" placeholder="Enter Job Name..."
+                    oninput="updateModalCustomCoding('${safeIdJs}', 'job_id', this, false)"
+                    onchange="updateModalCustomCoding('${safeIdJs}', 'job_id', this, true)"
                     class="mt-1.5 w-full bg-slate-900 border ${customJobText ? 'border-emerald-500/60 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-2 text-xs font-semibold focus:outline-none focus:border-emerald-400" />
                 ` : ''}
               </div>
               <div>
                 <label class="text-slate-300 font-semibold block mb-1">Cost Code <span class="text-red-400">*</span></label>
                 ${isNotListed ? `
-                  <input type="text" id="modalCustomCcInput_${item.id}" value="${escCoreHtml(customCcText)}" placeholder="Enter Cost Code..."
-                    oninput="updateModalCustomCoding('${item.id}', 'cost_code_id', this, false)"
-                    onchange="updateModalCustomCoding('${item.id}', 'cost_code_id', this, true)"
+                  <input type="text" id="modalCustomCcInput_${safeIdAttr}" value="${escCoreHtml(customCcText)}" placeholder="Enter Cost Code..."
+                    oninput="updateModalCustomCoding('${safeIdJs}', 'cost_code_id', this, false)"
+                    onchange="updateModalCustomCoding('${safeIdJs}', 'cost_code_id', this, true)"
                     class="w-full bg-slate-900 border ${customCcText ? 'border-emerald-500/60 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-2 text-xs font-semibold focus:outline-none focus:border-emerald-400" />
                 ` : `
-                  <select onchange="updateItemCoding('${item.id}', 'cost_code_id', this.value)" class="w-full bg-slate-900 border ${item.cost_code_id ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2 py-2 text-xs">
+                  <select onchange="updateItemCoding('${safeIdJs}', 'cost_code_id', this.value)" class="w-full bg-slate-900 border ${item.cost_code_id ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2 py-2 text-xs">
                     ${ccOptions}
                   </select>
                 `}
                 ${showEquipSubInput ? `
-                  <input type="text" id="modalEquipNumInput_${item.id}" value="${escCoreHtml(item.equipment_number || '')}" placeholder="${escCoreHtml(equipPlaceholder)}"
-                    oninput="updateItemEquipmentNumber('${item.id}', this, false)"
-                    onchange="updateItemEquipmentNumber('${item.id}', this, true)"
+                  <input type="text" id="modalEquipNumInput_${safeIdAttr}" value="${escCoreHtml(item.equipment_number || '')}" placeholder="${escCoreHtml(equipPlaceholder)}"
+                    oninput="updateItemEquipmentNumber('${safeIdJs}', this, false)"
+                    onchange="updateItemEquipmentNumber('${safeIdJs}', this, true)"
                     class="mt-1.5 w-full bg-slate-900 border border-sky-500/50 rounded-lg px-2.5 py-2 text-xs text-white placeholder-slate-400 font-semibold focus:outline-none focus:border-sky-400" />
                 ` : ''}
               </div>
@@ -1119,7 +1253,7 @@
             <div class="bg-slate-950 rounded-xl p-3 border border-slate-800 space-y-2.5 text-xs min-w-0 overflow-hidden">
               <div class="flex items-center justify-between gap-2">
                 <label class="font-bold text-indigo-300">Statement Line Assignment</label>
-                ${item.reconciled_with_statement ? `<button onclick="unlinkReceiptFromStatement('${item.id}')" class="text-[11px] text-amber-400 hover:underline font-semibold shrink-0">Unlink from Statement</button>` : ''}
+                ${item.reconciled_with_statement ? `<button onclick="unlinkReceiptFromStatement('${safeIdJs}')" class="text-[11px] text-amber-400 hover:underline font-semibold shrink-0">Unlink from Statement</button>` : ''}
               </div>
               ${item.reconciled_with_statement ? `
                 <div class="p-2.5 rounded-lg bg-slate-900 border border-emerald-500/40 space-y-1">
@@ -1137,10 +1271,10 @@
                 <p class="text-[11px] text-slate-400">Select an open statement line below (closest matches listed first) and tap the button to link and auto-fill Date, Card #, Vendor &amp; Total:</p>
               `}
               <div class="space-y-2 min-w-0">
-                <select id="manualStmtSelect_${item.id}" class="w-full max-w-full min-w-0 truncate bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2.5 text-xs text-white">
+                <select id="manualStmtSelect_${safeIdAttr}" class="w-full max-w-full min-w-0 truncate bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2.5 text-xs text-white">
                   ${manualAssignOptions}
                 </select>
-                <button type="button" onclick="manuallyLinkReceiptToStatement('${item.id}')" class="w-full py-2.5 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow transition">
+                <button type="button" onclick="manuallyLinkReceiptToStatement('${safeIdJs}')" class="w-full py-2.5 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow transition">
                   ${item.reconciled_with_statement ? 'Reassign to Selected Statement Line' : 'Link Receipt & Auto-Fill from Statement'}
                 </button>
               </div>
@@ -1148,22 +1282,22 @@
           ` : ''}
 
           <div class="pt-2 border-t border-slate-800 space-y-2">
-            <div id="deleteConfirmBox_${item.id}" class="hidden p-3 rounded-xl bg-red-950 border border-red-500 space-y-2">
-              <p id="deleteConfirmText_${item.id}" class="text-xs font-bold text-red-200">Are you sure you want to delete this item?</p>
+            <div id="deleteConfirmBox_${safeIdAttr}" class="hidden p-3 rounded-xl bg-red-950 border border-red-500 space-y-2">
+              <p id="deleteConfirmText_${safeIdAttr}" class="text-xs font-bold text-red-200">Are you sure you want to delete this item?</p>
               <div class="flex gap-2">
-                <button id="deleteConfirmYesBtn_${item.id}" class="flex-1 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white font-bold text-xs">Yes, Confirm Delete</button>
-                <button onclick="cancelDeleteConfirmation('${item.id}')" class="flex-1 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs">Cancel</button>
+                <button id="deleteConfirmYesBtn_${safeIdAttr}" class="flex-1 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white font-bold text-xs">Yes, Confirm Delete</button>
+                <button onclick="cancelDeleteConfirmation('${safeIdJs}')" class="flex-1 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs">Cancel</button>
               </div>
             </div>
 
             <div class="flex flex-wrap gap-2">
               ${item.receipt_image ? `
-                <button onclick="promptDeleteConfirmation('${item.id}', 'photo')" class="flex-1 py-2.5 px-3 rounded-xl bg-red-950/70 hover:bg-red-900/80 text-red-200 border border-red-500/40 font-bold text-xs transition">
+                <button onclick="promptDeleteConfirmation('${safeIdJs}', 'photo')" class="flex-1 py-2.5 px-3 rounded-xl bg-red-950/70 hover:bg-red-900/80 text-red-200 border border-red-500/40 font-bold text-xs transition">
                   Delete Receipt Photo
                 </button>
               ` : ''}
               ${currentRole === 'admin' ? `
-                <button onclick="promptDeleteConfirmation('${item.id}', 'entire')" class="flex-1 py-2.5 px-3 rounded-xl bg-red-900/40 hover:bg-red-900/70 text-red-300 border border-red-500/30 font-bold text-xs transition">
+                <button onclick="promptDeleteConfirmation('${safeIdJs}', 'entire')" class="flex-1 py-2.5 px-3 rounded-xl bg-red-900/40 hover:bg-red-900/70 text-red-300 border border-red-500/30 font-bold text-xs transition">
                   Delete Entire Record
                 </button>
               ` : ''}
@@ -1367,8 +1501,12 @@
 
       renderAll();
       viewReceiptModal(targetStmt.id);
-      showSimpleToast('Receipt Linked & Auto-Filled from Statement', false);
-      await persistBatchStatementLines(touched, deletedIds);
+      const syncRes = await persistBatchStatementLines(touched, deletedIds);
+      if (syncRes && syncRes.ok) {
+        showSimpleToast('Receipt Linked & Auto-Filled from Statement', false);
+      } else {
+        showSimpleToast('Linked locally, but cloud sync failed — please retry when online', true);
+      }
     }
 
     async function unlinkReceiptFromStatement(itemId) {
@@ -1407,8 +1545,12 @@
       state.statementLines.unshift(detachedReceipt);
       renderAll();
       viewReceiptModal(detachedId);
-      showSimpleToast('Receipt Unlinked from Statement', true);
-      await persistBatchStatementLines([item, detachedReceipt], []);
+      const syncRes = await persistBatchStatementLines([item, detachedReceipt], []);
+      if (syncRes && syncRes.ok) {
+        showSimpleToast('Receipt Unlinked from Statement', true);
+      } else {
+        showSimpleToast('Unlinked locally, but cloud sync failed — please retry when online', true);
+      }
     }
 
     function promptDeleteConfirmation(itemId, mode) {
@@ -1440,17 +1582,20 @@
       if (mode === 'photo' && (item.is_statement_row || item.reconciled_with_statement)) {
         detachReceiptFromStatementRow(item);
         touched.push(item);
-        showSimpleToast('Receipt Photo Deleted', true);
       } else {
         state.statementLines = state.statementLines.filter(x => x.id !== itemId);
         deletedIds.push(itemId);
-        showSimpleToast(mode === 'photo' ? 'Receipt Photo Deleted' : 'Record Deleted', true);
       }
 
       closeModal();
       renderAll();
-      await persistBatchStatementLines(touched, deletedIds);
-      if (oldImgUrl) await deleteReceiptStorageFile(oldImgUrl);
+      const syncRes = await persistBatchStatementLines(touched, deletedIds);
+      if (syncRes && syncRes.ok) {
+        if (oldImgUrl) await deleteReceiptStorageFile(oldImgUrl);
+        showSimpleToast(mode === 'photo' ? 'Receipt Photo Deleted' : 'Record Deleted', true);
+      } else {
+        showSimpleToast('Cloud delete could not be confirmed — photo preserved safely', true);
+      }
     }
 
     // =========================================================================
@@ -1623,13 +1768,21 @@
       adminSearchQuery = String(val || '');
       const clearBtn = document.getElementById('reconcileSearchClearBtn');
       if (clearBtn) clearBtn.classList.toggle('hidden', !adminSearchQuery.trim());
-      if (typeof window.renderReceiptsAdminView === 'function') {
-        window.renderReceiptsAdminView();
-      }
+      if (adminSearchDebounceTimer) clearTimeout(adminSearchDebounceTimer);
+      adminSearchDebounceTimer = setTimeout(() => {
+        adminSearchDebounceTimer = null;
+        if (typeof window.renderReceiptsAdminView === 'function') {
+          window.renderReceiptsAdminView();
+        }
+      }, 180);
     };
 
     window.clearAdminReconcileSearch = function clearAdminReconcileSearch() {
       adminSearchQuery = '';
+      if (adminSearchDebounceTimer) {
+        clearTimeout(adminSearchDebounceTimer);
+        adminSearchDebounceTimer = null;
+      }
       const input = document.getElementById('reconcileSearchInput');
       if (input) {
         input.value = '';
@@ -1813,8 +1966,15 @@
             myMissing.push(s);
           }
         } else if (card) {
-          if (!s.last_four || s.last_four === card.last_four) myUploaded.push(s);
-        } else if (emp && s.employee_id === emp.id) {
+          const matchesCard = Boolean(
+            (s.card_id && String(s.card_id) === String(card.id)) ||
+            (s.last_four && s.last_four === card.last_four)
+          );
+          const matchesUploader = Boolean(
+            emp && !s.last_four && s.employee_id && String(s.employee_id) === String(emp.id)
+          );
+          if (matchesCard || matchesUploader) myUploaded.push(s);
+        } else if (emp && s.employee_id && String(s.employee_id) === String(emp.id)) {
           myUploaded.push(s);
         }
       }
@@ -1829,7 +1989,7 @@
         textEl.className = 'text-xs text-red-100 space-y-2 max-h-60 overflow-y-auto custom-scroll pr-1';
         if (isAdminView) {
           textEl.innerHTML = myMissing.map(m => `
-            <button type="button" onclick="openMissingReceiptUploadPrompt('${m.id}')"
+            <button type="button" onclick="openMissingReceiptUploadPrompt('${escCoreJsArg(m.id)}')"
               class="w-full text-left flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-black/15 hover:bg-black/25 border border-red-500/40 transition">
               <div class="min-w-0">
                 <div class="font-bold truncate">${escCoreHtml(m.vendor || 'Unknown')}</div>
@@ -1931,10 +2091,14 @@
         const stage = getReceiptVisualStage(s, isAdminView);
         const styles = RECEIPT_STAGE_STYLES[stage] || RECEIPT_STAGE_STYLES.missing;
         const amtStyle = isRefund ? 'text-sky-300' : styles.amount;
+        const safeImg = sanitizeSafeReceiptImgUrl(s.receipt_image);
 
         return `
-          <div onclick="viewReceiptModal('${s.id}')" class="cursor-pointer p-2.5 rounded-xl border ${styles.crewCard} flex items-center gap-2.5 text-xs transition active:scale-[0.99]">
-            <img src="${s.receipt_image}" class="w-11 h-11 rounded-lg object-cover border border-slate-700 shrink-0 bg-black" />
+          <div onclick="viewReceiptModal('${escCoreJsArg(s.id)}')" class="cursor-pointer p-2.5 rounded-xl border ${styles.crewCard} flex items-center gap-2.5 text-xs transition active:scale-[0.99]">
+            ${safeImg
+              ? `<img src="${safeImg}" loading="lazy" decoding="async" class="w-11 h-11 rounded-lg object-cover border border-slate-700 shrink-0 bg-black" />`
+              : `<div class="w-11 h-11 rounded-lg bg-slate-900 border border-slate-700 shrink-0"></div>`
+            }
             <div class="flex-1 min-w-0 space-y-1">
               <div class="flex items-baseline justify-between gap-2">
                 <div class="min-w-0 truncate">
@@ -1948,8 +2112,8 @@
                 </div>
               </div>
               <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
-                ${fields.date ? `<span class="font-mono text-slate-300">${fields.date}</span>` : redFieldBadge('Date')}
-                ${fields.last4 ? `<span>• •••• ${fields.last4}</span>` : redFieldBadge('Card #')}
+                ${fields.date ? `<span class="font-mono text-slate-300">${escCoreHtml(fields.date)}</span>` : redFieldBadge('Date')}
+                ${fields.last4 ? `<span>• •••• ${escCoreHtml(fields.last4)}</span>` : redFieldBadge('Card #')}
                 ${isRefund ? refundBadgeHtml() : ''}
                 ${s.equipment_number ? equipmentBadgeHtml(s.equipment_number) : ''}
                 ${stage === 'unlinked_ready' ? `<span class="inline-block px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold text-[10px]">Awaiting Stmt</span>` : ''}
@@ -1981,6 +2145,7 @@
       const cc = resolveCostCodeFast(line.cost_code_id, maps.ccById);
       const styles = RECEIPT_STAGE_STYLES[stage] || RECEIPT_STAGE_STYLES.missing;
       const amtStyle = isRefund ? 'text-sky-300' : styles.amount;
+      const safeImg = sanitizeSafeReceiptImgUrl(line.receipt_image);
 
       let stagePillHtml = '';
       if (stage === 'unlinked_ready') {
@@ -1994,9 +2159,9 @@
       }
 
       return `
-        <div onclick="viewReceiptModal('${line.id}')" class="cursor-pointer p-2.5 sm:p-3 rounded-xl ${styles.adminRow} flex items-center gap-3 text-xs transition active:scale-[0.99]">
-          ${line.receipt_image
-            ? `<img src="${line.receipt_image}" class="w-12 h-12 rounded-lg object-cover border border-slate-700 shrink-0 bg-black" />`
+        <div onclick="viewReceiptModal('${escCoreJsArg(line.id)}')" class="cursor-pointer p-2.5 sm:p-3 rounded-xl ${styles.adminRow} flex items-center gap-3 text-xs transition active:scale-[0.99]">
+          ${safeImg
+            ? `<img src="${safeImg}" loading="lazy" decoding="async" class="w-12 h-12 rounded-lg object-cover border border-slate-700 shrink-0 bg-black" />`
             : `<div class="w-12 h-12 rounded-lg bg-slate-900 border border-red-500/40 flex items-center justify-center text-[10px] font-extrabold text-red-400 shrink-0">NONE</div>`
           }
           <div class="flex-1 min-w-0 space-y-1">
@@ -2013,9 +2178,9 @@
             </div>
 
             <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-400">
-              ${fields.date ? `<span class="font-mono text-slate-300">${fields.date}</span>` : redFieldBadge('Date')}
+              ${fields.date ? `<span class="font-mono text-slate-300">${escCoreHtml(fields.date)}</span>` : redFieldBadge('Date')}
               ${fields.last4
-                ? `<span class="truncate">• •••• ${fields.last4}${emp ? ' — ' + escCoreHtml(emp.full_name) : ''}</span>`
+                ? `<span class="truncate">• •••• ${escCoreHtml(fields.last4)}${emp ? ' — ' + escCoreHtml(emp.full_name) : ''}</span>`
                 : redFieldBadge('Card #')
               }
               ${isRefund ? refundBadgeHtml() : ''}
@@ -2180,7 +2345,7 @@
 
         return `
           <div class="bg-slate-900/70 border border-slate-800 rounded-2xl overflow-hidden">
-            <button type="button" onclick="window.toggleReconcileFolder('${key}', event)" aria-expanded="${isOpen ? 'true' : 'false'}"
+            <button type="button" onclick="window.toggleReconcileFolder('${escCoreJsArg(key)}', event)" aria-expanded="${isOpen ? 'true' : 'false'}"
               class="w-full px-3.5 py-3 flex items-center justify-between gap-2 bg-slate-800/80 hover:bg-slate-800 text-left transition">
               <div class="flex items-center gap-2.5 min-w-0">
                 <svg class="w-4 h-4 text-slate-400 shrink-0 transition-transform duration-150 ${isOpen ? 'rotate-90' : ''}" fill="none" stroke="currentColor" stroke-width="2.4" viewBox="0 0 24 24">
@@ -2223,7 +2388,7 @@
             : mKey;
           return `
             <div class="bg-slate-900/50 border border-slate-800/90 rounded-2xl overflow-hidden">
-              <button type="button" onclick="window.toggleReconcileFolder('${mKey}', event)" ${isLoading ? 'disabled' : ''}
+              <button type="button" onclick="window.toggleReconcileFolder('${escCoreJsArg(mKey)}', event)" ${isLoading ? 'disabled' : ''}
                 class="w-full px-3.5 py-3 flex items-center justify-between gap-2 bg-slate-900/70 hover:bg-slate-800/80 text-left transition">
                 <div class="flex items-center gap-2.5 min-w-0">
                   <svg class="w-4 h-4 text-slate-500 shrink-0" fill="none" stroke="currentColor" stroke-width="2.4" viewBox="0 0 24 24">

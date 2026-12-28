@@ -125,7 +125,12 @@
     function escCoreJsArg(str) {
       return String(str ?? '')
         .replace(/\\/g, '\\\\')
-        .replace(/'/g, "\\'");
+        .replace(/'/g, "\\'")
+        .replace(/"/g, '&quot;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/\r/g, '\\r')
+        .replace(/\n/g, '\\n');
     }
 
     // Automatically attach x-fieldops-code to every Supabase client created by any module
@@ -398,9 +403,11 @@
 
     function applyZoomTransform() {
       const img = document.getElementById('fullscreenZoomImg');
+      if (!img) return;
       const totalScale = (zoomState.baseFit || 1) * zoomState.scale;
       img.style.transform = `translate(${zoomState.x}px, ${zoomState.y}px) scale(${totalScale})`;
-      document.getElementById('zoomLevelIndicator').textContent = `${Math.round(zoomState.scale * 100)}%`;
+      const ind = document.getElementById('zoomLevelIndicator');
+      if (ind) ind.textContent = `${Math.round(zoomState.scale * 100)}%`;
     }
 
     function adjustFullscreenZoom(delta) {
@@ -474,10 +481,12 @@
         }
       }, { passive: false });
 
-      vp.addEventListener('touchend', () => {
+      const endTouch = () => {
         zoomState.isDragging = false;
         zoomState.initialPinchDist = null;
-      });
+      };
+      vp.addEventListener('touchend', endTouch);
+      vp.addEventListener('touchcancel', endTouch);
     })();
 
     // =========================================================================
@@ -640,27 +649,81 @@
     let activeCrewEmployeeId = null;
     let toastTimer = null;
     let pendingSingleLineSaveTimer = null;
-    let pendingSingleLineItem = null;
+    const pendingSingleLineItems = new Map();
     let loginInFlight = false;
+    let _coreDb = null;
+    let _coreDbOpening = null;
+    let _lastQuotaToastAt = 0;
 
     function openDatabase() {
-      return new Promise((resolve, reject) => {
+      if (_coreDb) return Promise.resolve(_coreDb);
+      if (_coreDbOpening) return _coreDbOpening;
+      _coreDbOpening = new Promise((resolve, reject) => {
+        if (typeof indexedDB === 'undefined') {
+          _coreDbOpening = null;
+          reject(new Error('IndexedDB unavailable'));
+          return;
+        }
         const req = indexedDB.open(DB_NAME, 1);
         req.onupgradeneeded = e => {
           const db = e.target.result;
           if (!db.objectStoreNames.contains(STORE_NAME)) db.createObjectStore(STORE_NAME);
         };
-        req.onsuccess = e => resolve(e.target.result);
-        req.onerror = e => reject(e.target.error);
+        req.onblocked = () => {
+          _coreDbOpening = null;
+          reject(new Error('IndexedDB blocked by another tab'));
+        };
+        req.onsuccess = e => {
+          const db = e.target.result;
+          _coreDb = db;
+          _coreDbOpening = null;
+          db.onversionchange = () => {
+            try { db.close(); } catch (_) {}
+            if (_coreDb === db) _coreDb = null;
+          };
+          db.onclose = () => {
+            if (_coreDb === db) _coreDb = null;
+          };
+          resolve(db);
+        };
+        req.onerror = e => {
+          _coreDbOpening = null;
+          reject(e.target.error);
+        };
       });
+      return _coreDbOpening;
     }
 
     async function persistStateToIndexedDb() {
       try {
         state.ocrApiKey = '';
         const db = await openDatabase();
-        db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
-      } catch (e) {}
+        return await new Promise((resolve) => {
+          let settled = false;
+          const finish = (ok, err) => {
+            if (settled) return;
+            settled = true;
+            if (!ok && err) {
+              console.warn('[IndexedDB] persistStateToIndexedDb warning:', err);
+              const isQuota = err.name === 'QuotaExceededError' || /quota/i.test(String(err.message || ''));
+              if (isQuota && Date.now() - _lastQuotaToastAt > 15000 && typeof showSimpleToast === 'function') {
+                _lastQuotaToastAt = Date.now();
+                showSimpleToast('Device storage is full — offline save may be incomplete. Free space or sync online.', true);
+              }
+            }
+            resolve(ok);
+          };
+          const tx = db.transaction(STORE_NAME, 'readwrite');
+          tx.objectStore(STORE_NAME).put(state, 'main');
+          tx.oncomplete = () => finish(true);
+          tx.onerror = () => finish(false, tx.error);
+          tx.onabort = () => finish(false, tx.error || new Error('Transaction aborted'));
+        });
+      } catch (e) {
+        _coreDb = null;
+        console.warn('[IndexedDB] persistStateToIndexedDb error:', e);
+        return false;
+      }
     }
 
     async function clearLocalUserDataOnLogout() {
@@ -688,13 +751,18 @@
           tx.objectStore(STORE_NAME).clear();
           tx.oncomplete = () => resolve();
           tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
         });
       } catch (_) {}
 
-      // Clear all user/company localStorage caches while preserving device-only preferences
+      // Clear all user/company localStorage caches while preserving device-only preferences & diagnostics
       const SAFE_DEVICE_KEYS = new Set([
         'act_theme_mode',
-        'act_device_id'
+        'act_device_id',
+        'act_device_nav_prefs_v1',
+        'act_calc_state_v1',
+        'act_pending_error_logs_v1',
+        'act_missing_receipt_halfday_v1'
       ]);
       try {
         const keysToRemove = [];
@@ -741,15 +809,21 @@
                 'x-fieldops-code': FIELDOPS_SHOP_CODE
               },
               fetch: (input, init = {}) => {
+                const reqUrl = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+                const isSlowEndpoint = /\/storage\/v1\/|\/functions\/v1\//.test(reqUrl);
+                const timeoutMs = isSlowEndpoint ? 60000 : 20000;
                 const token = typeof window.getActSessionToken === 'function'
                   ? window.getActSessionToken()
                   : activeSessionToken;
-                if (!token) return window.fetch(input, init);
-                const headers = new Headers(
-                  init.headers || (input instanceof Request ? input.headers : undefined)
-                );
-                headers.set('x-act-session-token', token);
-                return window.fetch(input, { ...init, headers });
+                const fetchInit = { ...init };
+                if (token) {
+                  const headers = new Headers(
+                    init.headers || (input instanceof Request ? input.headers : undefined)
+                  );
+                  headers.set('x-act-session-token', token);
+                  fetchInit.headers = headers;
+                }
+                return window.fetchWithTimeout(input, fetchInit, timeoutMs);
               }
             }
           });
@@ -1143,31 +1217,42 @@
         });
         if (rpcErr || (rpcRes && rpcRes.ok === false)) {
           console.warn('Single receipt sync warning:', rpcErr || rpcRes?.error);
+          if (typeof showSimpleToast === 'function') {
+            showSimpleToast('Receipt change saved locally, but cloud sync failed. Check connection.', true);
+          }
         }
       } catch (err) {
         console.warn('Single receipt sync warning:', err);
+        if (typeof showSimpleToast === 'function') {
+          showSimpleToast('Receipt change saved locally, but cloud sync timed out.', true);
+        }
       }
     }
 
+    function flushQueuedSingleLineItems(renderFirst = false) {
+      if (pendingSingleLineItems.size === 0) return;
+      const items = Array.from(pendingSingleLineItems.values());
+      pendingSingleLineItems.clear();
+      if (renderFirst) renderAll();
+      items.forEach((it) => {
+        saveSingleStatementLine(it);
+      });
+    }
+
     function scheduleSingleLineSave(item, immediate = false) {
+      if (!item) return;
+      const key = String(item.id || `_tmp_${pendingSingleLineItems.size}`);
+      pendingSingleLineItems.set(key, item);
       if (pendingSingleLineSaveTimer) {
         clearTimeout(pendingSingleLineSaveTimer);
         pendingSingleLineSaveTimer = null;
       }
-      pendingSingleLineItem = item;
       if (immediate) {
-        const toSave = pendingSingleLineItem;
-        pendingSingleLineItem = null;
-        saveSingleStatementLine(toSave);
+        flushQueuedSingleLineItems(false);
       } else {
         pendingSingleLineSaveTimer = setTimeout(() => {
           pendingSingleLineSaveTimer = null;
-          const toSave = pendingSingleLineItem;
-          pendingSingleLineItem = null;
-          if (toSave) {
-            renderAll();
-            saveSingleStatementLine(toSave);
-          }
+          flushQueuedSingleLineItems(true);
         }, 350);
       }
     }
@@ -1177,12 +1262,7 @@
         clearTimeout(pendingSingleLineSaveTimer);
         pendingSingleLineSaveTimer = null;
       }
-      if (pendingSingleLineItem) {
-        const toSave = pendingSingleLineItem;
-        pendingSingleLineItem = null;
-        renderAll();
-        saveSingleStatementLine(toSave);
-      }
+      flushQueuedSingleLineItems(true);
     }
 
     // =========================================================================
@@ -1270,9 +1350,11 @@
       try {
         const db = await openDatabase();
         localState = await new Promise(resolve => {
-          const req = db.transaction(STORE_NAME, 'readonly').objectStore(STORE_NAME).get('main');
+          const tx = db.transaction(STORE_NAME, 'readonly');
+          const req = tx.objectStore(STORE_NAME).get('main');
           req.onsuccess = () => resolve(ensurePreloadedRoster(req.result));
           req.onerror = () => resolve(getDefaultRosterState());
+          tx.onabort = () => resolve(getDefaultRosterState());
         });
       } catch (e) {}
 
@@ -1435,20 +1517,33 @@
       return result.map(c => c.replace(/^["']|["']$/g, '').trim());
     }
 
+    function isValidCalendarYmd(y, m, d) {
+      const yr = Number(y), mo = Number(m), dy = Number(d);
+      if (!Number.isInteger(yr) || !Number.isInteger(mo) || !Number.isInteger(dy)) return false;
+      if (yr < 1970 || yr > 2100 || mo < 1 || mo > 12 || dy < 1 || dy > 31) return false;
+      const dt = new Date(Date.UTC(yr, mo - 1, dy));
+      return dt.getUTCFullYear() === yr && (dt.getUTCMonth() + 1) === mo && dt.getUTCDate() === dy;
+    }
+
     function normalizeOcrDate(rawDate) {
       if (!rawDate || typeof rawDate !== 'string') return null;
       const t = rawDate.trim();
-      if (/^\d{4}-\d{2}-\d{2}$/.test(t)) return t;
-      const isoPrefix = t.match(/^(\d{4}-\d{2}-\d{2})[T\s]/);
-      if (isoPrefix) return isoPrefix[1];
-      let m = t.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/);
-      if (m) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
-      m = t.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})$/);
+      let y, mo, dy;
+      let m = t.match(/^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/);
       if (m) {
-        let yr = m[3].length === 2 ? (parseInt(m[3], 10) > 50 ? '19' : '20') + m[3] : m[3];
-        return `${yr}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`;
+        [, y, mo, dy] = m;
+      } else if ((m = t.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/))) {
+        [, y, mo, dy] = m;
+      } else if ((m = t.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})$/))) {
+        const yr = m[3].length === 2 ? (parseInt(m[3], 10) > 50 ? '19' : '20') + m[3] : m[3];
+        y = yr;
+        mo = m[1];
+        dy = m[2];
+      } else {
+        return null;
       }
-      return null;
+      if (!isValidCalendarYmd(y, mo, dy)) return null;
+      return `${String(y).padStart(4, '0')}-${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`;
     }
 
     function formatCurrencyKpi(num) {
@@ -2186,6 +2281,8 @@
       const isActive = emp.active !== false;
       const isSelf = activeCrewEmployeeId && emp.id === activeCrewEmployeeId;
       const currentEmpRole = resolveCoreEmployeeRole(emp);
+      const safeEmpIdAttr = escCoreHtml(emp.id);
+      const safeEmpIdJs = escCoreJsArg(emp.id);
 
       document.getElementById('modalTitle').textContent = `Edit Employee — ${emp.full_name}`;
       document.getElementById('modalBody').innerHTML = `
@@ -2207,8 +2304,8 @@
               </div>
               <button
                 type="button"
-                id="btnToggleEmpActive_${emp.id}"
-                ${isSelf ? 'disabled title="You cannot deactivate your own signed-in account"' : `onclick="toggleEmployeeActiveStatus('${emp.id}')"`}
+                id="btnToggleEmpActive_${safeEmpIdAttr}"
+                ${isSelf ? 'disabled title="You cannot deactivate your own signed-in account"' : `onclick="toggleEmployeeActiveStatus('${safeEmpIdJs}')"`}
                 class="px-3 py-1.5 rounded-lg font-bold text-xs shrink-0 transition disabled:opacity-40 disabled:cursor-not-allowed ${isActive ? 'bg-amber-600 hover:bg-amber-500 text-white' : 'bg-emerald-600 hover:bg-emerald-500 text-white'}">
                 ${isSelf ? 'Current User' : (isActive ? 'Set Inactive' : 'Set Active')}
               </button>
@@ -2219,18 +2316,18 @@
             <div class="grid grid-cols-3 gap-2">
               <div class="col-span-2">
                 <label class="block text-xs font-bold text-slate-300 mb-1">Display Name <span class="text-slate-400 font-normal">(Nickname safe)</span></label>
-                <input type="text" id="editEmpName_${emp.id}" value="${escCoreHtml(emp.full_name)}" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-semibold" />
+                <input type="text" id="editEmpName_${safeEmpIdAttr}" value="${escCoreHtml(emp.full_name)}" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-semibold" />
               </div>
               <div>
                 <label class="block text-xs font-bold text-slate-300 mb-1">Sage Emp ID</label>
-                <input type="text" id="editEmpSageId_${emp.id}" value="${escCoreHtml(emp.sage_emp_id || '')}" placeholder="e.g. 214" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-indigo-300 font-mono" />
+                <input type="text" id="editEmpSageId_${safeEmpIdAttr}" value="${escCoreHtml(emp.sage_emp_id || '')}" placeholder="e.g. 214" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-indigo-300 font-mono" />
               </div>
             </div>
 
             <div class="grid grid-cols-2 gap-3">
               <div>
                 <label class="block text-xs font-bold text-slate-300 mb-1">User Level ${isSelf ? '<span class="text-slate-400 font-normal">(Locked)</span>' : ''}</label>
-                <select id="editEmpRole_${emp.id}" ${isSelf ? 'disabled title="You cannot change your own Admin level"' : ''}
+                <select id="editEmpRole_${safeEmpIdAttr}" ${isSelf ? 'disabled title="You cannot change your own Admin level"' : ''}
                   class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-semibold disabled:opacity-60 disabled:cursor-not-allowed focus:outline-none focus:border-emerald-500">
                   <option value="crew" ${currentEmpRole === 'crew' ? 'selected' : ''}>Crew</option>
                   <option value="supervisor" ${currentEmpRole === 'supervisor' ? 'selected' : ''}>Supervisor</option>
@@ -2240,17 +2337,17 @@
               </div>
               <div>
                 <label class="block text-xs font-bold text-slate-300 mb-1">Card Last 4 <span class="text-slate-400 font-normal">(Optional)</span></label>
-                <input type="text" maxlength="4" id="editEmpCard_${emp.id}" value="${card ? escCoreHtml(card.last_four) : ''}" placeholder="No Card" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-emerald-400 font-mono font-bold" />
+                <input type="text" maxlength="4" id="editEmpCard_${safeEmpIdAttr}" value="${card ? escCoreHtml(card.last_four) : ''}" placeholder="No Card" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-emerald-400 font-mono font-bold" />
               </div>
             </div>
 
             <div>
               <label class="block text-xs font-bold text-slate-300 mb-1">Email <span class="text-slate-400 font-normal">(PM / Admin PDF routing)</span></label>
-              <input type="email" id="editEmpEmail_${emp.id}" value="${escCoreHtml(emp.email || '')}" placeholder="name@advconcrete.com" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white" />
+              <input type="email" id="editEmpEmail_${safeEmpIdAttr}" value="${escCoreHtml(emp.email || '')}" placeholder="name@advconcrete.com" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white" />
             </div>
           </div>
 
-          <button onclick="saveEditedEmployee('${emp.id}')" class="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition">
+          <button onclick="saveEditedEmployee('${safeEmpIdJs}')" class="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition">
             Save Profile, Level &amp; Card Changes
           </button>
 
@@ -2258,9 +2355,9 @@
             <div class="text-xs font-bold text-amber-300">Reset Login Password (Admin Tool)</div>
             <p class="text-[11px] text-slate-400">Set a new login password for this employee if they forgot theirs. Never affects their Kiosk PIN.</p>
             <div class="flex gap-2">
-              <input type="password" id="adminResetPwdInput_${emp.id}" minlength="6" placeholder="New password (min 6 chars)"
+              <input type="password" id="adminResetPwdInput_${safeEmpIdAttr}" minlength="6" placeholder="New password (min 6 chars)"
                 class="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-500" />
-              <button type="button" onclick="adminResetEmployeePassword('${emp.id}')"
+              <button type="button" onclick="adminResetEmployeePassword('${safeEmpIdJs}')"
                 class="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-slate-950 font-bold text-xs shrink-0 transition">
                 Reset Password
               </button>
@@ -2371,11 +2468,13 @@
         }
 
         if (oldLast4 && oldLast4 !== newCard4) {
+          // Only update open, unreconciled lines belonging to this card so historical closed audit statements stay intact
+          const closedSet = new Set(window._actStatementArchive?.closedMonths || []);
           state.statementLines.forEach(s => {
-            if (s.card_id === card.id || s.last_four === oldLast4) {
+            if (!s || s.reconciled_with_statement === true) return;
+            if (s.statement_month && closedSet.has(String(s.statement_month).trim())) return;
+            if (s.card_id === card.id) {
               s.last_four = newCard4;
-              s.card_id = card.id;
-              if (s.reconciled_with_statement) s.ocr_last_four = newCard4;
               touchedStmtLines.push(s);
             }
           });
@@ -3630,17 +3729,15 @@
         changed = true;
       }
       if (!syncRes.error && syncRes.data) {
+        state.sageSyncStatus = syncRes.data;
         window._actSageSyncStatus = syncRes.data;
+        changed = true;
       }
 
       if (changed) {
         lastMasterRefreshAt = Date.now();
-        try {
-          if (typeof openDatabase === 'function' && typeof STORE_NAME !== 'undefined') {
-            const db = await openDatabase();
-            db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
-          }
-        } catch {}
+        await persistStateToIndexedDb();
+        if (typeof updateSageSyncStatusBadges === 'function') updateSageSyncStatusBadges();
         window.dispatchEvent(new CustomEvent('act:master-data-refreshed'));
       }
       return changed;

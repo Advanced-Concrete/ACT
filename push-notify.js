@@ -2,14 +2,15 @@
   'use strict';
 
   const SW_PATH = './sw.js';
-  const BANNER_DISMISS_KEY = 'act_push_banner_dismissed_session';
+  const BANNER_DISMISS_KEY = 'act_push_banner_dismissed_until';
+  const BANNER_DISMISS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
   let currentAdminTab = 'missing';
   let adminDataCache = null;
   let expandedEmployees = new Set();
   let showDismissedList = false;
   let lastLoggedInKey = null;
-  let badgeRefreshTimer = null;
+  let cachedHasSubscription = false;
 
   // =========================================================================
   // 1. ENVIRONMENT & ACT SESSION HELPERS
@@ -73,9 +74,7 @@
   function isLoggedIn() {
     const loginEl = document.getElementById('loginScreen');
     if (!loginEl) return false;
-    const isHidden =
-      loginEl.classList.contains('hidden') ||
-      window.getComputedStyle(loginEl).display === 'none';
+    const isHidden = loginEl.classList.contains('hidden') || loginEl.style.display === 'none';
     return isHidden && Boolean(getActiveSession().employeeId);
   }
 
@@ -158,6 +157,29 @@
     return outputArray;
   }
 
+  function uint8ArraysEqual(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
+  function isBannerDismissed() {
+    try {
+      const until = Number(localStorage.getItem(BANNER_DISMISS_KEY) || 0);
+      return Number.isFinite(until) && until > Date.now();
+    } catch {
+      return false;
+    }
+  }
+
+  function setBannerDismissed() {
+    try {
+      localStorage.setItem(BANNER_DISMISS_KEY, String(Date.now() + BANNER_DISMISS_TTL_MS));
+    } catch {}
+  }
+
   // =========================================================================
   // 2. SERVICE WORKER & BROWSER PUSH SUBSCRIPTION
   // =========================================================================
@@ -201,7 +223,8 @@
   async function syncExistingSubscriptionSilently() {
     const session = getActiveSession();
     const client = getSupabaseClient();
-    if (!session.employeeId || !client) return;
+    const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+    if (!session.employeeId || !client || !token) return;
 
     const sub = await getCurrentSubscription();
     if (!sub) return;
@@ -209,7 +232,6 @@
     const json = sub.toJSON();
     if (!json || !json.endpoint || !json.keys) return;
 
-    const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
     await client.rpc('act_upsert_push_subscription', {
       p_session_token: token,
       p_sub: {
@@ -222,7 +244,7 @@
     });
   }
 
-  async function enablePushOnThisDevice() {
+  async function enablePushOnThisDevice(preRequestedPermissionPromise = null) {
     const support = getPushSupportState();
     if (!support.supported) {
       if (support.reason === 'ios_needs_homescreen') {
@@ -243,7 +265,8 @@
     }
 
     try {
-      const permission = await Notification.requestPermission();
+      // Request permission immediately within the user gesture (critical on iOS 16.4+ PWAs)
+      const permission = await (preRequestedPermissionPromise || Notification.requestPermission());
       if (permission !== 'granted') {
         notifyToast('Notification permission was not granted.', true);
         await refreshPushUiState();
@@ -263,14 +286,22 @@
         return false;
       }
 
+      const expectedKeyBytes = urlBase64ToUint8Array(vapidPublicKey);
       const reg = await getActiveRegistration();
       if (!reg) throw new Error('Service Worker failed to register.');
 
       let sub = await reg.pushManager.getSubscription();
+      if (sub && sub.options?.applicationServerKey) {
+        const existingKeyBytes = new Uint8Array(sub.options.applicationServerKey);
+        if (!uint8ArraysEqual(existingKeyBytes, expectedKeyBytes)) {
+          try { await sub.unsubscribe(); } catch {}
+          sub = null;
+        }
+      }
       if (!sub) {
         sub = await reg.pushManager.subscribe({
           userVisibleOnly: true,
-          applicationServerKey: urlBase64ToUint8Array(vapidPublicKey)
+          applicationServerKey: expectedKeyBytes
         });
       }
 
@@ -293,6 +324,7 @@
       if (upErr) throw upErr;
       if (upData && upData.ok === false) throw new Error(upData.error || 'Could not register push subscription.');
 
+      cachedHasSubscription = true;
       notifyToast('Notifications enabled on this device!', false);
       await refreshPushUiState();
       return true;
@@ -301,6 +333,26 @@
       notifyToast(`Could not enable notifications: ${err.message || err}`, true);
       return false;
     }
+  }
+
+  async function unregisterPushForLogout(capturedToken) {
+    const client = getSupabaseClient();
+    try {
+      const sub = await getCurrentSubscription();
+      if (sub) {
+        const endpoint = sub.endpoint;
+        try { await sub.unsubscribe(); } catch {}
+        if (client && endpoint && capturedToken) {
+          try {
+            await client.rpc('act_delete_push_subscription', {
+              p_session_token: capturedToken,
+              p_endpoint: endpoint
+            });
+          } catch {}
+        }
+      }
+    } catch {}
+    cachedHasSubscription = false;
   }
 
   async function disablePushOnThisDevice() {
@@ -319,6 +371,7 @@
           });
         }
       }
+      cachedHasSubscription = false;
       notifyToast('Notifications turned off for this device.', false);
       await refreshPushUiState();
     } catch (err) {
@@ -373,12 +426,17 @@
     const toggleBtn = document.getElementById('actPushUserToggleBtn');
     if (toggleBtn) {
       toggleBtn.onclick = async () => {
-        const sub = await getCurrentSubscription();
-        if (sub) {
+        if (cachedHasSubscription) {
           await disablePushOnThisDevice();
-        } else {
-          await enablePushOnThisDevice();
+          return;
         }
+        // Start permission request synchronously inside click gesture for iOS 16.4+ PWAs
+        const support = getPushSupportState();
+        const permPromise =
+          support.supported && typeof Notification?.requestPermission === 'function'
+            ? Notification.requestPermission()
+            : null;
+        await enablePushOnThisDevice(permPromise);
       };
     }
 
@@ -399,7 +457,7 @@
   }
 
   function renderOptInBanner(support) {
-    if (sessionStorage.getItem(BANNER_DISMISS_KEY) === '1') return;
+    if (isBannerDismissed()) return;
     if (document.getElementById('actPushOptInBanner')) return;
     if (document.getElementById('actSwUpdatePill')) return;
 
@@ -441,7 +499,7 @@
     const closeBtn = document.getElementById('actPushBannerClose');
     if (closeBtn) {
       closeBtn.onclick = () => {
-        try { sessionStorage.setItem(BANNER_DISMISS_KEY, '1'); } catch (_) {}
+        setBannerDismissed();
         removeOptInBanner();
       };
     }
@@ -449,9 +507,13 @@
     const enableBtn = document.getElementById('actPushBannerEnable');
     if (enableBtn) {
       enableBtn.onclick = async () => {
+        const permPromise =
+          typeof Notification?.requestPermission === 'function'
+            ? Notification.requestPermission()
+            : null;
         enableBtn.disabled = true;
         enableBtn.textContent = '...';
-        const ok = await enablePushOnThisDevice();
+        const ok = await enablePushOnThisDevice(permPromise);
         if (ok) removeOptInBanner();
         else {
           enableBtn.disabled = false;
@@ -463,6 +525,7 @@
 
   async function refreshPushUiState() {
     if (!isLoggedIn()) {
+      cachedHasSubscription = false;
       removeOptInBanner();
       return;
     }
@@ -472,6 +535,7 @@
     const pill = document.getElementById('actPushUserStatusPill');
     const support = getPushSupportState();
     const sub = support.supported ? await getCurrentSubscription() : null;
+    cachedHasSubscription = Boolean(sub);
 
     if (pill) {
       if (sub) {
@@ -591,7 +655,11 @@
     const client = getSupabaseClient();
     if (!client) throw new Error('Supabase client not found.');
 
-    const [empRes, cardRes, lineRes, subRes, setRes, logRes] = await Promise.all([
+    const cutoffDt = new Date();
+    cutoffDt.setMonth(cutoffDt.getMonth() - 24);
+    const retentionCutoffYmd = `${cutoffDt.getFullYear()}-${String(cutoffDt.getMonth() + 1).padStart(2, '0')}-${String(cutoffDt.getDate()).padStart(2, '0')}`;
+
+    const [empRes, cardRes, lineRes, subRes, setRes, logRes, closeoutRes] = await Promise.all([
       fetchPushTableRows(client, 'employees', {
         select: 'id, full_name, role, active',
         filter: (q) => q.neq('active', false),
@@ -603,7 +671,7 @@
       }),
       fetchPushTableRows(client, 'statement_lines', {
         select:
-          'id, post_date, card_id, last_four, vendor, amount, is_statement_row, reconciled_with_statement, receipt_image, discrepancy_dismissed, discrepancy_dismissed_by, discrepancy_dismissed_at, discrepancy_dismiss_note',
+          'id, post_date, statement_month, card_id, last_four, vendor, amount, is_statement_row, reconciled_with_statement, receipt_image, discrepancy_dismissed, discrepancy_dismissed_by, discrepancy_dismissed_at, discrepancy_dismiss_note',
         filter: (q) =>
           q
             .eq('is_statement_row', true)
@@ -614,18 +682,34 @@
         select: 'id, employee_id, device_label, updated_at',
         orders: [{ column: 'id', ascending: true }]
       }),
-      client.from('push_settings').select('*').eq('id', 'default').maybeSingle(),
+      client
+        .from('push_settings')
+        .select('id, auto_remind_enabled, pending_csv_alert_at, pending_followup_alert_at, last_auto_sent_at, vapid_public_key')
+        .eq('id', 'default')
+        .maybeSingle(),
       client
         .from('push_notification_logs')
         .select('*')
         .order('created_at', { ascending: false })
-        .limit(20)
+        .limit(20),
+      client
+        .from('statement_month_closeouts')
+        .select('statement_month')
+        .eq('month_closed', true)
+        .then((r) => r, () => ({ data: [], error: null }))
     ]);
 
     if (empRes.error) throw empRes.error;
     if (cardRes.error) throw cardRes.error;
     if (lineRes.error) throw lineRes.error;
     if (subRes.error) throw subRes.error;
+
+    const closedMonthsSet = new Set(window._actStatementArchive?.closedMonths || []);
+    if (!closeoutRes?.error && Array.isArray(closeoutRes?.data)) {
+      closeoutRes.data.forEach((c) => {
+        if (c?.statement_month) closedMonthsSet.add(String(c.statement_month));
+      });
+    }
 
     const employees = empRes.data || [];
     const empById = new Map(employees.map((e) => [String(e.id), e]));
@@ -656,6 +740,12 @@
         typeof row.receipt_image === 'string' && row.receipt_image.trim().length > 0;
       const isReconciled = row.reconciled_with_statement === true;
       if (hasReceipt || isReconciled) continue;
+
+      // Skip closed months and >24-month purged archive rows
+      const stmtMonth = String(row.statement_month || '').trim();
+      if (stmtMonth && closedMonthsSet.has(stmtMonth)) continue;
+      const pDate = String(row.post_date || '').trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(pDate) && pDate < retentionCutoffYmd) continue;
 
       let eid = null;
       if (row.card_id && cardById.has(String(row.card_id))) {
@@ -1237,7 +1327,7 @@
             mode: 'group_missing',
             clear_pending_csv_timer: true
           });
-          notifyToast(`Sent ${res.stats?.delivered || 0} alert(s) to ${res.stats?.targetEmployees || 0} cardholder(s).`, false);
+          notifyToast(`Sent ${res?.stats?.delivered || 0} alert(s) to ${res?.stats?.targetEmployees || 0} cardholder(s).`, false);
           await renderAdminPushModalBody(true);
         } catch (err) {
           notifyToast(err.message || 'Failed to send alerts.', true);
@@ -1277,7 +1367,7 @@
             mode: 'group_missing',
             clear_pending_followup_timer: true
           });
-          notifyToast(`Sent ${res.stats?.delivered || 0} follow-up alert(s) to ${res.stats?.targetEmployees || 0} cardholder(s).`, false);
+          notifyToast(`Sent ${res?.stats?.delivered || 0} follow-up alert(s) to ${res?.stats?.targetEmployees || 0} cardholder(s).`, false);
           await renderAdminPushModalBody(true);
         } catch (err) {
           notifyToast(err.message || 'Failed to send follow-up alerts.', true);
@@ -1373,7 +1463,7 @@
             custom_message: customNote
           });
           notifyToast(
-            `Delivered ${res.stats?.delivered || 0} notification(s) across ${res.stats?.targetEmployees || 0} cardholder(s).`,
+            `Delivered ${res?.stats?.delivered || 0} notification(s) across ${res?.stats?.targetEmployees || 0} cardholder(s).`,
             false
           );
           await renderAdminPushModalBody(true);
@@ -1412,7 +1502,7 @@
         testSelfBtn.textContent = 'Sending...';
         try {
           const res = await invokePushEdgeFunction({ mode: 'test_self' });
-          if ((res.stats?.delivered || 0) === 0) {
+          if ((res?.stats?.delivered || 0) === 0) {
             notifyToast('No active push subscription found for your login. Tap "Notifications" in the menu to enable first.', true);
           } else {
             notifyToast('Test push sent! Check your notifications.', false);
@@ -1455,7 +1545,7 @@
             custom_message: type === 'custom' ? msg : ''
           });
           notifyToast(
-            `Delivered ${res.stats?.delivered || 0} notification(s) to ${res.stats?.targetEmployees || 0} employee(s).`,
+            `Delivered ${res?.stats?.delivered || 0} notification(s) to ${res?.stats?.targetEmployees || 0} employee(s).`,
             false
           );
           await renderAdminPushModalBody(true);
@@ -1481,6 +1571,7 @@
       if (logged) {
         refreshPushUiState().catch(() => {});
       } else {
+        adminDataCache = null;
         removeOptInBanner();
         closeAdminPushModal();
         const section = document.getElementById('actPushSideMenuSection');
@@ -1499,17 +1590,41 @@
     if (typeof window.logoutUser === 'function' && !window.logoutUser._actPushWrapped) {
       const origLogout = window.logoutUser;
       const wrappedLogout = function () {
+        const capturedToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+        unregisterPushForLogout(capturedToken).catch(() => {});
+        adminDataCache = null;
+        lastLoggedInKey = 'logged_out';
         removeOptInBanner();
         closeAdminPushModal();
+        const section = document.getElementById('actPushSideMenuSection');
+        if (section) section.remove();
         return origLogout.apply(this, arguments);
       };
       wrappedLogout._actPushWrapped = true;
       window.logoutUser = wrappedLogout;
     }
-    badgeRefreshTimer = window.setInterval(() => {
-      if (document.visibilityState === 'hidden') return;
-      checkSessionTransition();
-    }, 5000);
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        checkSessionTransition();
+      }
+    });
+
+    window.addEventListener('act:logout', () => {
+      adminDataCache = null;
+      cachedHasSubscription = false;
+      lastLoggedInKey = 'logged_out';
+      removeOptInBanner();
+      closeAdminPushModal();
+      const section = document.getElementById('actPushSideMenuSection');
+      if (section) section.remove();
+    });
+
+    window.addEventListener('act:push-subscription-changed', () => {
+      if (isLoggedIn()) {
+        syncExistingSubscriptionSilently().catch(() => {});
+      }
+    });
   }
 
   window.ACTPush = {

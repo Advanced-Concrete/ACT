@@ -171,7 +171,8 @@
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function toast(msg, isWarn = false) {
@@ -389,7 +390,7 @@
   }
 
   function parseNumericValue(raw) {
-    const clean = String(raw ?? '').replace(/,/g, '.').trim();
+    const clean = String(raw ?? '').replace(/,/g, '').trim();
     if (!clean) return 0;
     const n = parseFloat(clean);
     return isFinite(n) && n > 0 ? n : 0;
@@ -928,6 +929,8 @@
       if (cState.isNewEntry || q.value !== 0) {
         r.pitch = (q.value / 100) * 12;
         r.pitchCycle = 2;
+        r.diag = null;
+        if (r.rise !== null && r.run !== null) r.rise = null;
         cState.current = { value: q.value, dim: 0, unitHint: 'pct' };
         cState.exprLine = `PITCH = ${fmtFixed(q.value, 2)}% (${fmtFixed(r.pitch, 2)}"/ft)`;
         cState.isNewEntry = false;
@@ -938,8 +941,15 @@
     if (isConv && key === 'diag') {
       if (cState.isNewEntry || q.value !== 0) {
         const rad = (q.value * Math.PI) / 180;
+        if (!isFinite(rad) || Math.abs(Math.cos(rad)) < 1e-6) {
+          cState.errorMsg = 'Angle must be less than 90°';
+          renderCalcBody();
+          return;
+        }
         r.pitch = Math.tan(rad) * 12;
         r.pitchCycle = 1;
+        r.diag = null;
+        if (r.rise !== null && r.run !== null) r.rise = null;
         cState.current = { value: q.value, dim: 0, unitHint: 'deg' };
         cState.exprLine = `ANGLE = ${fmtFixed(q.value, 2)}° (${fmtFixed(r.pitch, 2)}"/ft)`;
         cState.isNewEntry = false;
@@ -953,6 +963,8 @@
         const pitchVal = q.value;
         r.pitch = pitchVal;
         r.pitchCycle = 0;
+        r.diag = null;
+        if (r.rise !== null && r.run !== null) r.rise = null;
         cState.current = { value: pitchVal, dim: 0, unitHint: 'pitch' };
         cState.exprLine = `PITCH = ${fmtFixed(pitchVal, 2)}"/ft`;
         cState.isNewEntry = false;
@@ -968,9 +980,16 @@
       }
 
       r[key] = inches;
-      if (key === 'rise' && r.run !== null && r.diag !== null) r.diag = null;
-      if (key === 'run' && r.rise !== null && r.diag !== null) r.diag = null;
-      if (key === 'diag' && r.rise !== null && r.run !== null) r.pitch = null;
+      if (key === 'rise') {
+        r.diag = null;
+        if (r.run !== null && r.pitch !== null) r.pitch = null;
+      } else if (key === 'run') {
+        r.diag = null;
+        if (r.rise !== null && r.pitch !== null) r.pitch = null;
+      } else if (key === 'diag') {
+        r.pitch = null;
+        if (r.rise !== null && r.run !== null) r.rise = null;
+      }
 
       cState.current = { value: inches, dim: 1, unitHint: q.dim === 1 ? q.unitHint : 'ft-in' };
       cState.exprLine = `${key.toUpperCase()} = ${formatInchesToFtIn(inches)}`;
@@ -1321,17 +1340,26 @@
   }
 
   function fallbackCopy(text) {
+    let ta = null;
     try {
-      const ta = document.createElement('textarea');
+      ta = document.createElement('textarea');
       ta.value = text;
+      ta.readOnly = true;
+      ta.setAttribute('aria-hidden', 'true');
       ta.style.position = 'fixed';
+      ta.style.top = '0';
+      ta.style.left = '-9999px';
+      ta.style.fontSize = '16px';
       ta.style.opacity = '0';
       document.body.appendChild(ta);
+      ta.focus();
       ta.select();
-      document.execCommand('copy');
+      ta.setSelectionRange(0, text.length);
+      const ok = document.execCommand('copy');
       ta.remove();
-      toast('Pour summary copied!', false);
+      toast(ok ? 'Pour summary copied!' : 'Could not copy automatically.', !ok);
     } catch {
+      if (ta) try { ta.remove(); } catch {}
       toast('Could not copy automatically.', true);
     }
   }
@@ -1499,8 +1527,8 @@
     };
 
     document.getElementById('actCalcSetSaveBtn').onclick = () => {
-      const wtRaw = parseFloat(document.getElementById('actCalcSetWeight')?.value || '');
-      const ocRaw = parseFloat(document.getElementById('actCalcSetOc')?.value || '');
+      const wtRaw = parseFloat(String(document.getElementById('actCalcSetWeight')?.value || '').replace(/,/g, ''));
+      const ocRaw = parseFloat(String(document.getElementById('actCalcSetOc')?.value || '').replace(/,/g, ''));
 
       if (!isFinite(wtRaw) || wtRaw <= 0) {
         toast('Enter a valid material weight (lbs / CY)', true);
@@ -2117,8 +2145,8 @@
       return 1 + Math.ceil((runFt - 20) / effStick);
     };
 
-    const barsAlongL = L > 0 && W > 0 ? Math.floor(W / ocFt) + 1 : 0;
-    const barsAlongW = L > 0 && W > 0 ? Math.floor(L / ocFt) + 1 : 0;
+    const barsAlongL = L > 0 && W > 0 ? Math.floor(W / ocFt + 1e-9) + 1 : 0;
+    const barsAlongW = L > 0 && W > 0 ? Math.floor(L / ocFt + 1e-9) + 1 : 0;
     const sticksL = barsAlongL * sticksForRun(L) * mats;
     const sticksW = barsAlongW * sticksForRun(W) * mats;
     const totalSticks = sticksL + sticksW;
@@ -2646,11 +2674,11 @@
   ];
 
   function computeHiltiEpoxy(f) {
-    const d0 = parseFloat(f.holeDia);
-    const db = parseFloat(f.barDia);
-    const hef = parseFloat(f.embedIn);
-    const qty = parseInt(f.holes, 10);
-    const overfill = Math.max(0, Number(f.overfillPct) || 0);
+    const d0 = parseFloat(String(f.holeDia ?? '').replace(/,/g, ''));
+    const db = parseFloat(String(f.barDia ?? '').replace(/,/g, ''));
+    const hef = parseFloat(String(f.embedIn ?? '').replace(/,/g, ''));
+    const qty = parseInt(String(f.holes ?? '').replace(/,/g, ''), 10);
+    const overfill = Math.max(0, Number(String(f.overfillPct ?? '').replace(/,/g, '')) || 0);
 
     if (!isFinite(d0) || !isFinite(db) || !isFinite(hef) || d0 <= db || hef <= 0 || db <= 0) {
       return { valid: false, holeError: isFinite(d0) && isFinite(db) && d0 <= db };
@@ -2660,6 +2688,9 @@
     const holeIn3 = netIn3 * (1 + overfill / 100);
     const holeOz = holeIn3 / 1.8046875;
     const holeMl = holeIn3 * 16.387064;
+    if (!isFinite(holeMl) || !isFinite(holeOz) || holeMl <= 0) {
+      return { valid: false, holeError: false };
+    }
 
     const validQty = isFinite(qty) && qty > 0 ? qty : 0;
     const totalOz = validQty > 0 ? holeOz * validQty : 0;
@@ -2675,13 +2706,14 @@
     const packs16 = totalOz > 0 ? Math.ceil(totalOz / usable16Oz) : 0;
 
     // HDE 500 cordless dial math (5 mL per whole step, 2.5 mL per small click, max 70 mL/pull)
+    // Round UP to the next 2.5 mL click so structural anchor holes are never under-filled.
     const pulls = Math.max(1, Math.ceil(holeMl / 70));
     const mlPerPull = holeMl / pulls;
-    let halfSteps = Math.max(2, Math.min(28, Math.round(mlPerPull / 2.5)));
+    let halfSteps = Math.max(2, Math.min(28, Math.ceil(mlPerPull / 2.5)));
     const wholeNum = Math.floor(halfSteps / 2); // 1..14
     const smallClicks = halfSteps % 2;          // 0 or 1
     const nuronMlBase = wholeNum * 5;           // 5..70 mL
-    const manualStrokes = Math.max(1, Math.round((holeMl / 13) * 2) / 2);
+    const manualStrokes = Math.max(1, Math.ceil((holeMl / 13) * 2) / 2);
     const fillDepthIn = hef * (2 / 3);
 
     return {

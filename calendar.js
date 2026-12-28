@@ -151,7 +151,8 @@
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function getColorStyle(colorKey) {
@@ -202,12 +203,16 @@
   }
 
   function parseYmdLocal(ymd) {
-    const [y, m, d] = ymd.split('-').map(Number);
-    return new Date(y, m - 1, d, 0, 0, 0, 0);
+    const parts = String(ymd || '').split('-').map(Number);
+    if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) {
+      return new Date(NaN);
+    }
+    return new Date(parts[0], parts[1] - 1, parts[2], 0, 0, 0, 0);
   }
 
   function shiftDaysYmd(ymd, deltaDays) {
     const d = parseYmdLocal(ymd);
+    if (isNaN(d.getTime())) return String(ymd || '');
     d.setDate(d.getDate() + deltaDays);
     return toYmd(d);
   }
@@ -236,7 +241,9 @@
   }
 
   function formatDayHeading(ymd) {
+    if (!ymd) return '';
     const d = parseYmdLocal(ymd);
+    if (isNaN(d.getTime())) return String(ymd);
     return d.toLocaleDateString('en-US', {
       weekday: 'short',
       month: 'short',
@@ -245,8 +252,28 @@
     });
   }
 
+  function extractAllDayYmdBounds(ev) {
+    if (!ev || !ev.allDay) return null;
+    let startYmd = ev.startDate || '';
+    let endExclYmd = ev.endDateExclusive || '';
+    if (!startYmd && typeof ev.startIso === 'string') {
+      const m = ev.startIso.match(/^(\d{4}-\d{2}-\d{2})/);
+      if (m) startYmd = m[1];
+    }
+    if (!endExclYmd && typeof ev.endIso === 'string') {
+      const m = ev.endIso.match(/^(\d{4}-\d{2}-\d{2})/);
+      if (m) endExclYmd = m[1];
+    }
+    if (!startYmd) return null;
+    if (!endExclYmd || endExclYmd <= startYmd) {
+      endExclYmd = shiftDaysYmd(startYmd, 1);
+    }
+    return { startYmd, endExclYmd, endInclYmd: shiftDaysYmd(endExclYmd, -1) };
+  }
+
   function getEventsForDay(ymd) {
     const dayDate = parseYmdLocal(ymd);
+    if (isNaN(dayDate.getTime())) return [];
     const dayStart = dayDate.getTime();
     const dayEnd = new Date(
       dayDate.getFullYear(),
@@ -261,12 +288,14 @@
     return calState.events
       .filter((ev) => !calState.hiddenCalendarIds.has(ev.calendarId))
       .filter((ev) => {
-        if (ev.allDay && ev.startDate && ev.endDateExclusive) {
-          return ymd >= ev.startDate && ymd < ev.endDateExclusive;
+        if (ev.allDay) {
+          const b = extractAllDayYmdBounds(ev);
+          if (b) return ymd >= b.startYmd && ymd < b.endExclYmd;
         }
         const sMs = new Date(ev.startIso).getTime();
         const eMs = new Date(ev.endIso).getTime();
-        if (eMs <= sMs) {
+        if (!Number.isFinite(sMs)) return false;
+        if (!Number.isFinite(eMs) || eMs <= sMs) {
           return sMs >= dayStart && sMs < dayEnd;
         }
         return sMs < dayEnd && eMs > dayStart;
@@ -363,6 +392,8 @@
     }
   }
 
+  let fetchSerial = 0;
+
   async function fetchEventsForCurrentMonth(force = false) {
     if (!canViewCalendar()) return;
 
@@ -384,6 +415,7 @@
       return;
     }
 
+    const mySerial = ++fetchSerial;
     calState.loading = true;
     calState.errorMsg = '';
     calState.warnings = [];
@@ -395,7 +427,7 @@
         range_start: startDt.toISOString(),
         range_end: endDt.toISOString()
       });
-      if (getUserKey() !== userKey) return;
+      if (mySerial !== fetchSerial || getUserKey() !== userKey) return;
 
       calState.calendars = Array.isArray(res?.calendars) ? res.calendars : [];
       calState.events = Array.isArray(res?.events) ? res.events : [];
@@ -415,11 +447,14 @@
         syncedAt: calState.syncedAt
       });
     } catch (err) {
+      if (mySerial !== fetchSerial) return;
       hydrateFromCache();
       calState.errorMsg = err.message || 'Could not load company calendars.';
     } finally {
-      calState.loading = false;
-      renderCalendarBody();
+      if (mySerial === fetchSerial) {
+        calState.loading = false;
+        renderCalendarBody();
+      }
     }
   }
 
@@ -785,6 +820,12 @@
     }
   }
 
+  function formatShortMonthDay(ymd) {
+    const d = parseYmdLocal(ymd);
+    if (isNaN(d.getTime())) return String(ymd || '');
+    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  }
+
   function renderMonthGrid(container, bannerHtml) {
     const year = calState.cursorYear;
     const month = calState.cursorMonth;
@@ -806,6 +847,53 @@
     const weekRows = usedCells.length / 7;
     const maxVisibleEvents = weekRows === 5 ? 5 : 4;
 
+    // Pre-index visible events once across the 35-42 grid cells instead of rescanning per cell
+    const cellBounds = usedCells.map((d) => ({
+      ymd: toYmd(d),
+      ds: d.getTime(),
+      de: new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0).getTime()
+    }));
+    const eventsByDay = new Map();
+    cellBounds.forEach((cb) => eventsByDay.set(cb.ymd, []));
+    const firstGridYmd = cellBounds[0].ymd;
+    const lastGridYmd = cellBounds[cellBounds.length - 1].ymd;
+    const gridStartMs = cellBounds[0].ds;
+    const gridEndMs = cellBounds[cellBounds.length - 1].de;
+
+    for (const ev of calState.events) {
+      if (calState.hiddenCalendarIds.has(ev.calendarId)) continue;
+      if (ev.allDay) {
+        const b = extractAllDayYmdBounds(ev);
+        if (b) {
+          if (b.endExclYmd <= firstGridYmd || b.startYmd > lastGridYmd) continue;
+          for (let i = 0; i < cellBounds.length; i++) {
+            const y = cellBounds[i].ymd;
+            if (y >= b.startYmd && y < b.endExclYmd) eventsByDay.get(y).push(ev);
+          }
+          continue;
+        }
+      }
+      const sMs = new Date(ev.startIso).getTime();
+      const eMs = new Date(ev.endIso).getTime();
+      if (!Number.isFinite(sMs)) continue;
+      const effectiveEndMs = Number.isFinite(eMs) && eMs > sMs ? eMs : sMs + 1;
+      if (sMs >= gridEndMs || effectiveEndMs <= gridStartMs) continue;
+      for (let i = 0; i < cellBounds.length; i++) {
+        const cb = cellBounds[i];
+        if (sMs < cb.de && effectiveEndMs > cb.ds) {
+          eventsByDay.get(cb.ymd).push(ev);
+        }
+      }
+    }
+    eventsByDay.forEach((list) => {
+      if (list.length > 1) {
+        list.sort((a, b) => {
+          if (a.allDay !== b.allDay) return a.allDay ? -1 : 1;
+          return new Date(a.startIso).getTime() - new Date(b.startIso).getTime();
+        });
+      }
+    });
+
     const headerRow = WEEKDAYS.map((wd, idx) => {
       const highlight = isCurrentMonth && idx === todayDow;
       return `
@@ -819,13 +907,13 @@
 
     const dayCellsHtml = usedCells
       .map((d, cellIdx) => {
-        const ymd = toYmd(d);
+        const ymd = cellBounds[cellIdx].ymd;
         const inMonth = d.getMonth() === month;
         const isToday = ymd === todayStr;
         const isSelected = ymd === calState.selectedDateStr && !isToday;
         const isLastCol = cellIdx % 7 === 6;
 
-        const dayEvents = getEventsForDay(ymd);
+        const dayEvents = eventsByDay.get(ymd) || [];
         const visibleEvents = dayEvents.slice(0, maxVisibleEvents);
         const extraCount = dayEvents.length - visibleEvents.length;
 
@@ -897,10 +985,18 @@
         const ymd = btn.getAttribute('data-open-day');
         calState.selectedDateStr = ymd;
         const d = parseYmdLocal(ymd);
-        calState.cursorYear = d.getFullYear();
-        calState.cursorMonth = d.getMonth();
+        const monthChanged =
+          !isNaN(d.getTime()) &&
+          (d.getFullYear() !== calState.cursorYear || d.getMonth() !== calState.cursorMonth);
+        if (!isNaN(d.getTime())) {
+          calState.cursorYear = d.getFullYear();
+          calState.cursorMonth = d.getMonth();
+        }
         calState.viewMode = 'day';
         renderCalendarBody();
+        if (monthChanged) {
+          fetchEventsForCurrentMonth(false);
+        }
       };
     });
   }
@@ -913,9 +1009,24 @@
 
     const renderCard = (ev) => {
       const st = getColorStyle(ev.color);
-      const timeLabel = ev.allDay
-        ? 'All Day'
-        : `${formatTimeShort(ev.startIso)} – ${formatTimeShort(ev.endIso)}`;
+      let timeLabel = '';
+      if (ev.allDay) {
+        const b = extractAllDayYmdBounds(ev);
+        timeLabel =
+          b && b.endInclYmd > b.startYmd
+            ? `All Day (${formatShortMonthDay(b.startYmd)} – ${formatShortMonthDay(b.endInclYmd)})`
+            : 'All Day';
+      } else {
+        const sD = new Date(ev.startIso);
+        const eD = new Date(ev.endIso);
+        const sYmd = !isNaN(sD.getTime()) ? toYmd(sD) : '';
+        const eYmd = !isNaN(eD.getTime()) ? toYmd(eD) : '';
+        if (sYmd && eYmd && eYmd > sYmd) {
+          timeLabel = `${formatShortMonthDay(sYmd)} ${formatTimeShort(ev.startIso)} – ${formatShortMonthDay(eYmd)} ${formatTimeShort(ev.endIso)}`;
+        } else {
+          timeLabel = `${formatTimeShort(ev.startIso)} – ${formatTimeShort(ev.endIso)}`;
+        }
+      }
 
       return `
         <button type="button" data-event-id="${esc(ev.id)}"
@@ -1015,14 +1126,25 @@
       <h3 class="text-lg font-extrabold text-white leading-snug">${esc(ev.title)}</h3>
     `;
 
-    const whenText = ev.allDay
-      ? `${formatDayHeading(ev.startDate)} • All Day`
-      : `${new Date(ev.startIso).toLocaleDateString('en-US', {
-          weekday: 'short',
-          month: 'short',
-          day: 'numeric',
-          year: 'numeric'
-        })} • ${formatTimeShort(ev.startIso)} – ${formatTimeShort(ev.endIso)}`;
+    let whenText = '';
+    if (ev.allDay) {
+      const b = extractAllDayYmdBounds(ev);
+      if (b && b.endInclYmd > b.startYmd) {
+        whenText = `${formatDayHeading(b.startYmd)} – ${formatDayHeading(b.endInclYmd)} • All Day`;
+      } else {
+        whenText = `${formatDayHeading(b ? b.startYmd : ev.startDate)} • All Day`;
+      }
+    } else {
+      const sD = new Date(ev.startIso);
+      const eD = new Date(ev.endIso);
+      const sYmd = !isNaN(sD.getTime()) ? toYmd(sD) : '';
+      const eYmd = !isNaN(eD.getTime()) ? toYmd(eD) : '';
+      if (sYmd && eYmd && eYmd > sYmd) {
+        whenText = `${formatDayHeading(sYmd)} ${formatTimeShort(ev.startIso)} – ${formatDayHeading(eYmd)} ${formatTimeShort(ev.endIso)}`;
+      } else {
+        whenText = `${!isNaN(sD.getTime()) ? formatDayHeading(sYmd) : ''} • ${formatTimeShort(ev.startIso)} – ${formatTimeShort(ev.endIso)}`;
+      }
+    }
 
     const mapsUrl = ev.location
       ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(ev.location)}`
@@ -1120,13 +1242,18 @@
     if (!listWrap) return;
 
     const q = calState.userSearchQuery.trim().toLowerCase();
-    const filtered = calState.adminEmployees
-      .filter((e) => !q || e.full_name.toLowerCase().includes(q) || e.role.includes(q))
+    const filtered = (Array.isArray(calState.adminEmployees) ? calState.adminEmployees : [])
+      .filter((e) => {
+        if (!q) return true;
+        const name = String(e?.full_name || '').toLowerCase();
+        const role = String(e?.role || '').toLowerCase();
+        return name.includes(q) || role.includes(q);
+      })
       .sort((a, b) => {
-        const aSel = calState.formUserIds.has(a.id) ? 0 : 1;
-        const bSel = calState.formUserIds.has(b.id) ? 0 : 1;
+        const aSel = calState.formUserIds.has(String(a?.id ?? '')) ? 0 : 1;
+        const bSel = calState.formUserIds.has(String(b?.id ?? '')) ? 0 : 1;
         if (aSel !== bSel) return aSel - bSel;
-        return a.full_name.localeCompare(b.full_name);
+        return String(a?.full_name || '').localeCompare(String(b?.full_name || ''));
       });
 
     if (filtered.length === 0) {
@@ -1136,15 +1263,18 @@
 
     listWrap.innerHTML = filtered
       .map((emp) => {
-        const checked = calState.formUserIds.has(emp.id);
-        const alreadyByRole = calState.formRoles.has(emp.role);
+        const empId = String(emp?.id ?? '');
+        const empName = String(emp?.full_name || 'Unnamed');
+        const empRole = String(emp?.role || 'crew').toLowerCase();
+        const checked = calState.formUserIds.has(empId);
+        const alreadyByRole = calState.formRoles.has(empRole);
         return `
           <label class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer transition ${
             checked ? 'bg-sky-500/15 text-white' : 'hover:bg-slate-800/80 text-slate-300'
           }">
             <span class="flex items-center gap-2 min-w-0">
-              <input type="checkbox" data-toggle-emp="${esc(emp.id)}" ${checked ? 'checked' : ''} class="rounded shrink-0" />
-              <span class="text-xs font-semibold truncate">${esc(emp.full_name)}</span>
+              <input type="checkbox" data-toggle-emp="${esc(empId)}" ${checked ? 'checked' : ''} class="rounded shrink-0" />
+              <span class="text-xs font-semibold truncate">${esc(empName)}</span>
             </span>
             <span class="flex items-center gap-1.5 shrink-0">
               ${
@@ -1153,7 +1283,7 @@
                   : ''
               }
               <span class="text-[10px] uppercase font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
-                ${esc(emp.role)}
+                ${esc(empRole)}
               </span>
             </span>
           </label>
@@ -1567,6 +1697,10 @@
         calState.crewHasAccess = false;
         calState.calendars = [];
         calState.events = [];
+        calState.adminFeeds = [];
+        calState.adminEmployees = [];
+        calState.editingFeedId = null;
+        closeCalendarView();
         return prevLogout.apply(this, arguments);
       };
     }
@@ -1614,9 +1748,13 @@
       calState.calendars = [];
       calState.events = [];
       calState.warnings = [];
+      calState.adminFeeds = [];
+      calState.adminEmployees = [];
+      calState.editingFeedId = null;
       calState.syncedAt = null;
       calState.loadedRangeKey = '';
       calState.loading = false;
+      closeCalendarView();
     } catch (_) {}
   });
 })();
