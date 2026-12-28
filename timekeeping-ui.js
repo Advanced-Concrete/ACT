@@ -1951,7 +1951,7 @@
                                   return `
                                     <button type="button" data-tk-act="view-tc-photo" data-tc-id="${esc(te.id)}" data-photo-idx="${idx}"
                                       class="relative w-24 rounded-xl overflow-hidden bg-slate-950 border border-slate-700 hover:border-sky-400 shrink-0 text-left transition">
-                                      <img src="${esc(ph.url)}" alt="${esc(kindLabel)} photo" loading="lazy" class="w-full h-20 object-cover" />
+                                      <img src="${esc(typeof window.actGetCachedPrivateStorageUrl === 'function' ? window.actGetCachedPrivateStorageUrl(ph.url) : ph.url)}" alt="${esc(kindLabel)} photo" loading="lazy" decoding="async" class="w-full h-20 object-cover" />
                                       <div class="px-1.5 py-1 bg-slate-900 border-t border-slate-800">
                                         <div class="text-[10px] font-bold text-white leading-tight">${esc(kindLabel)}</div>
                                         ${stampStr ? `<div class="text-[9px] font-mono text-slate-400 leading-tight">${esc(stampStr)}</div>` : ''}
@@ -2181,7 +2181,7 @@
                       ${photos.map((ph, idx) => `
                         <button type="button" data-tk-act="view-log-photo" data-log-id="${esc(dl.id)}" data-photo-idx="${idx}"
                           class="relative w-20 h-20 rounded-xl overflow-hidden bg-slate-950 border border-slate-700 hover:border-sky-400 shrink-0 transition">
-                          <img src="${esc(ph.url)}" alt="Daily log photo ${idx + 1}" loading="lazy" class="w-full h-full object-cover" />
+                          <img src="${esc(typeof window.actGetCachedPrivateStorageUrl === 'function' ? window.actGetCachedPrivateStorageUrl(ph.url) : ph.url)}" alt="Daily log photo ${idx + 1}" loading="lazy" decoding="async" class="w-full h-full object-cover" />
                           ${ph.url.startsWith('data:') ? `<span class="absolute bottom-1 left-1 px-1 py-0.5 rounded bg-amber-500/90 text-[8px] font-extrabold text-slate-950">Queued</span>` : ''}
                         </button>
                       `).join('')}

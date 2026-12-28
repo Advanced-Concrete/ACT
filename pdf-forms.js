@@ -2,8 +2,11 @@
 // FIELD FORMS: ZOOMABLE DRAG-MAPPER, AI SCANNER, SIGNER, RULED-LINE WRAPPER,
 // SILENT BACKGROUND EMAILER & INDEXEDDB LOCAL DRAFTS (pdf-forms.js)
 // =========================================================================
+const FORM_SUBMISSIONS_PAGE_SIZE = 50;
 let formTemplates = [];
 let formSubmissions = [];
+let formSubmissionsHasMore = false;
+let formSubmissionsLoadingMore = false;
 let activeFillerTemplate = null;
 let signaturePads = {};
 let actEmailWebhookUrl = '';
@@ -965,7 +968,15 @@ window.saveEmailWebhookUrl = async function(sendTest) {
     return showSimpleToast(val ? 'Auto-Email Webhook Synced!' : 'Webhook Cleared', false);
   }
 
-  if (!val) return showSimpleToast('Paste your Web App URL first', true);
+  const hasProxyAuth = Boolean(
+    typeof supabaseClient !== 'undefined' &&
+    supabaseClient &&
+    typeof window.getActSessionToken === 'function' &&
+    window.getActSessionToken()
+  );
+  if (!val && !hasProxyAuth) {
+    return showSimpleToast('Paste your Web App URL first (or sign in to test server email-proxy).', true);
+  }
 
   const testBtn = document.getElementById('btnTestEmailWebhook');
   if (testBtn) {
@@ -974,26 +985,20 @@ window.saveEmailWebhookUrl = async function(sendTest) {
   }
 
   try {
-    const fetchFn = typeof window.fetchWithTimeout === 'function' ? window.fetchWithTimeout : fetch;
-    const res = await fetchFn(val, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({
-        recipientEmail: 'jake@advconcrete.com',
-        subject: 'ACT App — Silent Background Email Test',
-        body: 'Your ACT Silent Background Emailer is connected and working!',
-        senderName: 'ACT Field Forms'
-      })
+    const delivered = await window.sendFormEmailViaProxyOrWebhook({
+      recipientEmail: 'jake@advconcrete.com',
+      subject: 'ACT App — Silent Background Email Test',
+      body: 'Your ACT Silent Background Emailer is connected and working!',
+      senderName: 'ACT Field Forms'
     });
-    const out = await res.json();
-    if (out && out.ok) {
+    if (delivered) {
       closeModal();
       showSimpleToast('Test Email Sent Successfully!', false);
     } else {
-      showSimpleToast(`Webhook Error: ${out?.error || 'Check permissions'}`, true);
+      showSimpleToast('Email delivery not configured. Set EMAIL_WEBHOOK_URL or RESEND_API_KEY in Supabase Secrets.', true);
     }
   } catch (err) {
-    showSimpleToast(`Connection Error: ${err.message}`, true);
+    showSimpleToast(`Email Error: ${err.message}`, true);
   } finally {
     if (testBtn) {
       testBtn.disabled = false;
@@ -1031,16 +1036,24 @@ async function loadFormTemplatesFromSupabase() {
 
   if (supabaseClient && isOnline) {
     try {
+      const fetchRows = typeof window.fetchAllSupabaseRows === 'function' ? window.fetchAllSupabaseRows : null;
       const [tplRes, subRes] = await Promise.all([
-        supabaseClient.from('form_templates').select('*').order('created_at', { ascending: false }),
-        supabaseClient.from('form_submissions').select('*').order('created_at', { ascending: false }).limit(50)
+        fetchRows
+          ? fetchRows('form_templates', { orders: [{ column: 'created_at', ascending: false }] })
+          : supabaseClient.from('form_templates').select('*').order('created_at', { ascending: false }),
+        supabaseClient
+          .from('form_submissions')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .range(0, FORM_SUBMISSIONS_PAGE_SIZE - 1)
       ]);
       if (!tplRes.error && tplRes.data) {
         formTemplates = tplRes.data;
         try { localStorage.setItem('fieldops_form_templates', JSON.stringify(formTemplates)); } catch (e) {}
       }
-      if (!subRes.error && subRes.data) {
+      if (!subRes.error && Array.isArray(subRes.data)) {
         formSubmissions = subRes.data;
+        formSubmissionsHasMore = subRes.data.length === FORM_SUBMISSIONS_PAGE_SIZE;
       }
     } catch (err) {
       console.warn('Forms load warning:', err);
@@ -1049,9 +1062,44 @@ async function loadFormTemplatesFromSupabase() {
   if (typeof window.syncQueuedFormState === 'function') {
     await window.syncQueuedFormState();
   }
-  try { localStorage.setItem('fieldops_form_submissions', JSON.stringify(formSubmissions)); } catch (e) {}
+  try {
+    localStorage.setItem('fieldops_form_submissions', JSON.stringify(formSubmissions.slice(0, FORM_SUBMISSIONS_PAGE_SIZE)));
+  } catch (e) {}
   renderAvailableFormsList();
 }
+
+window.loadMoreFormSubmissions = async function loadMoreFormSubmissions() {
+  if (formSubmissionsLoadingMore || !formSubmissionsHasMore) return;
+  if (!supabaseClient || !isOnline) {
+    return showSimpleToast('Connect to the internet to load older forms.', true);
+  }
+  formSubmissionsLoadingMore = true;
+  renderAvailableFormsList();
+  try {
+    const queuedIds = window._actQueuedFormIds instanceof Set ? window._actQueuedFormIds : new Set();
+    const syncedCount = formSubmissions.filter(s => s && !queuedIds.has(s.id)).length;
+    const { data, error } = await supabaseClient
+      .from('form_submissions')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .range(syncedCount, syncedCount + FORM_SUBMISSIONS_PAGE_SIZE - 1);
+    if (error) throw error;
+    const batch = Array.isArray(data) ? data : [];
+    const seen = new Set(formSubmissions.map(s => String(s.id)));
+    batch.forEach(row => {
+      if (row && !seen.has(String(row.id))) {
+        seen.add(String(row.id));
+        formSubmissions.push(row);
+      }
+    });
+    formSubmissionsHasMore = batch.length === FORM_SUBMISSIONS_PAGE_SIZE;
+  } catch (err) {
+    showSimpleToast(`Could not load older forms: ${err?.message || 'Network error'}`, true);
+  } finally {
+    formSubmissionsLoadingMore = false;
+    renderAvailableFormsList();
+  }
+};
 
 function renderAvailableFormsList() {
   injectEmailWebhookAdminButton();
@@ -1092,7 +1140,7 @@ function renderAvailableFormsList() {
     return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
   });
 
-  subEl.innerHTML = sortedSubs.map(s => {
+  const rowsHtml = sortedSubs.map(s => {
     const dateStr = s.created_at ? new Date(s.created_at).toLocaleDateString() : '';
     const isQueued = queuedIds.has(s.id);
     const statusBadge = isQueued
@@ -1116,7 +1164,15 @@ function renderAvailableFormsList() {
         </div>
       </div>
     `;
-  }).join('') || `<p class="text-xs text-slate-500 py-3">No completed forms submitted yet.</p>`;
+  }).join('');
+
+  const loadMoreHtml = formSubmissionsHasMore
+    ? `<button type="button" onclick="window.loadMoreFormSubmissions && window.loadMoreFormSubmissions()" ${formSubmissionsLoadingMore ? 'disabled' : ''} class="w-full py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 font-bold text-xs transition">${formSubmissionsLoadingMore ? 'Loading Older Forms...' : 'Load Older Forms'}</button>`
+    : '';
+
+  subEl.innerHTML = rowsHtml
+    ? `${rowsHtml}${loadMoreHtml}`
+    : `<p class="text-xs text-slate-500 py-3">No completed forms submitted yet.</p>`;
 }
 
 function promptDeleteFormItem(mode, id) {
@@ -2585,7 +2641,11 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
       let proxyNotFound = false;
       try {
         const { data, error } = await supabaseClient.functions.invoke('email-proxy', {
-          body: { ...emailPayload, sessionToken: token }
+          body: { ...emailPayload, sessionToken: token },
+          headers: {
+            'x-act-session': token,
+            'x-act-session-token': token
+          }
         });
         if (!error && data && data.ok === true) {
           return true;
