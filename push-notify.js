@@ -7,10 +7,12 @@
 
   let currentAdminTab = 'missing';
   let adminDataCache = null;
+  let adminLoadSerial = 0;
   let expandedEmployees = new Set();
   let showDismissedList = false;
   let lastLoggedInKey = null;
   let cachedHasSubscription = false;
+  let cachedSubEndpoint = '';
 
   // =========================================================================
   // 1. ENVIRONMENT & ACT SESSION HELPERS
@@ -214,7 +216,9 @@
     try {
       const reg = await navigator.serviceWorker.getRegistration('./');
       if (!reg || !reg.pushManager) return null;
-      return await reg.pushManager.getSubscription();
+      const sub = await reg.pushManager.getSubscription();
+      if (sub && sub.endpoint) cachedSubEndpoint = sub.endpoint;
+      return sub;
     } catch (_) {
       return null;
     }
@@ -231,6 +235,7 @@
 
     const json = sub.toJSON();
     if (!json || !json.endpoint || !json.keys) return;
+    cachedSubEndpoint = json.endpoint;
 
     await client.rpc('act_upsert_push_subscription', {
       p_session_token: token,
@@ -325,6 +330,7 @@
       if (upData && upData.ok === false) throw new Error(upData.error || 'Could not register push subscription.');
 
       cachedHasSubscription = true;
+      cachedSubEndpoint = json.endpoint;
       notifyToast('Notifications enabled on this device!', false);
       await refreshPushUiState();
       return true;
@@ -335,14 +341,14 @@
     }
   }
 
-  async function unregisterPushForLogout(capturedToken) {
+  async function unregisterPushForLogout(capturedToken, preSentEndpoint = '') {
     const client = getSupabaseClient();
     try {
       const sub = await getCurrentSubscription();
       if (sub) {
         const endpoint = sub.endpoint;
         try { await sub.unsubscribe(); } catch {}
-        if (client && endpoint && capturedToken) {
+        if (client && endpoint && capturedToken && endpoint !== preSentEndpoint) {
           try {
             await client.rpc('act_delete_push_subscription', {
               p_session_token: capturedToken,
@@ -353,6 +359,7 @@
       }
     } catch {}
     cachedHasSubscription = false;
+    cachedSubEndpoint = '';
   }
 
   async function disablePushOnThisDevice() {
@@ -372,6 +379,7 @@
         }
       }
       cachedHasSubscription = false;
+      cachedSubEndpoint = '';
       notifyToast('Notifications turned off for this device.', false);
       await refreshPushUiState();
     } catch (err) {
@@ -573,6 +581,7 @@
     if (!badge || !client) return;
 
     const data = await loadAdminPushData();
+    if (!data) return;
     const count = data.missingGroups.length;
     if (count > 0) {
       badge.textContent = String(count);
@@ -655,6 +664,11 @@
     const client = getSupabaseClient();
     if (!client) throw new Error('Supabase client not found.');
 
+    const reqSerial = ++adminLoadSerial;
+    const reqEpoch = Number(window._actAuthEpoch) || 0;
+    const reqToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+    if (!reqToken) return null;
+
     const cutoffDt = new Date();
     cutoffDt.setMonth(cutoffDt.getMonth() - 24);
     const retentionCutoffYmd = `${cutoffDt.getFullYear()}-${String(cutoffDt.getMonth() + 1).padStart(2, '0')}-${String(cutoffDt.getDate()).padStart(2, '0')}`;
@@ -693,11 +707,15 @@
         .order('created_at', { ascending: false })
         .limit(20),
       client
-        .from('statement_month_closeouts')
+        .from('receipt_month_closeouts')
         .select('statement_month')
-        .eq('month_closed', true)
         .then((r) => r, () => ({ data: [], error: null }))
     ]);
+
+    const liveToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+    if (reqSerial !== adminLoadSerial || (Number(window._actAuthEpoch) || 0) !== reqEpoch || liveToken !== reqToken) {
+      return null;
+    }
 
     if (empRes.error) throw empRes.error;
     if (cardRes.error) throw cardRes.error;
@@ -964,13 +982,15 @@
     if (forceReload || !adminDataCache) {
       bodyEl.innerHTML = `<div class="py-12 text-center text-slate-400 text-sm animate-pulse">Loading latest statement data & devices...</div>`;
       try {
-        await loadAdminPushData();
+        const loaded = await loadAdminPushData();
+        if (!loaded || !adminDataCache) return;
       } catch (err) {
         bodyEl.innerHTML = `<div class="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-sm">Error loading push data: ${esc(err.message || err)}</div>`;
         return;
       }
     }
 
+    if (!adminDataCache) return;
     const { employees, subsByEmp, missingGroups, dismissedLines, settings, logs } = adminDataCache;
     const autoOn = settings.auto_remind_enabled !== false;
     const pendingCsv = settings.pending_csv_alert_at;
@@ -1605,8 +1625,22 @@
       const origLogout = window.logoutUser;
       const wrappedLogout = function () {
         const capturedToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
-        unregisterPushForLogout(capturedToken).catch(() => {});
+        const preSentEndpoint = cachedSubEndpoint || '';
+        const client = getSupabaseClient();
+        if (client && preSentEndpoint && capturedToken) {
+          try {
+            Promise.resolve(
+              client.rpc('act_delete_push_subscription', {
+                p_session_token: capturedToken,
+                p_endpoint: preSentEndpoint
+              })
+            ).catch(() => {});
+          } catch (_) {}
+        }
+        unregisterPushForLogout(capturedToken, preSentEndpoint).catch(() => {});
+        adminLoadSerial += 1;
         adminDataCache = null;
+        cachedSubEndpoint = '';
         lastLoggedInKey = 'logged_out';
         removeOptInBanner();
         closeAdminPushModal();
@@ -1625,8 +1659,10 @@
     });
 
     window.addEventListener('act:logout', () => {
+      adminLoadSerial += 1;
       adminDataCache = null;
       cachedHasSubscription = false;
+      cachedSubEndpoint = '';
       lastLoggedInKey = 'logged_out';
       removeOptInBanner();
       closeAdminPushModal();

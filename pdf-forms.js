@@ -1108,8 +1108,11 @@ function renderAvailableFormsList() {
   const subEl = document.getElementById('completedFormsList');
   if (!listEl || !subEl) return;
 
+  const safeJsArg = (v) => (typeof escCoreJsArg === 'function' ? escCoreJsArg(v) : escapeFormHtml(v));
+
   listEl.innerHTML = formTemplates.map(t => {
     const fieldCount = Array.isArray(t.fields) ? t.fields.length : 0;
+    const tidJs = safeJsArg(t.id);
     return `
       <div class="p-3 rounded-xl bg-slate-900 border border-slate-700 flex items-center justify-between gap-2">
         <div class="min-w-0">
@@ -1117,14 +1120,14 @@ function renderAvailableFormsList() {
           <div class="text-[11px] text-slate-400">${fieldCount} input field(s) ${(() => { const r = parseTemplateEmailRouting(t.default_email); if (r.mode === 'pm') return `• Sends to Assigned PM${r.email ? ` (fallback: ${escapeFormHtml(r.email)})` : ''}`; return r.email ? `• Sends to ${escapeFormHtml(r.email)}` : ''; })()}</div>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
-          <button onclick="openFormFiller('${t.id}')" class="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow">
+          <button onclick="openFormFiller('${tidJs}')" class="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow">
             Fill & Sign
           </button>
           ${currentRole === 'admin' ? `
-            <button onclick="openEditFormTemplate('${t.id}')" title="Edit Pin Locations" class="px-2.5 py-2 rounded-xl bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-bold text-xs">
+            <button onclick="openEditFormTemplate('${tidJs}')" title="Edit Pin Locations" class="px-2.5 py-2 rounded-xl bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-bold text-xs">
               Edit
             </button>
-            <button onclick="promptDeleteFormItem('template', '${t.id}')" title="Delete Template" class="px-2.5 py-2 rounded-xl bg-red-950/60 hover:bg-red-900 text-red-300 border border-red-500/30 font-bold text-xs">
+            <button onclick="promptDeleteFormItem('template', '${tidJs}')" title="Delete Template" class="px-2.5 py-2 rounded-xl bg-red-950/60 hover:bg-red-900 text-red-300 border border-red-500/30 font-bold text-xs">
               ✕
             </button>
           ` : ''}
@@ -1143,6 +1146,7 @@ function renderAvailableFormsList() {
   const rowsHtml = sortedSubs.map(s => {
     const dateStr = s.created_at ? new Date(s.created_at).toLocaleDateString() : '';
     const isQueued = queuedIds.has(s.id);
+    const sidJs = safeJsArg(s.id);
     const statusBadge = isQueued
       ? `<span class="inline-flex items-center px-1.5 py-0.5 rounded-md bg-amber-500/20 text-amber-300 border border-amber-500/40 font-bold text-[10px] uppercase tracking-wide shrink-0">Queued</span>`
       : `<span class="inline-flex items-center px-1.5 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-bold text-[10px] uppercase tracking-wide shrink-0">Sent</span>`;
@@ -1157,8 +1161,8 @@ function renderAvailableFormsList() {
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
           ${isQueued && typeof isOnline !== 'undefined' && isOnline ? `<button type="button" onclick="window.flushOfflineFormQueue && window.flushOfflineFormQueue(true)" class="px-2 py-1.5 rounded-lg bg-amber-600/30 hover:bg-amber-600/50 text-amber-200 border border-amber-500/40 font-bold text-[11px]">Retry</button>` : ''}
-          ${s.filled_pdf_url ? `<button type="button" onclick="openPrivateFormPdf(event, '${escapeFormHtml(s.filled_pdf_url)}')" class="px-2.5 py-1.5 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-bold text-[11px]">View PDF</button>` : ''}
-          <button onclick="promptDeleteFormItem('submission', '${s.id}')" title="Delete Completed Form" class="px-2.5 py-1.5 rounded-lg bg-red-950/60 hover:bg-red-900 text-red-300 border border-red-500/30 font-bold text-[11px]">
+          ${s.filled_pdf_url ? `<button type="button" onclick="openPrivateFormPdf(event, '${safeJsArg(s.filled_pdf_url)}')" class="px-2.5 py-1.5 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-bold text-[11px]">View PDF</button>` : ''}
+          <button onclick="promptDeleteFormItem('submission', '${sidJs}')" title="Delete Completed Form" class="px-2.5 py-1.5 rounded-lg bg-red-950/60 hover:bg-red-900 text-red-300 border border-red-500/30 font-bold text-[11px]">
             ✕
           </button>
         </div>
@@ -1182,6 +1186,7 @@ function promptDeleteFormItem(mode, id) {
     : formSubmissions.find(s => s.id === id);
   if (!item) return;
 
+  const safeJsArg = (v) => (typeof escCoreJsArg === 'function' ? escCoreJsArg(v) : escapeFormHtml(v));
   const label = isTemplate ? item.title : `${item.template_title || 'Form'} (${item.submitted_by || 'Crew'})`;
   document.getElementById('modalTitle').textContent = isTemplate ? 'Confirm Delete PDF Template' : 'Confirm Delete Completed Form';
   document.getElementById('modalBody').innerHTML = `
@@ -1195,7 +1200,7 @@ function promptDeleteFormItem(mode, id) {
         </p>
       </div>
       <div class="flex gap-2.5">
-        <button onclick="executeDeleteFormItem('${mode}', '${id}')" class="flex-1 py-2.5 rounded-xl bg-red-600 hover:bg-red-500 text-white font-bold text-xs shadow">
+        <button onclick="executeDeleteFormItem('${safeJsArg(mode)}', '${safeJsArg(id)}')" class="flex-1 py-2.5 rounded-xl bg-red-600 hover:bg-red-500 text-white font-bold text-xs shadow">
           Yes, Delete Permanently
         </button>
         <button onclick="closeModal()" class="flex-1 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs border border-slate-700">
@@ -1757,25 +1762,28 @@ function renderBuilderPinsAndList() {
   if (badgeEl) badgeEl.textContent = `${builderFields.length} field(s)`;
   renderBuilderPinsOnly();
 
+  const safeJsArg = (v) => (typeof escCoreJsArg === 'function' ? escCoreJsArg(v) : escapeFormHtml(v));
   listEl.innerHTML = builderFields.map((f, idx) => {
     const isMulti = f.type === 'textarea';
     const m = isMulti ? getTextareaMetrics(f) : null;
+    const fidJs = safeJsArg(f.id);
+    const fidAttr = escapeFormHtml(f.id);
 
     return `
       <div class="p-2.5 rounded-xl bg-slate-900 border ${isMulti ? 'border-emerald-500/40' : 'border-slate-700'} space-y-2 text-xs">
         <div class="flex items-center justify-between gap-2">
-          <span class="font-mono font-bold text-emerald-400">#${idx + 1} (Page ${f.page})</span>
+          <span class="font-mono font-bold text-emerald-400">#${idx + 1} (Page ${Number(f.page) || 1})</span>
           <div class="flex items-center gap-2">
             <label class="flex items-center gap-1 text-[11px] text-slate-300">
-              <input type="checkbox" ${f.required ? 'checked' : ''} onchange="updateBuilderField('${f.id}', 'required', this.checked)" /> Req
+              <input type="checkbox" ${f.required ? 'checked' : ''} onchange="updateBuilderField('${fidJs}', 'required', this.checked)" /> Req
             </label>
-            <button type="button" onclick="removeBuilderField('${f.id}')" class="text-red-400 hover:text-red-300 font-bold px-1.5">✕</button>
+            <button type="button" onclick="removeBuilderField('${fidJs}')" class="text-red-400 hover:text-red-300 font-bold px-1.5">✕</button>
           </div>
         </div>
 
         <div class="grid grid-cols-5 gap-1.5">
-          <input type="text" value="${(f.label || '').replace(/"/g, '&quot;')}" oninput="updateBuilderField('${f.id}', 'label', this.value)" class="col-span-3 bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-white font-semibold" placeholder="Field Label" />
-          <select onchange="updateBuilderField('${f.id}', 'type', this.value)" class="col-span-2 bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-indigo-300 font-semibold">
+          <input type="text" value="${escapeFormHtml(f.label || '')}" oninput="updateBuilderField('${fidJs}', 'label', this.value)" class="col-span-3 bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-white font-semibold" placeholder="Field Label" />
+          <select onchange="updateBuilderField('${fidJs}', 'type', this.value)" class="col-span-2 bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-indigo-300 font-semibold">
             <option value="text" ${f.type === 'text' ? 'selected' : ''}>Text Input</option>
             <option value="date" ${f.type === 'date' ? 'selected' : ''}>Date</option>
             <option value="job" ${f.type === 'job' ? 'selected' : ''}>Sage Job List</option>
@@ -1789,11 +1797,11 @@ function renderBuilderPinsAndList() {
         <div class="grid grid-cols-2 gap-2 pt-1">
           <div class="flex items-center gap-1.5 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1">
             <span class="text-[10px] font-mono text-slate-400">X:</span>
-            <input type="number" id="fldX_${f.id}" min="0" max="1000" value="${f.x}" oninput="updateBuilderField('${f.id}', 'x', Number(this.value))" class="w-full bg-transparent text-right font-mono font-bold text-emerald-400 focus:outline-none" />
+            <input type="number" id="fldX_${fidAttr}" min="0" max="1000" value="${Number(f.x) || 0}" oninput="updateBuilderField('${fidJs}', 'x', Number(this.value))" class="w-full bg-transparent text-right font-mono font-bold text-emerald-400 focus:outline-none" />
           </div>
           <div class="flex items-center gap-1.5 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1">
             <span class="text-[10px] font-mono text-slate-400">Y:</span>
-            <input type="number" id="fldY_${f.id}" min="0" max="1000" value="${f.y}" oninput="updateBuilderField('${f.id}', 'y', Number(this.value))" class="w-full bg-transparent text-right font-mono font-bold text-emerald-400 focus:outline-none" />
+            <input type="number" id="fldY_${fidAttr}" min="0" max="1000" value="${Number(f.y) || 0}" oninput="updateBuilderField('${fidJs}', 'y', Number(this.value))" class="w-full bg-transparent text-right font-mono font-bold text-emerald-400 focus:outline-none" />
           </div>
         </div>
 
@@ -1806,33 +1814,33 @@ function renderBuilderPinsAndList() {
               <div class="space-y-1">
                 <span class="block text-[10px] text-slate-400">Box Width (0–1000)</span>
                 <div class="flex items-center gap-1">
-                  <button type="button" onclick="nudgeBuilderField('${f.id}', 'w', -15, 80, 960)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">−</button>
-                  <input type="number" id="fld_w_${f.id}" min="80" max="960" value="${m.w}" oninput="updateBuilderField('${f.id}', 'w', Number(this.value))" class="w-full h-7 bg-slate-900 border border-slate-700 rounded text-center font-mono font-bold text-emerald-300 text-[11px]" />
-                  <button type="button" onclick="nudgeBuilderField('${f.id}', 'w', 15, 80, 960)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">+</button>
+                  <button type="button" onclick="nudgeBuilderField('${fidJs}', 'w', -15, 80, 960)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">−</button>
+                  <input type="number" id="fld_w_${fidAttr}" min="80" max="960" value="${m.w}" oninput="updateBuilderField('${fidJs}', 'w', Number(this.value))" class="w-full h-7 bg-slate-900 border border-slate-700 rounded text-center font-mono font-bold text-emerald-300 text-[11px]" />
+                  <button type="button" onclick="nudgeBuilderField('${fidJs}', 'w', 15, 80, 960)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">+</button>
                 </div>
               </div>
               <div class="space-y-1">
                 <span class="block text-[10px] text-slate-400">Line Spacing (L1→L2)</span>
                 <div class="flex items-center gap-1">
-                  <button type="button" onclick="nudgeBuilderField('${f.id}', 'lineGap', -1, 12, 120)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">−</button>
-                  <input type="number" id="fld_lineGap_${f.id}" min="12" max="120" value="${m.lineGap}" oninput="updateBuilderField('${f.id}', 'lineGap', Number(this.value))" class="w-full h-7 bg-slate-900 border border-slate-700 rounded text-center font-mono font-bold text-emerald-300 text-[11px]" />
-                  <button type="button" onclick="nudgeBuilderField('${f.id}', 'lineGap', 1, 12, 120)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">+</button>
+                  <button type="button" onclick="nudgeBuilderField('${fidJs}', 'lineGap', -1, 12, 120)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">−</button>
+                  <input type="number" id="fld_lineGap_${fidAttr}" min="12" max="120" value="${m.lineGap}" oninput="updateBuilderField('${fidJs}', 'lineGap', Number(this.value))" class="w-full h-7 bg-slate-900 border border-slate-700 rounded text-center font-mono font-bold text-emerald-300 text-[11px]" />
+                  <button type="button" onclick="nudgeBuilderField('${fidJs}', 'lineGap', 1, 12, 120)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">+</button>
                 </div>
               </div>
               <div class="space-y-1">
                 <span class="block text-[10px] text-slate-400">Font Size (pt)</span>
                 <div class="flex items-center gap-1">
-                  <button type="button" onclick="nudgeBuilderField('${f.id}', 'fontSize', -0.5, 7, 16)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">−</button>
-                  <input type="number" id="fld_fontSize_${f.id}" step="0.5" min="7" max="16" value="${m.fontSize}" oninput="updateBuilderField('${f.id}', 'fontSize', Number(this.value))" class="w-full h-7 bg-slate-900 border border-slate-700 rounded text-center font-mono font-bold text-slate-200 text-[11px]" />
-                  <button type="button" onclick="nudgeBuilderField('${f.id}', 'fontSize', 0.5, 7, 16)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">+</button>
+                  <button type="button" onclick="nudgeBuilderField('${fidJs}', 'fontSize', -0.5, 7, 16)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">−</button>
+                  <input type="number" id="fld_fontSize_${fidAttr}" step="0.5" min="7" max="16" value="${m.fontSize}" oninput="updateBuilderField('${fidJs}', 'fontSize', Number(this.value))" class="w-full h-7 bg-slate-900 border border-slate-700 rounded text-center font-mono font-bold text-slate-200 text-[11px]" />
+                  <button type="button" onclick="nudgeBuilderField('${fidJs}', 'fontSize', 0.5, 7, 16)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">+</button>
                 </div>
               </div>
               <div class="space-y-1">
                 <span class="block text-[10px] text-slate-400">Printed Lines (0=auto)</span>
                 <div class="flex items-center gap-1">
-                  <button type="button" onclick="nudgeBuilderField('${f.id}', 'maxLines', -1, 0, 30)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">−</button>
-                  <input type="number" id="fld_maxLines_${f.id}" min="0" max="30" value="${m.maxLines}" oninput="updateBuilderField('${f.id}', 'maxLines', Number(this.value))" class="w-full h-7 bg-slate-900 border border-slate-700 rounded text-center font-mono font-bold text-slate-200 text-[11px]" />
-                  <button type="button" onclick="nudgeBuilderField('${f.id}', 'maxLines', 1, 0, 30)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">+</button>
+                  <button type="button" onclick="nudgeBuilderField('${fidJs}', 'maxLines', -1, 0, 30)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">−</button>
+                  <input type="number" id="fld_maxLines_${fidAttr}" min="0" max="30" value="${m.maxLines}" oninput="updateBuilderField('${fidJs}', 'maxLines', Number(this.value))" class="w-full h-7 bg-slate-900 border border-slate-700 rounded text-center font-mono font-bold text-slate-200 text-[11px]" />
+                  <button type="button" onclick="nudgeBuilderField('${fidJs}', 'maxLines', 1, 0, 30)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">+</button>
                 </div>
               </div>
             </div>
@@ -1967,31 +1975,34 @@ function openFormFiller(templateId) {
     `<option value="${escapeFormHtml(nlId)}">Not Listed</option>`;
 
   const container = document.getElementById('fillerDynamicInputs');
+  const safeJsArg = (v) => (typeof escCoreJsArg === 'function' ? escCoreJsArg(v) : escapeFormHtml(v));
   container.innerHTML = (tpl.fields || []).map(f => {
     const reqBadge = f.required ? `<span class="text-emerald-400">*</span>` : '';
+    const fidJs = safeJsArg(f.id);
+    const fidAttr = escapeFormHtml(f.id);
     if (f.type === 'date') {
       return `
         <div>
           <label class="block text-xs font-bold text-slate-300 mb-1">${escapeFormHtml(f.label)} ${reqBadge}</label>
-          <input type="date" id="fill_${f.id}" value="${todayIso}" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white" />
+          <input type="date" id="fill_${fidAttr}" value="${todayIso}" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white" />
         </div>`;
     }
     if (f.type === 'employee') {
       return `
         <div>
           <label class="block text-xs font-bold text-slate-300 mb-1">${escapeFormHtml(f.label)} ${reqBadge}</label>
-          <input type="text" id="fill_${f.id}" value="${escapeFormHtml(currentEmpName)}" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-semibold" />
+          <input type="text" id="fill_${fidAttr}" value="${escapeFormHtml(currentEmpName)}" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-semibold" />
         </div>`;
     }
     if (f.type === 'job') {
       return `
         <div>
           <label class="block text-xs font-bold text-slate-300 mb-1">${escapeFormHtml(f.label)} ${reqBadge}</label>
-          <select id="fill_${f.id}" onchange="handleFillerJobSelectChange('${f.id}')" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white">
+          <select id="fill_${fidAttr}" onchange="handleFillerJobSelectChange('${fidJs}')" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white">
             ${jobOptions}
           </select>
-          <div id="fill_custom_wrap_${f.id}" class="hidden mt-2">
-            <input type="text" id="fill_custom_${f.id}" placeholder="Enter Job Name..."
+          <div id="fill_custom_wrap_${fidAttr}" class="hidden mt-2">
+            <input type="text" id="fill_custom_${fidAttr}" placeholder="Enter Job Name..."
               class="w-full bg-slate-900 border border-emerald-500/60 rounded-xl px-3 py-2.5 text-xs text-white font-semibold focus:outline-none focus:border-emerald-400" />
           </div>
         </div>`;
@@ -2000,14 +2011,14 @@ function openFormFiller(templateId) {
       return `
         <label class="flex items-center justify-between p-3 rounded-xl bg-slate-900 border border-slate-700 cursor-pointer">
           <span class="text-xs font-bold text-white">${escapeFormHtml(f.label)}</span>
-          <input type="checkbox" id="fill_${f.id}" class="w-5 h-5 accent-emerald-500 rounded" />
+          <input type="checkbox" id="fill_${fidAttr}" class="w-5 h-5 accent-emerald-500 rounded" />
         </label>`;
     }
     if (f.type === 'textarea') {
       return `
         <div>
           <label class="block text-xs font-bold text-slate-300 mb-1">${escapeFormHtml(f.label)} ${reqBadge}</label>
-          <textarea id="fill_${f.id}" rows="5" placeholder="Enter ${escapeFormHtml(f.label)}..." class="w-full bg-slate-900 border border-slate-700 rounded-xl p-3 text-xs text-white leading-relaxed"></textarea>
+          <textarea id="fill_${fidAttr}" rows="5" placeholder="Enter ${escapeFormHtml(f.label)}..." class="w-full bg-slate-900 border border-slate-700 rounded-xl p-3 text-xs text-white leading-relaxed"></textarea>
         </div>`;
     }
     if (f.type === 'signature') {
@@ -2015,17 +2026,17 @@ function openFormFiller(templateId) {
         <div class="space-y-1.5">
           <div class="flex items-center justify-between">
             <label class="text-xs font-bold text-emerald-300">${escapeFormHtml(f.label)} (Sign in box below) ${reqBadge}</label>
-            <button type="button" onclick="clearSignaturePad('${f.id}')" class="text-[11px] text-slate-400 hover:text-white underline">Clear Signature</button>
+            <button type="button" onclick="clearSignaturePad('${fidJs}')" class="text-[11px] text-slate-400 hover:text-white underline">Clear Signature</button>
           </div>
           <div class="bg-white rounded-xl overflow-hidden border-2 border-slate-600">
-            <canvas id="sigCanvas_${f.id}" width="500" height="150" class="w-full h-32 touch-none cursor-crosshair"></canvas>
+            <canvas id="sigCanvas_${fidAttr}" width="500" height="150" class="w-full h-32 touch-none cursor-crosshair"></canvas>
           </div>
         </div>`;
     }
     return `
       <div>
         <label class="block text-xs font-bold text-slate-300 mb-1">${escapeFormHtml(f.label)} ${reqBadge}</label>
-        <input type="text" id="fill_${f.id}" placeholder="Enter ${escapeFormHtml(f.label)}" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white" />
+        <input type="text" id="fill_${fidAttr}" placeholder="Enter ${escapeFormHtml(f.label)}" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white" />
       </div>`;
   }).join('');
 

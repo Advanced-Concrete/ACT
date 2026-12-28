@@ -402,5 +402,149 @@ test('10-year scaling guards: PM Hub 365d window, Form pagination, and batch sig
   assert(coreSrc.includes("cacheControl: '31536000'"), 'app-core.js must set 1-year cacheControl on receipt uploads');
 });
 
+// ---------------------------------------------------------------------------
+// 4. Step 3A P0 Hotfix Regression Suite (XSS, SW, Auth, Blueprints, TK, Cal, Push, PM, Receipts)
+// ---------------------------------------------------------------------------
+test('escCoreJsArg and escPmJsArg defeat HTML-entity XSS breakouts and round-trip exact strings', () => {
+  const { escCoreJsArg } = loadFunctions('app-core.js', ['escCoreJsArg']);
+  const { escPmJsArg } = loadFunctions('pm-hub-roles.js', ['escPmJsArg']);
+  const payloads = [
+    "id&#39;);alert(1);//",
+    "foo&apos;bar\"baz<script>x</script>",
+    "line1\r\nline2\u2028line3\u2029\\end"
+  ];
+  for (const fn of [escCoreJsArg, escPmJsArg]) {
+    for (const raw of payloads) {
+      const escaped = fn(raw);
+      assert(!/[&'"<>]/.test(escaped), `Escaped output must not contain raw HTML/quote chars: ${escaped}`);
+      const evaluated = vm.runInNewContext(`'${escaped}'`);
+      assert.strictEqual(evaluated, raw, `Evaluated JS literal must round-trip original string`);
+    }
+  }
+});
+
+test('sw.js validates HTML version tag before precache, safely wraps Cache Storage, and rolls back failed installs', () => {
+  const swSrc = readRoot('sw.js');
+  const verMatch = swSrc.match(/const\s+APP_VERSION\s*=\s*['"]([^'"]+)['"]/);
+  assert(verMatch, 'APP_VERSION missing in sw.js');
+  const appVer = verMatch[1];
+  const { htmlMatchesAppVersion } = loadFunctions('sw.js', ['htmlMatchesAppVersion'], {
+    APP_VERSION: appVer
+  });
+  assert.strictEqual(htmlMatchesAppVersion(`<script src="app-core.js?v=${appVer}"></script>`), true);
+  assert.strictEqual(htmlMatchesAppVersion('<script src="app-core.js?v=2020.01.01-1"></script>'), false);
+  assert.strictEqual(htmlMatchesAppVersion('<html>no scripts</html>'), false);
+  assert(swSrc.includes('safeOpenCache'), 'sw.js must guard Cache Storage opens with safeOpenCache');
+  assert(swSrc.includes('caches.delete(cacheName)'), 'sw.js must delete incomplete caches on install failure');
+
+  const html = readRoot('index.html');
+  assert(html.includes('userRequestedUpdate || isColdBoot'), 'index.html controllerchange must not auto-reload mid-form');
+  assert(!html.includes('bg-slate-900/92'), 'index.html must not contain invalid Tailwind v3 opacity bg-slate-900/92');
+});
+
+test('Core Auth, Session Persist, CSS Measure Dock & UI Shell P0 guards stay intact', () => {
+  const { parsePrivateStorageTarget } = loadFunctions('app-core.js', ['parsePrivateStorageTarget'], {
+    PRIVATE_STORAGE_BUCKETS: new Set(['receipts', 'forms', 'daily-log-photos', 'time-punch-photos', 'company-documents'])
+  });
+  assert.strictEqual(parsePrivateStorageTarget('https://x.supabase.co/storage/v1/object/public/receipts/%E0%A4%A.jpg'), null);
+  const parsed = parsePrivateStorageTarget('https://x.supabase.co/storage/v1/object/public/receipts/2026%2Ftest.jpg');
+  assert.strictEqual(parsed.bucket, 'receipts');
+  assert.strictEqual(parsed.path, '2026/test.jpg');
+
+  const coreSrc = readRoot('app-core.js');
+  assert(coreSrc.includes('window.bumpActAuthEpoch'), 'app-core.js must maintain monotonic _actAuthEpoch');
+  assert(coreSrc.includes("openEditEmployeeModal('${escCoreJsArg(e.id)}')"), 'app-core.js must escape employee id in roster onclick');
+  assert(!coreSrc.includes("const effRole = (currentRole === 'admin') ? 'admin'"), 'app-core.js must not pin admin role after demotion');
+
+  const spSrc = readRoot('session-persist.js');
+  assert(spSrc.includes('currentToken !== token'), 'session-persist.js must abort stale verifyLiveSession if token changed');
+
+  const css = readRoot('styles.css');
+  assert(css.includes('#bpMeasureDock:not(.is-collapsed):not(.hidden)'), 'styles.css must guard #bpMeasureDock visibility with :not(.hidden)');
+  assert(!/#bpMeasureDock:not\(\.is-collapsed\)\s*\{/.test(css), 'styles.css must not have an unguarded #bpMeasureDock:not(.is-collapsed) block');
+
+  const shellSrc = readRoot('ui-shell.js');
+  assert(shellSrc.includes('setMenuEditMode(false, { skipSave: true })'), 'ui-shell.js reset must skip re-saving menu prefs');
+  assert(shellSrc.includes('finishDoubleConfirmModal(false)'), 'ui-shell.js must close double-confirm modal on logout');
+});
+
+test('Blueprints reopen canvas recovery, active-sheet overlay scoping & mobile touch vertex drag', () => {
+  const bpSrc = readRoot('blueprints.js');
+  const openFn = extractFunctionSource(bpSrc, 'openBlueprintsView');
+  const closeFn = extractFunctionSource(bpSrc, 'closeBlueprintsView');
+  assert(!openFn.includes('fetchAllLinks'), 'openBlueprintsView must not globally fetch all callout links');
+  assert(openFn.includes('renderActivePageBase(true)'), 'openBlueprintsView must re-render released blank canvas');
+  assert(!closeFn.includes('bpState.isDragging ='), 'closeBlueprintsView must not reference nonexistent isDragging');
+  assert(!closeFn.includes('bpState.isDrawingLink ='), 'closeBlueprintsView must not reference nonexistent isDrawingLink');
+  assert(closeFn.includes('bpState.isDraggingPan = false'), 'closeBlueprintsView must reset bpState.isDraggingPan');
+  assert(closeFn.includes('bpState.isDrawingCallout = false'), 'closeBlueprintsView must reset bpState.isDrawingCallout');
+
+  const bmSrc = readRoot('blueprint-measure.js');
+  assert(bmSrc.includes('setPointerCapture'), 'blueprint-measure.js must capture drag pointer on persistent viewport');
+  assert(bmSrc.includes('dragPreserveHandles'), 'blueprint-measure.js must preserve handle DOM nodes during active touch drag');
+});
+
+test('Timekeeping outbox preserves oldest expectedVersion on coalesce and enforces per-entity FIFO keys', () => {
+  const tkSrc = readRoot('timekeeping-engine.js');
+  const tkState = { outbox: [] };
+  const ctx = loadFunctions('timekeeping-engine.js', ['replaceQueuedTimeEntryOp', 'getOutboxEntityKeys'], {
+    tkState,
+    normalizePunchPhotos: (v) => (Array.isArray(v) ? v : []),
+    queueOutboxOp: (op) => tkState.outbox.push({ opId: 'OP_' + tkState.outbox.length, ...op })
+  });
+
+  // First offline edit against server v3 -> local v4
+  ctx.replaceQueuedTimeEntryOp({ id: 'te_1', version: 4, notes: 'edit 1', punchPhotos: [] }, 3);
+  // Second offline edit while still offline -> local v5; MUST keep expectedVersion === 3!
+  ctx.replaceQueuedTimeEntryOp({ id: 'te_1', version: 5, notes: 'edit 2', punchPhotos: [] }, 4);
+  assert.strictEqual(tkState.outbox.length, 1);
+  assert.strictEqual(tkState.outbox[0].expectedVersion, 3, 'Coalesced offline edit must retain oldest expectedVersion');
+  assert.strictEqual(tkState.outbox[0].entry.notes, 'edit 2');
+
+  // Offline-created entry (expectedVersion: null) edited again offline -> MUST keep null
+  tkState.outbox.push({ opId: 'OP_NEW', type: 'UPSERT_TIME_ENTRY', entry: { id: 'te_new', version: 1 }, expectedVersion: null });
+  ctx.replaceQueuedTimeEntryOp({ id: 'te_new', version: 2, notes: 'fixed offline', punchPhotos: [] }, 1);
+  const newOp = tkState.outbox.find((o) => o.entry?.id === 'te_new');
+  assert.strictEqual(newOp.expectedVersion, null, 'Coalesced offline-created entry must keep null expectedVersion');
+
+  // Clock-out UPSERT_TIME_ENTRY and DELETE_ACTIVE_CLOCK share the same FIFO entity key
+  const upsertKeys = ctx.getOutboxEntityKeys({ type: 'UPSERT_TIME_ENTRY', entry: { id: 'shift_9', employeeId: 'emp_1' } });
+  const delClockKeys = ctx.getOutboxEntityKeys({ type: 'DELETE_ACTIVE_CLOCK', entryId: 'shift_9', employeeId: 'emp_1' });
+  assert(upsertKeys.includes('punch:shift_9') && delClockKeys.includes('punch:shift_9'), 'Shift ops must share punch:<id> FIFO key');
+
+  assert(tkSrc.includes("addEventListener('act:login'"), 'timekeeping-engine.js must initialize remote sync on act:login');
+  assert(tkSrc.includes('earlier.clockOutIso = later.clockInIso'), 'resolveOverlapAutoTrim must sync/clear ISO timestamps');
+  assert(tkSrc.includes('blockedEntities'), 'flushOutbox must enforce per-entity FIFO ordering');
+
+  const tkUiSrc = readRoot('timekeeping-ui.js');
+  assert(tkUiSrc.includes('Unlock Kiosk Mode to inspect or modify the sync queue'), 'timekeeping-ui.js must block sync queue modal during Kiosk lock');
+});
+
+test('Calendar, Push, PDF Forms, PM Hub & Receipts P0 regression guards', () => {
+  const calSrc = readRoot('calendar.js');
+  assert(calSrc.includes('force_refresh: Boolean(force)'), 'calendar.js must forward force_refresh to calendar-proxy');
+  assert(calSrc.includes('CLIENT_CACHE_TTL_MS'), 'calendar.js must enforce client cache TTL');
+  assert(calSrc.includes("addEventListener('act:login'"), 'calendar.js must retry crew access on act:login');
+
+  const pushSrc = readRoot('push-notify.js');
+  assert(!pushSrc.includes('statement_month_closeouts'), 'push-notify.js must not query nonexistent statement_month_closeouts');
+  assert(pushSrc.includes("from('receipt_month_closeouts')"), 'push-notify.js must query receipt_month_closeouts');
+  assert(pushSrc.includes('cachedSubEndpoint'), 'push-notify.js must cache subscription endpoint for pre-logout delete');
+
+  const formsSrc = readRoot('pdf-forms.js');
+  assert(formsSrc.includes("openPrivateFormPdf(event, '${safeJsArg(s.filled_pdf_url)}')"), 'pdf-forms.js must JS-escape filled_pdf_url');
+  assert(!formsSrc.includes("(f.label || '').replace(/\"/g"), 'pdf-forms.js must use escapeFormHtml for field labels');
+
+  const pmSrc = readRoot('pm-hub-roles.js');
+  assert(pmSrc.includes('_pmLoadSeq'), 'pm-hub-roles.js must sequence loadPmPortalData calls');
+  assert(pmSrc.includes('_pmTimeEntryInFlight'), 'pm-hub-roles.js must lock and roll back PM approve/delete RPCs');
+
+  const recUiSrc = readRoot('receipts-ui.js');
+  assert(!recUiSrc.includes('|| state.employees[0]'), 'receipts-ui.js must never fall back to state.employees[0]');
+
+  const recExpSrc = readRoot('receipts-export.js');
+  assert(recExpSrc.includes('Partial Export (No Month Closeout)'), 'receipts-export.js must clearly label partial-scope Audit ZIP exports');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);

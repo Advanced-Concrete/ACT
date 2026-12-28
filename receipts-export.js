@@ -957,7 +957,7 @@
       const bodyEl = document.getElementById('modalBody');
 
       if (!modal || !titleEl || !bodyEl) {
-        await runMonthlyAuditZipExport(period, scope, isMonth && !existingCloseout);
+        await runMonthlyAuditZipExport(period, scope, isMonth && scope === 'all' && !existingCloseout);
         return;
       }
 
@@ -1003,6 +1003,27 @@
               <button type="button" id="btnProceedZipConfirm"
                 class="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs shadow">
                 Download Fresh ZIP
+              </button>
+            </div>
+          </div>
+        `;
+      } else if (scope !== 'all') {
+        titleEl.textContent = `Confirm Partial ${periodLabel} ZIP Export`;
+        bodyHtml = `
+          <div class="space-y-3 text-xs">
+            <div class="p-3 rounded-xl bg-amber-950/70 border border-amber-500/50 text-amber-200 leading-relaxed">
+              <strong>Partial Export (No Month Closeout):</strong> You currently have a filtered subset selected (<strong>${entries.length}</strong> txns) instead of <strong>All Transactions</strong>.
+              Exporting here will download this filtered Audit ZIP only — it will <strong>not</strong> close out <strong>${escCoreHtml(periodLabel)}</strong> or clear employee missing-receipt alerts.
+              Switch scope to <strong>All Transactions</strong> to run official monthly closeout.
+            </div>
+            <div class="flex gap-2 pt-1">
+              <button type="button" id="btnCancelZipConfirm"
+                class="flex-1 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-bold text-xs">
+                Cancel
+              </button>
+              <button type="button" id="btnProceedZipConfirm"
+                class="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs shadow">
+                Download Partial ZIP
               </button>
             </div>
           </div>
@@ -1265,6 +1286,9 @@
 
     window.loadMonthlyMissingReceiptHistory = async function loadMonthlyMissingReceiptHistory(force = false) {
       if (missingHistoryLoading) return;
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      const isAdmin = typeof currentRole !== 'undefined' && currentRole === 'admin';
+      if (!token || !isAdmin) return;
       if (missingHistoryLoaded && !force) {
         window.renderMonthlyMissingReceiptHistory();
         return;
@@ -1276,6 +1300,7 @@
         return;
       }
 
+      const reqEpoch = Number(window._actAuthEpoch) || 0;
       missingHistoryLoading = true;
       missingHistoryError = '';
       window.renderMonthlyMissingReceiptHistory();
@@ -1299,6 +1324,9 @@
               .order('missing_count', { ascending: false })
               .order('employee_name', { ascending: true });
 
+        const liveToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+        if ((Number(window._actAuthEpoch) || 0) !== reqEpoch || liveToken !== token) return;
+
         if (error) {
           missingHistoryError = error.message || 'Unable to load missing-receipt history.';
         } else {
@@ -1306,10 +1334,13 @@
           missingHistoryLoaded = true;
         }
       } catch (err) {
+        if ((Number(window._actAuthEpoch) || 0) !== reqEpoch) return;
         missingHistoryError = err?.message || 'Network error loading missing-receipt history.';
       } finally {
         missingHistoryLoading = false;
-        window.renderMonthlyMissingReceiptHistory();
+        if ((Number(window._actAuthEpoch) || 0) === reqEpoch) {
+          window.renderMonthlyMissingReceiptHistory();
+        }
       }
     };
 
@@ -1476,7 +1507,9 @@
     window.renderReceiptsExportControls = function renderReceiptsExportControlsWithHistory() {
       _origRenderReceiptsExportControls();
       window.renderMonthlyMissingReceiptHistory();
-      if (!missingHistoryLoaded && !missingHistoryLoading && typeof supabaseClient !== 'undefined' && supabaseClient && isOnline) {
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      const isAdmin = typeof currentRole !== 'undefined' && currentRole === 'admin';
+      if (isAdmin && token && !missingHistoryLoaded && !missingHistoryLoading && typeof supabaseClient !== 'undefined' && supabaseClient && isOnline) {
         window.loadMonthlyMissingReceiptHistory(false).catch(() => {});
       }
     };

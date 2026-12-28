@@ -1287,6 +1287,7 @@
     if (outboxSum.other > 0) queueParts.push(`${outboxSum.other} update${outboxSum.other === 1 ? '' : 's'}`);
     const queueSummaryText = queueParts.length ? queueParts.join(' • ') : `${pendingCount} update${pendingCount === 1 ? '' : 's'}`;
     const hasFailedOps = outboxSum.failedCount > 0;
+    const kioskLocked = Boolean(E()?.state?.kioskLocked);
     const unsyncedBannerHtml = pendingCount > 0 ? `
       <div class="rounded-2xl ${hasFailedOps ? 'bg-rose-500/15 border border-rose-500/50' : 'bg-amber-500/15 border border-amber-500/50'} px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
         <div class="min-w-0">
@@ -1295,15 +1296,18 @@
           </div>
           <div class="text-[11px] ${hasFailedOps ? 'text-rose-200/85' : 'text-amber-200/80'}">
             ${hasFailedOps
-              ? `${outboxSum.failedCount} item${outboxSum.failedCount === 1 ? '' : 's'} retrying after an error — tap Queue Details to inspect or retry.`
+              ? (kioskLocked
+                  ? `${outboxSum.failedCount} item${outboxSum.failedCount === 1 ? '' : 's'} retrying — a Supervisor can unlock Kiosk to inspect.`
+                  : `${outboxSum.failedCount} item${outboxSum.failedCount === 1 ? '' : 's'} retrying after an error — tap Queue Details to inspect or retry.`)
               : (onlineNow ? 'Connection detected — tap Sync Now to upload immediately.' : 'Stored safely in device storage. Auto-syncs when Wi-Fi or hotspot reconnects.')}
           </div>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
+          ${kioskLocked ? '' : `
           <button type="button" data-tk-act="open-sync-queue"
             class="h-8 px-3 rounded-xl bg-slate-900/80 hover:bg-slate-800 border border-slate-600 text-slate-100 font-bold text-[11px] transition">
             Queue Details
-          </button>
+          </button>`}
           <button type="button" data-tk-act="sync-now"
             class="h-8 px-3.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-[11px] transition">
             Sync Now
@@ -2263,6 +2267,10 @@
   }
 
   function openSyncQueueModal() {
+    if (E()?.state?.kioskLocked) {
+      toast('Unlock Kiosk Mode to inspect or modify the sync queue.', true);
+      return;
+    }
     const outbox = Array.isArray(E()?.state?.outbox) ? E().state.outbox : [];
     const r = roleInfo();
     const bodyHtml = outbox.length === 0
@@ -2329,6 +2337,11 @@
     }
     document.querySelectorAll('[data-tk-queue-dismiss]').forEach((b) => {
       b.onclick = async () => {
+        if (E()?.state?.kioskLocked) {
+          toast('Unlock Kiosk Mode to remove queued items.', true);
+          closeModal();
+          return;
+        }
         const opId = b.getAttribute('data-tk-queue-dismiss');
         if (!confirm('Remove this stuck queued item from this device? Only remove if it is permanently failing and no longer needed.')) return;
         await E().dismissOutboxOp(opId);
@@ -4597,6 +4610,10 @@
     }
 
     if (act === 'open-sync-queue') {
+      if (E()?.state?.kioskLocked) {
+        toast('Unlock Kiosk Mode to inspect or modify the sync queue.', true);
+        return;
+      }
       openSyncQueueModal();
       return;
     }
