@@ -357,7 +357,8 @@
 
     try {
       const validation = await validateTokenWithServer(token);
-      if (loggedOutManually) return;
+      const currentToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      if (loggedOutManually || currentToken !== token) return;
 
       if (validation.status === 'valid') {
         needsOnlineRevalidation = false;

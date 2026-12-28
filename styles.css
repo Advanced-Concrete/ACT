@@ -758,7 +758,7 @@ html.act-light .bp-m-label.bg-slate-900\/90 {
     gap: 4px !important;
   }
 
-  #bpMeasureDock:not(.is-collapsed) {
+  #bpMeasureDock:not(.is-collapsed):not(.hidden) {
     left: 8px !important;
     right: 8px !important;
     bottom: 6px !important;
@@ -774,10 +774,10 @@ html.act-light .bp-m-label.bg-slate-900\/90 {
     overflow-x: auto !important;
     scrollbar-width: none;
   }
-  #bpMeasureDock:not(.is-collapsed)::-webkit-scrollbar { display: none; }
-  #bpMeasureDock:not(.is-collapsed) > * { margin-top: 0 !important; }
-  #bpMeasureDock:not(.is-collapsed) .bp-mdock-header,
-  #bpMeasureDock:not(.is-collapsed) .bp-mdock-tools { display: contents !important; }
+  #bpMeasureDock:not(.is-collapsed):not(.hidden)::-webkit-scrollbar { display: none; }
+  #bpMeasureDock:not(.is-collapsed):not(.hidden) > * { margin-top: 0 !important; }
+  #bpMeasureDock:not(.is-collapsed):not(.hidden) .bp-mdock-header,
+  #bpMeasureDock:not(.is-collapsed):not(.hidden) .bp-mdock-tools { display: contents !important; }
   #bpMeasureDock:not(.is-collapsed) .bp-mdock-scale-info,
   #bpMeasureDock:not(.is-collapsed) .bp-mdock-note,
   #bpMeasureDock:not(.is-collapsed) .bp-mdock-eyebrow,

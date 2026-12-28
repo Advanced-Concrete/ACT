@@ -14,7 +14,7 @@
 //   - Cross-origin (Supabase, Dropbox, Gemini): Passed straight through
 // =========================================================================
 
-const APP_VERSION = '2026.12.28-1';
+const APP_VERSION = '2026.12.28-2';
 const VENDOR_CACHE = 'act-vendor-v1';
 const SHELL_CACHE = `act-shell-${APP_VERSION}`;
 const ACTIVE_CACHES = [VENDOR_CACHE, SHELL_CACHE];
@@ -68,12 +68,25 @@ function resolveScopeUrls(paths) {
   return paths.map((p) => new URL(p, scope).href);
 }
 
+async function safeOpenCache(name) {
+  try {
+    return await caches.open(name);
+  } catch (_) {
+    return null;
+  }
+}
+
 // Run async tasks with bounded concurrency so weak LTE / budget phones don't stall on 27 simultaneous connections
 async function runInBatches(items, batchSize, workerFn) {
   for (let i = 0; i < items.length; i += batchSize) {
     const chunk = items.slice(i, i + batchSize);
     await Promise.all(chunk.map(workerFn));
   }
+}
+
+function htmlMatchesAppVersion(htmlText) {
+  if (typeof htmlText !== 'string') return false;
+  return htmlText.includes(`?v=${APP_VERSION}`);
 }
 
 // Strict vendor precache: skips already-cached pinned libs, fails install if a missing required vendor lib cannot be downloaded
@@ -90,21 +103,38 @@ async function precacheMissingVendorFiles(cacheName, urls) {
   });
 }
 
-// Strict atomic shell precache: aborts install if any core file fails so old offline cache is never wiped
+// Strict atomic shell precache: aborts install (and cleans up partial cache) if any core file fails
+// or if GitHub Pages CDN serves stale HTML not matching APP_VERSION
 async function atomicPrecacheShell(cacheName, urls) {
+  const scope = self.registration.scope || self.location.href;
+  const htmlTargets = new Set([
+    new URL('', scope).href,
+    new URL('index.html', scope).href
+  ]);
   const cache = await caches.open(cacheName);
-  await runInBatches(urls, 4, async (url) => {
-    const res = await fetch(url, { cache: 'no-cache' });
-    if (!res || res.status !== 200) {
-      throw new Error(`Failed to precache ${url} (HTTP ${res ? res.status : 'network'})`);
-    }
-    await cache.put(url, res.clone());
-  });
-}
-
-function htmlMatchesAppVersion(htmlText) {
-  if (typeof htmlText !== 'string') return false;
-  return htmlText.includes(`?v=${APP_VERSION}`);
+  try {
+    await runInBatches(urls, 4, async (url) => {
+      const res = await fetch(url, { cache: 'no-cache' });
+      if (!res || res.status !== 200) {
+        throw new Error(`Failed to precache ${url} (HTTP ${res ? res.status : 'network'})`);
+      }
+      if (htmlTargets.has(url)) {
+        const htmlText = await res.text();
+        if (!htmlMatchesAppVersion(htmlText)) {
+          throw new Error(`Stale HTML from CDN for ${url} (expected ?v=${APP_VERSION}); aborting SW install.`);
+        }
+        // Reconstruct a clean non-redirected HTML response (Safari rejects redirected navigation responses from SW)
+        const cleanHeaders = new Headers(res.headers);
+        cleanHeaders.set('Content-Type', 'text/html; charset=utf-8');
+        await cache.put(url, new Response(htmlText, { status: 200, statusText: 'OK', headers: cleanHeaders }));
+        return;
+      }
+      await cache.put(url, res.clone());
+    });
+  } catch (err) {
+    await caches.delete(cacheName).catch(() => {});
+    throw err;
+  }
 }
 
 self.addEventListener('install', (event) => {
@@ -133,7 +163,11 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'SKIP_WAITING') {
-    self.skipWaiting();
+    if (typeof event.waitUntil === 'function') {
+      event.waitUntil(self.skipWaiting());
+    } else {
+      self.skipWaiting();
+    }
   }
 });
 
@@ -159,13 +193,16 @@ self.addEventListener('fetch', (event) => {
   // 1. Pinned /vendor/ libraries: Cache-First with safe offline fallback (including lazy-loaded HEIC decoders)
   if (url.pathname.startsWith(vendorPrefix)) {
     event.respondWith(
-      caches.open(VENDOR_CACHE).then(async (cache) => {
-        const cached = await cache.match(req, { ignoreSearch: true });
-        if (cached) return cached;
+      (async () => {
+        const cache = await safeOpenCache(VENDOR_CACHE);
+        if (cache) {
+          const cached = await cache.match(req, { ignoreSearch: true }).catch(() => null);
+          if (cached) return cached;
+        }
 
         try {
           const netRes = await fetch(req);
-          if (netRes && netRes.status === 200) {
+          if (cache && netRes && netRes.status === 200) {
             cache.put(req, netRes.clone()).catch(() => {});
           }
           return netRes;
@@ -176,7 +213,7 @@ self.addEventListener('fetch', (event) => {
             headers: { 'Content-Type': 'text/plain; charset=utf-8' }
           });
         }
-      })
+      })()
     );
     return;
   }
@@ -193,19 +230,22 @@ self.addEventListener('fetch', (event) => {
 
   if (isVersionedAsset || isStaticAsset) {
     event.respondWith(
-      caches.open(SHELL_CACHE).then(async (cache) => {
-        const cached = await cache.match(req);
-        if (cached) return cached;
+      (async () => {
+        const cache = await safeOpenCache(SHELL_CACHE);
+        if (cache) {
+          const cached = await cache.match(req).catch(() => null);
+          if (cached) return cached;
+        }
 
         try {
           const netRes = await fetch(req);
-          if (netRes && netRes.status === 200 && netRes.type === 'basic') {
+          if (cache && netRes && netRes.status === 200 && netRes.type === 'basic') {
             cache.put(req, netRes.clone()).catch(() => {});
           }
           return netRes;
         } catch (_) {
-          if (isStaticAsset) {
-            const loose = await cache.match(req, { ignoreSearch: true });
+          if (cache && isStaticAsset) {
+            const loose = await cache.match(req, { ignoreSearch: true }).catch(() => null);
             if (loose) return loose;
           }
           return new Response('Offline — resource not cached yet.', {
@@ -214,7 +254,7 @@ self.addEventListener('fetch', (event) => {
             headers: { 'Content-Type': 'text/plain; charset=utf-8' }
           });
         }
-      })
+      })()
     );
     return;
   }
@@ -228,15 +268,16 @@ self.addEventListener('fetch', (event) => {
   if (isNavOrHtml) {
     event.respondWith(
       (async () => {
-        const cache = await caches.open(SHELL_CACHE);
-        const cachedHtml =
-          (await cache.match(new URL('index.html', scopeUrl).href)) ||
-          (await cache.match(new URL('', scopeUrl).href));
+        const cache = await safeOpenCache(SHELL_CACHE);
+        if (cache) {
+          const cachedHtml =
+            (await cache.match(new URL('index.html', scopeUrl).href).catch(() => null)) ||
+            (await cache.match(new URL('', scopeUrl).href).catch(() => null));
 
-        // Serve exact version-matched cached shell immediately so all ?v=APP_VERSION scripts load atomically.
-        // The page's sw.js update check detects new releases in the background and upgrades cleanly.
-        if (cachedHtml) {
-          return cachedHtml;
+          // Serve exact version-matched cached shell immediately so all ?v=APP_VERSION scripts load atomically.
+          if (cachedHtml) {
+            return cachedHtml;
+          }
         }
 
         const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -246,10 +287,17 @@ self.addEventListener('fetch', (event) => {
           if (controller) fetchOpts.signal = controller.signal;
           const netRes = await fetch(req, fetchOpts);
           if (timer) clearTimeout(timer);
-          if (netRes && netRes.status === 200 && netRes.type === 'basic') {
+          if (cache && netRes && netRes.status === 200 && netRes.type === 'basic') {
             const text = await netRes.clone().text();
             if (htmlMatchesAppVersion(text)) {
-              cache.put(new URL('index.html', scopeUrl).href, netRes.clone()).catch(() => {});
+              const cleanHeaders = new Headers(netRes.headers);
+              cleanHeaders.set('Content-Type', 'text/html; charset=utf-8');
+              cache
+                .put(
+                  new URL('index.html', scopeUrl).href,
+                  new Response(text, { status: 200, statusText: 'OK', headers: cleanHeaders })
+                )
+                .catch(() => {});
             }
           }
           return netRes;
@@ -278,21 +326,22 @@ self.addEventListener('fetch', (event) => {
         if (timer) clearTimeout(timer);
         if (!isMismatchedVersionAsset && netRes && netRes.status === 200 && netRes.type === 'basic') {
           const copy = netRes.clone();
-          caches
-            .open(SHELL_CACHE)
-            .then((cache) => cache.put(req, copy))
+          safeOpenCache(SHELL_CACHE)
+            .then((cache) => (cache ? cache.put(req, copy) : null))
             .catch(() => {});
         }
         return netRes;
       } catch (_) {
         if (timer) clearTimeout(timer);
-        const cache = await caches.open(SHELL_CACHE);
-        const exact = await cache.match(req);
-        if (exact) return exact;
+        const cache = await safeOpenCache(SHELL_CACHE);
+        if (cache) {
+          const exact = await cache.match(req).catch(() => null);
+          if (exact) return exact;
 
-        if (!isMismatchedVersionAsset) {
-          const loose = await cache.match(req, { ignoreSearch: true });
-          if (loose) return loose;
+          if (!isMismatchedVersionAsset) {
+            const loose = await cache.match(req, { ignoreSearch: true }).catch(() => null);
+            if (loose) return loose;
+          }
         }
 
         return new Response('Offline — resource not cached yet.', {

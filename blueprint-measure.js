@@ -1886,11 +1886,16 @@
     return mState.shapes.find((sh) => sh.id === mState.activeShapeId) || null;
   }
 
-  function startWindowVertexDrag(pointerId, meta, startClientX, startClientY, origX, origY) {
+  function startWindowVertexDrag(pointerId, meta, startClientX, startClientY, origX, origY, handleEl = null) {
     if (mState.draggingHandle && typeof mState.draggingHandle.cleanup === 'function') {
       mState.draggingHandle.cleanup();
     }
     const cur = getViewerState();
+    const viewport = document.getElementById('bpCanvasViewport');
+    if (viewport && typeof viewport.setPointerCapture === 'function') {
+      try { viewport.setPointerCapture(pointerId); } catch {}
+    }
+
     const drag = {
       pointerId,
       meta,
@@ -1901,8 +1906,25 @@
       zoom: cur?.zoom || 1,
       stageW: cur?.stageW || 1,
       stageH: cur?.stageH || 1,
+      handleEl,
+      viewport,
+      rafId: 0,
       moved: false,
       cleanup: null
+    };
+
+    const scheduleDragRedraw = () => {
+      if (drag.rafId) return;
+      const run = () => {
+        drag.rafId = 0;
+        if (mState.draggingHandle !== drag) return;
+        renderOverlayGraphics({ dragPreserveHandles: true });
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        drag.rafId = requestAnimationFrame(run);
+      } else {
+        run();
+      }
     };
 
     const onMove = (ev) => {
@@ -1914,6 +1936,7 @@
       if (!drag.moved) {
         if (Math.hypot(dxScreen, dyScreen) <= 6) return;
         drag.moved = true;
+        if (drag.handleEl) drag.handleEl.classList.add('is-dragging');
       }
 
       const nextX = Math.max(0, Math.min(1, drag.origX + dxScreen / (drag.zoom * drag.stageW)));
@@ -1929,9 +1952,13 @@
           shape.points[drag.meta.idx] = { x: nextX, y: nextY };
         }
       }
-      renderOverlayGraphics();
-      renderTopTotalsDropdown();
-      renderDock();
+
+      // Move the existing handle DOM node in place so touch pointer capture never breaks
+      if (drag.handleEl) {
+        drag.handleEl.style.left = `${(nextX * 100).toFixed(4)}%`;
+        drag.handleEl.style.top = `${(nextY * 100).toFixed(4)}%`;
+      }
+      scheduleDragRedraw();
     };
 
     const finishDrag = (ev) => {
@@ -1948,9 +1975,23 @@
         }
       }
       renderOverlayGraphics();
+      renderTopTotalsDropdown();
+      renderDock();
     };
 
     const cleanup = () => {
+      if (drag.rafId && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(drag.rafId);
+        drag.rafId = 0;
+      }
+      if (drag.handleEl) drag.handleEl.classList.remove('is-dragging');
+      if (drag.viewport && typeof drag.viewport.releasePointerCapture === 'function') {
+        try {
+          if (!drag.viewport.hasPointerCapture || drag.viewport.hasPointerCapture(drag.pointerId)) {
+            drag.viewport.releasePointerCapture(drag.pointerId);
+          }
+        } catch {}
+      }
       window.removeEventListener('pointermove', onMove, true);
       window.removeEventListener('pointerup', finishDrag, true);
       window.removeEventListener('pointercancel', finishDrag, true);
@@ -1965,7 +2006,7 @@
     window.addEventListener('blur', finishDrag);
   }
 
-  function renderOverlayGraphics() {
+  function renderOverlayGraphics(opts = {}) {
     const s = getViewerState();
     const layer = ensureStageLayer();
     const svg = document.getElementById('bpMeasureSvg');
@@ -1978,12 +2019,17 @@
       return;
     }
 
+    const preserveHandles = Boolean(opts && opts.dragPreserveHandles);
     updateZoomScaleVar(s.zoom);
     const W = s.stageW || 1000;
     const H = s.stageH || 1000;
     svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
     svg.innerHTML = '';
-    htmlLayer.innerHTML = '';
+    if (preserveHandles) {
+      htmlLayer.querySelectorAll('.bp-m-label').forEach((n) => n.remove());
+    } else {
+      htmlLayer.innerHTML = '';
+    }
 
     const hasSelection = Boolean(
       mState.selectedShapeId && mState.shapes.some((sh) => sh.id === mState.selectedShapeId)
@@ -2006,6 +2052,7 @@
     };
 
     const addHandle = (nx, ny, dotBg, meta) => {
+      if (preserveHandles) return;
       const h = document.createElement('div');
       const classes = ['bp-m-handle'];
       if (meta.isCloseTarget) classes.push('is-close-target');
@@ -2047,7 +2094,7 @@
       h.addEventListener('pointerdown', (e) => {
         e.stopPropagation();
         e.preventDefault();
-        startWindowVertexDrag(e.pointerId, meta, e.clientX, e.clientY, nx, ny);
+        startWindowVertexDrag(e.pointerId, meta, e.clientX, e.clientY, nx, ny, h);
       });
 
       htmlLayer.appendChild(h);

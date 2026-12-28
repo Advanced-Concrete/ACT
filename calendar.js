@@ -398,6 +398,7 @@
     }
   }
 
+  const CLIENT_CACHE_TTL_MS = 5 * 60 * 1000; // 5-minute client-side cache TTL
   let fetchSerial = 0;
 
   async function fetchEventsForCurrentMonth(force = false) {
@@ -405,7 +406,11 @@
 
     const userKey = getUserKey();
     const rangeKey = `${userKey}::${calState.cursorYear}-${pad2(calState.cursorMonth + 1)}`;
-    if (!force && calState.loadedRangeKey === rangeKey && calState.calendars.length > 0) {
+    const syncedMs = calState.syncedAt ? Date.parse(calState.syncedAt) : 0;
+    const isCacheFresh = Number.isFinite(syncedMs) && (Date.now() - syncedMs) < CLIENT_CACHE_TTL_MS;
+    if (!force && calState.loadedRangeKey === rangeKey && calState.calendars.length > 0 && isCacheFresh) {
+      fetchSerial += 1;
+      calState.loading = false;
       renderCalendarBody();
       return;
     }
@@ -414,6 +419,8 @@
     const endDt = new Date(calState.cursorYear, calState.cursorMonth + 2, 0, 23, 59, 59);
 
     if (!isAppOnline()) {
+      fetchSerial += 1;
+      calState.loading = false;
       hydrateFromCache();
       calState.errorMsg = '';
       calState.warnings = [];
@@ -431,7 +438,9 @@
       const res = await invokeCalendarProxy({
         mode: 'fetch_events',
         range_start: startDt.toISOString(),
-        range_end: endDt.toISOString()
+        range_end: endDt.toISOString(),
+        force_refresh: Boolean(force),
+        forceRefresh: Boolean(force)
       });
       if (mySerial !== fetchSerial || getUserKey() !== userKey) return;
 
@@ -453,11 +462,11 @@
         syncedAt: calState.syncedAt
       });
     } catch (err) {
-      if (mySerial !== fetchSerial) return;
+      if (mySerial !== fetchSerial || getUserKey() !== userKey) return;
       hydrateFromCache();
       calState.errorMsg = err.message || 'Could not load company calendars.';
     } finally {
-      if (mySerial === fetchSerial) {
+      if (mySerial === fetchSerial && getUserKey() === userKey) {
         calState.loading = false;
         renderCalendarBody();
       }
@@ -851,7 +860,8 @@
     }
     const usedCells = cells[35].getMonth() !== month ? cells.slice(0, 35) : cells;
     const weekRows = usedCells.length / 7;
-    const maxVisibleEvents = weekRows === 5 ? 5 : 4;
+    const isMobileViewport = typeof window !== 'undefined' && window.innerWidth < 640;
+    const maxVisibleEvents = isMobileViewport ? 2 : (weekRows === 5 ? 5 : 4);
 
     // Pre-index visible events once across the 35-42 grid cells instead of rescanning per cell
     const cellBounds = usedCells.map((d) => ({
@@ -1697,17 +1707,30 @@
     const prevLogout = window.logoutUser;
     if (typeof prevLogout === 'function') {
       window.logoutUser = function () {
-        closeCalendarView();
-        calState.activeUserKey = '';
-        calState.loadedRangeKey = '';
-        calState.crewHasAccess = false;
-        calState.calendars = [];
-        calState.events = [];
-        calState.adminFeeds = [];
-        calState.adminEmployees = [];
-        calState.editingFeedId = null;
-        closeCalendarView();
-        return prevLogout.apply(this, arguments);
+        const res = prevLogout.apply(this, arguments);
+        const stillSignedIn = Boolean(
+          typeof window.getActSessionToken === 'function' && window.getActSessionToken()
+        );
+        if (!stillSignedIn) {
+          fetchSerial += 1;
+          closeCalendarView();
+          calState.activeUserKey = '';
+          calState.loadedRangeKey = '';
+          calState.crewHasAccess = false;
+          calState.checkingAccessKey = '';
+          calState.hiddenCalendarIds.clear();
+          calState.calendars = [];
+          calState.events = [];
+          calState.warnings = [];
+          calState.errorMsg = '';
+          calState.adminFeeds = [];
+          calState.adminEmployees = [];
+          calState.editingFeedId = null;
+          calState.syncedAt = null;
+          calState.loading = false;
+          ensureMenuButton();
+        }
+        return res;
       };
     }
 
@@ -1749,11 +1772,32 @@
     boot();
   }
 
+  window.addEventListener('act:login', () => {
+    try {
+      syncUserContextAndVisibility();
+      refreshCrewAccessForActiveUser();
+    } catch (_) {}
+  });
+
+  window.addEventListener('online', () => {
+    try {
+      if (typeof window.getActSessionToken === 'function' && window.getActSessionToken()) {
+        refreshCrewAccessForActiveUser();
+      }
+    } catch (_) {}
+  });
+
   window.addEventListener('act:logout', () => {
     try {
+      fetchSerial += 1;
+      calState.activeUserKey = '';
+      calState.crewHasAccess = false;
+      calState.checkingAccessKey = '';
+      calState.hiddenCalendarIds.clear();
       calState.calendars = [];
       calState.events = [];
       calState.warnings = [];
+      calState.errorMsg = '';
       calState.adminFeeds = [];
       calState.adminEmployees = [];
       calState.editingFeedId = null;
@@ -1761,6 +1805,7 @@
       calState.loadedRangeKey = '';
       calState.loading = false;
       closeCalendarView();
+      ensureMenuButton();
     } catch (_) {}
   });
 })();

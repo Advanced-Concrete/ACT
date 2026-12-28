@@ -52,12 +52,15 @@
       if (typeof escCoreJsArg === 'function') return escCoreJsArg(str);
       return String(str ?? '')
         .replace(/\\/g, '\\\\')
-        .replace(/'/g, "\\'")
-        .replace(/"/g, '&quot;')
+        .replace(/&/g, '\\x26')
+        .replace(/'/g, '\\x27')
+        .replace(/"/g, '\\x22')
         .replace(/</g, '\\x3c')
         .replace(/>/g, '\\x3e')
         .replace(/\r/g, '\\r')
-        .replace(/\n/g, '\\n');
+        .replace(/\n/g, '\\n')
+        .replace(/\u2028/g, '\\u2028')
+        .replace(/\u2029/g, '\\u2029');
     }
 
     function getJobPmName(job) {
@@ -269,6 +272,7 @@
     };
 
     let _pmPortalLoadPromise = null;
+    let _pmLoadSeq = 0;
 
     async function loadPmPortalData(opts = {}) {
       const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
@@ -279,7 +283,14 @@
       const wantAllHistory = Boolean(opts.loadAllHistory || pmLoadedAllJobTimeHistory);
       if (_pmPortalLoadPromise && !opts.loadAllHistory) return _pmPortalLoadPromise;
 
-      _pmPortalLoadPromise = (async () => {
+      const reqSeq = ++_pmLoadSeq;
+      const reqEpoch = Number(window._actAuthEpoch) || 0;
+      const isStaleLoad = () => {
+        const liveToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+        return reqSeq !== _pmLoadSeq || (Number(window._actAuthEpoch) || 0) !== reqEpoch || liveToken !== token;
+      };
+
+      const runPromise = (async () => {
         try {
           const cached = localStorage.getItem('fieldops_job_time_entries');
           if (cached && (!Array.isArray(jobTimeEntries) || jobTimeEntries.length === 0)) {
@@ -316,6 +327,8 @@
                     : supabaseClient.from('job_time_entries').select('*').gte('work_date', cutoffYmd).order('work_date', { ascending: false }))
             ]);
 
+            if (isStaleLoad()) return;
+
             if (!jobsRes.error && Array.isArray(jobsRes.data)) {
               state.jobs = jobsRes.data;
               if (!Array.isArray(state.allJobs) || state.allJobs.length === 0) {
@@ -341,11 +354,15 @@
           } catch (e) {}
         }
 
+        if (isStaleLoad()) return;
         refreshRoleUiVisibility();
       })().finally(() => {
-        _pmPortalLoadPromise = null;
+        if (_pmPortalLoadPromise === runPromise) {
+          _pmPortalLoadPromise = null;
+        }
       });
-      return _pmPortalLoadPromise;
+      _pmPortalLoadPromise = runPromise;
+      return runPromise;
     }
 
     window.loadAllPmJobTimeHistory = async function loadAllPmJobTimeHistory() {
@@ -503,8 +520,8 @@
       // Admins use Admin Pages -> Credit Card Receipts -> Statement Reconciler + My Personal Card
       const showReceiptsFeatureBtn = !isAdmin && hasCard;
 
-      if (isAdmin && typeof currentRole !== 'undefined' && currentRole === 'crew') {
-        currentRole = 'admin';
+      if (typeof currentRole !== 'undefined' && currentRole !== effRole) {
+        currentRole = effRole;
       }
 
       syncPmHubAdminControls();
@@ -798,8 +815,8 @@
                     ${(!pmDisplay || !j.pm_email) ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 shrink-0">Needs PM/Email</span>` : `<span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 shrink-0">✓ Assigned</span>`}
                   </div>
                   <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                    <input type="text" list="pmRosterList" id="editJobPmName_${j.id}" value="${escPmHtml(pmDisplay)}" placeholder="PM Full Name" class="h-8 bg-slate-900 border border-slate-700 rounded-md px-2.5 text-white font-semibold" />
-                    <input type="email" id="editJobPmEmail_${j.id}" value="${escPmHtml(j.pm_email || '')}" placeholder="PM Email Address" class="h-8 bg-slate-900 border border-slate-700 rounded-md px-2.5 text-white font-mono text-[11px]" />
+                    <input type="text" list="pmRosterList" id="editJobPmName_${escPmHtml(j.id)}" value="${escPmHtml(pmDisplay)}" placeholder="PM Full Name" class="h-8 bg-slate-900 border border-slate-700 rounded-md px-2.5 text-white font-semibold" />
+                    <input type="email" id="editJobPmEmail_${escPmHtml(j.id)}" value="${escPmHtml(j.pm_email || '')}" placeholder="PM Email Address" class="h-8 bg-slate-900 border border-slate-700 rounded-md px-2.5 text-white font-mono text-[11px]" />
                   </div>
                 </div>
               `;
@@ -1093,7 +1110,13 @@
     function renderPmPortalContent() {
       ensureCleanPmPortalLayout();
       stripPayrollUiFromPmHub();
-      const selectedPm = document.getElementById('pmPortalSelectedPm')?.value || 'ALL';
+      const effRole = getActiveUserEffectiveRole();
+      const loggedInEmp = (state.employees || []).find(e => e.id === activeCrewEmployeeId);
+      let selectedPm = document.getElementById('pmPortalSelectedPm')?.value || 'ALL';
+      if (effRole === 'pm' && loggedInEmp) {
+        const myAssignedJob = (state.jobs || []).find(j => jobMatchesEmployeePm(j, loggedInEmp));
+        selectedPm = (myAssignedJob ? getJobPmName(myAssignedJob) : (loggedInEmp.full_name || '')).trim() || '__NONE__';
+      }
       const selectedJob = document.getElementById('pmPortalSelectedJob')?.value || 'ALL';
 
       const pmJobs = (state.jobs || []).filter(j => {
@@ -1266,43 +1289,108 @@
       }
     }
 
+    const _pmTimeEntryInFlight = new Set();
+
     async function toggleApproveTimeEntry(id) {
+      if (_pmTimeEntryInFlight.has(id)) return;
       const item = jobTimeEntries.find(t => t.id === id);
       if (!item) return;
-      item.approved_by_pm = !item.approved_by_pm;
-      persistJobTimeEntriesCache();
-      if (supabaseClient && isOnline) {
-        try {
-          const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
-          await supabaseClient.rpc('act_update_job_time_entry', {
-            p_session_token: token,
-            p_id: id,
-            p_patch: { approved_by_pm: item.approved_by_pm }
-          });
-        } catch (e) {}
+      if (!supabaseClient || !isOnline) {
+        if (typeof showSimpleToast === 'function') showSimpleToast('Internet connection required to approve time entries.', true);
+        return;
       }
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      if (!token) {
+        if (typeof showSimpleToast === 'function') showSimpleToast('Session expired. Please sign in again.', true);
+        return;
+      }
+
+      const prevApproved = Boolean(item.approved_by_pm);
+      const nextApproved = !prevApproved;
+      _pmTimeEntryInFlight.add(id);
+      item.approved_by_pm = nextApproved;
+      persistJobTimeEntriesCache();
       renderPmPortalContent();
+
+      try {
+        const { data, error } = await supabaseClient.rpc('act_update_job_time_entry', {
+          p_session_token: token,
+          p_id: id,
+          p_patch: { approved_by_pm: nextApproved }
+        });
+        if (error || !data || data.ok === false) {
+          item.approved_by_pm = prevApproved;
+          persistJobTimeEntriesCache();
+          renderPmPortalContent();
+          const msg = error?.message || data?.error || 'Could not update approval status.';
+          if (typeof showSimpleToast === 'function') showSimpleToast(msg, true);
+        }
+      } catch (e) {
+        item.approved_by_pm = prevApproved;
+        persistJobTimeEntriesCache();
+        renderPmPortalContent();
+        if (typeof showSimpleToast === 'function') {
+          showSimpleToast(e?.message || 'Network error updating approval status.', true);
+        }
+      } finally {
+        _pmTimeEntryInFlight.delete(id);
+      }
     }
 
     async function deleteTimeEntry(id) {
-      const target = jobTimeEntries.find(t => t.id === id);
-      if (!target) return;
+      if (_pmTimeEntryInFlight.has(id)) return;
+      const targetIdx = jobTimeEntries.findIndex(t => t.id === id);
+      if (targetIdx === -1) return;
+      const target = jobTimeEntries[targetIdx];
+      if (!supabaseClient || !isOnline) {
+        if (typeof showSimpleToast === 'function') showSimpleToast('Internet connection required to delete time entries.', true);
+        return;
+      }
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      if (!token) {
+        if (typeof showSimpleToast === 'function') showSimpleToast('Session expired. Please sign in again.', true);
+        return;
+      }
+
       const label = `${target.employee_name || 'Crew'} (${Number(target.hours || 0).toFixed(2)} hrs — ${target.job_name || 'Job'})`;
       if (!confirm(`Delete time entry for ${label}? This cannot be undone.`)) return;
 
+      _pmTimeEntryInFlight.add(id);
       jobTimeEntries = jobTimeEntries.filter(t => t.id !== id);
       persistJobTimeEntriesCache();
-      if (supabaseClient && isOnline) {
-        try {
-          const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
-          await supabaseClient.rpc('act_delete_job_time_entry', { p_session_token: token, p_id: id });
-        } catch (e) {}
-      }
       renderPmPortalContent();
-      showSimpleToast('Time Entry Removed', true);
+
+      try {
+        const { data, error } = await supabaseClient.rpc('act_delete_job_time_entry', { p_session_token: token, p_id: id });
+        if (error || !data || data.ok === false) {
+          if (!jobTimeEntries.some(t => t.id === target.id)) {
+            jobTimeEntries.splice(Math.min(targetIdx, jobTimeEntries.length), 0, target);
+          }
+          persistJobTimeEntriesCache();
+          renderPmPortalContent();
+          const msg = error?.message || data?.error || 'Could not delete time entry.';
+          if (typeof showSimpleToast === 'function') showSimpleToast(msg, true);
+          return;
+        }
+        if (typeof showSimpleToast === 'function') showSimpleToast('Time Entry Removed', false);
+      } catch (e) {
+        if (!jobTimeEntries.some(t => t.id === target.id)) {
+          jobTimeEntries.splice(Math.min(targetIdx, jobTimeEntries.length), 0, target);
+        }
+        persistJobTimeEntriesCache();
+        renderPmPortalContent();
+        if (typeof showSimpleToast === 'function') {
+          showSimpleToast(e?.message || 'Network error deleting time entry.', true);
+        }
+      } finally {
+        _pmTimeEntryInFlight.delete(id);
+      }
     }
 
 window.addEventListener('act:logout', () => {
+  _pmLoadSeq += 1;
+  _pmPortalLoadPromise = null;
+  _pmTimeEntryInFlight.clear();
   jobTimeEntries = [];
   pmLoadedAllJobTimeHistory = false;
   pmLoadingAllJobTimeHistory = false;

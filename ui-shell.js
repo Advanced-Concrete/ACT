@@ -882,15 +882,8 @@
   function isOnJobsAndCostCodesScreen(el) {
     const adminView = document.getElementById('viewAdmin');
     if (!adminView || adminView.classList.contains('hidden')) return false;
-    if (!adminView.contains(el)) return false;
-
-    const pageTitle = (document.getElementById('topBarPageTitle')?.textContent || '').toLowerCase();
-    if (pageTitle.includes('job') || pageTitle.includes('cost code')) return true;
-
-    const headings = Array.from(adminView.querySelectorAll('h1, h2, h3')).map((h) =>
-      (h.textContent || '').toLowerCase()
-    );
-    return headings.some((t) => t.includes('jobs & cost codes') || t.includes('job names'));
+    const jobsPage = document.getElementById('adminPage_jobs');
+    return Boolean(jobsPage && !jobsPage.classList.contains('hidden') && jobsPage.contains(el));
   }
 
   function inferEntityType(el, onclickRaw) {
@@ -2053,7 +2046,7 @@
     sel.value = hasVal ? currentVal : 'admin:reconcile';
   }
 
-  function setMenuEditMode(enabled) {
+  function setMenuEditMode(enabled, opts = {}) {
     const container = getFeaturesContainer();
     if (!container) return;
 
@@ -2094,7 +2087,7 @@
       ensureFeatureEditDecorations();
       if (isAdmin) populateAdminLandingSelect();
       updateFeatureLandingBadges();
-    } else if (wasEditing && getActiveEmployeeId()) {
+    } else if (wasEditing && !opts.skipSave && getActiveEmployeeId()) {
       saveUserNavPrefs({ featureOrder: captureCurrentFeatureOrder() });
       updateFeatureLandingBadges();
     }
@@ -2267,7 +2260,7 @@
       }
       if (getEffectiveRole() === 'admin') populateAdminLandingSelect();
       updateFeatureLandingBadges();
-      setMenuEditMode(false);
+      setMenuEditMode(false, { skipSave: true });
       if (typeof showSimpleToast === 'function') showSimpleToast('Menu order reset to default', false);
     });
 
@@ -3140,15 +3133,21 @@
     if (typeof prevLogout === 'function') {
       window.logoutUser = function () {
         closeTopBarPopover();
-        if (navPrefsState.editMode) setMenuEditMode(false);
-        hideAllMandatoryReceiptAlerts();
-        missingAlertState.sessionAckKeys.clear();
-        nav.activeUserKey = '';
-        nav.viewStack = [];
-        nav.homeSnapshot = null;
         const res = prevLogout.apply(this, arguments);
-        syncLoginScreenInputsEnabled();
-        setTimeout(renderTopBarUserChip, 50);
+        const stillSignedIn = Boolean(
+          typeof window.getActSessionToken === 'function' && window.getActSessionToken()
+        );
+        if (!stillSignedIn) {
+          if (navPrefsState.editMode) setMenuEditMode(false, { skipSave: true });
+          finishDoubleConfirmModal(false);
+          hideAllMandatoryReceiptAlerts();
+          missingAlertState.sessionAckKeys.clear();
+          nav.activeUserKey = '';
+          nav.viewStack = [];
+          nav.homeSnapshot = null;
+          syncLoginScreenInputsEnabled();
+          setTimeout(renderTopBarUserChip, 50);
+        }
         return res;
       };
     }

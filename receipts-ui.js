@@ -921,8 +921,14 @@
           let requeued = 0;
           for (const { payload, targetLine } of payloadPairs) {
             if (!failedSet.size || (targetLine && failedSet.has(targetLine.id))) {
+              if (!payload.id) {
+                payload.id = `OFF_${Date.now()}_${requeued}_${Math.random().toString(36).slice(2, 7)}`;
+              }
               if (targetLine && targetLine.receipt_image && !/^data:/i.test(targetLine.receipt_image)) {
                 payload.receipt_image = targetLine.receipt_image;
+              }
+              if (targetLine && targetLine.id && !payload.target_statement_id) {
+                payload.target_statement_id = targetLine.id;
               }
               state.offlineQueue.unshift(payload);
               requeued++;
@@ -1934,9 +1940,7 @@
 
     function renderCrewView() {
       const maps = buildReceiptsLookupMaps();
-      const emp = (activeCrewEmployeeId ? maps.empById.get(activeCrewEmployeeId) : null)
-        || state.employees.find(e => e.active !== false)
-        || state.employees[0];
+      const emp = activeCrewEmployeeId ? (maps.empById.get(activeCrewEmployeeId) || null) : null;
       const card = emp ? state.cards.find(c => c.assigned_employee_id === emp.id) : null;
 
       if (emp?.id !== lastCrewViewEmpId) {

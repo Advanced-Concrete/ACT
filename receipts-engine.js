@@ -299,14 +299,24 @@
     let receiptsFlushInFlight = false;
     window.flushOfflineReceiptsQueue = async function flushOfflineReceiptsQueue(showToast = false) {
       if (receiptsFlushInFlight || !isOnline || !Array.isArray(state.offlineQueue) || state.offlineQueue.length === 0) return;
+      const activeToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      if (!activeToken) return;
+      const flushEpoch = Number(window._actAuthEpoch) || 0;
+
       receiptsFlushInFlight = true;
       const prevBulkInFlight = bulkOperationInFlight;
       bulkOperationInFlight = true;
       try {
         const pending = state.offlineQueue.slice();
+        pending.forEach((item, idx) => {
+          if (item && !item.id) {
+            item.id = `OFF_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`;
+          }
+        });
         const touched = [];
         const itemResults = [];
         for (const item of pending) {
+          if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) return;
           // Run Gemini OCR on offline-queued receipts that were captured without a connection
           const needsOcr =
             Boolean(item.receipt_image) &&
@@ -338,6 +348,8 @@
             }
           }
 
+          if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) return;
+
           let res = null;
           if (item.target_statement_id) {
             const target = state.statementLines.find(
@@ -354,20 +366,30 @@
         }
 
         const syncResult = await persistBatchStatementLines(touched, []);
+        if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) return;
+
         const failedSet = new Set(syncResult?.failedIds || []);
+        const batchFailedOverall = !syncResult || syncResult.ok === false;
         const remaining = [];
         for (const { item, targetLine, targetId } of itemResults) {
-          if (targetId && failedSet.has(targetId)) {
-            // Preserve uploaded Storage URL on queued item so retries never upload duplicate files
+          const itemFailed = !targetId || failedSet.has(targetId) || (batchFailedOverall && failedSet.size === 0);
+          if (itemFailed) {
+            // Preserve uploaded Storage URL & matched statement ID so retries never duplicate files or rows
             if (targetLine && targetLine.receipt_image && !/^data:/i.test(targetLine.receipt_image)) {
               item.receipt_image = targetLine.receipt_image;
+            }
+            if (targetLine && targetLine.id && !item.target_statement_id) {
+              item.target_statement_id = targetLine.id;
             }
             remaining.push(item);
           }
         }
 
         const pendingSet = new Set(pending);
-        const newlyAddedDuringSync = state.offlineQueue.filter(q => !pendingSet.has(q));
+        const processedIds = new Set(pending.map(p => p?.id).filter(Boolean));
+        const newlyAddedDuringSync = state.offlineQueue.filter(
+          q => !pendingSet.has(q) && !(q && q.id && processedIds.has(q.id))
+        );
         state.offlineQueue = [...newlyAddedDuringSync, ...remaining];
 
         if (typeof persistStateToIndexedDb === 'function') {
@@ -460,6 +482,7 @@
       if (typeof pendingSingleLineItems !== 'undefined' && pendingSingleLineItems && pendingSingleLineItems.size > 0) return;
       if (typeof pendingSingleLineItem !== 'undefined' && pendingSingleLineItem) return;
 
+      const reqEpoch = Number(window._actAuthEpoch) || 0;
       receiptsLivePullInFlight = true;
       try {
         const activeFilter = typeof window.buildActiveStatementLinesFilter === 'function'
@@ -475,6 +498,8 @@
               .select('*')
               .order('post_date', { ascending: false });
 
+        const liveToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+        if ((Number(window._actAuthEpoch) || 0) !== reqEpoch || liveToken !== activeToken) return;
         if (error || !Array.isArray(data)) return;
 
         const knownSet = getKnownCardSet(state.cards);
@@ -497,6 +522,8 @@
             db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
           } catch (e) {}
         }
+
+        if ((Number(window._actAuthEpoch) || 0) !== reqEpoch) return;
 
         const activeTag = document.activeElement?.tagName;
         const isTyping = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';

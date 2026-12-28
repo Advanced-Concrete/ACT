@@ -122,15 +122,26 @@
       }
     };
 
+    // Monotonic authentication epoch bumped on every login and logout so stale
+    // async fetches or IDB clears from a prior session can never overwrite active state
+    window._actAuthEpoch = window._actAuthEpoch || 0;
+    window.bumpActAuthEpoch = function bumpActAuthEpoch() {
+      window._actAuthEpoch = (Number(window._actAuthEpoch) || 0) + 1;
+      return window._actAuthEpoch;
+    };
+
     function escCoreJsArg(str) {
       return String(str ?? '')
         .replace(/\\/g, '\\\\')
-        .replace(/'/g, "\\'")
-        .replace(/"/g, '&quot;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
+        .replace(/&/g, '\\x26')
+        .replace(/'/g, '\\x27')
+        .replace(/"/g, '\\x22')
+        .replace(/</g, '\\x3c')
+        .replace(/>/g, '\\x3e')
         .replace(/\r/g, '\\r')
-        .replace(/\n/g, '\\n');
+        .replace(/\n/g, '\\n')
+        .replace(/\u2028/g, '\\u2028')
+        .replace(/\u2029/g, '\\u2029');
     }
 
     // Automatically attach x-fieldops-code to every Supabase client created by any module
@@ -259,6 +270,7 @@
     ]);
     const _privateSignedUrlCache = new Map();
     const _privateSignedUrlInFlight = new Map();
+    let _privateSignedUrlCacheGen = 0;
 
     function parsePrivateStorageTarget(rawUrl) {
       if (typeof rawUrl !== 'string') return null;
@@ -266,15 +278,22 @@
       if (!trimmed || trimmed.startsWith('data:') || trimmed.startsWith('blob:')) return null;
       const m = trimmed.match(/\/storage\/v1\/object\/(?:public|sign|authenticated)\/([^/?#]+)\/([^?#]+)/);
       if (!m) return null;
-      const bucket = decodeURIComponent(m[1]);
-      if (!PRIVATE_STORAGE_BUCKETS.has(bucket)) return null;
-      const path = decodeURIComponent(m[2]);
+      let bucket = '';
+      let path = '';
+      try {
+        bucket = decodeURIComponent(m[1]);
+        path = decodeURIComponent(m[2]);
+      } catch (_) {
+        return null;
+      }
+      if (!PRIVATE_STORAGE_BUCKETS.has(bucket) || !path) return null;
       return { bucket, path, cacheKey: `${bucket}/${path}` };
     }
 
     const MAX_SIGNED_URL_CACHE = 800;
 
-    function storePrivateSignedUrl(cacheKey, signedUrl, ttlSeconds) {
+    function storePrivateSignedUrl(cacheKey, signedUrl, ttlSeconds, expectedGen = null) {
+      if (expectedGen !== null && expectedGen !== _privateSignedUrlCacheGen) return;
       if (_privateSignedUrlCache.size >= MAX_SIGNED_URL_CACHE && !_privateSignedUrlCache.has(cacheKey)) {
         const oldestKey = _privateSignedUrlCache.keys().next().value;
         if (oldestKey !== undefined) _privateSignedUrlCache.delete(oldestKey);
@@ -286,6 +305,7 @@
     }
 
     window.actClearPrivateStorageUrlCache = function actClearPrivateStorageUrlCache() {
+      _privateSignedUrlCacheGen += 1;
       _privateSignedUrlCache.clear();
       _privateSignedUrlInFlight.clear();
     };
@@ -304,6 +324,7 @@
       if (!Array.isArray(rawUrls) || rawUrls.length === 0) return;
       if (!initSupabaseClient() || !supabaseClient || !isOnline) return;
 
+      const reqGen = _privateSignedUrlCacheGen;
       const now = Date.now();
       const byBucket = new Map();
       for (const raw of rawUrls) {
@@ -316,18 +337,21 @@
       }
 
       for (const [bucket, pathSet] of byBucket.entries()) {
+        if (reqGen !== _privateSignedUrlCacheGen) return;
         const paths = Array.from(pathSet);
         const bucketApi = supabaseClient.storage.from(bucket);
         if (!bucketApi || typeof bucketApi.createSignedUrls !== 'function') continue;
         for (let i = 0; i < paths.length; i += 50) {
+          if (reqGen !== _privateSignedUrlCacheGen) return;
           const slice = paths.slice(i, i + 50);
           try {
             const { data, error } = await bucketApi.createSignedUrls(slice, ttlSeconds);
+            if (reqGen !== _privateSignedUrlCacheGen) return;
             if (!error && Array.isArray(data)) {
               data.forEach((entry, idx) => {
                 const p = entry?.path || slice[idx];
                 if (p && entry?.signedUrl) {
-                  storePrivateSignedUrl(`${bucket}/${p}`, entry.signedUrl, ttlSeconds);
+                  storePrivateSignedUrl(`${bucket}/${p}`, entry.signedUrl, ttlSeconds, reqGen);
                 }
               });
             }
@@ -350,20 +374,24 @@
         return _privateSignedUrlInFlight.get(target.cacheKey);
       }
 
+      const reqGen = _privateSignedUrlCacheGen;
       const promise = (async () => {
         try {
           if (!initSupabaseClient() || !supabaseClient) return rawUrl;
           const { data, error } = await supabaseClient.storage
             .from(target.bucket)
             .createSignedUrl(target.path, ttlSeconds);
+          if (reqGen !== _privateSignedUrlCacheGen) return rawUrl;
           if (!error && data && data.signedUrl) {
-            storePrivateSignedUrl(target.cacheKey, data.signedUrl, ttlSeconds);
+            storePrivateSignedUrl(target.cacheKey, data.signedUrl, ttlSeconds, reqGen);
             return data.signedUrl;
           }
         } catch (_) {}
         return rawUrl;
       })().finally(() => {
-        _privateSignedUrlInFlight.delete(target.cacheKey);
+        if (_privateSignedUrlInFlight.get(target.cacheKey) === promise) {
+          _privateSignedUrlInFlight.delete(target.cacheKey);
+        }
       });
 
       _privateSignedUrlInFlight.set(target.cacheKey, promise);
@@ -388,7 +416,12 @@
         if (rawSrc.includes('/object/sign/')) {
           _privateSignedUrlCache.delete(target.cacheKey);
         }
+        const reqGen = _privateSignedUrlCacheGen;
         window.actResolvePrivateStorageUrl(rawSrc).then((signedUrl) => {
+          if (reqGen !== _privateSignedUrlCacheGen) return;
+          if (!el.isConnected) return;
+          const currentSrc = el.getAttribute('src') || el.src || '';
+          if (currentSrc !== rawSrc) return;
           if (signedUrl && signedUrl !== rawSrc) {
             el.src = signedUrl;
           }
@@ -783,7 +816,7 @@
       }
     }
 
-    async function clearLocalUserDataOnLogout() {
+    async function clearLocalUserDataOnLogout(expectedEpoch = null) {
       // Reset in-memory application state and archive pointers immediately
       state = getDefaultRosterState();
       if (typeof window.actClearPrivateStorageUrlCache === 'function') {
@@ -800,19 +833,8 @@
         stagedReceiptsList.length = 0;
       }
 
-      // Clear main IndexedDB cache so shared devices/kiosks retain zero prior-user data
-      try {
-        const db = await openDatabase();
-        await new Promise((resolve) => {
-          const tx = db.transaction(STORE_NAME, 'readwrite');
-          tx.objectStore(STORE_NAME).clear();
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => resolve();
-          tx.onabort = () => resolve();
-        });
-      } catch (_) {}
-
-      // Clear all user/company localStorage caches while preserving device-only preferences & diagnostics
+      // Clear all user/company localStorage caches synchronously BEFORE any async IDB work
+      // so a rapid next-user login can never race with a delayed localStorage wipe
       const SAFE_DEVICE_KEYS = new Set([
         'act_theme_mode',
         'act_device_id',
@@ -832,8 +854,22 @@
         });
       } catch (_) {}
 
+      // Dispatch act:logout synchronously so all modules clear memory before next user can log in
       try {
         window.dispatchEvent(new CustomEvent('act:logout'));
+      } catch (_) {}
+
+      // Clear main IndexedDB cache (epoch-guarded so a fast subsequent login is never wiped)
+      try {
+        const db = await openDatabase();
+        if (expectedEpoch !== null && window._actAuthEpoch !== expectedEpoch) return;
+        await new Promise((resolve) => {
+          const tx = db.transaction(STORE_NAME, 'readwrite');
+          tx.objectStore(STORE_NAME).clear();
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
+        });
       } catch (_) {}
     }
 
@@ -1447,6 +1483,10 @@
             supabaseClient.from('sync_status').select('id, last_run_at, ok, message').eq('id', 'sage').maybeSingle()
           ]);
 
+          if (activeToken !== (typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : activeSessionToken)) {
+            return ensurePreloadedRoster(getDefaultRosterState());
+          }
+
           const closedMonths = (!closeoutRes.error && Array.isArray(closeoutRes.data))
             ? Array.from(new Set(
                 closeoutRes.data
@@ -1464,18 +1504,27 @@
             orders: [{ column: 'post_date', ascending: false, nullsFirst: false }]
           });
 
+          if (activeToken !== (typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : activeSessionToken)) {
+            return ensurePreloadedRoster(getDefaultRosterState());
+          }
+
+          let masterPulled = false;
           if (!empRes.error && Array.isArray(empRes.data)) {
             localState.employees = empRes.data.map(stripSensitiveEmployeeFields);
+            masterPulled = true;
           }
           if (!cardRes.error && Array.isArray(cardRes.data)) {
             localState.cards = cardRes.data;
+            masterPulled = true;
           }
           if (!jobRes.error && Array.isArray(jobRes.data)) {
             localState.allJobs = jobRes.data.map(normalizeJobRecord);
             rebuildActiveLaborJobsList(localState);
+            masterPulled = true;
           }
           if (!ccRes.error && Array.isArray(ccRes.data)) {
             localState.costCodes = ccRes.data.map(normalizeCostCodeRecord);
+            masterPulled = true;
           }
           if (!stmtRes.error && Array.isArray(stmtRes.data)) {
             localState.statementLines = stmtRes.data.map(row => ({
@@ -1494,6 +1543,9 @@
           }
           if (!syncRes.error && syncRes.data) {
             localState.sageSyncStatus = syncRes.data;
+          }
+          if (masterPulled && typeof window._markActMasterDataFresh === 'function') {
+            window._markActMasterDataFresh();
           }
         } catch (err) {
           console.warn('Supabase pull fallback to IndexedDB:', err);
@@ -1988,6 +2040,7 @@
 
     window.completeAuthenticatedLogin = async function completeAuthenticatedLogin(empRecord, sessionToken, options = {}) {
       if (!empRecord || !empRecord.id) return false;
+      const loginEpoch = window.bumpActAuthEpoch();
       installReceiptsAccessGuard();
 
       const cleanEmp = stripSensitiveEmployeeFields({ ...empRecord });
@@ -2005,8 +2058,11 @@
 
       if (!options.offlineFallback && isOnline && initSupabaseClient()) {
         try {
-          state = await loadStateFromDB();
+          const loadedState = await loadStateFromDB();
+          if (window._actAuthEpoch !== loginEpoch) return false;
+          state = loadedState;
           await persistStateToIndexedDb();
+          if (window._actAuthEpoch !== loginEpoch) return false;
           const postIdx = state.employees.findIndex(e => e.id === cleanEmp.id);
           if (postIdx >= 0) {
             state.employees[postIdx] = { ...state.employees[postIdx], ...cleanEmp };
@@ -2021,6 +2077,8 @@
           console.warn('Authenticated sync warning:', syncErr);
         }
       }
+
+      if (window._actAuthEpoch !== loginEpoch) return false;
 
       const effRole = resolveCoreEmployeeRole(cleanEmp);
       const hasCard = employeeHasAssignedCard(cleanEmp.id);
@@ -2170,9 +2228,16 @@
     }
 
     function logoutUser() {
+      const logoutEpoch = window.bumpActAuthEpoch();
       const token = window.getActSessionToken();
       window.setActSessionToken(null);
       window.ACTSession?.markManualLogout?.();
+
+      if (pendingSingleLineSaveTimer) {
+        clearTimeout(pendingSingleLineSaveTimer);
+        pendingSingleLineSaveTimer = null;
+      }
+      pendingSingleLineItems.clear();
 
       if (token && supabaseClient && isOnline) {
         Promise.resolve(
@@ -2183,6 +2248,17 @@
       activeCrewEmployeeId = null;
       currentRole = 'crew';
 
+      if (typeof closeSideMenu === 'function') closeSideMenu();
+      const topUserEl = document.getElementById('topBarUserName');
+      const drawerNameEl = document.getElementById('drawerUserName');
+      const drawerRoleEl = document.getElementById('drawerUserRole');
+      if (topUserEl) topUserEl.textContent = 'Signed Out';
+      if (drawerNameEl) drawerNameEl.textContent = 'Not Signed In';
+      if (drawerRoleEl) {
+        drawerRoleEl.textContent = '';
+        drawerRoleEl.className = 'text-[11px] font-semibold text-slate-400';
+      }
+
       closeModal();
       closeFullscreenZoom();
       document.getElementById('actPushOptInBanner')?.remove();
@@ -2191,8 +2267,10 @@
       if (userInp) userInp.value = '';
       if (pwdInp) pwdInp.value = '';
       setLoginFormError('');
-      clearLocalUserDataOnLogout().finally(() => {
-        try { renderAll(); } catch (_) {}
+      clearLocalUserDataOnLogout(logoutEpoch).finally(() => {
+        if (window._actAuthEpoch === logoutEpoch) {
+          try { renderAll(); } catch (_) {}
+        }
       });
       document.getElementById('loginScreen')?.classList.remove('hidden');
       if (typeof resetCrewFormInputs === 'function') resetCrewFormInputs();
@@ -3210,8 +3288,8 @@
       }
 
       const emp = activeCrewEmployeeId ? state.employees.find(e => e.id === activeCrewEmployeeId) : null;
-      const effRole = (currentRole === 'admin') ? 'admin' : (emp ? resolveCoreEmployeeRole(emp) : (currentRole || 'crew'));
-      if (effRole === 'admin' && currentRole !== 'admin') currentRole = 'admin';
+      const effRole = emp ? resolveCoreEmployeeRole(emp) : (currentRole || 'crew');
+      if (currentRole !== effRole) currentRole = effRole;
 
       const isAdmin = (effRole === 'admin');
       const isPm = (effRole === 'pm');
@@ -3334,7 +3412,7 @@
           </td>
           <td class="py-2.5 px-1.5 text-[11px] text-slate-400 font-mono">SSN 4</td>
           <td class="py-2.5 px-2 text-right">
-            <button onclick="openEditEmployeeModal('${e.id}')" class="px-2.5 py-1 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-bold text-[11px]">Edit</button>
+            <button onclick="openEditEmployeeModal('${escCoreJsArg(e.id)}')" class="px-2.5 py-1 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-bold text-[11px]">Edit</button>
           </td>
         </tr>`;
       }).join('') || `<tr><td colspan="4" class="py-3 text-center text-slate-500">No ${adminEmpStatusFilter !== 'all' ? adminEmpStatusFilter : ''} employees match your search.</td></tr>`;
@@ -3749,17 +3827,26 @@
 // =========================================================================
 (function initActMasterDataForegroundRefresh() {
   const MASTER_REFRESH_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes
-  let lastMasterRefreshAt = Date.now();
+  let lastMasterRefreshAt = 0;
   let masterRefreshInFlight = false;
+
+  window._markActMasterDataFresh = function _markActMasterDataFresh() {
+    lastMasterRefreshAt = Date.now();
+  };
+
+  window.addEventListener('act:logout', () => {
+    lastMasterRefreshAt = 0;
+  });
 
   window.refreshActMasterDataIfStale = async function refreshActMasterDataIfStale(force = false) {
     if (masterRefreshInFlight) return false;
-    if (!force && (Date.now() - lastMasterRefreshAt) < MASTER_REFRESH_COOLDOWN_MS) return false;
+    if (!force && lastMasterRefreshAt > 0 && (Date.now() - lastMasterRefreshAt) < MASTER_REFRESH_COOLDOWN_MS) return false;
     if (typeof isOnline === 'undefined' || !isOnline) return false;
     const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
     if (!token || typeof supabaseClient === 'undefined' || !supabaseClient) return false;
     if (typeof fetchAllSupabaseRows !== 'function' || typeof state === 'undefined' || !state) return false;
 
+    const reqEpoch = window._actAuthEpoch;
     masterRefreshInFlight = true;
     try {
       const [empRes, cardRes, jobRes, ccRes, syncRes] = await Promise.all([
@@ -3778,6 +3865,11 @@
         }),
         supabaseClient.from('sync_status').select('id, last_run_at, ok, message').eq('id', 'sage').maybeSingle()
       ]);
+
+      const liveToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      if (reqEpoch !== window._actAuthEpoch || liveToken !== token) {
+        return false;
+      }
 
       let changed = false;
       if (!empRes.error && Array.isArray(empRes.data)) {
@@ -3812,7 +3904,9 @@
       if (changed) {
         lastMasterRefreshAt = Date.now();
         await persistStateToIndexedDb();
+        if (reqEpoch !== window._actAuthEpoch) return false;
         if (typeof updateSageSyncStatusBadges === 'function') updateSageSyncStatusBadges();
+        if (typeof updateTopBarIndicators === 'function') updateTopBarIndicators();
         window.dispatchEvent(new CustomEvent('act:master-data-refreshed'));
       }
       return changed;

@@ -5377,24 +5377,28 @@ STRICT RULES:
 
     DropboxProxy.refreshStatus().catch(() => {});
     loadScannerSettingsFromSupabase().catch(() => {});
-    if (getSupabase() && isAppOnline()) {
-      CalloutRepo.fetchAllLinks()
-        .then((allLinks) => {
-          if (Array.isArray(allLinks)) {
-            mergeLinksIntoState(allLinks);
-            renderCalloutOverlays();
-          }
-        })
-        .catch(() => {});
-    }
 
     if (bpState.activeDoc) {
-      fitViewport('page');
+      if (getSupabase() && isAppOnline()) {
+        syncDocOverlays(bpState.activeDoc.docId)
+          .then(() => {
+            if (bpState.isOpen) renderCalloutOverlays();
+          })
+          .catch(() => {});
+      }
+      const baseCanvas = document.getElementById('bpPdfBaseCanvas');
+      if (!baseCanvas || baseCanvas.width === 0 || baseCanvas.height === 0) {
+        renderActivePageBase(true).catch(() => {});
+      } else {
+        fitViewport('page');
+      }
     }
   }
 
   function closeBlueprintsView() {
     bpState.isOpen = false;
+    bpState.renderSerial += 1;
+    bpState.detailRenderSerial += 1;
     setAddLinkMode(false);
     if (bpState.folderSyncOp && !bpState.folderSyncOp.done) {
       bpState.folderSyncOp.cancelled = true;
@@ -5404,6 +5408,8 @@ STRICT RULES:
     document.getElementById('bpDropboxModal')?.classList.add('hidden');
     document.getElementById('bpCalloutModal')?.classList.add('hidden');
     document.getElementById('bpFolderOfflineModal')?.classList.add('hidden');
+    document.getElementById('bpCalloutRubberband')?.classList.add('hidden');
+    document.getElementById('bpSwipePreviewPill')?.classList.add('hidden');
     document.body.classList.remove('bp-viewer-open');
     clearTimeout(bpState.detailDebounceTimer);
     if (bpState.activeBaseRenderTask) {
@@ -5417,8 +5423,10 @@ STRICT RULES:
     if (bpState.activePointers && typeof bpState.activePointers.clear === 'function') {
       bpState.activePointers.clear();
     }
-    bpState.isDragging = false;
-    bpState.isDrawingLink = false;
+    bpState.isDraggingPan = false;
+    bpState.isDrawingCallout = false;
+    bpState.isInteracting = false;
+    bpState.swipeGesture = null;
     bpState.pinchStartDist = 0;
     const baseCanvas = document.getElementById('bpPdfBaseCanvas');
     const detailCanvas = document.getElementById('bpPdfDetailCanvas');

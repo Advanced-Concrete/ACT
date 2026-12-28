@@ -785,6 +785,8 @@
 
   const tkState = {
     initialized: false,
+    localInitialized: false,
+    remoteInitialized: false,
     syncing: false,
     lastSyncedAt: null,
     kioskLocked: false,
@@ -799,8 +801,9 @@
     dailyLogs: [],           // newest first
     supervisorCrews: {},     // { [supervisorId]: [empId, ...] }
     auditLogs: [],           // newest first
-    outbox: []               // queued offline mutations
+    outbox: []               // queued offline mutations for active signed-in user
   };
+  let _otherUserOutbox = []; // sidelined offline ops belonging to another user on a shared device
 
   function rebuildActiveClocksView() {
     const byEmp = {};
@@ -831,6 +834,36 @@
     });
   }
 
+  function getCurrentOutboxOwnerId() {
+    const emp = getActiveEmployee();
+    if (emp && emp.id) return String(emp.id);
+    if (typeof activeCrewEmployeeId !== 'undefined' && activeCrewEmployeeId) return String(activeCrewEmployeeId);
+    return null;
+  }
+
+  function partitionOutboxForActiveUser(allOps = null) {
+    const combined = Array.isArray(allOps) ? allOps : [...tkState.outbox, ..._otherUserOutbox];
+    const ownerId = getCurrentOutboxOwnerId();
+    if (!ownerId) {
+      // No signed-in user yet: hold all ops sidelined so none display or leak while signed out
+      tkState.outbox = [];
+      _otherUserOutbox = combined;
+      return;
+    }
+    const mine = [];
+    const others = [];
+    combined.forEach((op) => {
+      if (!op || typeof op !== 'object') return;
+      if (!op.ownerEmployeeId || String(op.ownerEmployeeId) === ownerId) {
+        mine.push(op);
+      } else {
+        others.push(op);
+      }
+    });
+    tkState.outbox = mine;
+    _otherUserOutbox = others;
+  }
+
   function persistLocal() {
     return LocalStore.save({
       kioskLocked: tkState.kioskLocked,
@@ -842,17 +875,82 @@
       dailyLogs: tkState.dailyLogs,
       supervisorCrews: tkState.supervisorCrews,
       auditLogs: tkState.auditLogs.slice(0, 150),
-      outbox: tkState.outbox
+      outbox: [...tkState.outbox, ..._otherUserOutbox]
     });
   }
 
   function queueOutboxOp(op) {
+    const ownerEmployeeId = op.ownerEmployeeId || getCurrentOutboxOwnerId();
     tkState.outbox.push({
       opId: makeId('OP'),
       idempotencyKey: op.idempotencyKey || makeId('IDEM'),
       createdAt: new Date().toISOString(),
+      ...(ownerEmployeeId ? { ownerEmployeeId } : {}),
       ...op
     });
+  }
+
+  // Coalesce repeated offline edits to the same time_entry while preserving the
+  // oldest queued op's expectedVersion (prevents self-inflicted conflict_copy rows)
+  function replaceQueuedTimeEntryOp(entry, fallbackExpectedVersion) {
+    let preservedExpectedVersion = fallbackExpectedVersion;
+    let foundExisting = false;
+    for (let i = 0; i < tkState.outbox.length; i++) {
+      const o = tkState.outbox[i];
+      if (o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === entry.id) {
+        if (!foundExisting) {
+          foundExisting = true;
+          preservedExpectedVersion = o.expectedVersion !== undefined ? o.expectedVersion : null;
+        }
+      }
+    }
+    tkState.outbox = tkState.outbox.filter(
+      (o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === entry.id)
+    );
+    queueOutboxOp({
+      type: 'UPSERT_TIME_ENTRY',
+      entry: { ...entry, punchPhotos: normalizePunchPhotos(entry.punchPhotos) },
+      expectedVersion: preservedExpectedVersion
+    });
+  }
+
+  // Strict per-entity FIFO key derivation so dependent ops (e.g., clock-in -> clock-out -> edit -> delete)
+  // never execute out of order if an earlier op for the same entity is backed off or failed
+  function getOutboxEntityKeys(op) {
+    if (!op || !op.type) return [];
+    const keys = [];
+    if (op.type === 'UPSERT_ACTIVE_CLOCK') {
+      if (op.clock?.entryId) keys.push(`punch:${op.clock.entryId}`);
+      if (op.clock?.employeeId) keys.push(`clock_emp:${op.clock.employeeId}`);
+    } else if (op.type === 'DELETE_ACTIVE_CLOCK') {
+      if (op.entryId) keys.push(`punch:${op.entryId}`);
+      if (op.employeeId) keys.push(`clock_emp:${op.employeeId}`);
+    } else if (op.type === 'UPSERT_TIME_ENTRY') {
+      if (op.entry?.id) keys.push(`punch:${op.entry.id}`);
+      if (op.entry?.employeeId) keys.push(`clock_emp:${op.entry.employeeId}`);
+    } else if (op.type === 'DELETE_TIME_ENTRY') {
+      if (op.entryId) keys.push(`punch:${op.entryId}`);
+    } else if (op.type === 'UPLOAD_PUNCH_PHOTOS') {
+      if (op.entryId) keys.push(`punch:${op.entryId}`);
+      if (op.employeeId) keys.push(`clock_emp:${op.employeeId}`);
+    } else if (op.type === 'UPSERT_DAILY_LOG') {
+      if (op.log?.id) keys.push(`log:${op.log.id}`);
+    } else if (op.type === 'UPLOAD_DAILY_LOG_PHOTOS' || op.type === 'DELETE_DAILY_LOG') {
+      if (op.logId) keys.push(`log:${op.logId}`);
+    } else if (op.type === 'UPSERT_SUPERVISOR_CREW') {
+      if (op.supervisorId) keys.push(`crew:${op.supervisorId}`);
+    } else if (op.type === 'UPDATE_EMPLOYEE') {
+      if (op.empId) keys.push(`emp:${op.empId}`);
+    } else if (op.type === 'UPDATE_JOB') {
+      if (op.jobId) keys.push(`job:${op.jobId}`);
+    } else if (op.type === 'UPSERT_WORK_CLASS') {
+      if (op.wc?.id) keys.push(`wc:${op.wc.id}`);
+    } else if (op.type === 'DELETE_WORK_CLASS') {
+      if (op.wcId) keys.push(`wc:${op.wcId}`);
+    } else if (op.type === 'UPSERT_RULES') {
+      keys.push('rules:default');
+    }
+    return keys;
   }
 
   function sortDailyLogsInPlace() {
@@ -1873,6 +1971,9 @@
     const token = getSessionToken();
     if (!token) return { ok: false, flushed: 0 };
 
+    const flushEpoch = Number(window._actAuthEpoch) || 0;
+    const activeOwnerId = getCurrentOutboxOwnerId();
+
     flushInFlight = true;
     let flushed = 0;
     let failedInPass = 0;
@@ -1885,6 +1986,7 @@
     const succeededOpIds = new Set();
     const failedMetaByOpId = new Map();
     const followUpOps = [];
+    const blockedEntities = new Set();
 
     const checkRpc = (res, fallbackMsg) => {
       if (res.error) return res.error;
@@ -1894,8 +1996,21 @@
 
     try {
       for (let i = 0; i < snapshot.length; i++) {
+        if ((Number(window._actAuthEpoch) || 0) !== flushEpoch || getSessionToken() !== token) {
+          break;
+        }
         const op = snapshot[i];
+        // Cross-user isolation: never replay another user's queued ops under current user's session token
+        if (op.ownerEmployeeId && activeOwnerId && String(op.ownerEmployeeId) !== activeOwnerId) {
+          continue;
+        }
+        const entityKeys = getOutboxEntityKeys(op);
+        if (entityKeys.some((k) => blockedEntities.has(k))) {
+          entityKeys.forEach((k) => blockedEntities.add(k));
+          continue;
+        }
         if (!force && op.nextRetryAt && Number(op.nextRetryAt) > nowMs) {
+          entityKeys.forEach((k) => blockedEntities.add(k));
           continue;
         }
         try {
@@ -1917,6 +2032,7 @@
                 opId: makeId('OP'),
                 idempotencyKey: makeId('IDEM'),
                 createdAt: new Date().toISOString(),
+                ...(op.ownerEmployeeId ? { ownerEmployeeId: op.ownerEmployeeId } : {}),
                 type: 'UPLOAD_PUNCH_PHOTOS',
                 target: 'active_clock',
                 entryId: op.clock.entryId,
@@ -1967,6 +2083,7 @@
                   opId: makeId('OP'),
                   idempotencyKey: makeId('IDEM'),
                   createdAt: new Date().toISOString(),
+                  ...(op.ownerEmployeeId ? { ownerEmployeeId: op.ownerEmployeeId } : {}),
                   type: 'UPLOAD_PUNCH_PHOTOS',
                   target: 'time_entry',
                   entryId: op.entry.id,
@@ -2047,6 +2164,7 @@
                 opId: makeId('OP'),
                 idempotencyKey: makeId('IDEM'),
                 createdAt: new Date().toISOString(),
+                ...(op.ownerEmployeeId ? { ownerEmployeeId: op.ownerEmployeeId } : {}),
                 type: 'UPLOAD_DAILY_LOG_PHOTOS',
                 logId: op.log.id,
                 log: { ...op.log, photos: allPhotos }
@@ -2157,6 +2275,7 @@
           flushed += 1;
         } catch (opErr) {
           failedInPass += 1;
+          entityKeys.forEach((k) => blockedEntities.add(k));
           const prevAttempts = Number(op.attempts) || 0;
           const nextAttempts = prevAttempts + 1;
           const backoffMs = Math.min(5 * 60 * 1000, 10000 * Math.pow(2, Math.min(nextAttempts - 1, 5)));
@@ -2168,6 +2287,10 @@
           });
           console.warn('[Timekeeping] Outbox op deferred:', op.type, `(attempt ${nextAttempts})`, errMsg);
         }
+      }
+
+      if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) {
+        return { ok: false, flushed, failed: failedInPass };
       }
 
       // Race-safe removal: only strip succeeded opIds so punches added mid-flush are never dropped
@@ -2203,52 +2326,21 @@
   async function syncFromSupabase({ includeAll = true, includeDailyLogs = false } = {}) {
     const sb = getSupabase();
     if (!sb || !isAppOnline()) return false;
-    if (!getSessionToken()) return false;
+    const syncToken = getSessionToken();
+    if (!syncToken) return false;
     if (_syncInFlightPromise) return _syncInFlightPromise;
+
+    const syncEpoch = Number(window._actAuthEpoch) || 0;
+    const isStaleSync = () => (Number(window._actAuthEpoch) || 0) !== syncEpoch || getSessionToken() !== syncToken;
 
     _syncInFlightPromise = (async () => {
       if (tkState.outbox.length > 0) {
         await flushOutbox({ silent: true });
       }
+      if (isStaleSync()) return false;
 
       tkState.syncing = true;
       try {
-        const pendingEntryIds = new Set(
-          tkState.outbox
-            .filter((o) => o.type === 'UPSERT_TIME_ENTRY' && o.entry)
-            .map((o) => o.entry.id)
-        );
-        const pendingDeletedEntryIds = new Set(
-          tkState.outbox
-            .filter((o) => o.type === 'DELETE_TIME_ENTRY' && o.entryId)
-            .map((o) => o.entryId)
-        );
-        const pendingUpsertClockIds = new Set(
-          tkState.outbox
-            .filter((o) => o.type === 'UPSERT_ACTIVE_CLOCK' && o.clock?.entryId)
-            .map((o) => o.clock.entryId)
-        );
-        const pendingDeletedClockIds = new Set(
-          tkState.outbox
-            .filter((o) => o.type === 'DELETE_ACTIVE_CLOCK' && o.entryId)
-            .map((o) => o.entryId)
-        );
-        const pendingLogIds = new Set(
-          tkState.outbox
-            .filter((o) => (o.type === 'UPSERT_DAILY_LOG' && o.log) || (o.type === 'UPLOAD_DAILY_LOG_PHOTOS' && o.logId))
-            .map((o) => o.log?.id || o.logId)
-        );
-        const pendingPhotoEntryIds = new Set(
-          tkState.outbox
-            .filter((o) => o.type === 'UPLOAD_PUNCH_PHOTOS' && o.entryId)
-            .map((o) => o.entryId)
-        );
-        const pendingDeletedLogIds = new Set(
-          tkState.outbox
-            .filter((o) => o.type === 'DELETE_DAILY_LOG' && o.logId)
-            .map((o) => o.logId)
-        );
-
         const cutoffDate = new Date();
         cutoffDate.setDate(cutoffDate.getDate() - (tkState.bootWindowDays || DEFAULT_BOOT_WINDOW_DAYS));
         const cutoffIso = formatIsoDateLocal(cutoffDate);
@@ -2321,6 +2413,46 @@
         }
 
         const results = await Promise.all(calls);
+        if (isStaleSync()) return false;
+
+        // Recompute pending outbox IDs AFTER the network fetch so any punch, edit,
+        // or daily log created while syncFromSupabase was in flight is preserved.
+        const pendingEntryIds = new Set(
+          tkState.outbox
+            .filter((o) => o.type === 'UPSERT_TIME_ENTRY' && o.entry)
+            .map((o) => o.entry.id)
+        );
+        const pendingDeletedEntryIds = new Set(
+          tkState.outbox
+            .filter((o) => o.type === 'DELETE_TIME_ENTRY' && o.entryId)
+            .map((o) => o.entryId)
+        );
+        const pendingUpsertClockIds = new Set(
+          tkState.outbox
+            .filter((o) => o.type === 'UPSERT_ACTIVE_CLOCK' && o.clock?.entryId)
+            .map((o) => o.clock.entryId)
+        );
+        const pendingDeletedClockIds = new Set(
+          tkState.outbox
+            .filter((o) => o.type === 'DELETE_ACTIVE_CLOCK' && o.entryId)
+            .map((o) => o.entryId)
+        );
+        const pendingLogIds = new Set(
+          tkState.outbox
+            .filter((o) => (o.type === 'UPSERT_DAILY_LOG' && o.log) || (o.type === 'UPLOAD_DAILY_LOG_PHOTOS' && o.logId))
+            .map((o) => o.log?.id || o.logId)
+        );
+        const pendingPhotoEntryIds = new Set(
+          tkState.outbox
+            .filter((o) => o.type === 'UPLOAD_PUNCH_PHOTOS' && o.entryId)
+            .map((o) => o.entryId)
+        );
+        const pendingDeletedLogIds = new Set(
+          tkState.outbox
+            .filter((o) => o.type === 'DELETE_DAILY_LOG' && o.logId)
+            .map((o) => o.logId)
+        );
+
         const clocksRes = results[0];
         const entriesRes = results[1];
         const logsRes = logsResIdx >= 0 ? results[logsResIdx] : null;
@@ -2467,6 +2599,7 @@
           }
         }
 
+        if (isStaleSync()) return false;
         tkState.lastSyncedAt = new Date().toISOString();
         _lastRealtimePullAt = Date.now();
         await persistLocal();
@@ -3005,12 +3138,10 @@
       };
     }
 
+    const prevVersion = Number(entry.version) || 1;
     entry.status = 'Approved';
-    entry.version = (Number(entry.version) || 1) + 1;
-    tkState.outbox = tkState.outbox.filter(
-      (o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === entry.id)
-    );
-    queueOutboxOp({ type: 'UPSERT_TIME_ENTRY', entry: { ...entry } });
+    entry.version = prevVersion + 1;
+    replaceQueuedTimeEntryOp(entry, prevVersion);
     recordAudit(entry.id, 'APPROVE_PTO', `Approved ${hrs.toFixed(2)}h PTO request (${entry.date})`);
     await persistLocal();
     emitChange();
@@ -3189,14 +3320,7 @@
     });
 
     sortTimeEntriesInPlace();
-    tkState.outbox = tkState.outbox.filter(
-      (o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === entry.id)
-    );
-    queueOutboxOp({
-      type: 'UPSERT_TIME_ENTRY',
-      entry: { ...entry, punchPhotos: normalizePunchPhotos(entry.punchPhotos) },
-      expectedVersion: prevVersion
-    });
+    replaceQueuedTimeEntryOp(entry, prevVersion);
     recordAudit(entry.id, 'EDIT', `Edited timecard: ${reason || 'Adjusted hours'}`);
     await persistLocal();
     emitChange();
@@ -3226,14 +3350,7 @@
     entry.status = nextStatus;
     if (nextStatus === 'Signed') entry.signedByEmp = true;
     entry.version = prevVersion + 1;
-    tkState.outbox = tkState.outbox.filter(
-      (o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === entry.id)
-    );
-    queueOutboxOp({
-      type: 'UPSERT_TIME_ENTRY',
-      entry: { ...entry, punchPhotos: normalizePunchPhotos(entry.punchPhotos) },
-      expectedVersion: prevVersion
-    });
+    replaceQueuedTimeEntryOp(entry, prevVersion);
     recordAudit(entry.id, nextStatus.toUpperCase(), `Timecard marked ${nextStatus}`);
     await persistLocal();
     emitChange();
@@ -3256,14 +3373,7 @@
       const prevVersion = Number(te.version) || 1;
       te.status = toStatus;
       te.version = prevVersion + 1;
-      tkState.outbox = tkState.outbox.filter(
-        (o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === te.id)
-      );
-      queueOutboxOp({
-        type: 'UPSERT_TIME_ENTRY',
-        entry: { ...te, punchPhotos: normalizePunchPhotos(te.punchPhotos) },
-        expectedVersion: prevVersion
-      });
+      replaceQueuedTimeEntryOp(te, prevVersion);
     });
     recordAudit('BULK', toStatus.toUpperCase(), `Bulk moved ${targets.length} entries to ${toStatus}`);
     await persistLocal();
@@ -3762,14 +3872,17 @@
     }
     const prevVersion = Number(earlier.version) || 1;
     earlier.endTime = later.startTime;
+    const earlierInMs = earlier.clockInIso ? new Date(earlier.clockInIso).getTime() : NaN;
+    const laterInMs = later.clockInIso ? new Date(later.clockInIso).getTime() : NaN;
+    if (Number.isFinite(earlierInMs) && Number.isFinite(laterInMs) && laterInMs > earlierInMs) {
+      earlier.clockOutIso = later.clockInIso;
+    } else {
+      earlier.clockInIso = '';
+      earlier.clockOutIso = '';
+    }
     earlier.version = prevVersion + 1;
     earlier.notes = [earlier.notes, `[Auto-trimmed to ${later.startTime}: ${reason}]`].filter(Boolean).join(' ');
-    tkState.outbox = tkState.outbox.filter((o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === earlier.id));
-    queueOutboxOp({
-      type: 'UPSERT_TIME_ENTRY',
-      entry: { ...earlier, punchPhotos: normalizePunchPhotos(earlier.punchPhotos) },
-      expectedVersion: prevVersion
-    });
+    replaceQueuedTimeEntryOp(earlier, prevVersion);
     recordAudit(earlier.id, 'RESOLVE_OVERLAP_TRIM', `Trimmed ${earlier.id} end time to ${later.startTime} before ${later.id}`);
     await persistLocal();
     emitChange();
@@ -3788,12 +3901,7 @@
       const prevVersion = Number(te.version) || 1;
       te.overlapOverrideNote = cleanNote;
       te.version = prevVersion + 1;
-      tkState.outbox = tkState.outbox.filter((o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === te.id));
-      queueOutboxOp({
-        type: 'UPSERT_TIME_ENTRY',
-        entry: { ...te, punchPhotos: normalizePunchPhotos(te.punchPhotos) },
-        expectedVersion: prevVersion
-      });
+      replaceQueuedTimeEntryOp(te, prevVersion);
     });
     recordAudit(entryAId, 'RESOLVE_OVERLAP_OVERRIDE', `Overrode overlap (${entryAId} & ${entryBId}): ${cleanNote}`);
     await persistLocal();
@@ -3829,12 +3937,7 @@
     entry.conflictReason = '';
     entry.lateSubmissionFlag = false;
     entry.version = prevVersion + 1;
-    tkState.outbox = tkState.outbox.filter((o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === entry.id));
-    queueOutboxOp({
-      type: 'UPSERT_TIME_ENTRY',
-      entry: { ...entry, punchPhotos: normalizePunchPhotos(entry.punchPhotos) },
-      expectedVersion: prevVersion
-    });
+    replaceQueuedTimeEntryOp(entry, prevVersion);
     recordAudit(entry.id, 'RESOLVE_CONFLICT', `Cleared conflict/quarantine flag on ${entry.id}: ${reason}`);
     await persistLocal();
     emitChange();
@@ -3894,6 +3997,9 @@
   }
 
   async function dismissOutboxOp(opId) {
+    if (tkState.kioskLocked) {
+      return { ok: false, error: 'Unlock Kiosk Mode to remove queued items.' };
+    }
     const before = tkState.outbox.length;
     tkState.outbox = tkState.outbox.filter((o) => o.opId !== opId);
     if (tkState.outbox.length !== before) {
@@ -4030,86 +4136,148 @@
   // =========================================================================
   // 11. BOOTSTRAP & PUBLIC API
   // =========================================================================
-  async function init() {
-    if (tkState.initialized) return;
-    tkState.initialized = true;
+  let _remoteInitPromise = null;
 
-    try {
-      if (navigator.storage && typeof navigator.storage.persist === 'function') {
-        navigator.storage.persist().catch(() => {});
-      }
-    } catch {}
-
-    const cached = await LocalStore.load();
-    if (cached && typeof cached === 'object') {
-      if (cached.rules) {
-        tkState.rules = {
-          ...DEFAULT_RULES,
-          ...cached.rules,
-          ptoPolicy: { ...DEFAULT_RULES.ptoPolicy, ...(cached.rules.ptoPolicy || {}) }
-        };
-      }
-      if (Array.isArray(cached.workClassifications) && cached.workClassifications.length) {
-        tkState.workClassifications = cached.workClassifications;
-      }
-      if (cached.activeClocksByEntry && typeof cached.activeClocksByEntry === 'object') {
-        const cleanByEntry = {};
-        Object.entries(cached.activeClocksByEntry).forEach(([k, v]) => {
-          if (v) cleanByEntry[k] = { ...v, punchPhotos: normalizePunchPhotos(v.punchPhotos) };
-        });
-        tkState.activeClocksByEntry = cleanByEntry;
-        rebuildActiveClocksView();
-      } else if (cached.activeClocks && typeof cached.activeClocks === 'object') {
-        const cleanByEntry = {};
-        Object.entries(cached.activeClocks).forEach(([k, v]) => {
-          if (v) {
-            const eid = v.entryId || k;
-            cleanByEntry[eid] = { ...v, entryId: eid, punchPhotos: normalizePunchPhotos(v.punchPhotos) };
-          }
-        });
-        tkState.activeClocksByEntry = cleanByEntry;
-        rebuildActiveClocksView();
-      }
-      if (Array.isArray(cached.timeEntries)) {
-        tkState.timeEntries = cached.timeEntries.map((te) => ({
-          ...te,
-          punchPhotos: normalizePunchPhotos(te.punchPhotos)
-        }));
-      }
-      if (Array.isArray(cached.dailyLogs)) {
-        tkState.dailyLogs = cached.dailyLogs.map((dl) => ({
-          ...dl,
-          photos: normalizeDailyLogPhotos(dl.photos)
-        }));
-        sortDailyLogsInPlace();
-      }
-      if (cached.supervisorCrews && typeof cached.supervisorCrews === 'object') tkState.supervisorCrews = cached.supervisorCrews;
-      if (Array.isArray(cached.auditLogs)) tkState.auditLogs = cached.auditLogs;
-      if (Array.isArray(cached.outbox)) tkState.outbox = cached.outbox;
-      tkState.kioskLocked = Boolean(cached.kioskLocked);
-      document.body.classList.toggle('act-kiosk-locked', tkState.kioskLocked);
+  async function ensureRemoteInit() {
+    if (!tkState.localInitialized) {
+      await init();
     }
-
+    partitionOutboxForActiveUser();
     emitChange();
 
+    if (tkState.remoteInitialized) return;
+    if (!isAppOnline() || !getSessionToken()) return;
+    if (_remoteInitPromise) return _remoteInitPromise;
+
+    const initEpoch = Number(window._actAuthEpoch) || 0;
+    const initToken = getSessionToken();
+
+    _remoteInitPromise = (async () => {
+      tkState.remoteInitialized = true;
+      try {
+        await flushOutbox({ silent: true });
+        if ((Number(window._actAuthEpoch) || 0) !== initEpoch || getSessionToken() !== initToken) {
+          tkState.remoteInitialized = false;
+          return;
+        }
+        const ok = await syncFromSupabase({ includeAll: true });
+        if ((Number(window._actAuthEpoch) || 0) !== initEpoch || getSessionToken() !== initToken) {
+          tkState.remoteInitialized = false;
+          return;
+        }
+        if (!ok) {
+          tkState.remoteInitialized = false;
+          return;
+        }
+        await applyAnniversaryPtoGrants();
+        if ((Number(window._actAuthEpoch) || 0) !== initEpoch || getSessionToken() !== initToken) {
+          tkState.remoteInitialized = false;
+          return;
+        }
+        subscribeRealtime();
+      } catch (_) {
+        tkState.remoteInitialized = false;
+      }
+    })().finally(() => {
+      _remoteInitPromise = null;
+    });
+
+    return _remoteInitPromise;
+  }
+
+  async function init() {
+    if (!tkState.localInitialized) {
+      tkState.localInitialized = true;
+      tkState.initialized = true;
+
+      try {
+        if (navigator.storage && typeof navigator.storage.persist === 'function') {
+          navigator.storage.persist().catch(() => {});
+        }
+      } catch {}
+
+      const cached = await LocalStore.load();
+      if (cached && typeof cached === 'object') {
+        if (cached.rules) {
+          tkState.rules = {
+            ...DEFAULT_RULES,
+            ...cached.rules,
+            ptoPolicy: { ...DEFAULT_RULES.ptoPolicy, ...(cached.rules.ptoPolicy || {}) }
+          };
+        }
+        if (Array.isArray(cached.workClassifications) && cached.workClassifications.length) {
+          tkState.workClassifications = cached.workClassifications;
+        }
+        if (cached.activeClocksByEntry && typeof cached.activeClocksByEntry === 'object') {
+          const cleanByEntry = {};
+          Object.entries(cached.activeClocksByEntry).forEach(([k, v]) => {
+            if (v) cleanByEntry[k] = { ...v, punchPhotos: normalizePunchPhotos(v.punchPhotos) };
+          });
+          tkState.activeClocksByEntry = cleanByEntry;
+          rebuildActiveClocksView();
+        } else if (cached.activeClocks && typeof cached.activeClocks === 'object') {
+          const cleanByEntry = {};
+          Object.entries(cached.activeClocks).forEach(([k, v]) => {
+            if (v) {
+              const eid = v.entryId || k;
+              cleanByEntry[eid] = { ...v, entryId: eid, punchPhotos: normalizePunchPhotos(v.punchPhotos) };
+            }
+          });
+          tkState.activeClocksByEntry = cleanByEntry;
+          rebuildActiveClocksView();
+        }
+        if (Array.isArray(cached.timeEntries)) {
+          tkState.timeEntries = cached.timeEntries.map((te) => ({
+            ...te,
+            punchPhotos: normalizePunchPhotos(te.punchPhotos)
+          }));
+        }
+        if (Array.isArray(cached.dailyLogs)) {
+          tkState.dailyLogs = cached.dailyLogs.map((dl) => ({
+            ...dl,
+            photos: normalizeDailyLogPhotos(dl.photos)
+          }));
+          sortDailyLogsInPlace();
+        }
+        if (cached.supervisorCrews && typeof cached.supervisorCrews === 'object') tkState.supervisorCrews = cached.supervisorCrews;
+        if (Array.isArray(cached.auditLogs)) tkState.auditLogs = cached.auditLogs;
+        if (Array.isArray(cached.outbox)) {
+          partitionOutboxForActiveUser(cached.outbox);
+        }
+        tkState.kioskLocked = Boolean(cached.kioskLocked);
+        document.body.classList.toggle('act-kiosk-locked', tkState.kioskLocked);
+      }
+
+      emitChange();
+    }
+
     if (isAppOnline() && getSessionToken()) {
-      await flushOutbox({ silent: true });
-      await syncFromSupabase({ includeAll: true });
-      await applyAnniversaryPtoGrants();
-      subscribeRealtime();
+      await ensureRemoteInit();
     }
   }
 
   let _lastVisibilitySyncAt = 0;
 
+  window.addEventListener('act:login', () => {
+    ensureRemoteInit().catch(() => {});
+  });
+
   window.addEventListener('online', () => {
     if (!getSessionToken()) return;
+    if (!tkState.remoteInitialized) {
+      ensureRemoteInit().catch(() => {});
+      return;
+    }
     flushOutbox({ silent: false, force: true }).then(() => syncFromSupabase({ includeAll: false, includeDailyLogs: true }));
     subscribeRealtime();
   });
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && isAppOnline() && getSessionToken()) {
+      if (!tkState.remoteInitialized) {
+        ensureRemoteInit().catch(() => {});
+        return;
+      }
       const now = Date.now();
       if (tkState.outbox.length > 0) {
         _lastVisibilitySyncAt = now;
@@ -4123,9 +4291,11 @@
 
   window.addEventListener('act:logout', () => {
     try {
+      const logoutEpoch = Number(window._actAuthEpoch) || 0;
       clearTimeout(realtimePullTimer);
       realtimePullTimer = null;
       _syncInFlightPromise = null;
+      _remoteInitPromise = null;
       _lastRealtimePullAt = 0;
       _lastVisibilitySyncAt = 0;
       const sb = getSupabase();
@@ -4134,8 +4304,10 @@
       }
       realtimeChannel = null;
 
-      const hasPendingOutbox = Array.isArray(tkState.outbox) && tkState.outbox.length > 0;
+      const preservedOutbox = [...(Array.isArray(tkState.outbox) ? tkState.outbox : []), ..._otherUserOutbox];
       tkState.initialized = false;
+      tkState.localInitialized = false;
+      tkState.remoteInitialized = false;
       tkState.loadedOlderEntries = false;
       tkState.loadedOlderDailyLogs = false;
       tkState.lastSyncedAt = null;
@@ -4147,9 +4319,15 @@
       tkState.dailyLogs = [];
       tkState.supervisorCrews = {};
       tkState.auditLogs = [];
+      tkState.outbox = [];
+      _otherUserOutbox = [];
       emitChange();
-      // Preserve IndexedDB cache if unsynced offline punches are still queued in outbox
-      if (!hasPendingOutbox) {
+
+      // Scrub all cached company history on logout. If unsynced offline ops exist,
+      // persist ONLY the minimal owner-tagged outbox so they replay when their owner signs back in.
+      if (preservedOutbox.length > 0) {
+        LocalStore.save({ outbox: preservedOutbox }).catch(() => {});
+      } else {
         try { window.localStorage.removeItem(LS_CACHE_KEY); } catch (_) {}
         LocalStore.close();
         if (typeof indexedDB !== 'undefined') {
@@ -4157,9 +4335,11 @@
           req.onsuccess = () => {
             try {
               const db = req.result;
-              Array.from(db.objectStoreNames).forEach((storeName) => {
-                try { db.transaction(storeName, 'readwrite').objectStore(storeName).clear(); } catch (_) {}
-              });
+              if ((Number(window._actAuthEpoch) || 0) === logoutEpoch) {
+                Array.from(db.objectStoreNames).forEach((storeName) => {
+                  try { db.transaction(storeName, 'readwrite').objectStore(storeName).clear(); } catch (_) {}
+                });
+              }
               db.close();
             } catch (_) {}
           };
@@ -4169,7 +4349,7 @@
   });
 
   setInterval(() => {
-    if (isAppOnline() && tkState.outbox.length > 0) {
+    if (isAppOnline() && getSessionToken() && tkState.outbox.length > 0) {
       flushOutbox({ silent: true });
     }
   }, 10000);
