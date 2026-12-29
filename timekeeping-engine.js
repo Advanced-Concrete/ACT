@@ -595,14 +595,20 @@
       if (this._openingPromise) return this._openingPromise;
       this._openingPromise = new Promise((resolve) => {
         let settled = false;
+        let openTimer = null;
         const done = (val) => {
           if (settled) return;
           settled = true;
+          if (openTimer) { clearTimeout(openTimer); openTimer = null; }
           this._openingPromise = null;
           resolve(val);
         };
         try {
           if (!window.indexedDB) return done(null);
+          openTimer = setTimeout(() => {
+            console.warn('[Timekeeping] IndexedDB open timed out after 6000ms; falling back.');
+            done(null);
+          }, 6000);
           const req = window.indexedDB.open(IDB_NAME, IDB_VERSION);
           req.onupgradeneeded = (e) => {
             const db = e.target.result;
@@ -616,6 +622,10 @@
           };
           req.onsuccess = (e) => {
             const db = e.target.result;
+            if (settled) {
+              try { db.close(); } catch {}
+              return;
+            }
             this.db = db;
             db.onversionchange = () => {
               try { db.close(); } catch {}
@@ -1513,9 +1523,10 @@
 
     const pol = getEmployeePtoPolicy(emp);
     const years = getYearsOfService(emp.hire_date);
-    const activeRate = years < (Number(pol.tier1MaxYears) || 5)
-      ? (Number(pol.tier1Rate) || 0.02)
-      : (Number(pol.tier2Rate) || 0.04);
+    const tier1Max = Number.isFinite(Number(pol.tier1MaxYears)) ? Number(pol.tier1MaxYears) : 5;
+    const tier1Rate = Number.isFinite(Number(pol.tier1Rate)) ? Number(pol.tier1Rate) : 0.02;
+    const tier2Rate = Number.isFinite(Number(pol.tier2Rate)) ? Number(pol.tier2Rate) : 0.04;
+    const activeRate = years < tier1Max ? tier1Rate : tier2Rate;
 
     let workedHours = 0;
     let usedHours = 0;
@@ -1534,7 +1545,8 @@
     if (ac) workedHours += getActiveClockHours(ac);
 
     const accruedHours = +(workedHours * activeRate).toFixed(2);
-    const baseBalance = +(Number(emp.pto_bal ?? 40) || 0).toFixed(2);
+    const rawBal = Number(emp.pto_bal ?? 40);
+    const baseBalance = +(Number.isFinite(rawBal) ? rawBal : 40).toFixed(2);
     const availableHours = Math.max(0, +(baseBalance + accruedHours - usedHours).toFixed(2));
 
     return {
@@ -1552,9 +1564,9 @@
   }
 
   async function applyAnniversaryPtoGrants(refDate = new Date()) {
-    // Only run anniversary grants when an authenticated Admin/PM/Supervisor session is active
+    // Only run company-wide anniversary grants when an authenticated Admin session is active
     const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
-    if (!token || !canManageCrewTime()) return 0;
+    if (!token || getEffectiveRole() !== 'admin') return 0;
 
     const curYear = refDate.getFullYear();
     const today = new Date(curYear, refDate.getMonth(), refDate.getDate());
@@ -1814,14 +1826,17 @@
     if (!Number.isFinite(jLat) || !Number.isFinite(jLng) || (jLat === 0 && jLng === 0)) return '';
     const radiusM = Number(job.geofence_radius_m || job.geofenceRadiusM || 500);
     const flags = [];
-    if (gpsIn && Number.isFinite(Number(gpsIn.lat)) && Number.isFinite(Number(gpsIn.lng))) {
-      const dist = Math.round(haversineMeters(jLat, jLng, Number(gpsIn.lat), Number(gpsIn.lng)));
-      if (dist > radiusM) flags.push(`Clock-in ${dist}m off-site`);
-    }
-    if (gpsOut && Number.isFinite(Number(gpsOut.lat)) && Number.isFinite(Number(gpsOut.lng))) {
-      const dist = Math.round(haversineMeters(jLat, jLng, Number(gpsOut.lat), Number(gpsOut.lng)));
-      if (dist > radiusM) flags.push(`Clock-out ${dist}m off-site`);
-    }
+    const checkFix = (gps, label) => {
+      if (!gps || !Number.isFinite(Number(gps.lat)) || !Number.isFinite(Number(gps.lng))) return;
+      const dist = Math.round(haversineMeters(jLat, jLng, Number(gps.lat), Number(gps.lng)));
+      const acc = Math.max(0, Number(gps.accuracyM) || 0);
+      // Account for GPS horizontal uncertainty circle so indoor/cell-tower fixes do not false-alarm
+      if (dist - acc > radiusM) {
+        flags.push(`${label} ${dist}m off-site${acc > 100 ? ` (±${Math.round(acc)}m)` : ''}`);
+      }
+    };
+    checkFix(gpsIn, 'Clock-in');
+    checkFix(gpsOut, 'Clock-out');
     return flags.join(' · ');
   }
 
@@ -2321,17 +2336,50 @@
   }
 
   let _syncInFlightPromise = null;
+  let _syncInFlightScope = null;
+  let _pendingFollowupSync = null;
   let _lastRealtimePullAt = 0;
 
-  async function syncFromSupabase({ includeAll = true, includeDailyLogs = false } = {}) {
+  async function syncFromSupabase({ includeAll = true, includeDailyLogs = false, force = false } = {}) {
     const sb = getSupabase();
     if (!sb || !isAppOnline()) return false;
     const syncToken = getSessionToken();
     if (!syncToken) return false;
-    if (_syncInFlightPromise) return _syncInFlightPromise;
+
+    const reqWantLogs = Boolean(includeAll || includeDailyLogs);
+    if (_syncInFlightPromise) {
+      const scope = _syncInFlightScope || {};
+      const alreadyCovered =
+        !force &&
+        (!includeAll || scope.includeAll) &&
+        (!reqWantLogs || scope.includeDailyLogs) &&
+        (!tkState.loadedOlderEntries || scope.loadedOlderEntries) &&
+        (!tkState.loadedOlderDailyLogs || scope.loadedOlderDailyLogs);
+      if (alreadyCovered) return _syncInFlightPromise;
+
+      _pendingFollowupSync = {
+        includeAll: Boolean(_pendingFollowupSync?.includeAll || includeAll),
+        includeDailyLogs: Boolean(_pendingFollowupSync?.includeDailyLogs || reqWantLogs),
+        force: Boolean(_pendingFollowupSync?.force || force)
+      };
+      await _syncInFlightPromise;
+      if (_pendingFollowupSync) {
+        const nextOpts = _pendingFollowupSync;
+        _pendingFollowupSync = null;
+        return syncFromSupabase(nextOpts);
+      }
+      return true;
+    }
 
     const syncEpoch = Number(window._actAuthEpoch) || 0;
     const isStaleSync = () => (Number(window._actAuthEpoch) || 0) !== syncEpoch || getSessionToken() !== syncToken;
+
+    _syncInFlightScope = {
+      includeAll: Boolean(includeAll),
+      includeDailyLogs: reqWantLogs,
+      loadedOlderEntries: Boolean(tkState.loadedOlderEntries),
+      loadedOlderDailyLogs: Boolean(tkState.loadedOlderDailyLogs)
+    };
 
     _syncInFlightPromise = (async () => {
       if (tkState.outbox.length > 0) {
@@ -2613,8 +2661,24 @@
       }
     })().finally(() => {
       _syncInFlightPromise = null;
+      _syncInFlightScope = null;
     });
     return _syncInFlightPromise;
+  }
+
+  function ensureRealtimeConnected() {
+    const sb = getSupabase();
+    if (!sb || !isAppOnline() || !getSessionToken()) return;
+    if (realtimeChannel) {
+      const chState = String(realtimeChannel.state || '').toLowerCase();
+      if (chState === 'closed' || chState === 'errored' || chState === 'leaving') {
+        try { sb.removeChannel(realtimeChannel); } catch {}
+        realtimeChannel = null;
+      }
+    }
+    if (!realtimeChannel) {
+      subscribeRealtime();
+    }
   }
 
   function subscribeRealtime() {
@@ -2694,7 +2758,7 @@
 
   const _clockActionLocks = new Set();
 
-  async function _clockInCore(empId, { jobId, workClassId = '', costCodeId = '', atIso = null, punchPhoto = null }) {
+  async function _clockInCore(empId, { jobId, workClassId = '', costCodeId = '', atIso = null, punchPhoto = null, gps = undefined }) {
     let punchDate = new Date();
     const isBackdated = Boolean(atIso);
 
@@ -2717,7 +2781,7 @@
     if (!check.ok) {
       return { ok: false, error: check.errors[0] };
     }
-    const gps = isBackdated ? null : await captureGpsNonBlocking();
+    const resolvedGps = isBackdated ? null : (gps !== undefined ? gps : await captureGpsNonBlocking());
     if (!isBackdated && tkState.activeClocks[empId]) {
       return { ok: false, error: 'Already clocked in. Clock out or switch job first.' };
     }
@@ -2736,7 +2800,7 @@
       onBreak: false,
       currentBreakStart: null,
       currentBreakPaid: false,
-      gpsIn: gps,
+      gpsIn: resolvedGps,
       punchPhotos,
       deviceId: getDeviceId(),
       deviceTimestamp: new Date().toISOString()
@@ -2871,7 +2935,7 @@
     }
   }
 
-  async function _clockOutCore(empId, { injuryReported = false, injuryNotes = '', notes = '', signed = true, atIso = null } = {}) {
+  async function _clockOutCore(empId, { injuryReported = false, injuryNotes = '', notes = '', signed = true, atIso = null, gps = undefined } = {}) {
     const ac = tkState.activeClocks[empId];
     if (!ac) return null;
 
@@ -2920,7 +2984,7 @@
     const unpaidBreakMin = closedBreaks.filter((b) => !b.paid).reduce((s, b) => s + (Number(b.minutes) || 0), 0);
     const paidBreakMin = closedBreaks.filter((b) => b.paid).reduce((s, b) => s + (Number(b.minutes) || 0), 0);
     const punchPhotos = normalizePunchPhotos(ac.punchPhotos);
-    const gpsOut = isBackdated ? null : await captureGpsNonBlocking();
+    const gpsOut = isBackdated ? null : (gps !== undefined ? gps : await captureGpsNonBlocking());
     const jobObj = findJob(ac.jobId);
     const geofenceFlag = computeSoftGeofenceFlag(jobObj, ac.gpsIn || null, gpsOut);
 
@@ -3010,7 +3074,7 @@
       const check = validateHierarchy(normPayload);
       if (!check.ok) return { ok: false, error: check.errors[0] };
 
-      const closed = await _clockOutCore(empId, { notes: note, signed: false, atIso });
+      const closed = await _clockOutCore(empId, { notes: note, signed: false, atIso, gps: payload?.gps });
       if (!closed) {
         return { ok: false, error: 'Could not close current shift for switch.' };
       }
@@ -3192,11 +3256,9 @@
       if (!check.ok) return { ok: false, error: check.errors[0] };
       if (!check.job.is_prevailing_wage) workClassId = '';
     } else {
-      if (!jobId) {
-        jobId = getJobs(false)[0]?.id || 'PTO';
-        workClassId = '';
-        costCodeId = '';
-      }
+      jobId = 'PTO';
+      workClassId = '';
+      costCodeId = '';
       const reqHrs = calcEntryHours({
         startTime: data.startTime || '08:00',
         endTime: data.endTime || '16:00',
@@ -3564,7 +3626,6 @@
       }
     });
     recordAudit(empId, 'PTO_UPDATE', `Updated PTO balance (${emp.pto_bal}h) for ${emp.full_name}`);
-    await applyAnniversaryPtoGrants();
     await persistLocal();
     emitChange();
     flushOutbox();
@@ -4269,7 +4330,7 @@
       return;
     }
     flushOutbox({ silent: false, force: true }).then(() => syncFromSupabase({ includeAll: false, includeDailyLogs: true }));
-    subscribeRealtime();
+    ensureRealtimeConnected();
   });
 
   document.addEventListener('visibilitychange', () => {
@@ -4278,6 +4339,7 @@
         ensureRemoteInit().catch(() => {});
         return;
       }
+      ensureRealtimeConnected();
       const now = Date.now();
       if (tkState.outbox.length > 0) {
         _lastVisibilitySyncAt = now;
@@ -4295,6 +4357,8 @@
       clearTimeout(realtimePullTimer);
       realtimePullTimer = null;
       _syncInFlightPromise = null;
+      _syncInFlightScope = null;
+      _pendingFollowupSync = null;
       _remoteInitPromise = null;
       _lastRealtimePullAt = 0;
       _lastVisibilitySyncAt = 0;
@@ -4367,6 +4431,8 @@
     compressPunchPhoto,
     normalizeDailyLogPhotos,
     normalizePunchPhotos,
+    captureGpsNonBlocking,
+    computeSoftGeofenceFlag,
     init,
     syncFromSupabase,
     flushOutbox,

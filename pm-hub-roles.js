@@ -330,7 +330,7 @@
             if (isStaleLoad()) return;
 
             if (!jobsRes.error && Array.isArray(jobsRes.data)) {
-              state.jobs = jobsRes.data;
+              state.jobs = jobsRes.data.filter(j => !j.receipts_only);
               if (!Array.isArray(state.allJobs) || state.allJobs.length === 0) {
                 state.allJobs = jobsRes.data.map(j => ({ ...j, active: j.active !== false }));
               } else {
@@ -1069,16 +1069,54 @@
       handlePmPortalFilterChange();
     };
 
+    const PM_PORTAL_PAGE_SIZE = 50;
+    const pmTabVisibleLimits = { docs: PM_PORTAL_PAGE_SIZE, receipts: PM_PORTAL_PAGE_SIZE, hours: PM_PORTAL_PAGE_SIZE };
+
+    function formatPmCurrency(val) {
+      const n = Number(val);
+      const safe = Number.isFinite(n) ? n : 0;
+      return `${safe < 0 ? '-' : ''}$${Math.abs(safe).toFixed(2)}`;
+    }
+
+    function formatPmHours(val, decimals = 2) {
+      const n = Number(val);
+      const safe = Number.isFinite(n) ? n : 0;
+      return `${safe.toFixed(decimals)} hrs`;
+    }
+
+    function resolvePmEmployeeForName(selectedPmName) {
+      const target = String(selectedPmName || '').trim().toLowerCase();
+      if (!target || target === 'all') return null;
+      return (state.employees || []).find(e =>
+        String(e.full_name || '').trim().toLowerCase() === target ||
+        String(e.sage_name || '').trim().toLowerCase() === target
+      ) || null;
+    }
+
+    function jobMatchesSelectedPm(job, selectedPm, selectedPmEmp) {
+      if (selectedPm === 'ALL') return true;
+      if (selectedPmEmp && jobMatchesEmployeePm(job, selectedPmEmp)) return true;
+      return getJobPmName(job).toLowerCase() === String(selectedPm || '').trim().toLowerCase();
+    }
+
+    window.showMorePmPortalRows = function showMorePmPortalRows(tabKey) {
+      if (!pmTabVisibleLimits[tabKey]) pmTabVisibleLimits[tabKey] = PM_PORTAL_PAGE_SIZE;
+      pmTabVisibleLimits[tabKey] += PM_PORTAL_PAGE_SIZE;
+      renderPmPortalContent();
+    };
+
     function handlePmPortalFilterChange() {
       const selectedPm = document.getElementById('pmPortalSelectedPm')?.value || 'ALL';
       const jobSelect = document.getElementById('pmPortalSelectedJob');
       if (!jobSelect) return;
 
+      pmTabVisibleLimits.docs = PM_PORTAL_PAGE_SIZE;
+      pmTabVisibleLimits.receipts = PM_PORTAL_PAGE_SIZE;
+      pmTabVisibleLimits.hours = PM_PORTAL_PAGE_SIZE;
+
+      const selectedPmEmp = resolvePmEmployeeForName(selectedPm);
       const prevJob = jobSelect.value || jobSelect.dataset.prevVal || 'ALL';
-      const matchingJobs = (state.jobs || []).filter(j => {
-        if (selectedPm === 'ALL') return true;
-        return getJobPmName(j).toLowerCase() === selectedPm.trim().toLowerCase();
-      });
+      const matchingJobs = (state.jobs || []).filter(j => jobMatchesSelectedPm(j, selectedPm, selectedPmEmp));
 
       jobSelect.innerHTML =
         `<option value="ALL">All Jobs (${matchingJobs.length})</option>` +
@@ -1096,6 +1134,7 @@
     window.switchPmPortalTab = function switchPmPortalTab(tabKey) {
       const validTab = ['docs', 'receipts', 'hours'].includes(tabKey) ? tabKey : 'docs';
       activePmPortalTab = validTab;
+      pmTabVisibleLimits[validTab] = PM_PORTAL_PAGE_SIZE;
       ['docs', 'receipts', 'hours'].forEach(k => {
         const btn = document.getElementById(`pmTabBtn_${k}`);
         if (btn) {
@@ -1113,15 +1152,19 @@
       const effRole = getActiveUserEffectiveRole();
       const loggedInEmp = (state.employees || []).find(e => e.id === activeCrewEmployeeId);
       let selectedPm = document.getElementById('pmPortalSelectedPm')?.value || 'ALL';
+      let selectedPmEmp = null;
       if (effRole === 'pm' && loggedInEmp) {
+        selectedPmEmp = loggedInEmp;
         const myAssignedJob = (state.jobs || []).find(j => jobMatchesEmployeePm(j, loggedInEmp));
         selectedPm = (myAssignedJob ? getJobPmName(myAssignedJob) : (loggedInEmp.full_name || '')).trim() || '__NONE__';
+      } else if (selectedPm !== 'ALL') {
+        selectedPmEmp = resolvePmEmployeeForName(selectedPm);
       }
       const selectedJob = document.getElementById('pmPortalSelectedJob')?.value || 'ALL';
 
       const pmJobs = (state.jobs || []).filter(j => {
         const nameMatch = selectedJob === 'ALL' || (j.name || '').trim().toLowerCase() === selectedJob.trim().toLowerCase();
-        const pmMatch = selectedPm === 'ALL' || getJobPmName(j).toLowerCase() === selectedPm.trim().toLowerCase();
+        const pmMatch = jobMatchesSelectedPm(j, selectedPm, selectedPmEmp);
         return nameMatch && pmMatch;
       });
 
@@ -1160,21 +1203,27 @@
 
       const totalReceiptSpend = receipts.reduce((sum, r) => {
         const val = r.amount !== null && r.amount !== undefined && r.amount !== '' ? Number(r.amount) : Number(r.ocr_amount || 0);
-        return sum + (isNaN(val) ? 0 : val);
+        return sum + (Number.isFinite(val) ? val : 0);
       }, 0);
-      const totalHours = hoursList.reduce((sum, t) => sum + (Number(t.hours) || 0), 0);
+      const totalHours = hoursList.reduce((sum, t) => {
+        const h = Number(t.hours);
+        return sum + (Number.isFinite(h) ? h : 0);
+      }, 0);
 
       const docsEl = document.getElementById('pmKpiDocs');
       const receiptsEl = document.getElementById('pmKpiReceipts');
       const hoursEl = document.getElementById('pmKpiHours');
       if (docsEl) docsEl.textContent = docs.length;
-      if (receiptsEl) receiptsEl.textContent = `$${totalReceiptSpend.toFixed(2)}`;
-      if (hoursEl) hoursEl.textContent = `${totalHours.toFixed(1)} hrs`;
+      if (receiptsEl) receiptsEl.textContent = formatPmCurrency(totalReceiptSpend);
+      if (hoursEl) hoursEl.textContent = formatPmHours(totalHours, 1);
 
       const body = document.getElementById('pmPortalTabBody');
       if (!body) return;
 
       if (activePmPortalTab === 'docs') {
+        const limit = pmTabVisibleLimits.docs || PM_PORTAL_PAGE_SIZE;
+        const visibleDocs = docs.slice(0, limit);
+        const remainingDocs = Math.max(0, docs.length - visibleDocs.length);
         body.innerHTML = `
           <div class="space-y-2.5">
             <div class="flex items-center justify-between gap-2 pb-2 border-b border-slate-800">
@@ -1182,7 +1231,7 @@
               <button onclick="selectMenuFeature('forms')" class="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs">+ New Form</button>
             </div>
             <div class="divide-y divide-slate-800">
-              ${docs.map(d => {
+              ${visibleDocs.map(d => {
                 const jInfo = resolveRecordJobInfo(d);
                 const hasSafeUrl = Boolean(d.filled_pdf_url && /^https?:\/\//i.test(String(d.filled_pdf_url).trim()));
                 return `
@@ -1201,21 +1250,31 @@
                 `;
               }).join('') || `<p class="text-xs text-slate-500 py-6 text-center">No completed PDF documents for this filter.</p>`}
             </div>
+            ${remainingDocs > 0 ? `
+              <button type="button" onclick="window.showMorePmPortalRows('docs')"
+                class="w-full py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-300 font-bold text-xs transition">
+                Show More (${remainingDocs} remaining)
+              </button>
+            ` : ''}
           </div>
         `;
         return;
       }
 
       if (activePmPortalTab === 'receipts') {
+        const limit = pmTabVisibleLimits.receipts || PM_PORTAL_PAGE_SIZE;
+        const visibleReceipts = receipts.slice(0, limit);
+        const remainingReceipts = Math.max(0, receipts.length - visibleReceipts.length);
         body.innerHTML = `
           <div class="space-y-2.5">
             <div class="flex items-center justify-between gap-2 pb-2 border-b border-slate-800">
               <h2 class="text-xs font-bold uppercase tracking-wider text-slate-300">Receipts &amp; Charges (${receipts.length})</h2>
-              <span class="text-xs font-mono font-bold text-emerald-400">$${totalReceiptSpend.toFixed(2)}</span>
+              <span class="text-xs font-mono font-bold text-emerald-400">${formatPmCurrency(totalReceiptSpend)}</span>
             </div>
             <div class="divide-y divide-slate-800">
-              ${receipts.map(r => {
-                const amt = r.amount !== null && r.amount !== undefined && r.amount !== '' ? Number(r.amount) : Number(r.ocr_amount || 0);
+              ${visibleReceipts.map(r => {
+                const rawAmt = r.amount !== null && r.amount !== undefined && r.amount !== '' ? Number(r.amount) : Number(r.ocr_amount || 0);
+                const amt = Number.isFinite(rawAmt) ? rawAmt : 0;
                 const jInfo = resolveRecordJobInfo(r);
                 const ccObj = typeof window.findCostCodeAnywhere === 'function'
                   ? window.findCostCodeAnywhere(r.cost_code_id)
@@ -1232,7 +1291,7 @@
                     <div class="min-w-0 flex-1">
                       <div class="flex items-center justify-between gap-2">
                         <span class="font-bold text-white truncate">${escPmHtml(vendorLabel)}</span>
-                        <span class="text-emerald-400 font-mono font-bold shrink-0">$${(isNaN(amt) ? 0 : amt).toFixed(2)}</span>
+                        <span class="${amt < 0 ? 'text-sky-300' : 'text-emerald-400'} font-mono font-bold shrink-0">${formatPmCurrency(amt)}</span>
                       </div>
                       <div class="text-[11px] text-slate-400 truncate mt-0.5">
                         <span class="text-sky-300 font-semibold">${escPmHtml(jInfo.jobName || '--')}</span> •
@@ -1244,12 +1303,21 @@
                 `;
               }).join('') || `<p class="text-xs text-slate-500 py-6 text-center">No receipts linked to this filter yet.</p>`}
             </div>
+            ${remainingReceipts > 0 ? `
+              <button type="button" onclick="window.showMorePmPortalRows('receipts')"
+                class="w-full py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-300 font-bold text-xs transition">
+                Show More (${remainingReceipts} remaining)
+              </button>
+            ` : ''}
           </div>
         `;
         return;
       }
 
       if (activePmPortalTab === 'hours') {
+        const limit = pmTabVisibleLimits.hours || PM_PORTAL_PAGE_SIZE;
+        const visibleHours = hoursList.slice(0, limit);
+        const remainingHours = Math.max(0, hoursList.length - visibleHours.length);
         const windowBtnHtml = !pmLoadedAllJobTimeHistory
           ? `<button type="button" onclick="window.loadAllPmJobTimeHistory && window.loadAllPmJobTimeHistory()" ${pmLoadingAllJobTimeHistory ? 'disabled' : ''} class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-bold text-slate-300 transition">${pmLoadingAllJobTimeHistory ? 'Loading...' : 'Last 12 mo • Load All'}</button>`
           : `<span class="text-[10px] font-mono text-slate-500 uppercase">All History</span>`;
@@ -1260,14 +1328,14 @@
                 <h2 class="text-xs font-bold uppercase tracking-wider text-slate-300">Crew Hours (${hoursList.length})</h2>
                 ${windowBtnHtml}
               </div>
-              <span class="text-xs font-mono font-bold text-sky-400">${totalHours.toFixed(1)} hrs</span>
+              <span class="text-xs font-mono font-bold text-sky-400">${formatPmHours(totalHours, 1)}</span>
             </div>
             <div class="divide-y divide-slate-800">
-              ${hoursList.map(t => `
+              ${visibleHours.map(t => `
                 <div class="py-2.5 flex items-center justify-between gap-2 text-xs">
                   <div class="min-w-0 flex-1">
                     <div class="font-bold text-white truncate">
-                      ${escPmHtml(t.employee_name)} <span class="text-sky-400 font-mono ml-1">${Number(t.hours).toFixed(2)} hrs</span>
+                      ${escPmHtml(t.employee_name)} <span class="text-sky-400 font-mono ml-1">${formatPmHours(t.hours, 2)}</span>
                     </div>
                     <div class="text-[11px] text-slate-400 truncate mt-0.5">
                       <span class="text-emerald-300 font-semibold">${escPmHtml(t.job_name)}</span> •
@@ -1284,6 +1352,12 @@
                 </div>
               `).join('') || `<p class="text-xs text-slate-500 py-6 text-center">No hours logged for this filter yet.</p>`}
             </div>
+            ${remainingHours > 0 ? `
+              <button type="button" onclick="window.showMorePmPortalRows('hours')"
+                class="w-full py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-300 font-bold text-xs transition">
+                Show More (${remainingHours} remaining)
+              </button>
+            ` : ''}
           </div>
         `;
       }

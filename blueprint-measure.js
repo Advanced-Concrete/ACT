@@ -312,8 +312,35 @@
     return { totalFt, segments };
   }
 
+  function segmentsStrictlyIntersect(a, b, c, d) {
+    const orient = (p, q, r) => (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+    const o1 = orient(a, b, c);
+    const o2 = orient(a, b, d);
+    const o3 = orient(c, d, a);
+    const o4 = orient(c, d, b);
+    const eps = 1e-10;
+    return ((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps)) &&
+      ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps));
+  }
+
+  function hasSelfIntersectingEdges(points) {
+    const n = Array.isArray(points) ? points.length : 0;
+    if (n < 4) return false;
+    for (let i = 0; i < n; i++) {
+      const a1 = points[i];
+      const a2 = points[(i + 1) % n];
+      for (let j = i + 2; j < n; j++) {
+        if (i === 0 && j === n - 1) continue; // adjacent closing edge
+        const b1 = points[j];
+        const b2 = points[(j + 1) % n];
+        if (segmentsStrictlyIntersect(a1, a2, b1, b2)) return true;
+      }
+    }
+    return false;
+  }
+
   function computeAreaMetrics(points, scale) {
-    if (!scale || points.length < 2) return { areaSqFt: 0, perimeterFt: 0, edges: [], centroid: null };
+    if (!scale || points.length < 2) return { areaSqFt: 0, perimeterFt: 0, edges: [], centroid: null, isSelfIntersecting: false };
     const edges = [];
     let perimeterFt = 0;
     const edgeCount = points.length >= 3 ? points.length : points.length - 1;
@@ -327,6 +354,7 @@
 
     let areaSqFt = 0;
     let centroid = null;
+    const isSelfIntersecting = points.length >= 4 && hasSelfIntersectingEdges(points);
     if (points.length >= 3) {
       let sum = 0;
       let cx = 0;
@@ -341,7 +369,7 @@
       areaSqFt = Math.abs(sum) * 0.5;
       centroid = { x: cx / points.length, y: cy / points.length };
     }
-    return { areaSqFt, perimeterFt, edges, centroid };
+    return { areaSqFt, perimeterFt, edges, centroid, isSelfIntersecting };
   }
 
   function isMeasurableShape(shape) {
@@ -521,14 +549,17 @@
     const snapshot = readMeasureQueue();
     if (!snapshot.length) return 0;
 
+    const flushEpoch = Number(window._actAuthEpoch) || 0;
+    const nowMs = Date.now();
     measureQueueFlushInFlight = true;
     const succeededIds = new Set();
     const droppedPoisonIds = new Set();
-    const attemptUpdates = new Map();
-    const MAX_QUEUE_ATTEMPTS = 8;
+    const retryMetaById = new Map();
 
     try {
       for (const op of snapshot) {
+        if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) break;
+        if (!showToast && op.nextRetryAt && Number(op.nextRetryAt) > nowMs) continue;
         const nextAttempts = (Number(op.attempts) || 0) + 1;
         try {
           let failed = false;
@@ -572,11 +603,14 @@
           }
 
           if (failed) {
+            // Only drop permanent PostgreSQL schema/constraint errors (22/23/42);
+            // keep transient 5xx/401/network ops queued with capped exponential backoff
             const isPermanentSql = /^(22|23|42)/.test(errCode);
-            if (isPermanentSql || nextAttempts >= MAX_QUEUE_ATTEMPTS) {
+            if (isPermanentSql) {
               droppedPoisonIds.add(op.opId);
             } else {
-              attemptUpdates.set(op.opId, nextAttempts);
+              const backoffMs = Math.min(5 * 60 * 1000, 10000 * Math.pow(2, Math.min(nextAttempts - 1, 5)));
+              retryMetaById.set(op.opId, { attempts: nextAttempts, nextRetryAt: Date.now() + backoffMs });
             }
           }
         } catch {
@@ -585,11 +619,13 @@
         }
       }
 
-      if (succeededIds.size > 0 || droppedPoisonIds.size > 0 || attemptUpdates.size > 0) {
+      if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) return 0;
+
+      if (succeededIds.size > 0 || droppedPoisonIds.size > 0 || retryMetaById.size > 0) {
         const latest = readMeasureQueue();
         const remaining = latest
           .filter((op) => !succeededIds.has(op.opId) && !droppedPoisonIds.has(op.opId))
-          .map((op) => (attemptUpdates.has(op.opId) ? { ...op, attempts: attemptUpdates.get(op.opId) } : op));
+          .map((op) => (retryMetaById.has(op.opId) ? { ...op, ...retryMetaById.get(op.opId) } : op));
         writeMeasureQueue(remaining);
         if (showToast && succeededIds.size > 0) {
           toast(
@@ -607,9 +643,25 @@
   }
   window.flushBlueprintMeasureQueue = flushBlueprintMeasureQueue;
 
+  const MAX_LOCAL_SCALE_CACHE_KEYS = 150;
+  function saveScaleCacheCapped() {
+    const keys = Object.keys(mState.scaleCache || {});
+    if (keys.length > MAX_LOCAL_SCALE_CACHE_KEYS) {
+      keys
+        .sort((a, b) => String(mState.scaleCache[a]?.updated_at || '').localeCompare(String(mState.scaleCache[b]?.updated_at || '')))
+        .slice(0, keys.length - MAX_LOCAL_SCALE_CACHE_KEYS)
+        .forEach((k) => { delete mState.scaleCache[k]; });
+    }
+    saveLocalJSON(LOCAL_SCALE_CACHE_KEY, mState.scaleCache);
+  }
+
+  let _scaleLoadSerial = 0;
+
   async function loadScaleForActivePage() {
     const s = getViewerState();
     const key = getDocPageKey(s);
+    const reqSerial = ++_scaleLoadSerial;
+    const reqEpoch = Number(window._actAuthEpoch) || 0;
     mState.currentDocKey = key;
     if (!key) {
       mState.pageScale = null;
@@ -623,6 +675,7 @@
     if (!s.supabase || !s.isOnline) return;
 
     await flushBlueprintMeasureQueue(false);
+    if (reqSerial !== _scaleLoadSerial || (Number(window._actAuthEpoch) || 0) !== reqEpoch) return;
     if (hasQueuedScaleForKey(key)) return;
 
     try {
@@ -634,7 +687,8 @@
         .maybeSingle();
 
       if (error) return;
-      if (getDocPageKey(getViewerState()) !== key) return;
+      if (reqSerial !== _scaleLoadSerial || (Number(window._actAuthEpoch) || 0) !== reqEpoch) return;
+      if (getDocPageKey(getViewerState()) !== key || hasQueuedScaleForKey(key)) return;
 
       if (data && Number(data.width_ft) > 0 && Number(data.height_ft) > 0) {
         mState.pageScale = {
@@ -646,11 +700,11 @@
           updated_at: data.updated_at || ''
         };
         mState.scaleCache[key] = mState.pageScale;
-        saveLocalJSON(LOCAL_SCALE_CACHE_KEY, mState.scaleCache);
+        saveScaleCacheCapped();
       } else {
         mState.pageScale = null;
         delete mState.scaleCache[key];
-        saveLocalJSON(LOCAL_SCALE_CACHE_KEY, mState.scaleCache);
+        saveScaleCacheCapped();
       }
       renderMeasureUI();
     } catch {}
@@ -700,7 +754,7 @@
       updated_at: record.updated_at
     };
     mState.scaleCache[key] = mState.pageScale;
-    saveLocalJSON(LOCAL_SCALE_CACHE_KEY, mState.scaleCache);
+    saveScaleCacheCapped();
 
     let synced = false;
     const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
@@ -786,9 +840,13 @@
     }
   }
 
+  let _measuresLoadSerial = 0;
+
   async function loadUserMeasurementsForActivePage() {
     const s = getViewerState();
     const userPageKey = getUserPageKey(s);
+    const reqSerial = ++_measuresLoadSerial;
+    const reqEpoch = Number(window._actAuthEpoch) || 0;
     const isSamePage = userPageKey === mState.currentUserPageKey;
     mState.currentUserPageKey = userPageKey;
 
@@ -816,6 +874,7 @@
     if (!s.supabase || !s.isOnline) return;
 
     await flushBlueprintMeasureQueue(false);
+    if (reqSerial !== _measuresLoadSerial || (Number(window._actAuthEpoch) || 0) !== reqEpoch) return;
 
     try {
       const userId = getCurrentUserId();
@@ -828,6 +887,7 @@
         .order('updated_at', { ascending: true });
 
       if (error) return;
+      if (reqSerial !== _measuresLoadSerial || (Number(window._actAuthEpoch) || 0) !== reqEpoch || mState.isSaving) return;
       if (getUserPageKey(getViewerState()) !== userPageKey) return;
 
       const remoteShapes = applyQueuedMeasurementsToRemote(userPageKey, (data || []).map(sanitizeShapeRow));
@@ -2653,14 +2713,17 @@
         </div>
       `;
     } else {
-      const { areaSqFt, perimeterFt } = computeAreaMetrics(displayShape.points, scale);
+      const { areaSqFt, perimeterFt, isSelfIntersecting } = computeAreaMetrics(displayShape.points, scale);
       const canSaveThis = displayShape.points.length >= 3 && !displayShape.saved;
       const areaColorCfg = getShapeColorConfig(displayShape);
+      const crossedBadge = isSelfIntersecting
+        ? `<span class="inline-flex items-center gap-1 ml-1.5 px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-[10px] font-bold text-amber-200 align-middle" title="Polygon edges cross each other — drag corners to untangle for an accurate area">⚠ Crossed edges</span>`
+        : '';
       readoutHtml = `
         <div class="bp-mdock-readout rounded-xl bg-slate-950/90 border ${areaColorCfg.readoutBorder} px-3.5 py-2 flex items-center justify-between gap-2">
           <div class="min-w-0">
             <div class="bp-mdock-eyebrow text-[10px] uppercase tracking-wider ${areaColorCfg.readoutEyebrow} font-bold truncate">
-              ${esc(displayShape.name || 'Surface Area')}
+              ${esc(displayShape.name || 'Surface Area')}${crossedBadge}
             </div>
             <div class="bp-mdock-readout-val text-lg font-extrabold text-white leading-tight truncate">
               ${
@@ -2791,7 +2854,7 @@
       </div>
 
       <div class="bp-mdock-note text-[10px] text-slate-500 text-center">
-        Reference only — verify critical dimensions against printed callouts. Tap amber start dot to close loop, or drag dots to fine-tune.
+        Reference only — verify critical dimensions against printed callouts. Tap amber start dot to close loop, drag dots to fine-tune, or use Arrow keys to pan.
       </div>
     `;
 
@@ -2862,7 +2925,7 @@
     const finishAreaBtn = document.getElementById('bpDockFinishAreaBtn');
     if (finishAreaBtn) {
       finishAreaBtn.onclick = () => {
-        const sh = getActiveShape();
+        const sh = getActiveShape() || displayShape;
         if (sh) sh.closed = true;
         mState.activeShapeId = null;
         renderMeasureUI();
@@ -3255,6 +3318,9 @@
     try { localStorage.removeItem(LOCAL_MEASURE_QUEUE_KEY); } catch {}
   });
 
+  window.addEventListener('act:login', () => {
+    flushBlueprintMeasureQueue(false);
+  });
   window.addEventListener('online', () => {
     flushBlueprintMeasureQueue(true);
   });

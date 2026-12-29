@@ -53,6 +53,25 @@
         reject(new Error('IndexedDB unavailable'));
         return;
       }
+      let settled = false;
+      let openTimer = null;
+      const finishResolve = (db) => {
+        if (settled) return;
+        settled = true;
+        if (openTimer) { clearTimeout(openTimer); openTimer = null; }
+        _sessionDbOpening = null;
+        resolve(db);
+      };
+      const finishReject = (err) => {
+        if (settled) return;
+        settled = true;
+        if (openTimer) { clearTimeout(openTimer); openTimer = null; }
+        _sessionDbOpening = null;
+        reject(err);
+      };
+      openTimer = setTimeout(() => {
+        finishReject(new Error('Session IndexedDB open timed out after 6000ms'));
+      }, 6000);
       const req = indexedDB.open(SESSION_IDB_NAME, 1);
       req.onupgradeneeded = (e) => {
         const db = e.target.result;
@@ -61,13 +80,15 @@
         }
       };
       req.onblocked = () => {
-        _sessionDbOpening = null;
-        reject(new Error('Session IndexedDB blocked'));
+        finishReject(new Error('Session IndexedDB blocked'));
       };
       req.onsuccess = (e) => {
         const db = e.target.result;
+        if (settled) {
+          try { db.close(); } catch {}
+          return;
+        }
         _sessionDb = db;
-        _sessionDbOpening = null;
         db.onversionchange = () => {
           try { db.close(); } catch {}
           if (_sessionDb === db) _sessionDb = null;
@@ -75,11 +96,10 @@
         db.onclose = () => {
           if (_sessionDb === db) _sessionDb = null;
         };
-        resolve(db);
+        finishResolve(db);
       };
       req.onerror = (e) => {
-        _sessionDbOpening = null;
-        reject(e.target.error);
+        finishReject(e.target.error || new Error('Session IndexedDB open error'));
       };
     });
     return _sessionDbOpening;

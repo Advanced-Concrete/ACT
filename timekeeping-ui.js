@@ -450,8 +450,13 @@
         }">${esc(confirmLabel)}</button>
       `
     });
+    let confirmed = false;
     document.getElementById('tkConfCancel').onclick = closeModal;
-    document.getElementById('tkConfOk').onclick = async () => {
+    document.getElementById('tkConfOk').onclick = async (ev) => {
+      if (confirmed) return;
+      confirmed = true;
+      const okBtn = ev?.currentTarget || document.getElementById('tkConfOk');
+      if (okBtn) okBtn.disabled = true;
       closeModal();
       await onConfirm();
     };
@@ -652,6 +657,7 @@
     });
 
     const startLiveCamera = async () => {
+      const mySerial = (startLiveCamera._serial = (startLiveCamera._serial || 0) + 1);
       capturedPhoto = null;
       imgEl.classList.add('hidden');
       fallbackBar.classList.remove('hidden');
@@ -667,20 +673,40 @@
         return;
       }
 
+      const isAborted = () => (
+        modalClosed ||
+        mySerial !== startLiveCamera._serial ||
+        document.getElementById('tkModalBackdrop')?.classList.contains('hidden')
+      );
+
       let timeoutId = null;
+      let timedOut = false;
+      // Attach track cleanup directly to getUserMedia so slow OS permission grants after timeout/close never leak camera hardware
+      const mediaPromise = navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'user', width: { ideal: 960 }, height: { ideal: 720 } },
+        audio: false
+      }).then((stream) => {
+        if (timedOut || isAborted()) {
+          try { stream.getTracks().forEach((t) => t.stop()); } catch {}
+          return null;
+        }
+        return stream;
+      });
+      mediaPromise.catch(() => {});
+
       try {
         const stream = await Promise.race([
-          navigator.mediaDevices.getUserMedia({
-            video: { facingMode: 'user', width: { ideal: 960 }, height: { ideal: 720 } },
-            audio: false
-          }),
+          mediaPromise,
           new Promise((_, reject) => {
-            timeoutId = setTimeout(() => reject(new Error('Camera start timed out')), 8000);
+            timeoutId = setTimeout(() => {
+              timedOut = true;
+              reject(new Error('Camera start timed out'));
+            }, 8000);
           })
         ]);
         clearTimeout(timeoutId);
-        if (modalClosed || document.getElementById('tkModalBackdrop')?.classList.contains('hidden')) {
-          stream.getTracks().forEach((t) => t.stop());
+        if (!stream || isAborted()) {
+          if (stream) { try { stream.getTracks().forEach((t) => t.stop()); } catch {} }
           return;
         }
         ui.punchCameraStream = stream;
@@ -688,7 +714,7 @@
         videoEl.srcObject = stream;
         await videoEl.play();
         await waitForVideoReady(5000);
-        if (modalClosed || document.getElementById('tkModalBackdrop')?.classList.contains('hidden')) {
+        if (isAborted()) {
           releaseVideo();
           return;
         }
@@ -697,7 +723,9 @@
         snapBtn.disabled = false;
       } catch {
         clearTimeout(timeoutId);
-        showFallbackState('Camera preview unavailable. Tap below to take a live photo.');
+        if (!isAborted()) {
+          showFallbackState('Camera preview unavailable. Tap below to take a live photo.');
+        }
       }
     };
 
@@ -1932,6 +1960,12 @@
                             <div class="col-span-2 sm:col-span-4">
                               <span class="text-slate-500 block">Job / Work Class / Cost Code</span>
                               <span class="text-slate-200 font-semibold">${esc(job ? job.name : te.jobId)}${job?.isCustom ? ' (Manual)' : ''}${wc ? ` → <span class="text-amber-300">${esc(wc.code)}</span>` : ''}${cc ? ` → <span class="text-sky-300">${esc(formatCcLabel(cc))}</span>` : ''}</span>
+                            </div>
+                          ` : ''}
+                          ${(te.injuryReported || te.injuryNotes) ? `
+                            <div class="col-span-2 sm:col-span-4 rounded-xl bg-rose-500/15 border border-rose-500/40 px-3 py-2 text-[11px] text-rose-200">
+                              <span class="font-extrabold uppercase tracking-wider text-rose-300 block">⚠ Injury Reported</span>
+                              <span class="text-rose-100">${esc(te.injuryNotes || 'Injury flagged at clock-out (no details entered).')}</span>
                             </div>
                           ` : ''}
                           ${te.notes ? `<div class="col-span-2 sm:col-span-4"><span class="text-slate-500 block">Notes</span><span class="text-slate-300">${esc(te.notes)}</span></div>` : ''}
@@ -3799,6 +3833,8 @@
       _kioskIdleTimer = setTimeout(() => {
         _kioskIdleTimer = null;
         if (ui.kioskEmpId) {
+          closeModal();
+          if (ui.rosterOpen) closeRosterDrawer();
           ui.kioskEmpId = null;
           ui.kioskPendingEmpId = '';
           ui.kioskPin = '';
@@ -4080,6 +4116,7 @@
       return;
     }
     if (act === 'crew-execute' && r.isLead) {
+      if (ui.crewExecuting) return;
       captureCrewFormDrafts();
       const mode = ui.crewMode;
       const ids = ui.crewSelected.slice();
@@ -4120,58 +4157,76 @@
         confirmLabel: `Confirm ${baseLabel}`,
         danger: mode === 'clock_out' || mode === 'clock_out_at',
         onConfirm: async () => {
-          if (mode === 'clock_in' || mode === 'clock_in_at' || mode === 'switch' || mode === 'switch_at') {
-            const isSwitch = mode === 'switch' || mode === 'switch_at';
-            for (const eid of ids) {
-              if (isSwitch) {
-                const res = await E().switchJobCode(
-                  eid,
-                  { ...payload, atIso },
-                  isAt ? `Supervisor crew switch (${atDisplay})` : 'Supervisor crew switch'
-                );
-                if (!res?.ok) { toast(res?.error || 'Switch failed.', true); return; }
-              } else {
-                const res = await E().clockIn(eid, { ...payload, atIso });
-                if (!res?.ok) { toast(res?.error || 'Clock in failed.', true); return; }
+          if (ui.crewExecuting) return;
+          ui.crewExecuting = true;
+          const execBtn = document.querySelector('#viewTimekeeping [data-tk-act="crew-execute"]');
+          if (execBtn) execBtn.disabled = true;
+          try {
+            const needsGps = !isAt && (
+              mode === 'clock_in' || mode === 'switch' || mode === 'clock_out'
+            );
+            const batchGps = needsGps && typeof E().captureGpsNonBlocking === 'function'
+              ? await E().captureGpsNonBlocking()
+              : undefined;
+
+            if (mode === 'clock_in' || mode === 'clock_in_at' || mode === 'switch' || mode === 'switch_at') {
+              const isSwitch = mode === 'switch' || mode === 'switch_at';
+              for (const eid of ids) {
+                if (isSwitch) {
+                  const res = await E().switchJobCode(
+                    eid,
+                    { ...payload, atIso, gps: batchGps },
+                    isAt ? `Supervisor crew switch (${atDisplay})` : 'Supervisor crew switch'
+                  );
+                  if (!res?.ok) { toast(res?.error || 'Switch failed.', true); return; }
+                } else {
+                  const res = await E().clockIn(eid, { ...payload, atIso, gps: batchGps });
+                  if (!res?.ok) { toast(res?.error || 'Clock in failed.', true); return; }
+                }
               }
+              toast(`${baseLabel}${stampClause} applied to ${ids.length} crew member(s).`, false);
+            } else if (mode === 'clock_out' || mode === 'clock_out_at') {
+              const supJobId = (r.isSup && E().state.activeClocks[user.id]) ? E().state.activeClocks[user.id].jobId : '';
+              const supIncluded = r.isSup && ids.includes(user.id);
+              for (const eid of ids) {
+                await E().clockOut(eid, {
+                  notes: isAt ? `Supervisor crew clock-out (${atDisplay})` : 'Supervisor crew clock-out',
+                  signed: false,
+                  atIso,
+                  gps: batchGps
+                });
+              }
+              toast(`Clocked out ${ids.length} crew member(s)${stampClause}.`, false);
+              ui.crewMode = null;
+              ui.crewSelected = [];
+              ui.crewDraftHier = null;
+              renderBody();
+              if (supIncluded) {
+                openDailyLogModal({ defaultJobId: supJobId, authorObj: user, title: 'Supervisor Clock-Out Daily Log' });
+              }
+              return;
+            } else if (mode === 'start_break' || mode === 'start_break_at') {
+              for (const eid of ids) {
+                const ok = await E().startBreak(eid, false, { atIso });
+                if (!ok) return;
+              }
+              toast(`Started break for ${ids.length} crew member(s)${stampClause}.`, false);
+            } else if (mode === 'end_break' || mode === 'end_break_at') {
+              for (const eid of ids) {
+                const mins = await E().endBreak(eid, { atIso });
+                if (mins === null || mins === false) return;
+              }
+              toast(`Ended break for ${ids.length} crew member(s)${stampClause}.`, false);
             }
-            toast(`${baseLabel}${stampClause} applied to ${ids.length} crew member(s).`, false);
-          } else if (mode === 'clock_out' || mode === 'clock_out_at') {
-            const supJobId = (r.isSup && E().state.activeClocks[user.id]) ? E().state.activeClocks[user.id].jobId : '';
-            const supIncluded = r.isSup && ids.includes(user.id);
-            for (const eid of ids) {
-              await E().clockOut(eid, {
-                notes: isAt ? `Supervisor crew clock-out (${atDisplay})` : 'Supervisor crew clock-out',
-                signed: false,
-                atIso
-              });
-            }
-            toast(`Clocked out ${ids.length} crew member(s)${stampClause}.`, false);
             ui.crewMode = null;
             ui.crewSelected = [];
             ui.crewDraftHier = null;
             renderBody();
-            if (supIncluded) {
-              openDailyLogModal({ defaultJobId: supJobId, authorObj: user, title: 'Supervisor Clock-Out Daily Log' });
-            }
-            return;
-          } else if (mode === 'start_break' || mode === 'start_break_at') {
-            for (const eid of ids) {
-              const ok = await E().startBreak(eid, false, { atIso });
-              if (!ok) return;
-            }
-            toast(`Started break for ${ids.length} crew member(s)${stampClause}.`, false);
-          } else if (mode === 'end_break' || mode === 'end_break_at') {
-            for (const eid of ids) {
-              const mins = await E().endBreak(eid, { atIso });
-              if (mins === null || mins === false) return;
-            }
-            toast(`Ended break for ${ids.length} crew member(s)${stampClause}.`, false);
+          } finally {
+            ui.crewExecuting = false;
+            const b = document.querySelector('#viewTimekeeping [data-tk-act="crew-execute"]');
+            if (b) b.disabled = ui.crewSelected.length === 0;
           }
-          ui.crewMode = null;
-          ui.crewSelected = [];
-          ui.crewDraftHier = null;
-          renderBody();
         }
       });
       return;
@@ -4863,6 +4918,7 @@
           const activeId = document.activeElement?.id || '';
           const typingInInput = [
             'tkPtoSearch',
+            'tkLogSearch',
             'tkSetupJobSearch',
             'tkSetupEmpSearch',
             'tkRosterSearch',
@@ -4887,7 +4943,11 @@
           ].includes(activeId);
           const busyOnKiosk = ui.activeTab === 'kiosk' && (ui.kioskPin.length > 0 || ui.kioskVerifying || Boolean(ui.kioskEmpId));
           const busyOnActiveForm = (ui.activeTab === 'clock' && ui.clockFormOpen) || (ui.activeTab === 'crew' && Boolean(ui.crewMode));
-          if (!typingInInput && !busyOnKiosk && !busyOnActiveForm) renderBody();
+          if (activeId === 'tkLogSearch') {
+            renderFieldLogListOnly();
+          } else if (!typingInInput && !busyOnKiosk && !busyOnActiveForm) {
+            renderBody();
+          }
         }
       });
       // Re-enter locked kiosk mode immediately after reload if persisted

@@ -1811,14 +1811,25 @@
     syncLoginScreenInputsEnabled();
     hardenManualInputsInTree(document.body);
 
+    let pendingInputNodes = new Set();
+    let inputObserverRaf = null;
     const inputObserver = new MutationObserver((mutations) => {
       for (const m of mutations) {
         if (m.type === 'childList' && m.addedNodes.length > 0) {
           for (const node of m.addedNodes) {
-            if (node.nodeType === 1) hardenManualInputsInTree(node);
+            if (node.nodeType === 1) pendingInputNodes.add(node);
           }
         }
       }
+      if (pendingInputNodes.size === 0 || inputObserverRaf) return;
+      inputObserverRaf = requestAnimationFrame(() => {
+        inputObserverRaf = null;
+        const nodes = pendingInputNodes;
+        pendingInputNodes = new Set();
+        nodes.forEach((node) => {
+          if (node.isConnected) hardenManualInputsInTree(node);
+        });
+      });
     });
     inputObserver.observe(document.body, { childList: true, subtree: true });
 

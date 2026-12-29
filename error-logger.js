@@ -156,6 +156,27 @@
     writeQueue(queue);
   }
 
+  const MAX_ERROR_RETRIES = 5;
+
+  function isPermanentErrorFailure(err) {
+    if (!err) return false;
+    const code = String(err.code || '');
+    const status = Number(err.status || err.statusCode || 0);
+    if (code.startsWith('22') || code.startsWith('23') || code.startsWith('42') || code === 'PGRST204') return true;
+    if (status === 400 || status === 413 || status === 422) return true;
+    return false;
+  }
+
+  function isTransientOutageError(err) {
+    if (!err) return false;
+    const code = String(err.code || '');
+    const status = Number(err.status || err.statusCode || 0);
+    const msg = String(err.message || '').toLowerCase();
+    if (status >= 500 || status === 401 || status === 403 || status === 429) return true;
+    if (!code && (!status || msg.includes('fetch') || msg.includes('network') || msg.includes('timeout'))) return true;
+    return false;
+  }
+
   async function flushErrorQueue() {
     if (isFlushing) return;
     const sb = getSupabase();
@@ -189,20 +210,57 @@
         const sentIds = new Set(snapshot.map((entry) => entry._qid).filter(Boolean));
         const remaining = readQueue().filter((entry) => entry._qid && !sentIds.has(entry._qid));
         writeQueue(remaining);
-      } else if (rows.length > 1) {
-        // Isolate any single malformed row so it doesn't poison the rest of the queue
-        const handledIds = new Set();
+        return;
+      }
+
+      const dropIds = new Set();
+      const bumpedIds = new Set();
+
+      if (rows.length === 1) {
+        const qid = snapshot[0]._qid;
+        if (isPermanentErrorFailure(error) || (Number(snapshot[0].attempts) || 0) + 1 >= MAX_ERROR_RETRIES) {
+          if (qid) dropIds.add(qid);
+        } else if (qid) {
+          bumpedIds.add(qid);
+        }
+      } else if (isTransientOutageError(error)) {
+        // Outage/auth failure: do not hammer 30 sequential failing HTTP requests
+        snapshot.forEach((entry) => {
+          if (!entry._qid) return;
+          if ((Number(entry.attempts) || 0) + 1 >= MAX_ERROR_RETRIES) dropIds.add(entry._qid);
+          else bumpedIds.add(entry._qid);
+        });
+      } else {
+        // Isolate malformed row(s) while stopping immediately on any network/server outage
         for (let i = 0; i < rows.length; i++) {
+          const entry = snapshot[i];
+          const qid = entry._qid;
           const singleRes = await sb.from(TABLE_NAME).insert(rows[i]);
-          const code = String(singleRes?.error?.code || '');
-          if (!singleRes.error || code.startsWith('22') || code.startsWith('23')) {
-            if (snapshot[i]._qid) handledIds.add(snapshot[i]._qid);
+          if (!singleRes.error || isPermanentErrorFailure(singleRes.error)) {
+            if (qid) dropIds.add(qid);
+            continue;
+          }
+          if (qid) {
+            if ((Number(entry.attempts) || 0) + 1 >= MAX_ERROR_RETRIES) dropIds.add(qid);
+            else bumpedIds.add(qid);
+          }
+          if (isTransientOutageError(singleRes.error)) break;
+        }
+      }
+
+      if (dropIds.size > 0 || bumpedIds.size > 0) {
+        const updated = [];
+        for (const entry of readQueue()) {
+          if (!entry._qid || dropIds.has(entry._qid)) continue;
+          if (bumpedIds.has(entry._qid)) {
+            const nextAttempts = (Number(entry.attempts) || 0) + 1;
+            if (nextAttempts >= MAX_ERROR_RETRIES) continue;
+            updated.push({ ...entry, attempts: nextAttempts });
+          } else {
+            updated.push(entry);
           }
         }
-        if (handledIds.size > 0) {
-          const remaining = readQueue().filter((entry) => entry._qid && !handledIds.has(entry._qid));
-          writeQueue(remaining);
-        }
+        writeQueue(updated);
       }
     } catch {
       // Retry on next online event or app boot

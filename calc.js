@@ -390,10 +390,41 @@
   }
 
   function parseNumericValue(raw) {
-    const clean = String(raw ?? '').replace(/,/g, '').trim();
+    const clean = String(raw ?? '').replace(/,/g, '').replace(/["']/g, '').trim();
     if (!clean) return 0;
-    const n = parseFloat(clean);
-    return isFinite(n) && n > 0 ? n : 0;
+    // Mixed fraction: e.g. "5 1/2" or "1-1/8"
+    const mixed = clean.match(/^(\d+(?:\.\d+)?)\s*[\s-]\s*(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)$/);
+    if (mixed) {
+      const whole = Number(mixed[1]);
+      const num = Number(mixed[2]);
+      const den = Number(mixed[3]);
+      if (isFinite(whole) && isFinite(num) && isFinite(den) && den > 0) {
+        const val = whole + num / den;
+        return isFinite(val) && val > 0 ? val : 0;
+      }
+    }
+    // Simple fraction: e.g. "3/4" or "1/2"
+    const frac = clean.match(/^(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)$/);
+    if (frac) {
+      const num = Number(frac[1]);
+      const den = Number(frac[2]);
+      if (isFinite(num) && isFinite(den) && den > 0) {
+        const val = num / den;
+        return isFinite(val) && val > 0 ? val : 0;
+      }
+    }
+    const n = Number(clean);
+    if (isFinite(n) && n > 0) return n;
+    const pf = parseFloat(clean);
+    return isFinite(pf) && pf > 0 ? pf : 0;
+  }
+
+  function parseQuantityValue(raw, defaultVal = 1) {
+    const clean = String(raw ?? '').replace(/,/g, '').trim();
+    if (!clean) return defaultVal;
+    const n = Number(clean);
+    if (isFinite(n) && n >= 0) return n;
+    return parseNumericValue(clean);
   }
 
   function combineFtInToFeet(ftRaw, inRaw) {
@@ -418,6 +449,7 @@
         return { error: 'Units must match for + / −' };
       }
       const val = op === '+' ? a.value + b.value : a.value - b.value;
+      if (!isFinite(val)) return { error: 'Result overflow' };
       return { q: { value: val, dim: a.dim, unitHint: a.unitHint } };
     }
 
@@ -426,6 +458,8 @@
       if (newDim > 3) {
         return { error: 'Result exceeds 3D volume (CU YD max)' };
       }
+      const val = a.value * b.value;
+      if (!isFinite(val)) return { error: 'Result overflow' };
       let hint = 'scalar';
       if (newDim === 1) {
         hint = a.dim === 1 ? a.unitHint : b.unitHint;
@@ -434,7 +468,7 @@
       } else if (newDim === 3) {
         hint = a.unitHint === 'm' || b.unitHint === 'm' || a.unitHint === 'sqm' || b.unitHint === 'sqm' ? 'cum' : 'cuyd';
       }
-      return { q: { value: a.value * b.value, dim: newDim, unitHint: hint } };
+      return { q: { value: val, dim: newDim, unitHint: hint } };
     }
 
     if (op === '/') {
@@ -445,11 +479,13 @@
       if (newDim < 0) {
         return { error: 'Cannot divide by a larger dimension' };
       }
+      const val = a.value / b.value;
+      if (!isFinite(val)) return { error: 'Result overflow' };
       let hint = 'scalar';
       if (newDim === 1) hint = a.dim === 1 ? a.unitHint : 'ft-in';
       else if (newDim === 2) hint = 'sqft';
       else if (newDim === 3) hint = 'cuyd';
-      return { q: { value: a.value / b.value, dim: newDim, unitHint: hint } };
+      return { q: { value: val, dim: newDim, unitHint: hint } };
     }
 
     return { error: 'Unknown operation' };
@@ -940,9 +976,14 @@
     }
     if (isConv && key === 'diag') {
       if (cState.isNewEntry || q.value !== 0) {
+        if (!isFinite(q.value) || q.value <= 0 || q.value >= 90) {
+          cState.errorMsg = 'Angle must be between 0° and 90°';
+          renderCalcBody();
+          return;
+        }
         const rad = (q.value * Math.PI) / 180;
         if (!isFinite(rad) || Math.abs(Math.cos(rad)) < 1e-6) {
-          cState.errorMsg = 'Angle must be less than 90°';
+          cState.errorMsg = 'Angle must be between 0° and 90°';
           renderCalcBody();
           return;
         }
@@ -1205,7 +1246,7 @@
     const r = cState.reg;
 
     if (isConv) {
-      if (q.value > 0) {
+      if (cState.isNewEntry && q.value > 0) {
         cState.ocInches = q.value;
         persistState();
         cState.exprLine = `O.C. SPACING = ${formatInchesOnly(cState.ocInches)}`;
@@ -1927,7 +1968,7 @@
     const L = combineFtInToFeet(sf.lenFt, sf.lenIn);
     const W = combineFtInToFeet(sf.widFt, sf.widIn);
     const Tft = parseNumericValue(sf.thick) / 12;
-    const qty = Math.max(1, parseNumericValue(sf.qty) || 1);
+    const qty = parseQuantityValue(sf.qty, 1);
     const areaSqFt = L * W * qty;
     const netCy = (areaSqFt * Tft) / 27;
     const tons = (netCy * cState.weightLbsPerCy) / 2000;
@@ -1960,7 +2001,7 @@
     const diamIn = parseNumericValue(pf.diam);
     const radFt = diamIn / 24;
     const depthFt = combineFtInToFeet(pf.depthFt, pf.depthIn);
-    const qty = Math.max(1, parseNumericValue(pf.qty) || 1);
+    const qty = parseQuantityValue(pf.qty, 1);
     const perPierCy = (Math.PI * radFt * radFt * depthFt) / 27;
     const netCy = perPierCy * qty;
     const tons = (netCy * cState.weightLbsPerCy) / 2000;
@@ -2130,29 +2171,46 @@
     }
   }
 
- function updateRebarResults() {
-    const rf = cState.rebarForm;
+  function computeRebarEstimate(rf) {
     const L = combineFtInToFeet(rf.lenFt, rf.lenIn);
     const W = combineFtInToFeet(rf.widFt, rf.widIn);
     const ocFt = Math.max(0.25, (parseNumericValue(rf.oc) || 16) / 12);
-    const mats = Math.max(1, parseInt(rf.mats, 10) || 1);
+    const mats = Math.max(1, Math.floor(parseNumericValue(rf.mats) || 1));
     const lapFt = parseNumericValue(rf.lap) / 12;
     const effStick = Math.max(5, 20 - lapFt);
 
-    const sticksForRun = (runFt) => {
-      if (runFt <= 0) return 0;
-      if (runFt <= 20) return 1;
-      return 1 + Math.ceil((runFt - 20) / effStick);
+    // Pack multiple short bars or splice remainder cuts out of standard 20' stock sticks
+    const sticksForDirection = (runFt, barCount) => {
+      if (runFt <= 0 || barCount <= 0) return 0;
+      if (runFt <= 20 + 1e-9) {
+        const cutsPerStick = Math.max(1, Math.floor((20 + 1e-9) / runFt));
+        return Math.ceil(barCount / cutsPerStick);
+      }
+      const splices = Math.ceil((runFt - 20 - 1e-9) / effStick);
+      const remPiece = Math.max(0, runFt - splices * effStick);
+      let remSticks = 0;
+      if (remPiece > 1e-6) {
+        const cutsPerStick = Math.max(1, Math.floor((20 + 1e-9) / remPiece));
+        remSticks = Math.ceil(barCount / cutsPerStick);
+      }
+      return barCount * splices + remSticks;
     };
 
-    const barsAlongL = L > 0 && W > 0 ? Math.floor(W / ocFt + 1e-9) + 1 : 0;
-    const barsAlongW = L > 0 && W > 0 ? Math.floor(L / ocFt + 1e-9) + 1 : 0;
-    const sticksL = barsAlongL * sticksForRun(L) * mats;
-    const sticksW = barsAlongW * sticksForRun(W) * mats;
+    // Math.ceil ensures actual bar spacing never exceeds the specified max O.C. spacing
+    const barsAlongL = L > 0 && W > 0 ? Math.ceil(W / ocFt - 1e-9) + 1 : 0;
+    const barsAlongW = L > 0 && W > 0 ? Math.ceil(L / ocFt - 1e-9) + 1 : 0;
+    const sticksL = sticksForDirection(L, barsAlongL * mats);
+    const sticksW = sticksForDirection(W, barsAlongW * mats);
     const totalSticks = sticksL + sticksW;
     const totalLinFt = (barsAlongL * L + barsAlongW * W) * mats;
     const lbPerFt = REBAR_LB_PER_FT[rf.bar] || 0.668;
     const totalLbs = totalSticks * 20 * lbPerFt;
+    return { L, W, barsAlongL, barsAlongW, sticksL, sticksW, totalSticks, totalLinFt, totalLbs };
+  }
+
+  function updateRebarResults() {
+    const rf = cState.rebarForm;
+    const { L, W, totalSticks, totalLinFt, totalLbs } = computeRebarEstimate(rf);
 
     const rebarOut = document.getElementById('ccRebarResults');
     if (rebarOut) {
@@ -2515,7 +2573,7 @@
         const L = combineFtInToFeet(sf.lenFt, sf.lenIn);
         const W = combineFtInToFeet(sf.widFt, sf.widIn);
         const Tft = parseNumericValue(sf.thick) / 12;
-        const qty = Math.max(1, parseNumericValue(sf.qty) || 1);
+        const qty = parseQuantityValue(sf.qty, 1);
         const netCy = (L * W * Tft * qty) / 27;
         if (netCy <= 0) return toast('Enter valid dimensions first', true);
         const autoLbl = `${formatDimPairLabel(sf.lenFt, sf.lenIn)}×${formatDimPairLabel(sf.widFt, sf.widIn)}×${sf.thick || '0'}"${qty > 1 ? ` (×${qty})` : ''}`;
@@ -2546,7 +2604,7 @@
         const diamIn = parseNumericValue(pf.diam);
         const radFt = diamIn / 24;
         const depthFt = combineFtInToFeet(pf.depthFt, pf.depthIn);
-        const qty = Math.max(1, parseNumericValue(pf.qty) || 1);
+        const qty = parseQuantityValue(pf.qty, 1);
         const netCy = (Math.PI * radFt * radFt * depthFt * qty) / 27;
         if (netCy <= 0) return toast('Enter valid pier dimensions first', true);
         const lbl = pf.label.trim() || `${qty}× Ø${pf.diam || '0'}" × ${formatDimPairLabel(pf.depthFt, pf.depthIn)} Piers`;
@@ -2674,14 +2732,16 @@
   ];
 
   function computeHiltiEpoxy(f) {
-    const d0 = parseFloat(String(f.holeDia ?? '').replace(/,/g, ''));
-    const db = parseFloat(String(f.barDia ?? '').replace(/,/g, ''));
-    const hef = parseFloat(String(f.embedIn ?? '').replace(/,/g, ''));
-    const qty = parseInt(String(f.holes ?? '').replace(/,/g, ''), 10);
-    const overfill = Math.max(0, Number(String(f.overfillPct ?? '').replace(/,/g, '')) || 0);
+    const d0 = parseNumericValue(f.holeDia);
+    const db = parseNumericValue(f.barDia);
+    const hef = parseNumericValue(f.embedIn);
+    const rawQty = parseQuantityValue(f.holes, 0);
+    const qty = isFinite(rawQty) ? Math.floor(rawQty) : 0;
+    const rawOverfill = parseQuantityValue(f.overfillPct, 0);
+    const overfill = isFinite(rawOverfill) ? Math.max(0, Math.min(500, rawOverfill)) : 0;
 
     if (!isFinite(d0) || !isFinite(db) || !isFinite(hef) || d0 <= db || hef <= 0 || db <= 0) {
-      return { valid: false, holeError: isFinite(d0) && isFinite(db) && d0 <= db };
+      return { valid: false, holeError: d0 > 0 && db > 0 && d0 <= db };
     }
 
     const netIn3 = (Math.PI / 4) * (d0 * d0 - db * db) * hef;
@@ -2692,9 +2752,14 @@
       return { valid: false, holeError: false };
     }
 
-    const validQty = isFinite(qty) && qty > 0 ? qty : 0;
+    // Cap extreme hole counts so total volume/cartridges can never overflow into Infinity
+    const MAX_HILTI_HOLES = 1000000;
+    const validQty = isFinite(qty) && qty > 0 ? Math.min(qty, MAX_HILTI_HOLES) : 0;
     const totalOz = validQty > 0 ? holeOz * validQty : 0;
     const totalMl = validQty > 0 ? holeMl * validQty : 0;
+    if (!isFinite(totalOz) || !isFinite(totalMl)) {
+      return { valid: false, holeError: false };
+    }
 
     // Usable fl oz per foil pack after Hilti initial nozzle purge (2-4 strokes)
     const usable11Oz = 10.0;
@@ -2704,6 +2769,9 @@
     const holesPer16 = holeOz > 0 ? Math.floor(usable16Oz / holeOz) : 0;
     const packs11 = totalOz > 0 ? Math.ceil(totalOz / usable11Oz) : 0;
     const packs16 = totalOz > 0 ? Math.ceil(totalOz / usable16Oz) : 0;
+    if (!isFinite(packs11) || !isFinite(packs16)) {
+      return { valid: false, holeError: false };
+    }
 
     // HDE 500 cordless dial math (5 mL per whole step, 2.5 mL per small click, max 70 mL/pull)
     // Round UP to the next 2.5 mL click so structural anchor holes are never under-filled.
@@ -3159,13 +3227,14 @@
   // =========================================================================
   document.addEventListener('keydown', (e) => {
     if (!cState.isOpen || cState.activeTab !== 'keypad') return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     const settingsModal = document.getElementById('actCalcSettingsModal');
     if (settingsModal && !settingsModal.classList.contains('hidden')) {
       if (e.key === 'Escape') settingsModal.classList.add('hidden');
       return;
     }
     const tag = (e.target && e.target.tagName) || '';
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) return;
 
     if (e.key >= '0' && e.key <= '9') { e.preventDefault(); pressDigit(e.key); }
     else if (e.key === '.') { e.preventDefault(); pressDigit('.'); }
@@ -3278,7 +3347,12 @@
 
   window.ACTCalc = {
     open: openCalcView,
-    close: closeCalcView
+    close: closeCalcView,
+    parseNumericValue,
+    parseQuantityValue,
+    computeRebarEstimate,
+    computeHiltiEpoxy,
+    HILTI_REBAR_PRESETS
   };
 
   function boot() {
