@@ -36,6 +36,18 @@
       return '';
     }
 
+    function buildSafeReceiptImgAttr(url) {
+      if (!url || typeof url !== 'string') return '';
+      const trimmed = url.trim();
+      if (!/^(?:https?:\/\/|data:image\/(?:jpeg|jpg|png|webp|gif);base64,|blob:|\.?\/)/i.test(trimmed)) {
+        return '';
+      }
+      if (typeof window.actBuildPrivateImgAttr === 'function') {
+        return window.actBuildPrivateImgAttr(trimmed);
+      }
+      return `src="${sanitizeSafeReceiptImgUrl(trimmed)}"`;
+    }
+
     window.onReceiptsModalClose = function onReceiptsModalClose() {
       modalNotListedItems.clear();
     };
@@ -437,7 +449,7 @@
       const card = fields.last4 ? state.cards.find(c => c.last_four === fields.last4) : null;
       const emp = card ? state.employees.find(e => e.id === card.assigned_employee_id) : null;
       const job = findJobAnywhere(item.job_id);
-      const safeImg = sanitizeSafeReceiptImgUrl(item.receipt_image);
+      const safeImgAttr = buildSafeReceiptImgAttr(item.receipt_image);
 
       document.getElementById('modalTitle').textContent = 'Possible Duplicate Receipt';
       document.getElementById('modalBody').innerHTML = `
@@ -447,7 +459,7 @@
           </div>
 
           <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 flex items-center gap-3">
-            ${safeImg ? `<img src="${safeImg}" loading="lazy" decoding="async" class="w-14 h-14 rounded-lg object-cover border border-slate-700 shrink-0" />` : ''}
+            ${safeImgAttr ? `<img ${safeImgAttr} loading="lazy" decoding="async" class="w-14 h-14 rounded-lg object-cover border border-slate-700 shrink-0" />` : ''}
             <div class="min-w-0 space-y-0.5">
               <div class="font-bold text-white truncate">${escCoreHtml(fields.vendor || 'Unknown Vendor')}</div>
               <div class="font-mono font-bold ${Number(fields.amount) < 0 ? 'text-sky-300' : 'text-emerald-400'}">${formatSignedCurrency(fields.amount)}</div>
@@ -714,7 +726,7 @@
 
       container.innerHTML = targetBannerHtml + stagedReceiptsList.map((r, idx) => {
         const isRefund = r.amount !== null && r.amount < 0;
-        const safeImg = sanitizeSafeReceiptImgUrl(r.receipt_image);
+        const safeImgAttr = buildSafeReceiptImgAttr(r.receipt_image);
         const vClass = r.vendor !== null
           ? 'w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-white font-semibold'
           : 'w-full bg-red-950/90 border-2 border-red-500 rounded-lg px-2.5 py-2 text-xs text-red-100 placeholder-red-300 font-bold';
@@ -735,7 +747,7 @@
             ${r.errorReason ? `<div class="p-2 rounded-lg bg-red-950 border border-red-500/60 text-[11px] text-red-200 font-semibold">${escCoreHtml(r.errorReason)}</div>` : ''}
             ${r.cardMismatchWarning ? `<div class="p-2 rounded-lg bg-amber-950/80 border border-amber-500/50 text-[11px] text-amber-200 font-semibold">⚠ ${escCoreHtml(r.cardMismatchWarning)}</div>` : ''}
             <div onclick="openFullscreenZoom(stagedReceiptsList[${idx}].receipt_image)" class="relative cursor-pointer rounded-xl overflow-auto border border-slate-800 bg-black flex items-center justify-center max-h-72">
-              ${safeImg ? `<img src="${safeImg}" decoding="async" class="w-auto h-auto max-h-64 object-contain mx-auto" alt="Receipt Preview" />` : ''}
+              ${safeImgAttr ? `<img ${safeImgAttr} decoding="async" class="w-auto h-auto max-h-64 object-contain mx-auto" alt="Receipt Preview" />` : ''}
               <div class="sticky bottom-2 right-2 bg-black/80 text-white text-[11px] font-semibold px-2.5 py-1 rounded-lg pointer-events-none border border-slate-700">Tap to Full-Screen Zoom</div>
             </div>
             <div class="grid grid-cols-3 gap-2 pt-1">
@@ -1191,17 +1203,17 @@
       const bannerCfg = getReceiptBannerConfig(item);
       const safeIdAttr = escCoreHtml(item.id);
       const safeIdJs = escCoreJsArg(item.id);
-      const safeItemImg = sanitizeSafeReceiptImgUrl(item.receipt_image);
+      const safeItemImgAttr = buildSafeReceiptImgAttr(item.receipt_image);
 
       document.getElementById('modalTitle').textContent = isReadOnly
         ? 'Receipt Details (Read-Only)'
         : 'Receipt, Coding & Statement Assignment';
       document.getElementById('modalBody').innerHTML = `
         <div class="space-y-3 min-w-0 overflow-x-hidden">
-          ${safeItemImg
+          ${safeItemImgAttr
             ? `<div class="space-y-2">
                  <div onclick="openReceiptZoomById('${safeIdJs}')" class="relative cursor-pointer rounded-xl overflow-auto border border-slate-700 bg-black max-h-[42vh] flex items-center justify-center p-1">
-                   <img src="${safeItemImg}" decoding="async" class="w-auto h-auto max-h-[40vh] object-contain mx-auto rounded-lg" />
+                   <img ${safeItemImgAttr} decoding="async" class="w-auto h-auto max-h-[40vh] object-contain mx-auto rounded-lg" />
                    <div class="sticky bottom-2 right-2 bg-slate-900/90 text-emerald-300 border border-emerald-500/40 px-3 py-1.5 rounded-xl font-bold text-xs shadow-lg pointer-events-none">
                      🔍 Tap Image for Full-Screen Zoom
                    </div>
@@ -1782,7 +1794,7 @@
       });
 
       // Dates in ISO and US MM/DD/YYYY + M/D/YYYY + month name formats
-      const dateCandidates = [fields.date, line.date, line.ocr_date, line.statement_date, line.statement_month];
+      const dateCandidates = [fields.date, line.post_date, line.ocr_post_date, line.date, line.ocr_date, line.statement_date, line.statement_month];
       const monthNames = ['january','february','march','april','may','june','july','august','september','october','november','december'];
       dateCandidates.forEach((d) => {
         if (!d) return;
@@ -1806,18 +1818,23 @@
 
       // Card, cardholder, employee
       add(fields.last4);
+      add(line.last_four);
+      add(line.ocr_last_four);
       add(line.card_last4);
       add(line.ocr_card_last4);
       add(line.cardholder_name);
       add(card?.label);
+      add(card?.last_four);
       add(card?.cardholder_name);
       add(emp?.full_name);
 
       // Job, cost code, equipment
       add(job?.name);
+      add(job?.sage_job_number);
       add(job?.code);
       add(line.job_id);
       add(line.custom_job_name);
+      add(cc?.sage_cost_code);
       add(cc?.code);
       add(cc?.name);
       add(line.cost_code_id);
@@ -2175,12 +2192,12 @@
         const stage = getReceiptVisualStage(s, isAdminView);
         const styles = RECEIPT_STAGE_STYLES[stage] || RECEIPT_STAGE_STYLES.missing;
         const amtStyle = isRefund ? 'text-sky-300' : styles.amount;
-        const safeImg = sanitizeSafeReceiptImgUrl(s.receipt_image);
+        const safeImgAttr = buildSafeReceiptImgAttr(s.receipt_image);
 
         return `
           <div onclick="viewReceiptModal('${escCoreJsArg(s.id)}')" class="cursor-pointer p-2.5 rounded-xl border ${styles.crewCard} flex items-center gap-2.5 text-xs transition active:scale-[0.99]">
-            ${safeImg
-              ? `<img src="${safeImg}" loading="lazy" decoding="async" class="w-11 h-11 rounded-lg object-cover border border-slate-700 shrink-0 bg-black" />`
+            ${safeImgAttr
+              ? `<img ${safeImgAttr} loading="lazy" decoding="async" class="w-11 h-11 rounded-lg object-cover border border-slate-700 shrink-0 bg-black" />`
               : `<div class="w-11 h-11 rounded-lg bg-slate-900 border border-slate-700 shrink-0"></div>`
             }
             <div class="flex-1 min-w-0 space-y-1">
@@ -2229,7 +2246,7 @@
       const cc = resolveCostCodeFast(line.cost_code_id, maps.ccById);
       const styles = RECEIPT_STAGE_STYLES[stage] || RECEIPT_STAGE_STYLES.missing;
       const amtStyle = isRefund ? 'text-sky-300' : styles.amount;
-      const safeImg = sanitizeSafeReceiptImgUrl(line.receipt_image);
+      const safeImgAttr = buildSafeReceiptImgAttr(line.receipt_image);
 
       let stagePillHtml = '';
       if (stage === 'unlinked_ready') {
@@ -2244,8 +2261,8 @@
 
       return `
         <div onclick="viewReceiptModal('${escCoreJsArg(line.id)}')" class="cursor-pointer p-2.5 sm:p-3 rounded-xl ${styles.adminRow} flex items-center gap-3 text-xs transition active:scale-[0.99]">
-          ${safeImg
-            ? `<img src="${safeImg}" loading="lazy" decoding="async" class="w-12 h-12 rounded-lg object-cover border border-slate-700 shrink-0 bg-black" />`
+          ${safeImgAttr
+            ? `<img ${safeImgAttr} loading="lazy" decoding="async" class="w-12 h-12 rounded-lg object-cover border border-slate-700 shrink-0 bg-black" />`
             : `<div class="w-12 h-12 rounded-lg bg-slate-900 border border-red-500/40 flex items-center justify-center text-[10px] font-extrabold text-red-400 shrink-0">NONE</div>`
           }
           <div class="flex-1 min-w-0 space-y-1">

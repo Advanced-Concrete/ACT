@@ -95,7 +95,11 @@
   }
 
   function getBlueprintModelPreference() {
-    return SafeStorage.get('bp_admin_gemini_model', 'auto') || 'auto';
+    const raw = String(SafeStorage.get('bp_admin_gemini_model', 'auto') || 'auto').trim().toLowerCase();
+    if (raw === 'auto' || raw === 'fast' || raw === 'accurate') return raw;
+    if (/neon|carbon|pro/.test(raw)) return 'accurate';
+    if (/hydrogen|argon|flash|lite/.test(raw)) return 'fast';
+    return 'auto';
   }
 
   function getBlueprintScanMode() {
@@ -327,16 +331,78 @@
         return [];
       }
     },
+    MAX_CACHE_BYTES: 180 * 1024 * 1024,
+    async _getByteBudget() {
+      let cap = this.MAX_CACHE_BYTES;
+      try {
+        if (navigator.storage && typeof navigator.storage.estimate === 'function') {
+          const est = await navigator.storage.estimate();
+          if (est && Number.isFinite(est.quota) && est.quota > 0) {
+            cap = Math.min(cap, Math.max(32 * 1024 * 1024, Math.floor(est.quota * 0.25)));
+          }
+        }
+      } catch {}
+      return cap;
+    },
+    async _evictLruToFit(incomingBytes, keepDocId) {
+      const budget = await this._getByteBudget();
+      const docs = await this.getAllDocuments();
+      const others = docs
+        .filter((d) => d && d.docId && d.docId !== keepDocId)
+        .sort((a, b) => {
+          const ta = Date.parse(a.lastAccessedAt || a.savedAt || 0) || 0;
+          const tb = Date.parse(b.lastAccessedAt || b.savedAt || 0) || 0;
+          return ta - tb;
+        });
+      let total = others.reduce((sum, d) => sum + (Number(d.sizeBytes) || 0), 0);
+      const evicted = [];
+      for (const victim of others) {
+        if (total + incomingBytes <= budget) break;
+        await this.removeDocument(victim.docId);
+        total = Math.max(0, total - (Number(victim.sizeBytes) || 0));
+        evicted.push(victim.docId);
+      }
+      return evicted;
+    },
     async saveDocument(meta, arrayBuffer) {
-      const db = await this.open();
-      return new Promise((resolve, reject) => {
-        const tx = db.transaction(['blobs', 'documents'], 'readwrite');
-        tx.objectStore('blobs').put(arrayBuffer, meta.docId);
-        tx.objectStore('documents').put(meta);
-        tx.oncomplete = () => resolve();
-        tx.onerror = (e) => reject(tx.error || e.target.error || new Error('Failed to save offline PDF'));
-        tx.onabort = (e) => reject(tx.error || e.target.error || new Error('Offline PDF save aborted (device storage full?)'));
-      });
+      const incomingBytes = (arrayBuffer && arrayBuffer.byteLength) || Number(meta?.sizeBytes) || 0;
+      const stampedMeta = {
+        ...meta,
+        sizeBytes: incomingBytes || Number(meta?.sizeBytes) || 0,
+        lastAccessedAt: new Date().toISOString()
+      };
+      await this._evictLruToFit(incomingBytes, stampedMeta.docId);
+
+      const writeOnce = async () => {
+        const db = await this.open();
+        return new Promise((resolve, reject) => {
+          const tx = db.transaction(['blobs', 'documents'], 'readwrite');
+          tx.objectStore('blobs').put(arrayBuffer, stampedMeta.docId);
+          tx.objectStore('documents').put(stampedMeta);
+          tx.oncomplete = () => resolve();
+          tx.onerror = (e) => reject(tx.error || e.target.error || new Error('Failed to save offline PDF'));
+          tx.onabort = (e) => reject(tx.error || e.target.error || new Error('Offline PDF save aborted (device storage full?)'));
+        });
+      };
+
+      try {
+        await writeOnce();
+      } catch (err) {
+        const isQuota =
+          err &&
+          (err.name === 'QuotaExceededError' || /quota|storage full|space/i.test(String(err.message || '')));
+        if (!isQuota) throw err;
+        // Evict oldest cached blueprint(s) on QuotaExceededError and retry once
+        const docs = await this.getAllDocuments();
+        const victims = docs
+          .filter((d) => d && d.docId && d.docId !== stampedMeta.docId)
+          .sort((a, b) => (Date.parse(a.lastAccessedAt || a.savedAt || 0) || 0) - (Date.parse(b.lastAccessedAt || b.savedAt || 0) || 0));
+        if (victims.length === 0) throw err;
+        for (const v of victims.slice(0, Math.max(1, Math.ceil(victims.length / 2)))) {
+          await this.removeDocument(v.docId);
+        }
+        await writeOnce();
+      }
     },
     async removeDocument(docId) {
       try {
@@ -356,13 +422,26 @@
       try {
         const db = await this.open();
         if (!db.objectStoreNames.contains('blobs')) return null;
-        return await new Promise((resolve) => {
+        const blob = await new Promise((resolve) => {
           const tx = db.transaction('blobs', 'readonly');
           const req = tx.objectStore('blobs').get(docId);
           req.onsuccess = () => resolve(req.result || null);
           req.onerror = () => resolve(null);
           tx.onabort = () => resolve(null);
         });
+        if (blob && db.objectStoreNames.contains('documents')) {
+          try {
+            const touchTx = db.transaction('documents', 'readwrite');
+            const store = touchTx.objectStore('documents');
+            const gReq = store.get(docId);
+            gReq.onsuccess = () => {
+              if (gReq.result) {
+                store.put({ ...gReq.result, lastAccessedAt: new Date().toISOString() });
+              }
+            };
+          } catch {}
+        }
+        return blob;
       } catch {
         return null;
       }
@@ -3283,8 +3362,11 @@ STRICT RULES:
         if (bpState.swipeGesture) bpState.swipeGesture.hadPinch = true;
         hideSwipePreviewPill();
         const pts = Array.from(bpState.activePointers.values());
+        const rect = viewport.getBoundingClientRect();
         bpState.pinchStartDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
         bpState.pinchStartZoom = bpState.zoom;
+        bpState.pinchLastMidX = ((pts[0].x + pts[1].x) / 2) - rect.left;
+        bpState.pinchLastMidY = ((pts[0].y + pts[1].y) / 2) - rect.top;
       }
     });
 
@@ -3315,6 +3397,12 @@ STRICT RULES:
         const rect = viewport.getBoundingClientRect();
         const vx = midX - rect.left;
         const vy = midY - rect.top;
+        const prevMidX = Number.isFinite(bpState.pinchLastMidX) ? bpState.pinchLastMidX : vx;
+        const prevMidY = Number.isFinite(bpState.pinchLastMidY) ? bpState.pinchLastMidY : vy;
+        bpState.panX += (vx - prevMidX);
+        bpState.panY += (vy - prevMidY);
+        bpState.pinchLastMidX = vx;
+        bpState.pinchLastMidY = vy;
         const nextZoom = Math.min(
           bpState.maxZoom,
           Math.max(bpState.minZoom, bpState.pinchStartZoom * (dist / bpState.pinchStartDist))
@@ -3369,7 +3457,9 @@ STRICT RULES:
     });
 
     const endPointer = (e, isCancelled = false) => {
-      bpState.activePointers.delete(e.pointerId);
+      const wasTracked = bpState.activePointers.delete(e.pointerId);
+      if (!wasTracked && !bpState.isDrawingCallout) return;
+
       if (bpState.isDrawingCallout) {
         bpState.isDrawingCallout = false;
         rubberband?.classList.add('hidden');
@@ -3400,11 +3490,27 @@ STRICT RULES:
         }
       }
 
+      if (bpState.activePointers.size === 1 && !bpState.addLinkMode) {
+        // Smoothly transition from 2-finger pinch back into 1-finger pan without triggering a sheet swipe
+        const remaining = Array.from(bpState.activePointers.values())[0];
+        if (remaining) {
+          bpState.isDraggingPan = true;
+          bpState.panStartX = remaining.x;
+          bpState.panStartY = remaining.y;
+          bpState.panOriginX = bpState.panX;
+          bpState.panOriginY = bpState.panY;
+          bpState.swipeGesture = { hadPinch: true, committed: false, direction: null, target: null, vibrated: false };
+        }
+        return;
+      }
+
       if (bpState.activePointers.size === 0) {
         const sg = bpState.swipeGesture;
         const shouldFlip = Boolean(!isCancelled && sg && sg.committed && sg.target && sg.direction);
         const flipDir = sg?.direction || null;
         bpState.swipeGesture = null;
+        bpState.pinchLastMidX = NaN;
+        bpState.pinchLastMidY = NaN;
         hideSwipePreviewPill();
         bpState.isDraggingPan = false;
         bpState.isInteracting = false;
@@ -3422,6 +3528,8 @@ STRICT RULES:
       bpState.isDrawingCallout = false;
       rubberband?.classList.add('hidden');
       bpState.swipeGesture = null;
+      bpState.pinchLastMidX = NaN;
+      bpState.pinchLastMidY = NaN;
       hideSwipePreviewPill();
       bpState.isDraggingPan = false;
       bpState.isInteracting = false;
@@ -6228,6 +6336,8 @@ STRICT RULES:
 
   function clearBlueprintSensitiveSessionCaches() {
     closeBlueprintsView();
+    bpState.initialized = false;
+    bpState.scannerSettingsLoaded = false;
     bpState.activeDoc = null;
     bpState.activePage = 1;
     bpState.historyStack = [];

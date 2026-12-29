@@ -105,15 +105,29 @@
     return _sessionDbOpening;
   }
 
+  const SESSION_IDB_TX_TIMEOUT_MS = 5000;
+
   async function idbReadSession() {
     try {
       const db = await openSessionIdb();
       return await new Promise((resolve) => {
+        let settled = false;
+        const done = (val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        };
+        const timer = setTimeout(() => {
+          _sessionDb = null;
+          try { tx.abort(); } catch {}
+          done(null);
+        }, SESSION_IDB_TX_TIMEOUT_MS);
         const tx = db.transaction(SESSION_IDB_STORE, 'readonly');
         const req = tx.objectStore(SESSION_IDB_STORE).get(SESSION_IDB_KEY);
-        req.onsuccess = () => resolve(req.result || null);
-        req.onerror = () => resolve(null);
-        tx.onabort = () => resolve(null);
+        req.onsuccess = () => done(req.result || null);
+        req.onerror = () => done(null);
+        tx.onabort = () => done(null);
       });
     } catch {
       _sessionDb = null;
@@ -125,11 +139,23 @@
     try {
       const db = await openSessionIdb();
       await new Promise((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          _sessionDb = null;
+          try { tx.abort(); } catch {}
+          done();
+        }, SESSION_IDB_TX_TIMEOUT_MS);
         const tx = db.transaction(SESSION_IDB_STORE, 'readwrite');
         tx.objectStore(SESSION_IDB_STORE).put(record, SESSION_IDB_KEY);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-        tx.onabort = () => resolve();
+        tx.oncomplete = () => done();
+        tx.onerror = () => done();
+        tx.onabort = () => done();
       });
     } catch {
       _sessionDb = null;
@@ -140,11 +166,23 @@
     try {
       const db = await openSessionIdb();
       await new Promise((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          _sessionDb = null;
+          try { tx.abort(); } catch {}
+          done();
+        }, SESSION_IDB_TX_TIMEOUT_MS);
         const tx = db.transaction(SESSION_IDB_STORE, 'readwrite');
         tx.objectStore(SESSION_IDB_STORE).delete(SESSION_IDB_KEY);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-        tx.onabort = () => resolve();
+        tx.oncomplete = () => done();
+        tx.onerror = () => done();
+        tx.onabort = () => done();
       });
     } catch {
       _sessionDb = null;

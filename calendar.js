@@ -50,6 +50,9 @@
     hiddenCalendarIds: new Set(),
     syncedAt: null,
     loadedRangeKey: '',
+    loadedUserKey: '',
+    loadedRangeStartMs: NaN,
+    loadedRangeEndMs: NaN,
     loading: false,
     errorMsg: '',
 
@@ -348,11 +351,17 @@
       calState.calendars = [];
       calState.events = [];
       calState.syncedAt = null;
+      calState.loadedUserKey = '';
+      calState.loadedRangeStartMs = NaN;
+      calState.loadedRangeEndMs = NaN;
       return;
     }
     calState.calendars = Array.isArray(cached.calendars) ? cached.calendars : [];
     calState.events = Array.isArray(cached.events) ? cached.events : [];
     calState.syncedAt = cached.syncedAt || null;
+    calState.loadedUserKey = getUserKey();
+    calState.loadedRangeStartMs = Number.isFinite(Number(cached.loadedRangeStartMs)) ? Number(cached.loadedRangeStartMs) : NaN;
+    calState.loadedRangeEndMs = Number.isFinite(Number(cached.loadedRangeEndMs)) ? Number(cached.loadedRangeEndMs) : NaN;
   }
 
   async function refreshCrewAccessForActiveUser() {
@@ -406,9 +415,17 @@
 
     const userKey = getUserKey();
     const rangeKey = `${userKey}::${calState.cursorYear}-${pad2(calState.cursorMonth + 1)}`;
+    const visibleMonthStartMs = new Date(calState.cursorYear, calState.cursorMonth, 1).getTime();
+    const visibleMonthEndMs = new Date(calState.cursorYear, calState.cursorMonth + 1, 0, 23, 59, 59).getTime();
     const syncedMs = calState.syncedAt ? Date.parse(calState.syncedAt) : 0;
     const isCacheFresh = Number.isFinite(syncedMs) && (Date.now() - syncedMs) < CLIENT_CACHE_TTL_MS;
-    if (!force && calState.loadedRangeKey === rangeKey && calState.calendars.length > 0 && isCacheFresh) {
+    const inLoadedWindow =
+      calState.loadedUserKey === userKey &&
+      Number.isFinite(calState.loadedRangeStartMs) &&
+      Number.isFinite(calState.loadedRangeEndMs) &&
+      visibleMonthStartMs >= calState.loadedRangeStartMs &&
+      visibleMonthEndMs <= calState.loadedRangeEndMs;
+    if (!force && (calState.loadedRangeKey === rangeKey || inLoadedWindow) && calState.calendars.length > 0 && isCacheFresh) {
       fetchSerial += 1;
       calState.loading = false;
       renderCalendarBody();
@@ -449,6 +466,9 @@
       calState.warnings = Array.isArray(res?.warnings) ? res.warnings : [];
       calState.syncedAt = res?.syncedAt || new Date().toISOString();
       calState.loadedRangeKey = rangeKey;
+      calState.loadedUserKey = userKey;
+      calState.loadedRangeStartMs = startDt.getTime();
+      calState.loadedRangeEndMs = endDt.getTime();
 
       if (!isManagementRole()) {
         calState.crewHasAccess = calState.calendars.length > 0;
@@ -459,7 +479,9 @@
       saveJSON(getCacheKeyForUser(), {
         calendars: calState.calendars,
         events: calState.events,
-        syncedAt: calState.syncedAt
+        syncedAt: calState.syncedAt,
+        loadedRangeStartMs: calState.loadedRangeStartMs,
+        loadedRangeEndMs: calState.loadedRangeEndMs
       });
     } catch (err) {
       if (mySerial !== fetchSerial || getUserKey() !== userKey) return;
@@ -567,8 +589,30 @@
     `;
     document.body.appendChild(view);
 
-    window.addEventListener('resize', () => {
-      if (calState.isOpen) positionCalendarSection();
+    let lastIsDesktop = window.innerWidth >= 640;
+    let resizeRenderTimer = null;
+    const handleCalendarViewportChange = () => {
+      if (!calState.isOpen) return;
+      positionCalendarSection();
+      const nowIsDesktop = window.innerWidth >= 640;
+      if (nowIsDesktop !== lastIsDesktop) {
+        lastIsDesktop = nowIsDesktop;
+        clearTimeout(resizeRenderTimer);
+        resizeRenderTimer = setTimeout(() => {
+          if (calState.isOpen) renderCalendarBody();
+        }, 120);
+      }
+    };
+    window.addEventListener('resize', handleCalendarViewportChange);
+    window.addEventListener('orientationchange', () => {
+      if (!calState.isOpen) return;
+      clearTimeout(resizeRenderTimer);
+      resizeRenderTimer = setTimeout(() => {
+        if (!calState.isOpen) return;
+        lastIsDesktop = window.innerWidth >= 640;
+        positionCalendarSection();
+        renderCalendarBody();
+      }, 160);
     });
 
     return view;
@@ -1162,9 +1206,15 @@
       }
     }
 
-    const mapsUrl = ev.location
-      ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(ev.location)}`
+    const safeLocationQuery = ev.location
+      ? String(ev.location).replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:[^\uD800-\uDBFF]|^)[\uDC00-\uDFFF]/g, (m) => (m.length > 1 ? m[0] : ''))
       : '';
+    let mapsUrl = '';
+    if (safeLocationQuery) {
+      try {
+        mapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(safeLocationQuery)}`;
+      } catch {}
+    }
 
     const sourceApp =
       ev.source === 'google'
@@ -1716,6 +1766,9 @@
           closeCalendarView();
           calState.activeUserKey = '';
           calState.loadedRangeKey = '';
+          calState.loadedUserKey = '';
+          calState.loadedRangeStartMs = NaN;
+          calState.loadedRangeEndMs = NaN;
           calState.crewHasAccess = false;
           calState.checkingAccessKey = '';
           calState.hiddenCalendarIds.clear();

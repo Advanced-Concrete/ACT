@@ -488,19 +488,26 @@ test('Blueprints reopen canvas recovery, active-sheet overlay scoping & mobile t
 test('Timekeeping outbox preserves oldest expectedVersion on coalesce and enforces per-entity FIFO keys', () => {
   const tkSrc = readRoot('timekeeping-engine.js');
   const tkState = { outbox: [] };
+  let idSeq = 0;
   const ctx = loadFunctions('timekeeping-engine.js', ['replaceQueuedTimeEntryOp', 'getOutboxEntityKeys'], {
     tkState,
+    getCurrentOutboxOwnerId: () => 'emp_1',
+    makeId: (p) => `${p}_${++idSeq}`,
     normalizePunchPhotos: (v) => (Array.isArray(v) ? v : []),
     queueOutboxOp: (op) => tkState.outbox.push({ opId: 'OP_' + tkState.outbox.length, ...op })
   });
 
   // First offline edit against server v3 -> local v4
   ctx.replaceQueuedTimeEntryOp({ id: 'te_1', version: 4, notes: 'edit 1', punchPhotos: [] }, 3);
-  // Second offline edit while still offline -> local v5; MUST keep expectedVersion === 3!
+  // Queue a subsequent photo upload for the same shift
+  tkState.outbox.push({ opId: 'OP_PHOTO', type: 'UPLOAD_PUNCH_PHOTOS', entryId: 'te_1', employeeId: 'emp_1' });
+  // Second offline edit while still offline -> local v5; MUST stay in-place BEFORE OP_PHOTO and keep expectedVersion === 3!
   ctx.replaceQueuedTimeEntryOp({ id: 'te_1', version: 5, notes: 'edit 2', punchPhotos: [] }, 4);
-  assert.strictEqual(tkState.outbox.length, 1);
+  assert.strictEqual(tkState.outbox.length, 2);
+  assert.strictEqual(tkState.outbox[0].type, 'UPSERT_TIME_ENTRY', 'Coalesced edit must splice in-place before later ops');
   assert.strictEqual(tkState.outbox[0].expectedVersion, 3, 'Coalesced offline edit must retain oldest expectedVersion');
   assert.strictEqual(tkState.outbox[0].entry.notes, 'edit 2');
+  assert.strictEqual(tkState.outbox[1].opId, 'OP_PHOTO');
 
   // Offline-created entry (expectedVersion: null) edited again offline -> MUST keep null
   tkState.outbox.push({ opId: 'OP_NEW', type: 'UPSERT_TIME_ENTRY', entry: { id: 'te_new', version: 1 }, expectedVersion: null });
@@ -1082,6 +1089,232 @@ test('P0-11: Anniversary PTO grant preserves 40h base balance for null pto_bal, 
   assert.strictEqual(employees[1].pto_bal, 40, 'Employee with explicit 0 pto_bal must receive 0 + 40h = 40h');
   assert.strictEqual(employees[2].pto_bal, 105, 'Employee with existing 65h pto_bal must receive 65 + 40h = 105h');
   assert.strictEqual(queued.length, 3, 'All 3 eligible employees should queue UPDATE_EMPLOYEE ops');
+});
+
+// ---------------------------------------------------------------------------
+// 5. Phase C Hardening, Longevity & Mobile Resilience Suite (v2026.12.30-1)
+// ---------------------------------------------------------------------------
+test('Phase C-1: SW timeouts, maskable caching, push rotation DB, error-logger & IDB tx timeouts', () => {
+  const swSrc = readRoot('sw.js');
+  assert(swSrc.includes('function fetchWithTimeout('), 'sw.js must guard network fetches with fetchWithTimeout');
+  assert(swSrc.includes("const VENDOR_CACHE = 'act-vendor-v2'"), 'sw.js must use bumped act-vendor-v2 for legacy pdf.js');
+  assert(swSrc.includes('ACT_PushRotate_DB'), 'sw.js must persist rotated push subscriptions to ACT_PushRotate_DB');
+  assert(swSrc.includes('icon-192-maskable.png') && swSrc.includes('icon-512-maskable.png'), 'sw.js must treat maskable icons as static assets');
+
+  const pushSrc = readRoot('push-notify.js');
+  assert(pushSrc.includes("updateViaCache: 'none'"), 'push-notify.js must register SW with updateViaCache: none');
+  assert(pushSrc.includes('readAndClearPendingPushRotation'), 'push-notify.js must drain rotated push endpoints from IDB');
+  assert(!pushSrc.includes("count: 'exact'"), 'push-notify.js must avoid expensive count: exact scans');
+
+  const errSrc = readRoot('error-logger.js');
+  assert(errSrc.includes('4096'), 'error-logger.js must cap safeContext payload size');
+  assert(errSrc.includes('noSession: true'), 'error-logger.js must map auth/session RPC errors as transient 401');
+  assert(errSrc.includes('recentSigs.clear()'), 'error-logger.js must clear dedup signatures on act:logout');
+
+  const spSrc = readRoot('session-persist.js');
+  assert(spSrc.includes('SESSION_IDB_TX_TIMEOUT_MS'), 'session-persist.js must guard IDB transactions with a timeout');
+
+  const coreSrc = readRoot('app-core.js');
+  assert(coreSrc.includes('CORE_IDB_TX_TIMEOUT_MS'), 'app-core.js must guard IDB transactions with a timeout');
+  assert(!coreSrc.includes("count: 'exact'"), 'app-core.js must avoid redundant count: exact queries');
+});
+
+test('Phase C-2: Vendored legacy PDF.js (v3.11.174) boots cleanly in ES2020/iOS 14.8 VM without .at() or structuredClone', () => {
+  const makeLegacyVmCtx = () => {
+    const ctx = vm.createContext({
+      console,
+      setTimeout,
+      clearTimeout,
+      URL,
+      URLSearchParams,
+      TextEncoder,
+      TextDecoder,
+      Uint8Array,
+      Int8Array,
+      Uint16Array,
+      Int16Array,
+      Uint32Array,
+      Int32Array,
+      Float32Array,
+      Float64Array,
+      ArrayBuffer,
+      DataView,
+      Map,
+      Set,
+      WeakMap,
+      WeakSet,
+      Promise,
+      Symbol,
+      navigator: { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 14_8 like Mac OS X)' },
+      document: { createElement: () => ({ getContext: () => null }), currentScript: null },
+      location: { href: 'https://advanced-concrete.github.io/ACT/' },
+      DOMException: global.DOMException || Error,
+      AbortController: global.AbortController,
+      ReadableStream: global.ReadableStream,
+      TransformStream: global.TransformStream,
+      WritableStream: global.WritableStream
+    });
+    ctx.self = ctx;
+    ctx.window = ctx;
+    ctx.globalThis = ctx;
+    // Delete ES2022 globals inside the isolated VM to simulate iOS 14.8 / Android Chrome <92
+    vm.runInContext(`
+      delete Array.prototype.at;
+      delete String.prototype.at;
+      delete Uint8Array.prototype.at;
+      delete globalThis.structuredClone;
+    `, ctx);
+    return ctx;
+  };
+
+  const mainCtx = makeLegacyVmCtx();
+  vm.runInContext(readRoot('vendor/pdf.min.js'), mainCtx, { filename: 'vendor/pdf.min.js' });
+  assert(mainCtx.pdfjsLib && mainCtx.pdfjsLib.version === '3.11.174', 'Legacy vendor/pdf.min.js must expose pdfjsLib v3.11.174');
+  assert.strictEqual(vm.runInContext('typeof Array.prototype.at', mainCtx), 'function', 'ES2022 shim must polyfill Array.prototype.at');
+  assert.strictEqual(vm.runInContext('typeof structuredClone', mainCtx), 'function', 'ES2022 shim must polyfill structuredClone');
+  assert.strictEqual(vm.runInContext('[10, 20, 30].at(-1)', mainCtx), 30, 'Polyfilled .at(-1) must work properly');
+  assert.strictEqual(vm.runInContext('structuredClone({ a: [1, 2] }).a[1]', mainCtx), 2, 'Polyfilled structuredClone must clone nested objects');
+
+  const workerCtx = makeLegacyVmCtx();
+  workerCtx.postMessage = () => {};
+  workerCtx.onmessage = null;
+  vm.runInContext(readRoot('vendor/pdf.worker.min.js'), workerCtx, { filename: 'vendor/pdf.worker.min.js' });
+  assert(workerCtx.pdfjsWorker, 'Legacy vendor/pdf.worker.min.js must initialize cleanly in iOS 14.8 VM');
+});
+
+test('Phase C-3: Private storage pre-signing, offline docs cache, closeout pagination & OOM guards', () => {
+  const coreSrc = readRoot('app-core.js');
+  assert(coreSrc.includes('window.actBuildPrivateImgAttr'), 'app-core.js must provide actBuildPrivateImgAttr to avoid /object/public/ 400 storms');
+  assert(coreSrc.includes('window.actHydratePrivateImages'), 'app-core.js must hydrate data-act-private-src images after batch signing');
+
+  const recUiSrc = readRoot('receipts-ui.js');
+  assert(recUiSrc.includes('buildSafeReceiptImgAttr'), 'receipts-ui.js must render private receipt images via buildSafeReceiptImgAttr');
+  assert(recUiSrc.includes('ocr_post_date') && recUiSrc.includes('sage_cost_code'), 'receipts-ui.js search haystack must include real DB field names');
+
+  const docsSrc = readRoot('documents.js');
+  assert(!docsSrc.includes("window.open('about:blank'"), 'documents.js must not open blank about:blank tabs for downloads');
+  assert(docsSrc.includes('docState.docs.length === 0'), 'documents.js must hydrate offline cache when docs list is empty');
+
+  const shellSrc = readRoot('ui-shell.js');
+  assert(shellSrc.includes('closedMonths'), 'ui-shell.js missing-receipt filter must exclude closed months');
+  assert(shellSrc.includes('tieBreakerColumn: null'), 'ui-shell.js must paginate employee_monthly_missing_receipts without an id tiebreaker');
+
+  const bpSrc = readRoot('blueprints.js');
+  assert(bpSrc.includes('MAX_CACHE_BYTES'), 'blueprints.js must cap ProDrawOfflineDB LRU cache size');
+  assert(bpSrc.includes('bpState.initialized = false;'), 'blueprints.js must reset bpState.initialized on logout');
+  assert(bpSrc.includes('bpState.pinchLastMidX'), 'blueprints.js must track 2-finger pinch midpoint pan');
+
+  const css = readRoot('styles.css');
+  assert(css.includes('touch-action: manipulation'), 'styles.css must disable double-tap zoom delay');
+});
+
+test('Phase C-4: Receipts stop-word matcher, CSV sign heuristic & ACT_Sage_Reconciled_ filename', () => {
+  const recSrc = readRoot('receipts-engine.js');
+  const stopWordsMatch = recSrc.match(/const\s+VENDOR_MATCH_STOP_WORDS\s*=\s*new\s+Set\(\[[\s\S]*?\]\);/);
+  assert(stopWordsMatch, 'receipts-engine.js must define VENDOR_MATCH_STOP_WORDS');
+  const stopWordsCtx = vm.createContext({});
+  vm.runInContext(`${stopWordsMatch[0]}\nthis.VENDOR_MATCH_STOP_WORDS = VENDOR_MATCH_STOP_WORDS;`, stopWordsCtx);
+  const { vendorSimilarityScore } = loadFunctions('receipts-engine.js', ['vendorSimilarityScore'], {
+    VENDOR_MATCH_STOP_WORDS: stopWordsCtx.VENDOR_MATCH_STOP_WORDS
+  });
+  const falseScore = vendorSimilarityScore('THE STORE INC LLC', 'THE HOME DEPOT LLC');
+  assert.strictEqual(falseScore, 0, `Generic stop words must score 0 (got ${falseScore})`);
+  const trueScore = vendorSimilarityScore('HOME DEPOT #1234', 'THE HOME DEPOT 1234');
+  assert.strictEqual(trueScore, 25, `Real Home Depot vendor match should score 25 (got ${trueScore})`);
+
+  assert(recSrc.includes('bestScore < 60'), 'receipts-engine.js must enforce >= 60 auto-match score floor');
+
+  const expSrc = readRoot('receipts-export.js');
+  assert(expSrc.includes('ACT_Sage_Reconciled_'), 'receipts-export.js must export ACT_Sage_Reconciled_*.csv filename');
+  assert(!expSrc.includes('FieldOps_Sage_Reconciled_'), 'receipts-export.js must not use legacy FieldOps_Sage_Reconciled_ filename');
+  assert(expSrc.includes('streamFiles: true'), 'receipts-export.js Audit ZIP must stream files to avoid low-RAM OOM');
+});
+
+test('Phase C-5: Cross-midnight epoch overlap detection, Locked override guard, Kiosk & Sage export checks', () => {
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const formatIsoDateLocal = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  const tkState = {
+    timeEntries: [
+      { id: 'TE-NIGHT', employeeId: 'EMP-1', date: '2026-12-28', startTime: '22:00', endTime: '06:00', payId: 'REG', status: 'Signed' },
+      { id: 'TE-MORN', employeeId: 'EMP-1', date: '2026-12-29', startTime: '05:00', endTime: '13:00', payId: 'REG', status: 'Signed' }
+    ],
+    activeClocksByEntry: {}
+  };
+  const ctx = loadFunctions(
+    'timekeeping-engine.js',
+    ['parseTimeToMinutes', 'getEntryEpochRange', 'shiftIsoDateDays', 'detectTimeConflictsAndOverlaps'],
+    {
+      tkState,
+      formatIsoDateLocal,
+      getEntriesForWeek: () => tkState.timeEntries,
+      getWeekBounds: () => ({ startDate: '2026-12-28', endDate: '2027-01-03' }),
+      isLongOrForgottenClock: () => false
+    }
+  );
+  const diag = ctx.detectTimeConflictsAndOverlaps(null);
+  assert.strictEqual(diag.overlappingPairs.length, 1, 'Overnight 22:00-06:00 shift overlapping next-day 05:00-13:00 shift must be detected');
+  assert.strictEqual(diag.overlappingPairs[0].overlapMin, 60);
+  assert(diag.overlappingPairs[0].entryAStartMs < diag.overlappingPairs[0].entryBStartMs, 'Epoch bounds must order overnight shift A before morning shift B');
+  assert(diag.overlappingPairs[0].entryAEndMs > diag.overlappingPairs[0].entryBStartMs, 'Epoch bounds must confirm shift A extends past shift B start');
+
+  const tkSrc = readRoot('timekeeping-engine.js');
+  assert(tkSrc.includes('Cannot override an overlap involving a locked entry.'), 'resolveOverlapOverride must block non-admins on Locked entries');
+  assert(tkSrc.includes('Sage 300 CRE Export Warning'), 'exportSageTimeTxt must warn before exporting Draft or missing Sage ID entries');
+
+  const tkUiSrc = readRoot('timekeeping-ui.js');
+  assert(tkUiSrc.includes('Kiosk Mode requires a Supervisor, PM, or Admin login.'), 'Kiosk actions must never allow Crew-level logins');
+  assert(tkUiSrc.includes('res.retry_after_sec'), 'Kiosk lockout toast must display retry_after_sec countdown');
+  assert(tkUiSrc.includes('ui.resumePunchCameraFn'), 'Punch camera must cleanly resume after backgrounding');
+});
+
+test('Phase C-6: Calc division-by-zero & triangle pitch, L-shape polygon centroid, PM scoping, Forms, Calendar & Gemini tiers', () => {
+  const { parseNumericValue } = loadFunctions('calc.js', ['parseNumericValue']);
+  assert.strictEqual(parseNumericValue('1/0'), 0, 'parseNumericValue("1/0") must return 0, not Infinity/NaN');
+  assert.strictEqual(parseNumericValue('3 1/0'), 0, 'Malformed zero-denominator mixed fraction must safely return 0, not Infinity/NaN');
+
+  // L-shaped concave slab: (0,0)-(1,0)-(1,0.3)-(0.3,0.3)-(0.3,1)-(0,1)
+  // Area = 0.3*1 + 0.7*0.3 = 0.51 -> on a 10x10 ft sheet = 51 sq ft.
+  // Empty cutout is (0.3..1.0, 0.3..1.0); centroid MUST lie inside the L-shape (x <= 0.3 or y <= 0.3)!
+  const bmCtx = loadFunctions('blueprint-measure.js', ['distFeet', 'segmentsStrictlyIntersect', 'hasSelfIntersectingEdges', 'computeAreaMetrics']);
+  const lPoly = [
+    { x: 0, y: 0 },
+    { x: 1, y: 0 },
+    { x: 1, y: 0.3 },
+    { x: 0.3, y: 0.3 },
+    { x: 0.3, y: 1 },
+    { x: 0, y: 1 }
+  ];
+  const lMetrics = bmCtx.computeAreaMetrics(lPoly, { width_ft: 10, height_ft: 10 });
+  assert(Math.abs(lMetrics.areaSqFt - 51) < 1e-6, `Expected 51 sq ft L-slab area, got ${lMetrics.areaSqFt}`);
+  assert(lMetrics.centroid && (lMetrics.centroid.x < 0.3 || lMetrics.centroid.y < 0.3), `L-shape centroid must lie inside slab, got (${lMetrics.centroid?.x}, ${lMetrics.centroid?.y})`);
+
+  // Gemini model tier normalization
+  let storedPref = 'gemini-4-neon';
+  const bpPrefCtx = loadFunctions('blueprints.js', ['getBlueprintModelPreference'], {
+    SafeStorage: { get: () => storedPref }
+  });
+  assert.strictEqual(bpPrefCtx.getBlueprintModelPreference(), 'accurate');
+  storedPref = 'gemini-4-hydrogen';
+  assert.strictEqual(bpPrefCtx.getBlueprintModelPreference(), 'fast');
+  storedPref = 'auto';
+  assert.strictEqual(bpPrefCtx.getBlueprintModelPreference(), 'auto');
+
+  const pmSrc = readRoot('pm-hub-roles.js');
+  assert(pmSrc.includes("selectedPm = '__NONE__'"), 'pm-hub-roles.js must fail closed if PM employee record is unresolved');
+  assert(pmSrc.includes("if (selectedJob !== 'ALL' && selectedPm === 'ALL')"), 'pm-hub-roles.js must prevent PMs from bypassing job ownership via selectedJob');
+  assert(pmSrc.includes('Load Older Cloud Forms'), 'pm-hub-roles.js Docs tab must allow loading older cloud form submissions');
+
+  const formsSrc = readRoot('pdf-forms.js');
+  assert(formsSrc.includes('pendingDataUrl'), 'pdf-forms.js signature pad must preserve restoring dataUrl until img.onload finishes');
+  assert(!formsSrc.includes("window.open('about:blank'"), 'pdf-forms.js openPrivateFormPdf must not open empty about:blank tabs');
+
+  const calSrc = readRoot('calendar.js');
+  assert(calSrc.includes('loadedRangeStartMs') && calSrc.includes('loadedRangeEndMs'), 'calendar.js must cache full 3-month fetched window');
+  assert(calSrc.includes('orientationchange'), 'calendar.js must re-render on orientationchange');
+
+  const html = readRoot('index.html');
+  assert(!html.includes('id="loginKeepSignedIn" checked'), 'index.html must uncheck Keep me signed in by default on shared devices');
+  assert(html.includes('<option value="fast">') && html.includes('<option value="accurate">'), 'index.html Blueprint Gemini model dropdown must use durable tier aliases');
 });
 
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);

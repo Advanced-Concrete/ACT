@@ -350,7 +350,14 @@
     if (typeof window.createImageBitmap === 'function') {
       let bmp = null;
       try {
-        bmp = await window.createImageBitmap(workingBlob);
+        try {
+          bmp = await window.createImageBitmap(workingBlob, {
+            resizeWidth: maxDim,
+            resizeQuality: 'high'
+          });
+        } catch {
+          bmp = await window.createImageBitmap(workingBlob);
+        }
         let w = bmp.width || 1200;
         let h = bmp.height || 1200;
         if (w > maxDim || h > maxDim) {
@@ -383,9 +390,15 @@
 
     if (!dataUrl || dataUrl === 'data:,') {
       dataUrl = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = (ev) => {
-          const raw = ev.target.result;
+        const useObjectUrl = typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function';
+        let objUrl = '';
+        const cleanupObjUrl = () => {
+          if (objUrl) {
+            try { URL.revokeObjectURL(objUrl); } catch {}
+            objUrl = '';
+          }
+        };
+        const decodeSrc = (srcUrl) => {
           const img = new Image();
           img.onload = () => {
             const canvas = document.createElement('canvas');
@@ -420,13 +433,29 @@
             } finally {
               canvas.width = 0;
               canvas.height = 0;
+              cleanupObjUrl();
             }
           };
-          img.onerror = () => reject(new Error(isHeic
-            ? 'Could not decode HEIC photo on this device. Please take a JPEG photo or try again.'
-            : 'Could not decode image file.'));
-          img.src = raw;
+          img.onerror = () => {
+            cleanupObjUrl();
+            reject(new Error(isHeic
+              ? 'Could not decode HEIC photo on this device. Please take a JPEG photo or try again.'
+              : 'Could not decode image file.'));
+          };
+          img.src = srcUrl;
         };
+
+        if (useObjectUrl) {
+          try {
+            objUrl = URL.createObjectURL(workingBlob);
+            decodeSrc(objUrl);
+            return;
+          } catch {
+            cleanupObjUrl();
+          }
+        }
+        const reader = new FileReader();
+        reader.onload = (ev) => decodeSrc(ev.target.result);
         reader.onerror = () => reject(new Error('Could not read image file.'));
         reader.readAsDataURL(workingBlob);
       });
@@ -924,28 +953,45 @@
     });
   }
 
-  // Coalesce repeated offline edits to the same time_entry while preserving the
-  // oldest queued op's expectedVersion (prevents self-inflicted conflict_copy rows)
+  // Coalesce repeated offline edits to the same time_entry while preserving both
+  // original queue position (FIFO) and oldest expectedVersion (prevents self-inflicted conflict_copy rows)
   function replaceQueuedTimeEntryOp(entry, fallbackExpectedVersion) {
     let preservedExpectedVersion = fallbackExpectedVersion;
-    let foundExisting = false;
+    let firstIdx = -1;
     for (let i = 0; i < tkState.outbox.length; i++) {
       const o = tkState.outbox[i];
       if (o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === entry.id) {
-        if (!foundExisting) {
-          foundExisting = true;
+        if (firstIdx === -1) {
+          firstIdx = i;
           preservedExpectedVersion = o.expectedVersion !== undefined ? o.expectedVersion : null;
         }
       }
     }
-    tkState.outbox = tkState.outbox.filter(
-      (o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === entry.id)
-    );
-    queueOutboxOp({
+    const ownerEmployeeId = getCurrentOutboxOwnerId();
+    const nextOp = {
+      opId: makeId('OP'),
+      idempotencyKey: makeId('IDEM'),
+      createdAt: new Date().toISOString(),
+      ...(ownerEmployeeId ? { ownerEmployeeId } : {}),
       type: 'UPSERT_TIME_ENTRY',
       entry: { ...entry, punchPhotos: normalizePunchPhotos(entry.punchPhotos) },
       expectedVersion: preservedExpectedVersion
-    });
+    };
+    if (firstIdx === -1) {
+      tkState.outbox.push(nextOp);
+      return;
+    }
+    const filtered = [];
+    for (let i = 0; i < tkState.outbox.length; i++) {
+      const o = tkState.outbox[i];
+      if (i === firstIdx) {
+        filtered.push(nextOp);
+        continue;
+      }
+      if (o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === entry.id) continue;
+      filtered.push(o);
+    }
+    tkState.outbox = filtered;
   }
 
   // Strict per-entity FIFO key derivation so dependent ops (e.g., clock-in -> clock-out -> edit -> delete)
@@ -965,11 +1011,11 @@
     } else if (op.type === 'DELETE_TIME_ENTRY') {
       if (op.entryId) keys.push(`punch:${op.entryId}`);
     } else if (op.type === 'UPLOAD_PUNCH_PHOTOS') {
+      // Wait on this entry's punch record, but NEVER block future punches for clock_emp:<id> if photo upload retries
       if (op.entryId) keys.push(`punch:${op.entryId}`);
-      if (op.employeeId) keys.push(`clock_emp:${op.employeeId}`);
     } else if (op.type === 'UPSERT_DAILY_LOG') {
       if (op.log?.id) keys.push(`log:${op.log.id}`);
-    } else if (op.type === 'UPLOAD_DAILY_LOG_PHOTOS' || op.type === 'DELETE_DAILY_LOG') {
+    } else if (op.type === 'UPLOAD_DAILY_LOG_PHOTOS' || op.type === 'DELETE_DAILY_LOG' || op.type === 'DELETE_LOG_PHOTOS') {
       if (op.logId) keys.push(`log:${op.logId}`);
     } else if (op.type === 'UPSERT_SUPERVISOR_CREW') {
       if (op.supervisorId) keys.push(`crew:${op.supervisorId}`);
@@ -3136,10 +3182,21 @@
       endD = tsCheck.date;
     }
 
-    const closedBreaks = (ac.breaks || []).filter((b) => {
-      if (!b.start) return true;
-      return new Date(b.start).getTime() < endD.getTime();
-    });
+    const closedBreaks = (ac.breaks || [])
+      .filter((b) => {
+        if (!b.start) return true;
+        return new Date(b.start).getTime() < endD.getTime();
+      })
+      .map((b) => {
+        if (!b || !b.start) return b;
+        const bStartMs = new Date(b.start).getTime();
+        const bEndMs = b.end ? new Date(b.end).getTime() : NaN;
+        if (Number.isFinite(bStartMs) && Number.isFinite(bEndMs) && bEndMs > endD.getTime()) {
+          const clampedMin = Math.max(1, Math.round((endD.getTime() - bStartMs) / 60000));
+          return { ...b, end: endD.toISOString(), minutes: clampedMin };
+        }
+        return b;
+      });
 
     if (ac.onBreak && ac.currentBreakStart) {
       const brkStartMs = new Date(ac.currentBreakStart).getTime();
@@ -3941,19 +3998,47 @@
   // =========================================================================
   // 10B. OVERLAP DETECTOR, BUSYBUSY EXCEPTIONS & SUPERVISOR RESOLUTION
   // =========================================================================
-  function getEntryMinuteRange(te) {
+  function getEntryEpochRange(te) {
     if (!te || te.payId === 'PTO') return null;
+    if (te.clockInIso && te.clockOutIso) {
+      const inMs = Date.parse(te.clockInIso);
+      const outMs = Date.parse(te.clockOutIso);
+      if (Number.isFinite(inMs) && Number.isFinite(outMs) && outMs > inMs) {
+        return { startMs: inMs, endMs: outMs };
+      }
+    }
+    const parts = String(te.date || '').split('-').map(Number);
+    if (parts.length !== 3 || !Number.isFinite(parts[0]) || !Number.isFinite(parts[1]) || !Number.isFinite(parts[2])) {
+      return null;
+    }
+    const [y, m, d] = parts;
     const s = parseTimeToMinutes(te.startTime);
-    let e = parseTimeToMinutes(te.endTime);
+    const e = parseTimeToMinutes(te.endTime);
     if (!Number.isFinite(s) || !Number.isFinite(e)) return null;
-    if (e <= s) e += 1440; // overnight shift
-    return { startMin: s, endMin: e };
+    const startMs = new Date(y, m - 1, d, Math.floor(s / 60), s % 60, 0, 0).getTime();
+    const endDayOffset = e <= s ? 1 : 0;
+    const endMs = new Date(y, m - 1, d + endDayOffset, Math.floor(e / 60), e % 60, 0, 0).getTime();
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return null;
+    return { startMs, endMs };
+  }
+
+  function shiftIsoDateDays(ymd, deltaDays) {
+    const parts = String(ymd || '').split('-').map(Number);
+    if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return '';
+    return formatIsoDateLocal(new Date(parts[0], parts[1] - 1, parts[2] + deltaDays));
   }
 
   function detectTimeConflictsAndOverlaps(weekOffset = null) {
     const entries = weekOffset === null ? tkState.timeEntries : getEntriesForWeek(weekOffset);
     const bounds = weekOffset === null ? null : getWeekBounds(weekOffset);
-    const byEmpDate = new Map();
+    const inWeekIds = bounds ? new Set(entries.map((te) => te.id)) : null;
+    const prevBoundDate = bounds ? shiftIsoDateDays(bounds.startDate, -1) : '';
+    const nextBoundDate = bounds ? shiftIsoDateDays(bounds.endDate, 1) : '';
+    const scanEntries = bounds
+      ? (tkState.timeEntries || []).filter((te) => te && te.date && te.date >= prevBoundDate && te.date <= nextBoundDate)
+      : entries;
+
+    const byEmp = new Map();
     const entryOverlapMap = new Map();
     const overlappingPairs = [];
     const conflictCopies = [];
@@ -3962,41 +4047,50 @@
     entries.forEach((te) => {
       if (te.conflictOfId && te.status === 'Needs Review') conflictCopies.push(te);
       if (te.lateSubmissionFlag && te.status === 'Needs Review') lateQuarantines.push(te);
-      if (te.payId === 'PTO' || te.status === 'Requested') return;
-      const key = `${te.employeeId}__${te.date}`;
-      if (!byEmpDate.has(key)) byEmpDate.set(key, []);
-      byEmpDate.get(key).push(te);
     });
 
-    byEmpDate.forEach((list) => {
+    scanEntries.forEach((te) => {
+      if (!te || te.payId === 'PTO' || te.status === 'Requested') return;
+      const key = String(te.employeeId || '');
+      if (!key) return;
+      if (!byEmp.has(key)) byEmp.set(key, []);
+      byEmp.get(key).push(te);
+    });
+
+    byEmp.forEach((list) => {
       if (list.length < 2) return;
       const sorted = list
-        .map((te) => ({ te, range: getEntryMinuteRange(te) }))
+        .map((te) => ({ te, range: getEntryEpochRange(te) }))
         .filter((x) => x.range !== null)
-        .sort((a, b) => a.range.startMin - b.range.startMin);
+        .sort((a, b) => a.range.startMs - b.range.startMs);
 
       for (let i = 0; i < sorted.length; i++) {
+        const a = sorted[i];
         for (let j = i + 1; j < sorted.length; j++) {
-          const a = sorted[i];
           const b = sorted[j];
-          if (b.range.startMin < a.range.endMin) {
-            // Skip if supervisor explicitly overrode both entries with a reason
-            if (a.te.overlapOverrideNote && b.te.overlapOverrideNote) continue;
-            const overlapMin = Math.min(a.range.endMin, b.range.endMin) - b.range.startMin;
-            const pair = {
-              id: `${a.te.id}__${b.te.id}`,
-              employeeId: a.te.employeeId,
-              date: a.te.date,
-              entryA: a.te,
-              entryB: b.te,
-              overlapMin
-            };
-            overlappingPairs.push(pair);
-            if (!entryOverlapMap.has(a.te.id)) entryOverlapMap.set(a.te.id, []);
-            if (!entryOverlapMap.has(b.te.id)) entryOverlapMap.set(b.te.id, []);
-            entryOverlapMap.get(a.te.id).push(pair);
-            entryOverlapMap.get(b.te.id).push(pair);
-          }
+          if (b.range.startMs >= a.range.endMs) break;
+          if (inWeekIds && !inWeekIds.has(a.te.id) && !inWeekIds.has(b.te.id)) continue;
+          // Skip if supervisor explicitly overrode both entries with a reason
+          if (a.te.overlapOverrideNote && b.te.overlapOverrideNote) continue;
+          const overlapMs = Math.min(a.range.endMs, b.range.endMs) - b.range.startMs;
+          const overlapMin = Math.max(1, Math.round(overlapMs / 60000));
+          const pair = {
+            id: `${a.te.id}__${b.te.id}`,
+            employeeId: a.te.employeeId,
+            date: a.te.date,
+            entryA: a.te,
+            entryB: b.te,
+            entryAStartMs: a.range.startMs,
+            entryAEndMs: a.range.endMs,
+            entryBStartMs: b.range.startMs,
+            entryBEndMs: b.range.endMs,
+            overlapMin
+          };
+          overlappingPairs.push(pair);
+          if (!entryOverlapMap.has(a.te.id)) entryOverlapMap.set(a.te.id, []);
+          if (!entryOverlapMap.has(b.te.id)) entryOverlapMap.set(b.te.id, []);
+          entryOverlapMap.get(a.te.id).push(pair);
+          entryOverlapMap.get(b.te.id).push(pair);
         }
       }
     });
@@ -4144,6 +4238,9 @@
     const a = tkState.timeEntries.find((t) => t.id === entryAId);
     const b = tkState.timeEntries.find((t) => t.id === entryBId);
     if (!a || !b) return { ok: false, error: 'Entries not found.' };
+    if ((a.status === 'Locked' || b.status === 'Locked') && getEffectiveRole() !== 'admin') {
+      return { ok: false, error: 'Cannot override an overlap involving a locked entry.' };
+    }
     [a, b].forEach((te) => {
       const prevVersion = Number(te.version) || 1;
       te.overlapOverrideNote = cleanNote;
@@ -4294,6 +4391,27 @@
       return 0;
     }
     const { bounds, entries } = computeWeeklyHoursSummary(weekOffset, { includeLiveClocks: false });
+    const isInternalUuid = (v) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(v || '').trim());
+    let draftCount = 0;
+    let missingEmpSage = 0;
+    let missingJobSage = 0;
+    entries.forEach((te) => {
+      if (te.status === 'Draft') draftCount++;
+      const emp = findEmployee(te.employeeId);
+      const job = findJob(te.jobId);
+      if (!emp?.sage_emp_id) missingEmpSage++;
+      if (job && !job.isCustom && !job.sage_job_number) missingJobSage++;
+    });
+    if ((draftCount > 0 || missingEmpSage > 0 || missingJobSage > 0) && typeof window !== 'undefined' && typeof window.confirm === 'function') {
+      const notes = [];
+      if (draftCount > 0) notes.push(`• ${draftCount} Draft (unapproved) time entry/entries`);
+      if (missingEmpSage > 0) notes.push(`• ${missingEmpSage} entry/entries missing a Sage Employee ID`);
+      if (missingJobSage > 0) notes.push(`• ${missingJobSage} entry/entries missing a Sage Job Number`);
+      const proceed = window.confirm(
+        `Sage 300 CRE Export Warning:\n\n${notes.join('\n')}\n\nProceed with downloading the Sage export file?`
+      );
+      if (!proceed) return 0;
+    }
     const lines = entries.map((te) => {
       const emp = findEmployee(te.employeeId);
       const job = findJob(te.jobId);
@@ -4302,9 +4420,11 @@
       const hrs = calcEntryHours(te);
       const [y, m, d] = String(te.date || '').split('-');
       const sageDate = (m && d && y) ? `${m}/${d}/${y}` : te.date;
-      const sageEmp = cleanSageCell(emp?.sage_emp_id || te.employeeId || '');
+      const fallbackEmp = isInternalUuid(te.employeeId) ? '' : (te.employeeId || '');
+      const sageEmp = cleanSageCell(emp?.sage_emp_id || fallbackEmp);
+      const fallbackJob = isInternalUuid(te.jobId) ? '' : (te.jobId || '');
       const sageJob = cleanSageCell(
-        job?.isCustom ? job.name : (job?.sage_job_number || te.jobId || '')
+        job?.isCustom ? job.name : (job?.sage_job_number || fallbackJob)
       );
       const sageCc = cleanSageCell(
         cc?.isCustom ? cc.name : (cc?.sage_cost_code || (cc?.name ? cc.name.split(/\s+/)[0] : ''))

@@ -353,7 +353,7 @@
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      setTimeout(() => { try { URL.revokeObjectURL(url); } catch {} }, 15000);
     }
 
     // =========================================================================
@@ -408,7 +408,7 @@
       }
       const csvText = buildSageCsvText(entries);
       const tag = getPeriodFileTag(selectedExportPeriod, selectedExportScope);
-      triggerBlobDownload(new Blob([csvText], { type: 'text/csv;charset=utf-8;' }), `FieldOps_Sage_Reconciled_${tag}.csv`);
+      triggerBlobDownload(new Blob([csvText], { type: 'text/csv;charset=utf-8;' }), `ACT_Sage_Reconciled_${tag}.csv`);
       showSimpleToast(`Exported ${entries.length} Row(s) to CSV`, false);
     }
 
@@ -946,6 +946,16 @@
         if (error) return { ok: false, error: error.message || 'Closeout RPC failed.' };
         if (!data || data.ok !== true) return { ok: false, error: data?.error || 'Closeout denied.' };
 
+        // Mirror closed month into local archive metadata immediately so missing-receipt prompts clear right away
+        if (window._actStatementArchive) {
+          const prevClosed = Array.isArray(window._actStatementArchive.closedMonths)
+            ? window._actStatementArchive.closedMonths
+            : [];
+          if (!prevClosed.includes(statementMonth)) {
+            window._actStatementArchive.closedMonths = [...prevClosed, statementMonth].sort((a, b) => b.localeCompare(a));
+          }
+        }
+
         // Mirror cleared state onto local statementLines immediately so UI & crew alerts clear right away
         const nowIso = new Date().toISOString();
         (state.statementLines || []).forEach(l => {
@@ -1140,6 +1150,16 @@
         return;
       }
 
+      const isLowRamMobile =
+        (typeof navigator !== 'undefined' && Number(navigator.deviceMemory) > 0 && Number(navigator.deviceMemory) <= 3) ||
+        (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+      if (isLowRamMobile && entries.length > 100) {
+        const proceed = window.confirm(
+          `This export packs ${entries.length} transactions and photos into a single Audit ZIP, which may use significant memory on a phone/tablet. Continue? (Tip: use a desktop or export by individual statement month for best stability.)`
+        );
+        if (!proceed) return;
+      }
+
       exportJobInFlight = true;
       setExportProgressUi('Loading PDF & ZIP engines...', true);
       try {
@@ -1154,7 +1174,7 @@
         let packedImgs = 0;
 
         // Stream each photo once into both the Audit PDF and ZIP folder, then immediately release raw buffers
-        const pdfBytes = await buildSearchableAuditPdfBytes(
+        let pdfBytes = await buildSearchableAuditPdfBytes(
           entries,
           totals,
           {
@@ -1174,8 +1194,9 @@
 
         setExportProgressUi('Packing Audit ZIP binder (CSV + Searchable PDF + JPEGs)...', true);
         zip.file(`02_Searchable_Receipt_Binder_${tag}.pdf`, pdfBytes, { compression: 'STORE' });
+        pdfBytes = null;
 
-        const zipBlob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
+        const zipBlob = await zip.generateAsync({ type: 'blob', compression: 'STORE', streamFiles: true });
         triggerBlobDownload(zipBlob, `ACT_Audit_Binder_${tag}.zip`);
 
         if (shouldCloseoutMonth) {

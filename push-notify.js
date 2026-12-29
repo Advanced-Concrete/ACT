@@ -201,13 +201,61 @@
   async function getActiveRegistration() {
     if (!('serviceWorker' in navigator)) return null;
     try {
-      const reg = await navigator.serviceWorker.register(SW_PATH, { scope: './' });
+      const reg = await navigator.serviceWorker.register(SW_PATH, { scope: './', updateViaCache: 'none' });
       await navigator.serviceWorker.ready;
       return reg;
     } catch (err) {
       console.error('[ACT Push] SW registration failed:', err);
       return null;
     }
+  }
+
+  function readAndClearPendingPushRotation() {
+    return new Promise((resolve) => {
+      if (typeof indexedDB === 'undefined') return resolve(null);
+      let settled = false;
+      const done = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      };
+      const timer = setTimeout(() => done(null), 3000);
+      try {
+        const req = indexedDB.open('ACT_PushRotate_DB', 1);
+        req.onupgradeneeded = (e) => {
+          const db = e.target.result;
+          if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
+        };
+        req.onsuccess = () => {
+          try {
+            const db = req.result;
+            if (!db.objectStoreNames.contains('kv')) {
+              try { db.close(); } catch (_) {}
+              return done(null);
+            }
+            const tx = db.transaction('kv', 'readwrite');
+            const store = tx.objectStore('kv');
+            const getReq = store.get('pendingRotation');
+            getReq.onsuccess = () => {
+              const rec = getReq.result || null;
+              if (rec) {
+                try { store.delete('pendingRotation'); } catch (_) {}
+              }
+              tx.oncomplete = () => { try { db.close(); } catch (_) {} done(rec); };
+              tx.onerror = () => { try { db.close(); } catch (_) {} done(rec); };
+              tx.onabort = () => { try { db.close(); } catch (_) {} done(rec); };
+            };
+            getReq.onerror = () => { try { db.close(); } catch (_) {} done(null); };
+          } catch (_) {
+            done(null);
+          }
+        };
+        req.onerror = () => done(null);
+      } catch (_) {
+        done(null);
+      }
+    });
   }
 
   async function getCurrentSubscription() {
@@ -230,23 +278,33 @@
     const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
     if (!session.employeeId || !client || !token) return;
 
+    const pendingRot = await readAndClearPendingPushRotation();
     const sub = await getCurrentSubscription();
-    if (!sub) return;
-
-    const json = sub.toJSON();
-    if (!json || !json.endpoint || !json.keys) return;
-    cachedSubEndpoint = json.endpoint;
-
-    await client.rpc('act_upsert_push_subscription', {
-      p_session_token: token,
-      p_sub: {
-        employee_id: session.employeeId,
-        endpoint: json.endpoint,
-        p256dh: json.keys.p256dh,
-        auth: json.keys.auth,
-        device_label: getDeviceLabel()
+    if (sub) {
+      const json = sub.toJSON();
+      if (json && json.endpoint && json.keys) {
+        cachedSubEndpoint = json.endpoint;
+        await client.rpc('act_upsert_push_subscription', {
+          p_session_token: token,
+          p_sub: {
+            employee_id: session.employeeId,
+            endpoint: json.endpoint,
+            p256dh: json.keys.p256dh,
+            auth: json.keys.auth,
+            device_label: getDeviceLabel()
+          }
+        });
       }
-    });
+    }
+
+    if (pendingRot && pendingRot.oldEndpoint && pendingRot.oldEndpoint !== cachedSubEndpoint) {
+      try {
+        await client.rpc('act_delete_push_subscription', {
+          p_session_token: token,
+          p_endpoint: pendingRot.oldEndpoint
+        });
+      } catch (_) {}
+    }
   }
 
   async function enablePushOnThisDevice(preRequestedPermissionPromise = null) {
@@ -620,7 +678,7 @@
       pages++;
       let query = client
         .from(table)
-        .select(selectCols, pages === 1 ? { count: 'exact' } : undefined);
+        .select(selectCols);
 
       if (applyFilter) query = applyFilter(query);
 
@@ -633,9 +691,8 @@
       }
       if (!hasIdOrder) query = query.order('id', { ascending: true });
 
-      const { data, error, count } = await query.range(from, from + pageSize - 1);
+      const { data, error } = await query.range(from, from + pageSize - 1);
       if (error) return { data: null, error };
-      if (pages === 1 && typeof count === 'number') totalCount = count;
 
       const batch = Array.isArray(data) ? data : [];
       if (batch.length === 0) break;
@@ -650,9 +707,7 @@
       }
 
       from += batch.length;
-      if (totalCount !== null) {
-        if (from >= totalCount) break;
-      } else if (batch.length < pageSize) {
+      if (batch.length < pageSize) {
         break;
       }
     }
@@ -689,7 +744,8 @@
         filter: (q) =>
           q
             .eq('is_statement_row', true)
-            .or('reconciled_with_statement.is.null,reconciled_with_statement.eq.false'),
+            .not('reconciled_with_statement', 'is', true)
+            .or(`post_date.gte.${retentionCutoffYmd},post_date.is.null`),
         orders: [{ column: 'post_date', ascending: false, nullsFirst: false }]
       }),
       fetchPushTableRows(client, 'push_subscriptions', {

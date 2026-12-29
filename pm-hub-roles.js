@@ -1153,10 +1153,15 @@
       const loggedInEmp = (state.employees || []).find(e => e.id === activeCrewEmployeeId);
       let selectedPm = document.getElementById('pmPortalSelectedPm')?.value || 'ALL';
       let selectedPmEmp = null;
-      if (effRole === 'pm' && loggedInEmp) {
-        selectedPmEmp = loggedInEmp;
-        const myAssignedJob = (state.jobs || []).find(j => jobMatchesEmployeePm(j, loggedInEmp));
-        selectedPm = (myAssignedJob ? getJobPmName(myAssignedJob) : (loggedInEmp.full_name || '')).trim() || '__NONE__';
+      if (effRole === 'pm') {
+        if (loggedInEmp) {
+          selectedPmEmp = loggedInEmp;
+          const myAssignedJob = (state.jobs || []).find(j => jobMatchesEmployeePm(j, loggedInEmp));
+          selectedPm = (myAssignedJob ? getJobPmName(myAssignedJob) : (loggedInEmp.full_name || '')).trim() || '__NONE__';
+        } else {
+          // Fail closed for PM role if employee record is not yet resolved
+          selectedPm = '__NONE__';
+        }
       } else if (selectedPm !== 'ALL') {
         selectedPmEmp = resolvePmEmployeeForName(selectedPm);
       }
@@ -1171,7 +1176,8 @@
       const allowedJobNames = new Set(pmJobs.map(j => (j.name || '').trim().toLowerCase()).filter(Boolean));
       const allowedJobIds   = new Set(pmJobs.map(j => String(j.id || '').trim().toLowerCase()).filter(Boolean));
 
-      if (selectedJob !== 'ALL') {
+      // Only allow custom/orphan job filter names when viewing All PMs (never let a PM bypass job ownership via selectedJob)
+      if (selectedJob !== 'ALL' && selectedPm === 'ALL') {
         allowedJobNames.add(selectedJob.trim().toLowerCase());
       }
 
@@ -1224,10 +1230,12 @@
         const limit = pmTabVisibleLimits.docs || PM_PORTAL_PAGE_SIZE;
         const visibleDocs = docs.slice(0, limit);
         const remainingDocs = Math.max(0, docs.length - visibleDocs.length);
+        const hasMoreRemoteDocs = typeof formSubmissionsHasMore !== 'undefined' && Boolean(formSubmissionsHasMore);
+        const loadingMoreRemoteDocs = typeof formSubmissionsLoadingMore !== 'undefined' && Boolean(formSubmissionsLoadingMore);
         body.innerHTML = `
           <div class="space-y-2.5">
             <div class="flex items-center justify-between gap-2 pb-2 border-b border-slate-800">
-              <h2 class="text-xs font-bold uppercase tracking-wider text-slate-300">Project PDFs (${docs.length})</h2>
+              <h2 class="text-xs font-bold uppercase tracking-wider text-slate-300">Project PDFs (${docs.length}${hasMoreRemoteDocs ? '+' : ''})</h2>
               <button onclick="selectMenuFeature('forms')" class="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs">+ New Form</button>
             </div>
             <div class="divide-y divide-slate-800">
@@ -1254,6 +1262,12 @@
               <button type="button" onclick="window.showMorePmPortalRows('docs')"
                 class="w-full py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-300 font-bold text-xs transition">
                 Show More (${remainingDocs} remaining)
+              </button>
+            ` : ''}
+            ${hasMoreRemoteDocs ? `
+              <button type="button" onclick="window.loadMoreFormSubmissions && window.loadMoreFormSubmissions()" ${loadingMoreRemoteDocs ? 'disabled' : ''}
+                class="w-full py-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-60 border border-slate-700 text-sky-300 font-bold text-xs transition">
+                ${loadingMoreRemoteDocs ? 'Loading Older Cloud Forms...' : 'Load Older Cloud Forms'}
               </button>
             ` : ''}
           </div>

@@ -731,6 +731,7 @@
 
     cancelBtn.onclick = () => {
       modalClosed = true;
+      ui.resumePunchCameraFn = null;
       releaseVideo();
       closeModal();
     };
@@ -799,9 +800,21 @@
       const chosen = { ...capturedPhoto };
       submitBtn.disabled = true;
       modalClosed = true;
+      ui.resumePunchCameraFn = null;
       releaseVideo();
       closeModal();
       await onCaptured(chosen);
+    };
+
+    ui.resumePunchCameraFn = () => {
+      if (modalClosed || capturedPhoto || !usingLiveStream) return;
+      if (document.getElementById('tkModalBackdrop')?.classList.contains('hidden')) {
+        ui.resumePunchCameraFn = null;
+        return;
+      }
+      if (!ui.punchCameraStream) {
+        startLiveCamera();
+      }
     };
 
     startLiveCamera();
@@ -868,9 +881,13 @@
         return;
       }
       gridEl.classList.remove('hidden');
-      gridEl.innerHTML = photos.map((ph, idx) => `
+      gridEl.innerHTML = photos.map((ph, idx) => {
+        const imgAttr = typeof window.actBuildPrivateImgAttr === 'function'
+          ? window.actBuildPrivateImgAttr(ph.url)
+          : `src="${esc(ph.url)}"`;
+        return `
         <div class="relative group aspect-square rounded-xl overflow-hidden bg-slate-900 border border-slate-700">
-          <img src="${esc(ph.url)}" alt="Jobsite photo ${idx + 1}" data-tk-preview-idx="${idx}"
+          <img ${imgAttr} alt="Jobsite photo ${idx + 1}" data-tk-preview-idx="${idx}"
             class="w-full h-full object-cover cursor-pointer" />
           ${ph.url.startsWith('data:') ? `<span class="absolute bottom-1 left-1 px-1.5 py-0.5 rounded bg-sky-600/90 text-[9px] font-bold text-white pointer-events-none">New</span>` : ''}
           <button type="button" data-tk-rm-photo="${esc(ph.id)}" aria-label="Remove photo"
@@ -878,7 +895,8 @@
             &times;
           </button>
         </div>
-      `).join('');
+      `;
+      }).join('');
     };
 
     const handleFiles = async (fileList) => {
@@ -1989,7 +2007,7 @@
                                   return `
                                     <button type="button" data-tk-act="view-tc-photo" data-tc-id="${esc(te.id)}" data-photo-idx="${idx}"
                                       class="relative w-24 rounded-xl overflow-hidden bg-slate-950 border border-slate-700 hover:border-sky-400 shrink-0 text-left transition">
-                                      <img src="${esc(typeof window.actGetCachedPrivateStorageUrl === 'function' ? window.actGetCachedPrivateStorageUrl(ph.url) : ph.url)}" alt="${esc(kindLabel)} photo" loading="lazy" decoding="async" class="w-full h-20 object-cover" />
+                                      <img ${typeof window.actBuildPrivateImgAttr === 'function' ? window.actBuildPrivateImgAttr(ph.url) : `src="${esc(ph.url)}"`} alt="${esc(kindLabel)} photo" loading="lazy" decoding="async" class="w-full h-20 object-cover" />
                                       <div class="px-1.5 py-1 bg-slate-900 border-t border-slate-800">
                                         <div class="text-[10px] font-bold text-white leading-tight">${esc(kindLabel)}</div>
                                         ${stampStr ? `<div class="text-[9px] font-mono text-slate-400 leading-tight">${esc(stampStr)}</div>` : ''}
@@ -2219,7 +2237,7 @@
                       ${photos.map((ph, idx) => `
                         <button type="button" data-tk-act="view-log-photo" data-log-id="${esc(dl.id)}" data-photo-idx="${idx}"
                           class="relative w-20 h-20 rounded-xl overflow-hidden bg-slate-950 border border-slate-700 hover:border-sky-400 shrink-0 transition">
-                          <img src="${esc(typeof window.actGetCachedPrivateStorageUrl === 'function' ? window.actGetCachedPrivateStorageUrl(ph.url) : ph.url)}" alt="Daily log photo ${idx + 1}" loading="lazy" decoding="async" class="w-full h-full object-cover" />
+                          <img ${typeof window.actBuildPrivateImgAttr === 'function' ? window.actBuildPrivateImgAttr(ph.url) : `src="${esc(ph.url)}"`} alt="Daily log photo ${idx + 1}" loading="lazy" decoding="async" class="w-full h-full object-cover" />
                           ${ph.url.startsWith('data:') ? `<span class="absolute bottom-1 left-1 px-1 py-0.5 rounded bg-amber-500/90 text-[8px] font-extrabold text-slate-950">Queued</span>` : ''}
                         </button>
                       `).join('')}
@@ -2439,9 +2457,9 @@
           </div>
 
           <div class="space-y-1.5">
-            <div class="flex justify-center gap-2">
+            <div class="flex justify-center gap-1.5 sm:gap-2">
               ${[0, 1, 2, 3, 4, 5].map((i) => `
-                <div class="w-9 h-11 rounded-xl border-2 flex items-center justify-center text-lg font-extrabold ${
+                <div class="w-8 sm:w-9 h-11 rounded-xl border-2 flex items-center justify-center text-lg font-extrabold ${
                   ui.kioskPin.length > i
                     ? 'border-sky-400 bg-sky-500/20 text-white'
                     : i >= 4
@@ -3671,7 +3689,10 @@
     const jobB = E().findJob(pair.entryB.jobId);
     const hrsA = E().calcEntryHours(pair.entryA).toFixed(2);
     const hrsB = E().calcEntryHours(pair.entryB).toFixed(2);
-    const canTrim = pair.entryA.startTime < pair.entryB.startTime && pair.entryA.endTime > pair.entryB.startTime;
+    const hasEpochBounds = Number.isFinite(pair.entryAStartMs) && Number.isFinite(pair.entryAEndMs) && Number.isFinite(pair.entryBStartMs);
+    const canTrim = hasEpochBounds
+      ? (pair.entryAStartMs < pair.entryBStartMs && pair.entryAEndMs > pair.entryBStartMs)
+      : (pair.entryA.startTime < pair.entryB.startTime && pair.entryA.endTime > pair.entryB.startTime);
 
     openModal({
       title: `Resolve Overlap — ${emp ? emp.full_name : pair.employeeId} (${pair.date})`,
@@ -4446,6 +4467,7 @@
       return;
     }
     if (act === 'kiosk-key') {
+      if (!r.isLead) return toast('Kiosk Mode requires a Supervisor, PM, or Admin login.', true);
       if (ui.kioskVerifying) return;
       const k = btn.getAttribute('data-key');
       if (k === 'Clear') {
@@ -4477,7 +4499,14 @@
           ui.kioskVerifying = false;
         }
         if (!res.ok) {
-          toast(res.error || 'Invalid Kiosk PIN.', true);
+          let errText = res.error || 'Invalid Kiosk PIN.';
+          if (res.locked && Number(res.retry_after_sec) > 0) {
+            const secs = Math.ceil(Number(res.retry_after_sec));
+            const mins = Math.floor(secs / 60);
+            const rem = secs % 60;
+            errText = `PIN temporarily locked — try again in ${mins > 0 ? `${mins}m ${rem}s` : `${rem}s`}.`;
+          }
+          toast(errText, true);
           ui.kioskPin = '';
         } else {
           ui.kioskEmpId = ui.kioskPendingEmpId;
@@ -4502,6 +4531,7 @@
       return;
     }
     if (act === 'kiosk-clock-in') {
+      if (!r.isLead) return toast('Kiosk Mode requires a Supervisor, PM, or Admin login.', true);
       if (btn.disabled) return;
       const kioskEmpId = ui.kioskEmpId;
       if (!kioskEmpId) return;
@@ -4545,16 +4575,19 @@
       return;
     }
     if (act === 'kiosk-clock-out') {
+      if (!r.isLead) return toast('Kiosk Mode requires a Supervisor, PM, or Admin login.', true);
       if (btn.disabled) return;
       const kioskEmpId = ui.kioskEmpId;
       if (!kioskEmpId) return;
       const kEmp = E().findEmployee(kioskEmpId);
       const kJobId = E().state.activeClocks[kioskEmpId]?.jobId || '';
-      btn.disabled = true;
-      try {
+
+      const finishKioskClockOut = async (clockOutOpts = {}) => {
         await E().clockOut(kioskEmpId, {
-          notes: E().state.rules.kioskRequirePhoto ? 'Kiosk clock-out (Photo Verified)' : 'Kiosk clock-out',
-          signed: true
+          notes: 'Kiosk clock-out',
+          signed: Boolean(clockOutOpts.signed),
+          injuryReported: Boolean(clockOutOpts.injuryReported),
+          injuryNotes: clockOutOpts.injuryNotes || ''
         });
         clearKioskIdleTimer();
         toast('Kiosk clock-out saved.', false);
@@ -4564,7 +4597,23 @@
         renderBody();
         if (kEmp && E().getEmployeeRole(kEmp) === 'supervisor') {
           openDailyLogModal({ defaultJobId: kJobId, authorObj: kEmp, title: `${kEmp.full_name} — Daily Field Log` });
+          // Auto-close exposed Kiosk modal after 90s of inactivity on shared devices
+          clearKioskIdleTimer();
+          _kioskIdleTimer = setTimeout(() => {
+            _kioskIdleTimer = null;
+            if (E()?.state?.kioskLocked) closeModal();
+          }, 90000);
         }
+      };
+
+      if (E().state.rules.requireInjurySignOff && typeof openClockOutSignOffModal === 'function') {
+        openClockOutSignOffModal(kioskEmpId, finishKioskClockOut);
+        return;
+      }
+
+      btn.disabled = true;
+      try {
+        await finishKioskClockOut({ signed: false });
       } finally {
         btn.disabled = false;
       }
@@ -4889,6 +4938,8 @@
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') {
         stopPunchCameraStream();
+      } else if (document.visibilityState === 'visible' && typeof ui.resumePunchCameraFn === 'function') {
+        try { ui.resumePunchCameraFn(); } catch {}
       }
     });
 

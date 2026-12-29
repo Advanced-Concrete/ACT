@@ -14,8 +14,8 @@
 //   - Cross-origin (Supabase, Dropbox, Gemini): Passed straight through
 // =========================================================================
 
-const APP_VERSION = '2026.12.29-1';
-const VENDOR_CACHE = 'act-vendor-v1';
+const APP_VERSION = '2026.12.30-1';
+const VENDOR_CACHE = 'act-vendor-v2';
 const SHELL_CACHE = `act-shell-${APP_VERSION}`;
 const ACTIVE_CACHES = [VENDOR_CACHE, SHELL_CACHE];
 
@@ -91,13 +91,23 @@ function htmlMatchesAppVersion(htmlText) {
   return htmlText.includes(`?v=${APP_VERSION}`);
 }
 
+function fetchWithTimeout(requestOrUrl, opts = {}, timeoutMs = 12000) {
+  if (typeof AbortController === 'undefined') {
+    return fetch(requestOrUrl, opts);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const fetchOpts = Object.assign({}, opts, { signal: controller.signal });
+  return fetch(requestOrUrl, fetchOpts).finally(() => clearTimeout(timer));
+}
+
 // Strict vendor precache: skips already-cached pinned libs, fails install if a missing required vendor lib cannot be downloaded
 async function precacheMissingVendorFiles(cacheName, urls) {
   const cache = await caches.open(cacheName);
   await runInBatches(urls, 3, async (url) => {
     const existing = await cache.match(url, { ignoreSearch: true });
     if (existing) return;
-    const res = await fetch(url, { cache: 'no-cache' });
+    const res = await fetchWithTimeout(url, { cache: 'no-cache' }, 15000);
     if (!res || res.status !== 200) {
       throw new Error(`Failed to precache vendor ${url} (HTTP ${res ? res.status : 'network'})`);
     }
@@ -116,7 +126,7 @@ async function atomicPrecacheShell(cacheName, urls) {
   const cache = await caches.open(cacheName);
   try {
     await runInBatches(urls, 4, async (url) => {
-      const res = await fetch(url, { cache: 'no-cache' });
+      const res = await fetchWithTimeout(url, { cache: 'no-cache' }, 10000);
       if (!res || res.status !== 200) {
         throw new Error(`Failed to precache ${url} (HTTP ${res ? res.status : 'network'})`);
       }
@@ -203,7 +213,7 @@ self.addEventListener('fetch', (event) => {
         }
 
         try {
-          const netRes = await fetch(req);
+          const netRes = await fetchWithTimeout(req, {}, 15000);
           if (cache && netRes && netRes.status === 200) {
             cache.put(req, netRes.clone()).catch(() => {});
           }
@@ -227,6 +237,8 @@ self.addEventListener('fetch', (event) => {
   const isStaticAsset =
     url.pathname.endsWith('/icon-192.png') ||
     url.pathname.endsWith('/icon-512.png') ||
+    url.pathname.endsWith('/icon-192-maskable.png') ||
+    url.pathname.endsWith('/icon-512-maskable.png') ||
     url.pathname.endsWith('/manifest.json') ||
     url.pathname.startsWith(assetsPrefix);
 
@@ -240,7 +252,7 @@ self.addEventListener('fetch', (event) => {
         }
 
         try {
-          const netRes = await fetch(req);
+          const netRes = await fetchWithTimeout(req, {}, 8000);
           if (cache && netRes && netRes.status === 200 && netRes.type === 'basic') {
             cache.put(req, netRes.clone()).catch(() => {});
           }
@@ -282,13 +294,8 @@ self.addEventListener('fetch', (event) => {
           }
         }
 
-        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-        const timer = controller ? setTimeout(() => controller.abort(), 4500) : null;
         try {
-          const fetchOpts = { cache: 'no-cache' };
-          if (controller) fetchOpts.signal = controller.signal;
-          const netRes = await fetch(req, fetchOpts);
-          if (timer) clearTimeout(timer);
+          const netRes = await fetchWithTimeout(req, { cache: 'no-cache' }, 4500);
           if (cache && netRes && netRes.status === 200 && netRes.type === 'basic') {
             const text = await netRes.clone().text();
             if (htmlMatchesAppVersion(text)) {
@@ -304,7 +311,6 @@ self.addEventListener('fetch', (event) => {
           }
           return netRes;
         } catch (_) {
-          if (timer) clearTimeout(timer);
           return new Response('Offline — app shell not cached yet.', {
             status: 503,
             statusText: 'Offline',
@@ -319,13 +325,8 @@ self.addEventListener('fetch', (event) => {
   // 4. Other same-origin requests: Network-First with timeout; never loosely mix mismatched ?v= scripts
   event.respondWith(
     (async () => {
-      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timer = controller ? setTimeout(() => controller.abort(), 3500) : null;
       try {
-        const fetchOpts = {};
-        if (controller) fetchOpts.signal = controller.signal;
-        const netRes = await fetch(req, fetchOpts);
-        if (timer) clearTimeout(timer);
+        const netRes = await fetchWithTimeout(req, {}, 3500);
         if (!isMismatchedVersionAsset && netRes && netRes.status === 200 && netRes.type === 'basic') {
           const copy = netRes.clone();
           safeOpenCache(SHELL_CACHE)
@@ -334,7 +335,6 @@ self.addEventListener('fetch', (event) => {
         }
         return netRes;
       } catch (_) {
-        if (timer) clearTimeout(timer);
         const cache = await safeOpenCache(SHELL_CACHE);
         if (cache) {
           const exact = await cache.match(req).catch(() => null);
@@ -416,21 +416,70 @@ self.addEventListener('notificationclick', (event) => {
   );
 });
 
+function persistPendingPushRotation(record) {
+  return new Promise((resolve) => {
+    if (typeof indexedDB === 'undefined') return resolve();
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(done, 4000);
+    try {
+      const req = indexedDB.open('ACT_PushRotate_DB', 1);
+      req.onupgradeneeded = (e) => {
+        const db = e.target.result;
+        if (!db.objectStoreNames.contains('kv')) {
+          db.createObjectStore('kv');
+        }
+      };
+      req.onsuccess = () => {
+        try {
+          const db = req.result;
+          const tx = db.transaction('kv', 'readwrite');
+          tx.objectStore('kv').put(record, 'pendingRotation');
+          tx.oncomplete = () => { try { db.close(); } catch (_) {} done(); };
+          tx.onerror = () => { try { db.close(); } catch (_) {} done(); };
+          tx.onabort = () => { try { db.close(); } catch (_) {} done(); };
+        } catch (_) {
+          done();
+        }
+      };
+      req.onerror = () => done();
+    } catch (_) {
+      done();
+    }
+  });
+}
+
 self.addEventListener('pushsubscriptionchange', (event) => {
   event.waitUntil(
     (async () => {
-      let newSub = null;
-      try {
-        const appServerKey = event.oldSubscription && event.oldSubscription.options
-          ? event.oldSubscription.options.applicationServerKey
-          : null;
-        if (appServerKey && self.registration && self.registration.pushManager) {
-          newSub = await self.registration.pushManager.subscribe({
-            userVisibleOnly: true,
-            applicationServerKey: appServerKey
-          });
-        }
-      } catch (_) {}
+      const oldEndpoint = event.oldSubscription ? event.oldSubscription.endpoint || null : null;
+      let newSub = event.newSubscription || null;
+      if (!newSub) {
+        try {
+          const appServerKey = event.oldSubscription && event.oldSubscription.options
+            ? event.oldSubscription.options.applicationServerKey
+            : null;
+          if (appServerKey && self.registration && self.registration.pushManager) {
+            newSub = await self.registration.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey: appServerKey
+            });
+          }
+        } catch (_) {}
+      }
+
+      const newEndpoint = newSub ? newSub.endpoint || null : null;
+      // Persist rotation metadata in IndexedDB so closed-app rotations still sync & clean up old endpoint on next boot
+      await persistPendingPushRotation({
+        oldEndpoint,
+        newEndpoint,
+        rotatedAt: Date.now()
+      });
 
       try {
         const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
@@ -438,7 +487,8 @@ self.addEventListener('pushsubscriptionchange', (event) => {
           try {
             client.postMessage({
               type: 'ACT_PUSH_SUBSCRIPTION_CHANGED',
-              endpoint: newSub ? newSub.endpoint : null
+              endpoint: newEndpoint,
+              oldEndpoint
             });
           } catch (_) {}
         });

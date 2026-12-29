@@ -172,7 +172,8 @@
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function formatBytes(bytes) {
@@ -242,7 +243,8 @@
     const reqSerial = ++docState.loadSerial;
     const reqEpoch = Number(window._actAuthEpoch) || 0;
 
-    if (!force && docState.docs.length === 0) {
+    // Always hydrate cached docs when memory is empty (even when force=true) so offline crews see cached docs immediately
+    if (docState.docs.length === 0) {
       const cached = loadJSON(cacheKey, []);
       if (Array.isArray(cached) && cached.length > 0) {
         docState.docs = filterDocsForCurrentUser(cached);
@@ -298,12 +300,12 @@
     return docState.docs;
   }
 
-  async function createSignedUrlForDoc(storagePath) {
+  async function createSignedUrlForDoc(storagePath, options = undefined) {
     const sb = getSupabase();
     if (!sb) throw new Error('Supabase client not configured.');
     const { data, error } = await sb.storage
       .from(STORAGE_BUCKET)
-      .createSignedUrl(storagePath, 3600);
+      .createSignedUrl(storagePath, 3600, options);
     if (error || !data?.signedUrl) {
       throw new Error(error?.message || 'Could not generate file link.');
     }
@@ -1168,30 +1170,31 @@
   }
 
   async function triggerExternalDownload(doc) {
-    // Open synchronously on user gesture so iOS/macOS Safari does not block the popup after await
-    const tab = window.open('about:blank', '_blank');
-    if (tab) {
-      try { tab.opener = null; } catch {}
-    }
+    const fileName = doc.file_name || `${sanitizeFileName(doc.title)}.pdf`;
     try {
-      const signedUrl = await createSignedUrlForDoc(doc.storage_path);
-      if (tab && !tab.closed) {
-        tab.location.href = signedUrl;
-      } else {
+      const signedUrl = await createSignedUrlForDoc(doc.storage_path, { download: fileName });
+      const a = document.createElement('a');
+      a.href = signedUrl;
+      a.download = fileName;
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } catch (err) {
+      // Fallback: fetch private blob and trigger same-origin download if signed download header failed
+      try {
+        const blob = await downloadBlobForDoc(doc.storage_path);
+        const objUrl = URL.createObjectURL(blob);
         const a = document.createElement('a');
-        a.href = signedUrl;
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-        a.download = doc.file_name || `${doc.title}.pdf`;
+        a.href = objUrl;
+        a.download = fileName;
         document.body.appendChild(a);
         a.click();
         a.remove();
+        setTimeout(() => { try { URL.revokeObjectURL(objUrl); } catch {} }, 15000);
+      } catch (blobErr) {
+        toast(`Download failed: ${blobErr?.message || err.message}`, true);
       }
-    } catch (err) {
-      if (tab && !tab.closed) {
-        try { tab.close(); } catch {}
-      }
-      toast(`Download failed: ${err.message}`, true);
     }
   }
 

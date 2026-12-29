@@ -356,18 +356,53 @@
     let centroid = null;
     const isSelfIntersecting = points.length >= 4 && hasSelfIntersectingEdges(points);
     if (points.length >= 3) {
-      let sum = 0;
-      let cx = 0;
-      let cy = 0;
+      let sumSqFt = 0;
+      let twiceNormArea = 0;
+      let cxSum = 0;
+      let cySum = 0;
+      let avgX = 0;
+      let avgY = 0;
       for (let i = 0; i < points.length; i++) {
         const p1 = points[i];
         const p2 = points[(i + 1) % points.length];
-        sum += (p1.x * scale.width_ft) * (p2.y * scale.height_ft) - (p2.x * scale.width_ft) * (p1.y * scale.height_ft);
-        cx += p1.x;
-        cy += p1.y;
+        sumSqFt += (p1.x * scale.width_ft) * (p2.y * scale.height_ft) - (p2.x * scale.width_ft) * (p1.y * scale.height_ft);
+        const cross = p1.x * p2.y - p2.x * p1.y;
+        twiceNormArea += cross;
+        cxSum += (p1.x + p2.x) * cross;
+        cySum += (p1.y + p2.y) * cross;
+        avgX += p1.x;
+        avgY += p1.y;
       }
-      areaSqFt = Math.abs(sum) * 0.5;
-      centroid = { x: cx / points.length, y: cy / points.length };
+      areaSqFt = Math.abs(sumSqFt) * 0.5;
+      const shoelacePt = Math.abs(twiceNormArea) > 1e-10
+        ? { x: cxSum / (3 * twiceNormArea), y: cySum / (3 * twiceNormArea) }
+        : { x: avgX / points.length, y: avgY / points.length };
+
+      const pointInPoly = (pt) => {
+        let inside = false;
+        for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+          const xi = points[i].x, yi = points[i].y;
+          const xj = points[j].x, yj = points[j].y;
+          const intersect = ((yi > pt.y) !== (yj > pt.y))
+            && (pt.x < ((xj - xi) * (pt.y - yi)) / ((yj - yi) || 1e-12) + xi);
+          if (intersect) inside = !inside;
+        }
+        return inside;
+      };
+
+      if (Number.isFinite(shoelacePt.x) && Number.isFinite(shoelacePt.y) && (isSelfIntersecting || pointInPoly(shoelacePt))) {
+        centroid = shoelacePt;
+      } else {
+        // Concave (e.g., L-shaped slab): find an interior point along vertex-pair chords, falling back to shoelace
+        let bestInside = null;
+        for (let i = 0; i < points.length && !bestInside; i++) {
+          const pA = points[i];
+          const pB = points[(i + 2) % points.length];
+          const mid = { x: (pA.x + pB.x) * 0.5, y: (pA.y + pB.y) * 0.5 };
+          if (pointInPoly(mid)) bestInside = mid;
+        }
+        centroid = bestInside || shoelacePt;
+      }
     }
     return { areaSqFt, perimeterFt, edges, centroid, isSelfIntersecting };
   }
@@ -482,6 +517,7 @@
       opId: makeMeasureOpId(),
       type,
       key: key || '',
+      ownerId: getCurrentUserId() || '',
       payload,
       attempts: 0,
       queuedAt: new Date().toISOString()
@@ -520,7 +556,10 @@
   }
 
   function applyQueuedMeasurementsToRemote(userPageKey, remoteShapes) {
-    const ops = readMeasureQueue().filter((op) => op.key === userPageKey);
+    const currentUid = getCurrentUserId() || '';
+    const ops = readMeasureQueue().filter(
+      (op) => op.key === userPageKey && (!op.ownerId || !currentUid || op.ownerId === currentUid)
+    );
     if (!ops.length) return remoteShapes;
     const byId = new Map();
     (remoteShapes || []).forEach((sh) => {
@@ -549,6 +588,7 @@
     const snapshot = readMeasureQueue();
     if (!snapshot.length) return 0;
 
+    const currentUid = getCurrentUserId() || '';
     const flushEpoch = Number(window._actAuthEpoch) || 0;
     const nowMs = Date.now();
     measureQueueFlushInFlight = true;
@@ -559,6 +599,7 @@
     try {
       for (const op of snapshot) {
         if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) break;
+        if (op.ownerId && currentUid && op.ownerId !== currentUid) continue;
         if (!showToast && op.nextRetryAt && Number(op.nextRetryAt) > nowMs) continue;
         const nextAttempts = (Number(op.attempts) || 0) + 1;
         try {
@@ -1999,24 +2040,34 @@
         if (drag.handleEl) drag.handleEl.classList.add('is-dragging');
       }
 
-      const nextX = Math.max(0, Math.min(1, drag.origX + dxScreen / (drag.zoom * drag.stageW)));
-      const nextY = Math.max(0, Math.min(1, drag.origY + dyScreen / (drag.zoom * drag.stageH)));
+      let nextPt = {
+        x: Math.max(0, Math.min(1, drag.origX + dxScreen / (drag.zoom * drag.stageW))),
+        y: Math.max(0, Math.min(1, drag.origY + dyScreen / (drag.zoom * drag.stageH)))
+      };
 
       if (drag.meta.kind === 'cal') {
         if (mState.calPoints[drag.meta.idx]) {
-          mState.calPoints[drag.meta.idx] = { x: nextX, y: nextY };
+          const anchor = mState.calPoints[drag.meta.idx === 0 ? 1 : 0] || null;
+          nextPt = applyOrthoIfEnabled(nextPt, anchor, drag.stageW, drag.stageH);
+          mState.calPoints[drag.meta.idx] = nextPt;
         }
       } else {
         const shape = mState.shapes.find((sh) => sh.id === drag.meta.shapeId);
         if (shape && shape.points[drag.meta.idx]) {
-          shape.points[drag.meta.idx] = { x: nextX, y: nextY };
+          const pts = shape.points;
+          const idx = drag.meta.idx;
+          const anchor = idx > 0
+            ? pts[idx - 1]
+            : ((shape.type === 'area' || shape.closed) && pts.length > 1 ? pts[pts.length - 1] : pts[1] || null);
+          nextPt = applyOrthoIfEnabled(nextPt, anchor, drag.stageW, drag.stageH);
+          shape.points[idx] = nextPt;
         }
       }
 
       // Move the existing handle DOM node in place so touch pointer capture never breaks
       if (drag.handleEl) {
-        drag.handleEl.style.left = `${(nextX * 100).toFixed(4)}%`;
-        drag.handleEl.style.top = `${(nextY * 100).toFixed(4)}%`;
+        drag.handleEl.style.left = `${(nextPt.x * 100).toFixed(4)}%`;
+        drag.handleEl.style.top = `${(nextPt.y * 100).toFixed(4)}%`;
       }
       scheduleDragRedraw();
     };
@@ -3315,7 +3366,7 @@
     mState.currentDocKey = '';
     mState.currentUserPageKey = '';
     try { localStorage.removeItem(LOCAL_MEASURES_CACHE_KEY); } catch {}
-    try { localStorage.removeItem(LOCAL_MEASURE_QUEUE_KEY); } catch {}
+    // Keep owner-scoped LOCAL_MEASURE_QUEUE_KEY intact so unsynced offline takeoffs flush when the owner next signs in
   });
 
   window.addEventListener('act:login', () => {
