@@ -811,6 +811,7 @@
     dailyLogs: [],           // newest first
     supervisorCrews: {},     // { [supervisorId]: [empId, ...] }
     auditLogs: [],           // newest first
+    ptoLedgerByEmp: {},      // { [employeeId]: { workedHours, tier1WorkedHours, tier2WorkedHours, accruedHours, usedHours, entryCount, computedAt } }
     outbox: []               // queued offline mutations for active signed-in user
   };
   let _otherUserOutbox = []; // sidelined offline ops belonging to another user on a shared device
@@ -885,6 +886,7 @@
       dailyLogs: tkState.dailyLogs,
       supervisorCrews: tkState.supervisorCrews,
       auditLogs: tkState.auditLogs.slice(0, 150),
+      ptoLedgerByEmp: tkState.ptoLedgerByEmp,
       outbox: [...tkState.outbox, ..._otherUserOutbox]
     });
   }
@@ -1505,6 +1507,35 @@
     };
   }
 
+  function getEmployeeTier2StartIso(hireDateStr, tier1MaxYears) {
+    if (!hireDateStr) return '';
+    const parts = String(hireDateStr).slice(0, 10).split('-').map(Number);
+    if (parts.length !== 3 || parts.some(Number.isNaN)) return '';
+    const yearsInt = Math.max(0, Math.floor(Number.isFinite(tier1MaxYears) ? tier1MaxYears : 5));
+    const cutoff = new Date(parts[0] + yearsInt, parts[1] - 1, parts[2]);
+    return Number.isNaN(cutoff.getTime()) ? '' : formatIsoDateLocal(cutoff);
+  }
+
+  function applyPtoLedgerRows(rows, computedAt) {
+    if (!Array.isArray(rows)) return false;
+    const nextLedger = {};
+    const stamp = computedAt || new Date().toISOString();
+    rows.forEach((row) => {
+      if (!row || !row.employee_id) return;
+      nextLedger[String(row.employee_id)] = {
+        workedHours: Number(row.worked_hours) || 0,
+        tier1WorkedHours: Number(row.tier1_worked_hours) || 0,
+        tier2WorkedHours: Number(row.tier2_worked_hours) || 0,
+        accruedHours: Number(row.accrued_hours) || 0,
+        usedHours: Number(row.used_hours) || 0,
+        entryCount: Number(row.entry_count) || 0,
+        computedAt: stamp
+      };
+    });
+    tkState.ptoLedgerByEmp = nextLedger;
+    return true;
+  }
+
   function calcEmployeePtoStatus(emp) {
     if (!emp) {
       return {
@@ -1517,7 +1548,8 @@
         usedHours: 0,
         baseBalance: 0,
         availableHours: 0,
-        nextAnniversary: ''
+        nextAnniversary: '',
+        ledgerSource: 'window'
       };
     }
 
@@ -1527,24 +1559,61 @@
     const tier1Rate = Number.isFinite(Number(pol.tier1Rate)) ? Number(pol.tier1Rate) : 0.02;
     const tier2Rate = Number.isFinite(Number(pol.tier2Rate)) ? Number(pol.tier2Rate) : 0.04;
     const activeRate = years < tier1Max ? tier1Rate : tier2Rate;
+    const tier2StartIso = getEmployeeTier2StartIso(emp.hire_date, tier1Max);
 
+    const rateForEntry = (te) =>
+      (tier2StartIso && te?.date && String(te.date) >= tier2StartIso) ? tier2Rate : tier1Rate;
+
+    const serverLedger = tkState.ptoLedgerByEmp && tkState.ptoLedgerByEmp[emp.id];
     let workedHours = 0;
+    let accruedHoursRaw = 0;
     let usedHours = 0;
+    let ledgerSource = 'window';
 
-    tkState.timeEntries.forEach((te) => {
-      if (te.employeeId !== emp.id) return;
-      const hrs = calcEntryHours(te);
-      if (isPtoPayId(te.payId)) {
-        usedHours += hrs;
-      } else {
-        workedHours += hrs;
-      }
-    });
+    if (serverLedger && typeof serverLedger === 'object') {
+      ledgerSource = 'server';
+      workedHours = Number(serverLedger.workedHours) || 0;
+      accruedHoursRaw = Number(serverLedger.accruedHours) || 0;
+      usedHours = Number(serverLedger.usedHours) || 0;
+
+      // Blend brand-new unsynced offline entries (expectedVersion === null) not yet in Postgres ledger
+      const seenPendingIds = new Set();
+      (tkState.outbox || []).forEach((op) => {
+        if (!op || op.type !== 'UPSERT_TIME_ENTRY' || !op.entry) return;
+        if (op.expectedVersion !== null && op.expectedVersion !== undefined) return;
+        const te = op.entry;
+        if (te.employeeId !== emp.id || te.conflictOfId || !te.id || seenPendingIds.has(te.id)) return;
+        seenPendingIds.add(te.id);
+        const hrs = calcEntryHours(te);
+        if (isPtoPayId(te.payId)) {
+          usedHours += hrs;
+        } else {
+          workedHours += hrs;
+          accruedHoursRaw += hrs * rateForEntry(te);
+        }
+      });
+    } else {
+      // Fallback when offline before first server sync or before Step 4 RPC is deployed
+      tkState.timeEntries.forEach((te) => {
+        if (te.employeeId !== emp.id || te.conflictOfId) return;
+        const hrs = calcEntryHours(te);
+        if (isPtoPayId(te.payId)) {
+          usedHours += hrs;
+        } else {
+          workedHours += hrs;
+          accruedHoursRaw += hrs * rateForEntry(te);
+        }
+      });
+    }
 
     const ac = tkState.activeClocks[emp.id];
-    if (ac) workedHours += getActiveClockHours(ac);
+    if (ac) {
+      const liveHrs = getActiveClockHours(ac);
+      workedHours += liveHrs;
+      accruedHoursRaw += liveHrs * activeRate;
+    }
 
-    const accruedHours = +(workedHours * activeRate).toFixed(2);
+    const accruedHours = +accruedHoursRaw.toFixed(2);
     const rawBal = Number(emp.pto_bal ?? 40);
     const baseBalance = +(Number.isFinite(rawBal) ? rawBal : 40).toFixed(2);
     const availableHours = Math.max(0, +(baseBalance + accruedHours - usedHours).toFixed(2));
@@ -1559,7 +1628,8 @@
       usedHours: +usedHours.toFixed(2),
       baseBalance,
       availableHours,
-      nextAnniversary: getNextAnniversary(emp.hire_date)
+      nextAnniversary: getNextAnniversary(emp.hire_date),
+      ledgerSource
     };
   }
 
@@ -1993,6 +2063,7 @@
     let flushed = 0;
     let failedInPass = 0;
     let needsRefreshAfterFlush = false;
+    let needsPtoLedgerRefresh = false;
     const nowMs = Date.now();
     if (force) {
       tkState.outbox.forEach((o) => { o.nextRetryAt = 0; });
@@ -2288,6 +2359,14 @@
           if (err) throw err;
           succeededOpIds.add(op.opId);
           flushed += 1;
+          if (
+            op.type === 'UPSERT_TIME_ENTRY' ||
+            op.type === 'DELETE_TIME_ENTRY' ||
+            op.type === 'UPSERT_RULES' ||
+            op.type === 'UPDATE_EMPLOYEE'
+          ) {
+            needsPtoLedgerRefresh = true;
+          }
         } catch (opErr) {
           failedInPass += 1;
           entityKeys.forEach((k) => blockedEntities.add(k));
@@ -2325,6 +2404,8 @@
       }
       if (needsRefreshAfterFlush) {
         setTimeout(() => syncFromSupabase({ includeAll: false }), 250);
+      } else if (needsPtoLedgerRefresh) {
+        setTimeout(() => refreshPtoLedgerFromServer().catch(() => {}), 300);
       }
       if (followUpOps.length > 0) {
         setTimeout(() => flushOutbox({ silent: true }), 400);
@@ -2333,6 +2414,33 @@
     } finally {
       flushInFlight = false;
     }
+  }
+
+  let _ptoLedgerRefreshInFlight = null;
+  async function refreshPtoLedgerFromServer() {
+    const sb = getSupabase();
+    const token = getSessionToken();
+    if (!sb || !isAppOnline() || !token) return false;
+    if (_ptoLedgerRefreshInFlight) return _ptoLedgerRefreshInFlight;
+    const reqEpoch = Number(window._actAuthEpoch) || 0;
+    _ptoLedgerRefreshInFlight = (async () => {
+      try {
+        const res = await sb.rpc('act_get_pto_ledger', { p_session_token: token });
+        if ((Number(window._actAuthEpoch) || 0) !== reqEpoch || getSessionToken() !== token) return false;
+        if (!res.error && res.data?.ok === true && Array.isArray(res.data.ledger)) {
+          applyPtoLedgerRows(res.data.ledger, res.data.computed_at);
+          await persistLocal();
+          emitChange();
+          return true;
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    })().finally(() => {
+      _ptoLedgerRefreshInFlight = null;
+    });
+    return _ptoLedgerRefreshInFlight;
   }
 
   let _syncInFlightPromise = null;
@@ -2407,7 +2515,9 @@
               { column: 'work_date', ascending: false, nullsFirst: false },
               { column: 'start_time', ascending: false, nullsFirst: false }
             ]
-          })
+          }),
+          sb.rpc('act_get_pto_ledger', { p_session_token: syncToken })
+            .then((r) => r, () => ({ data: null, error: { code: 'RPC_UNAVAILABLE' } }))
         ];
 
         const wantDailyLogs = includeAll || includeDailyLogs;
@@ -2503,11 +2613,16 @@
 
         const clocksRes = results[0];
         const entriesRes = results[1];
+        const ledgerRes = results[2];
         const logsRes = logsResIdx >= 0 ? results[logsResIdx] : null;
         const wcRes = wcResIdx >= 0 ? results[wcResIdx] : null;
         const crewsRes = crewsResIdx >= 0 ? results[crewsResIdx] : null;
         const rulesRes = rulesResIdx >= 0 ? results[rulesResIdx] : null;
         const auditRes = auditResIdx >= 0 ? results[auditResIdx] : null;
+
+        if (ledgerRes && !ledgerRes.error && ledgerRes.data?.ok === true && Array.isArray(ledgerRes.data.ledger)) {
+          applyPtoLedgerRows(ledgerRes.data.ledger, ledgerRes.data.computed_at);
+        }
 
         if (!clocksRes.error && Array.isArray(clocksRes.data)) {
           const nextByEntry = {};
@@ -4302,6 +4417,7 @@
         }
         if (cached.supervisorCrews && typeof cached.supervisorCrews === 'object') tkState.supervisorCrews = cached.supervisorCrews;
         if (Array.isArray(cached.auditLogs)) tkState.auditLogs = cached.auditLogs;
+        if (cached.ptoLedgerByEmp && typeof cached.ptoLedgerByEmp === 'object') tkState.ptoLedgerByEmp = cached.ptoLedgerByEmp;
         if (Array.isArray(cached.outbox)) {
           partitionOutboxForActiveUser(cached.outbox);
         }
@@ -4360,6 +4476,7 @@
       _syncInFlightScope = null;
       _pendingFollowupSync = null;
       _remoteInitPromise = null;
+      _ptoLedgerRefreshInFlight = null;
       _lastRealtimePullAt = 0;
       _lastVisibilitySyncAt = 0;
       const sb = getSupabase();
@@ -4383,6 +4500,7 @@
       tkState.dailyLogs = [];
       tkState.supervisorCrews = {};
       tkState.auditLogs = [];
+      tkState.ptoLedgerByEmp = {};
       tkState.outbox = [];
       _otherUserOutbox = [];
       emitChange();
@@ -4435,6 +4553,7 @@
     computeSoftGeofenceFlag,
     init,
     syncFromSupabase,
+    refreshPtoLedgerFromServer,
     flushOutbox,
     applyAnniversaryPtoGrants,
     subscribe(fn) {

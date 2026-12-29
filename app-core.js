@@ -1164,10 +1164,43 @@
         return { ok: false, offline: true, error: 'Internet connection required for Kiosk PIN check.' };
       }
       const cleanPin = String(pin || '').trim();
-      if (!/^\d{4}$/.test(cleanPin)) {
-        return { ok: false, error: 'Enter your 4-digit Kiosk PIN (last 4 of SSN).' };
+      if (!/^\d{4,6}$/.test(cleanPin)) {
+        return { ok: false, error: 'Enter your 4 to 6 digit Kiosk PIN.' };
+      }
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      if (!token) {
+        return { ok: false, error: 'Active session required for Kiosk PIN check.' };
       }
       try {
+        const v2 = await supabaseClient.rpc('act_verify_kiosk_pin_v2', {
+          p_session_token: token,
+          p_employee_id: employeeId,
+          p_pin: cleanPin
+        });
+        if (!v2.error && v2.data && typeof v2.data === 'object') {
+          return {
+            ok: v2.data.ok === true,
+            locked: Boolean(v2.data.locked),
+            retry_after_sec: Number(v2.data.retry_after_sec) || 0,
+            using_legacy_ssn: Boolean(v2.data.using_legacy_ssn),
+            error: v2.data.error || ''
+          };
+        }
+        const v2Code = String(v2.error?.code || '');
+        const v2Status = Number(v2.error?.status || 0);
+        const v2Msg = String(v2.error?.message || '').toLowerCase();
+        const isMissingV2 =
+          v2Code === 'PGRST202' ||
+          v2Status === 404 ||
+          v2Msg.includes('could not find the function') ||
+          v2Msg.includes('act_verify_kiosk_pin_v2');
+        if (!isMissingV2) {
+          return { ok: false, error: v2.error?.message || 'Kiosk PIN verification failed.' };
+        }
+        // Zero-downtime fallback while Step 4 SQL is pending
+        if (cleanPin.length !== 4) {
+          return { ok: false, error: '4-digit PIN required until Step 4 server update is applied.' };
+        }
         const { data, error } = await supabaseClient.rpc('act_verify_kiosk_pin', {
           p_employee_id: employeeId,
           p_pin: cleanPin
@@ -1176,6 +1209,54 @@
         return { ok: data === true };
       } catch (err) {
         return { ok: false, error: err?.message || 'Network error verifying Kiosk PIN.' };
+      }
+    };
+
+    window.actAdminSetKioskPin = async function actAdminSetKioskPin(employeeId, { pin = null, generateRandom = false } = {}) {
+      if (!supabaseClient || !isOnline) {
+        return { ok: false, error: 'Must be online to update Kiosk PINs.' };
+      }
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      if (!token) return { ok: false, error: 'Session expired. Sign in again.' };
+      const cleanPin = generateRandom ? null : String(pin || '').trim();
+      if (!generateRandom && !/^\d{4,6}$/.test(cleanPin)) {
+        return { ok: false, error: 'Kiosk PIN must be 4 to 6 numeric digits.' };
+      }
+      try {
+        const { data, error } = await supabaseClient.rpc('act_admin_set_kiosk_pin', {
+          p_session_token: token,
+          p_employee_id: employeeId,
+          p_new_pin: cleanPin,
+          p_generate_random: Boolean(generateRandom)
+        });
+        if (error) return { ok: false, error: error.message || 'Could not update Kiosk PIN.' };
+        if (!data || data.ok !== true) {
+          return { ok: false, error: data?.error || 'Could not update Kiosk PIN.' };
+        }
+        return { ok: true, generated_pin: data.generated_pin || null };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'Network error updating Kiosk PIN.' };
+      }
+    };
+
+    window.actAdminUnlockKioskPin = async function actAdminUnlockKioskPin(employeeId) {
+      if (!supabaseClient || !isOnline) {
+        return { ok: false, error: 'Must be online to unlock Kiosk PINs.' };
+      }
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      if (!token) return { ok: false, error: 'Session expired. Sign in again.' };
+      try {
+        const { data, error } = await supabaseClient.rpc('act_admin_unlock_kiosk_pin', {
+          p_session_token: token,
+          p_employee_id: employeeId
+        });
+        if (error) return { ok: false, error: error.message || 'Could not clear Kiosk lockout.' };
+        if (!data || data.ok !== true) {
+          return { ok: false, error: data?.error || 'Could not clear Kiosk lockout.' };
+        }
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'Network error clearing Kiosk lockout.' };
       }
     };
 
@@ -2589,6 +2670,30 @@
               </button>
             </div>
           </div>
+
+          <div class="pt-3 border-t border-slate-800 space-y-2.5">
+            <div class="text-xs font-bold text-sky-300">Kiosk PIN Security (Admin Tool)</div>
+            <p class="text-[11px] text-slate-400">Assign a dedicated 4–6 digit non-SSN Kiosk PIN (replaces legacy SSN-4) or clear a 5-attempt lockout.</p>
+            <div class="flex gap-2">
+              <input type="password" inputmode="numeric" maxlength="6" id="adminKioskPinInput_${safeEmpIdAttr}" placeholder="4–6 digit Kiosk PIN"
+                class="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-sky-500" />
+              <button type="button" onclick="adminSetEmployeeKioskPin('${safeEmpIdJs}', false)"
+                class="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs shrink-0 transition">
+                Set PIN
+              </button>
+            </div>
+            <div class="flex flex-wrap gap-2">
+              <button type="button" onclick="adminSetEmployeeKioskPin('${safeEmpIdJs}', true)"
+                class="flex-1 py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-300 border border-sky-500/40 font-bold text-[11px] transition">
+                Generate 6-Digit PIN
+              </button>
+              <button type="button" onclick="adminUnlockEmployeeKioskPin('${safeEmpIdJs}')"
+                class="py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-300 border border-amber-500/40 font-bold text-[11px] transition">
+                Clear Lockout
+              </button>
+            </div>
+            <div id="adminKioskPinReveal_${safeEmpIdAttr}" class="hidden p-2.5 rounded-xl bg-sky-950/60 border border-sky-500/50 text-xs text-sky-200"></div>
+          </div>
         </div>
       `;
       document.getElementById('appModal').classList.remove('hidden');
@@ -2753,6 +2858,45 @@
       } catch (err) {
         showSimpleToast(err?.message || 'Network error resetting password', true);
       }
+    }
+
+    async function adminSetEmployeeKioskPin(empId, generateRandom = false) {
+      if (currentRole !== 'admin') return;
+      const inp = document.getElementById(`adminKioskPinInput_${empId}`);
+      const revealEl = document.getElementById(`adminKioskPinReveal_${empId}`);
+      const pinVal = generateRandom ? null : (inp?.value || '').trim();
+      if (!generateRandom && !/^\d{4,6}$/.test(pinVal)) {
+        return showSimpleToast('Kiosk PIN must be 4 to 6 numeric digits', true);
+      }
+      const res = await window.actAdminSetKioskPin(empId, { pin: pinVal, generateRandom: Boolean(generateRandom) });
+      if (!res.ok) {
+        return showSimpleToast(res.error || 'Could not update Kiosk PIN', true);
+      }
+      if (inp) inp.value = '';
+      if (revealEl) {
+        if (res.generated_pin) {
+          revealEl.innerHTML = `<div class="flex items-center justify-between gap-2"><span>New 6-digit Kiosk PIN (shown once): <strong class="font-mono text-sm text-white tracking-widest">${escCoreHtml(res.generated_pin)}</strong></span></div>`;
+          revealEl.classList.remove('hidden');
+        } else {
+          revealEl.textContent = 'Dedicated Kiosk PIN saved (replaces legacy SSN-4).';
+          revealEl.classList.remove('hidden');
+        }
+      }
+      showSimpleToast(res.generated_pin ? 'New 6-Digit Kiosk PIN Generated' : 'Dedicated Kiosk PIN Saved', false);
+    }
+
+    async function adminUnlockEmployeeKioskPin(empId) {
+      if (currentRole !== 'admin') return;
+      const res = await window.actAdminUnlockKioskPin(empId);
+      if (!res.ok) {
+        return showSimpleToast(res.error || 'Could not clear Kiosk lockout', true);
+      }
+      const revealEl = document.getElementById(`adminKioskPinReveal_${empId}`);
+      if (revealEl) {
+        revealEl.textContent = 'Kiosk PIN lockout cleared — employee can sign in immediately.';
+        revealEl.classList.remove('hidden');
+      }
+      showSimpleToast('Kiosk PIN Lockout Cleared', false);
     }
 
     // =========================================================================
@@ -3483,7 +3627,7 @@
           <td class="py-2.5 px-1.5 font-mono font-bold ${card ? 'text-emerald-300' : 'text-slate-500'}">
             ${card ? `•••• ${escCoreHtml(card.last_four)}` : `<span class="font-sans text-[11px] font-semibold">No Card</span>`}
           </td>
-          <td class="py-2.5 px-1.5 text-[11px] text-slate-400 font-mono">SSN 4</td>
+          <td class="py-2.5 px-1.5 text-[11px] text-slate-400 font-mono">4–6 Digit</td>
           <td class="py-2.5 px-2 text-right">
             <button onclick="openEditEmployeeModal('${escCoreJsArg(e.id)}')" class="px-2.5 py-1 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-bold text-[11px]">Edit</button>
           </td>

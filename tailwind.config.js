@@ -8,6 +8,7 @@ module.exports = {
     '!./sw.js',
     '!./vendor/**',
     '!./tests/**',
+    '!./_site/**',
     '!./.git/**'
   ],
   theme: {

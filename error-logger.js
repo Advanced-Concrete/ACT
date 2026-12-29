@@ -157,6 +157,30 @@
   }
 
   const MAX_ERROR_RETRIES = 5;
+  let _rpcVerifiedAvailable = false;
+
+  function getSessionToken() {
+    try {
+      return typeof window.getActSessionToken === 'function'
+        ? (window.getActSessionToken() || null)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function isMissingRpcError(err) {
+    if (!err) return false;
+    const code = String(err.code || '');
+    const status = Number(err.status || err.statusCode || 0);
+    const msg = String(err.message || '').toLowerCase();
+    return (
+      code === 'PGRST202' ||
+      status === 404 ||
+      msg.includes('could not find the function') ||
+      (msg.includes('act_log_client_error') && msg.includes('schema cache'))
+    );
+  }
 
   function isPermanentErrorFailure(err) {
     if (!err) return false;
@@ -177,13 +201,51 @@
     return false;
   }
 
+  async function sendErrorEntries(sb, rows) {
+    const token = getSessionToken();
+    if (!token) {
+      return { ok: false, noSession: true, error: { status: 401, message: 'Active session required' } };
+    }
+
+    const rpcRes = await sb.rpc('act_log_client_error', {
+      p_session_token: token,
+      p_entries: rows
+    });
+
+    if (!rpcRes.error) {
+      if (rpcRes.data && rpcRes.data.ok === true) {
+        _rpcVerifiedAvailable = true;
+        return { ok: true };
+      }
+      if (rpcRes.data && rpcRes.data.rate_limited === true) {
+        _rpcVerifiedAvailable = true;
+        return { ok: false, error: { status: 429, message: rpcRes.data.error || 'Error log rate limited' } };
+      }
+      return {
+        ok: false,
+        error: { status: 400, message: rpcRes.data?.error || 'Client error log rejected' }
+      };
+    }
+
+    // Zero-downtime fallback ONLY if act_log_client_error has not been created in Supabase yet
+    if (!_rpcVerifiedAvailable && isMissingRpcError(rpcRes.error)) {
+      const legacyPayload = rows.length === 1 ? rows[0] : rows;
+      const legacyRes = await sb.from(TABLE_NAME).insert(legacyPayload);
+      return legacyRes.error ? { ok: false, error: legacyRes.error } : { ok: true };
+    }
+
+    return { ok: false, error: rpcRes.error };
+  }
+
   async function flushErrorQueue() {
     if (isFlushing) return;
     const sb = getSupabase();
-    if (!sb || !isAppOnline()) return;
+    if (!sb || !isAppOnline() || !getSessionToken()) return;
 
-    const snapshot = readQueue();
-    if (!snapshot.length) return;
+    const fullQueue = readQueue();
+    if (!fullQueue.length) return;
+    // Server RPC accepts up to 20 entries per batch
+    const snapshot = fullQueue.slice(0, 20);
 
     isFlushing = true;
     try {
@@ -200,19 +262,21 @@
           message: String(p.message || 'Unknown error').slice(0, 500),
           stack: p.stack || null,
           context: p.context || {},
-          user_agent: p.user_agent || navigator.userAgent,
+          user_agent: String(p.user_agent || navigator.userAgent || '').slice(0, 300),
           online: typeof p.online === 'boolean' ? p.online : false
         };
       });
 
-      const { error } = await sb.from(TABLE_NAME).insert(rows);
-      if (!error) {
+      const batchRes = await sendErrorEntries(sb, rows);
+      if (batchRes.ok) {
         const sentIds = new Set(snapshot.map((entry) => entry._qid).filter(Boolean));
         const remaining = readQueue().filter((entry) => entry._qid && !sentIds.has(entry._qid));
         writeQueue(remaining);
         return;
       }
+      if (batchRes.noSession) return;
 
+      const error = batchRes.error;
       const dropIds = new Set();
       const bumpedIds = new Set();
 
@@ -224,7 +288,7 @@
           bumpedIds.add(qid);
         }
       } else if (isTransientOutageError(error)) {
-        // Outage/auth failure: do not hammer 30 sequential failing HTTP requests
+        // Outage/auth/rate-limit failure: do not hammer 20 sequential failing HTTP requests
         snapshot.forEach((entry) => {
           if (!entry._qid) return;
           if ((Number(entry.attempts) || 0) + 1 >= MAX_ERROR_RETRIES) dropIds.add(entry._qid);
@@ -235,8 +299,9 @@
         for (let i = 0; i < rows.length; i++) {
           const entry = snapshot[i];
           const qid = entry._qid;
-          const singleRes = await sb.from(TABLE_NAME).insert(rows[i]);
-          if (!singleRes.error || isPermanentErrorFailure(singleRes.error)) {
+          const singleRes = await sendErrorEntries(sb, [rows[i]]);
+          if (singleRes.noSession) break;
+          if (singleRes.ok || isPermanentErrorFailure(singleRes.error)) {
             if (qid) dropIds.add(qid);
             continue;
           }
@@ -308,18 +373,18 @@
         message: cleanMessage,
         stack,
         context: safeContext(extraContext),
-        user_agent: navigator.userAgent,
+        user_agent: String(navigator.userAgent || '').slice(0, 300),
         online: isAppOnline()
       };
 
       const sb = getSupabase();
-      if (!sb || !isAppOnline()) {
+      if (!sb || !isAppOnline() || !getSessionToken()) {
         enqueueOffline(payload);
         return;
       }
 
-      const { error } = await sb.from(TABLE_NAME).insert(payload);
-      if (error) {
+      const res = await sendErrorEntries(sb, [payload]);
+      if (!res.ok) {
         enqueueOffline(payload);
       }
     } catch {
@@ -346,8 +411,12 @@
     flushErrorQueue();
   });
 
+  window.addEventListener('act:login', () => {
+    flushErrorQueue();
+  });
+
   function waitForSupabaseAndFlush() {
-    if (getSupabase()) {
+    if (getSupabase() && getSessionToken()) {
       flushErrorQueue();
       return;
     }
