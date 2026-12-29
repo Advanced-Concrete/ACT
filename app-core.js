@@ -320,6 +320,75 @@
       return rawUrl;
     };
 
+    const ACT_TRANSPARENT_IMG_PX =
+      'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+    let _privateImgHydrateTimer = null;
+
+    window.actSchedulePrivateImgHydration = function actSchedulePrivateImgHydration() {
+      if (_privateImgHydrateTimer || typeof document === 'undefined') return;
+      _privateImgHydrateTimer = setTimeout(() => {
+        _privateImgHydrateTimer = null;
+        window.actHydratePrivateImages().catch(() => {});
+      }, 25);
+    };
+
+    window.actHydratePrivateImages = async function actHydratePrivateImages(rootEl) {
+      if (typeof document === 'undefined') return;
+      const root = rootEl || document;
+      const imgs = Array.from(root.querySelectorAll('img[data-act-private-src]'));
+      if (imgs.length === 0) return;
+
+      const reqGen = _privateSignedUrlCacheGen;
+      const toSign = [];
+      for (const img of imgs) {
+        const raw = img.getAttribute('data-act-private-src') || '';
+        const target = parsePrivateStorageTarget(raw);
+        if (!target) {
+          img.removeAttribute('data-act-private-src');
+          continue;
+        }
+        const cached = _privateSignedUrlCache.get(target.cacheKey);
+        if (cached && cached.expiresAt > Date.now() + 120000) {
+          img.src = cached.signedUrl;
+          img.removeAttribute('data-act-private-src');
+        } else {
+          toSign.push(raw);
+        }
+      }
+
+      if (toSign.length === 0) return;
+      await window.actPreSignPrivateStorageUrls(toSign, 7200);
+      if (reqGen !== _privateSignedUrlCacheGen) return;
+
+      for (const img of imgs) {
+        if (!img.isConnected) continue;
+        const raw = img.getAttribute('data-act-private-src') || '';
+        const target = parsePrivateStorageTarget(raw);
+        if (!target) continue;
+        const cached = _privateSignedUrlCache.get(target.cacheKey);
+        if (cached && cached.signedUrl) {
+          img.src = cached.signedUrl;
+          img.removeAttribute('data-act-private-src');
+        }
+      }
+    };
+
+    window.actBuildPrivateImgAttr = function actBuildPrivateImgAttr(rawUrl) {
+      if (!rawUrl || typeof rawUrl !== 'string') return '';
+      const trimmed = rawUrl.trim();
+      if (!trimmed) return '';
+      const target = parsePrivateStorageTarget(trimmed);
+      if (!target) {
+        return `src="${escCoreHtml(trimmed)}"`;
+      }
+      const cached = _privateSignedUrlCache.get(target.cacheKey);
+      if (cached && cached.expiresAt > Date.now() + 120000) {
+        return `src="${escCoreHtml(cached.signedUrl)}"`;
+      }
+      window.actSchedulePrivateImgHydration();
+      return `src="${ACT_TRANSPARENT_IMG_PX}" data-act-private-src="${escCoreHtml(trimmed)}"`;
+    };
+
     window.actPreSignPrivateStorageUrls = async function actPreSignPrivateStorageUrls(rawUrls, ttlSeconds = 7200) {
       if (!Array.isArray(rawUrls) || rawUrls.length === 0) return;
       if (!initSupabaseClient() || !supabaseClient || !isOnline) return;
@@ -357,6 +426,18 @@
             }
           } catch (_) {}
         }
+      }
+      if (reqGen === _privateSignedUrlCacheGen && typeof document !== 'undefined') {
+        document.querySelectorAll('img[data-act-private-src]').forEach((img) => {
+          const raw = img.getAttribute('data-act-private-src') || '';
+          const target = parsePrivateStorageTarget(raw);
+          if (!target) return;
+          const cached = _privateSignedUrlCache.get(target.cacheKey);
+          if (cached && cached.signedUrl) {
+            img.src = cached.signedUrl;
+            img.removeAttribute('data-act-private-src');
+          }
+        });
       }
     };
 
@@ -804,15 +885,19 @@
       return _coreDbOpening;
     }
 
+    const CORE_IDB_TX_TIMEOUT_MS = 6000;
+
     async function persistStateToIndexedDb() {
       try {
         state.ocrApiKey = '';
         const db = await openDatabase();
         return await new Promise((resolve) => {
           let settled = false;
+          let timer = null;
           const finish = (ok, err) => {
             if (settled) return;
             settled = true;
+            if (timer) { clearTimeout(timer); timer = null; }
             if (!ok && err) {
               console.warn('[IndexedDB] persistStateToIndexedDb warning:', err);
               const isQuota = err.name === 'QuotaExceededError' || /quota/i.test(String(err.message || ''));
@@ -824,6 +909,11 @@
             resolve(ok);
           };
           const tx = db.transaction(STORE_NAME, 'readwrite');
+          timer = setTimeout(() => {
+            _coreDb = null;
+            try { tx.abort(); } catch (_) {}
+            finish(false, new Error('IndexedDB write transaction timed out'));
+          }, CORE_IDB_TX_TIMEOUT_MS);
           tx.objectStore(STORE_NAME).put(state, 'main');
           tx.oncomplete = () => finish(true);
           tx.onerror = () => finish(false, tx.error);
@@ -896,11 +986,23 @@
         try {
           const db = await openDatabase();
           await new Promise((resolve) => {
+            let settled = false;
+            const done = () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              resolve();
+            };
             const tx = db.transaction(STORE_NAME, 'readwrite');
+            const timer = setTimeout(() => {
+              _coreDb = null;
+              try { tx.abort(); } catch (_) {}
+              done();
+            }, CORE_IDB_TX_TIMEOUT_MS);
             tx.objectStore(STORE_NAME).clear();
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => resolve();
-            tx.onabort = () => resolve();
+            tx.oncomplete = () => done();
+            tx.onerror = () => done();
+            tx.onabort = () => done();
           });
         } catch (_) {}
       });
@@ -987,19 +1089,18 @@
       const collected = [];
       const seenIds = new Set();
       let from = 0;
-      let totalCount = null;
       let pages = 0;
       const maxPages = Math.ceil(maxRows / pageSize) + 5;
+      const tieCol = options.tieBreakerColumn === undefined ? 'id' : options.tieBreakerColumn;
 
       while (pages < maxPages && collected.length < maxRows) {
         pages++;
         let query = supabaseClient
           .from(table)
-          .select(selectCols, pages === 1 ? { count: 'exact' } : undefined);
+          .select(selectCols);
 
         if (applyFilter) query = applyFilter(query);
 
-        const tieCol = options.tieBreakerColumn === undefined ? 'id' : options.tieBreakerColumn;
         let hasTieOrder = !tieCol;
         for (const ord of orders) {
           if (tieCol && ord.column === tieCol) hasTieOrder = true;
@@ -1011,26 +1112,28 @@
           query = query.order(tieCol, { ascending: true });
         }
 
-        const { data, error, count } = await query.range(from, from + pageSize - 1);
+        const { data, error } = await query.range(from, from + pageSize - 1);
         if (error) return { data: null, error };
-        if (pages === 1 && typeof count === 'number') totalCount = count;
 
         const batch = Array.isArray(data) ? data : [];
         if (batch.length === 0) break;
 
         for (const row of batch) {
-          if (row && row.id !== undefined && row.id !== null) {
-            const key = String(row.id);
-            if (seenIds.has(key)) continue;
-            seenIds.add(key);
+          if (row) {
+            const rawKey = (tieCol && row[tieCol] !== undefined && row[tieCol] !== null)
+              ? row[tieCol]
+              : (row.id !== undefined && row.id !== null ? row.id : null);
+            if (rawKey !== null) {
+              const key = String(rawKey);
+              if (seenIds.has(key)) continue;
+              seenIds.add(key);
+            }
           }
           collected.push(row);
         }
 
         from += batch.length;
-        if (totalCount !== null) {
-          if (from >= totalCount) break;
-        } else if (batch.length < pageSize) {
+        if (batch.length < pageSize) {
           break;
         }
       }
@@ -1578,11 +1681,23 @@
       try {
         const db = await openDatabase();
         localState = await new Promise(resolve => {
+          let settled = false;
+          const done = (val) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(val);
+          };
           const tx = db.transaction(STORE_NAME, 'readonly');
+          const timer = setTimeout(() => {
+            _coreDb = null;
+            try { tx.abort(); } catch (_) {}
+            done(getDefaultRosterState());
+          }, CORE_IDB_TX_TIMEOUT_MS);
           const req = tx.objectStore(STORE_NAME).get('main');
-          req.onsuccess = () => resolve(ensurePreloadedRoster(req.result));
-          req.onerror = () => resolve(getDefaultRosterState());
-          tx.onabort = () => resolve(getDefaultRosterState());
+          req.onsuccess = () => done(ensurePreloadedRoster(req.result));
+          req.onerror = () => done(getDefaultRosterState());
+          tx.onabort = () => done(getDefaultRosterState());
         });
       } catch (e) {}
 

@@ -1671,13 +1671,26 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     // =========================================================================
     // 5. RECONCILIATION & DUPLICATE RECEIPT MATCHING ENGINE
     // =========================================================================
+    const VENDOR_MATCH_STOP_WORDS = new Set([
+      'THE', 'AND', 'FOR', 'INC', 'LLC', 'LTD', 'CORP', 'COMPANY', 'STORE', 'SHOP',
+      'GAS', 'FUEL', 'SUPPLY', 'SUPPLIES', 'SERVICE', 'SERVICES', 'CENTER', 'MARKET',
+      'MART', 'PARTS', 'AUTO', 'POS', 'DEBIT', 'CREDIT', 'CARD', 'PAYMENT', 'PURCHASE',
+      'ONLINE', 'USA', 'COM', 'NET', 'ORG', 'SQ', 'TST', 'SP'
+    ]);
+
     function vendorSimilarityScore(v1, v2) {
       if (!v1 || !v2) return 0;
-      const clean = s => s.toUpperCase().replace(/[^A-Z0-9\s]/g, ' ').split(/\s+/).filter(w => w.length >= 3);
+      const clean = s => s
+        .toUpperCase()
+        .replace(/[^A-Z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter(w => w.length >= 3 && !VENDOR_MATCH_STOP_WORDS.has(w));
       const words1 = clean(v1);
       const words2 = clean(v2);
       if (!words1.length || !words2.length) return 0;
-      if (v1.toUpperCase().includes(words2[0]) || v2.toUpperCase().includes(words1[0])) return 25;
+      const upper1 = v1.toUpperCase();
+      const upper2 = v2.toUpperCase();
+      if (upper1.includes(words2[0]) || upper2.includes(words1[0])) return 25;
       for (const w1 of words1) {
         for (const w2 of words2) {
           if (w1 === w2 || w1.startsWith(w2) || w2.startsWith(w1)) return 20;
@@ -1840,7 +1853,8 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         }
       }
 
-      if (bestScore < 50 || topMatches.length === 0) return null;
+      // Require at least one corroborating signal (date proximity, card match, or non-stopword vendor match) beyond dollar amount alone
+      if (bestScore < 60 || topMatches.length === 0) return null;
 
       if (topMatches.length > 1) {
         const cardMatchedTies = topMatches.filter(m => m.cardExactMatch);
@@ -2696,13 +2710,16 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
           // Auto-detect single-column banks that export charges as negative numbers and flip to positive
           const singleColAmts = stagingRows.filter(r => !r.fromSplitCols && r.amount !== null && r.amount !== 0);
-          const negCount = singleColAmts.filter(r => r.amount < 0).length;
-          const posCount = singleColAmts.filter(r => r.amount > 0).length;
+          const isExplicitChargeType = (t) => /(sale|purchase|debit|charge)/i.test(t || '') && !/(refund|return|credit)/i.test(t || '');
+          const isExplicitRefundType = (t) => /(refund|return|credit)/i.test(t || '') && !/(sale|purchase|debit|charge)/i.test(t || '');
+          const explicitChargeNeg = singleColAmts.filter(r => r.amount < 0 && isExplicitChargeType(r.transType)).length;
+          const explicitChargePos = singleColAmts.filter(r => r.amount > 0 && isExplicitChargeType(r.transType)).length;
+          const nonRefundRows = singleColAmts.filter(r => !isExplicitRefundType(r.transType));
+          const negNonRefund = nonRefundRows.filter(r => r.amount < 0).length;
+          const posNonRefund = nonRefundRows.filter(r => r.amount > 0).length;
           const invertSingleColSigns =
-            (singleColAmts.length >= 2 && negCount > posCount && (negCount / singleColAmts.length) >= 0.6) ||
-            (singleColAmts.length === 1 && singleColAmts[0].amount < 0 &&
-              /(sale|purchase|debit|charge)/i.test(singleColAmts[0].transType || '') &&
-              !/(refund|return|credit)/i.test(singleColAmts[0].transType || ''));
+            (explicitChargeNeg > 0 && explicitChargePos === 0) ||
+            (nonRefundRows.length >= 3 && negNonRefund > posNonRefund && (negNonRefund / nonRefundRows.length) >= 0.75);
 
           // Build per-file existing statement slots (including unloaded archived months in Supabase) for occurrence-accurate duplicate protection
           const loadedStatementIds = new Set();

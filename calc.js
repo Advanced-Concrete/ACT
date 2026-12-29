@@ -402,6 +402,7 @@
         const val = whole + num / den;
         return isFinite(val) && val > 0 ? val : 0;
       }
+      return 0;
     }
     // Simple fraction: e.g. "3/4" or "1/2"
     const frac = clean.match(/^(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)$/);
@@ -412,6 +413,7 @@
         const val = num / den;
         return isFinite(val) && val > 0 ? val : 0;
       }
+      return 0;
     }
     const n = Number(clean);
     if (isFinite(n) && n > 0) return n;
@@ -1086,7 +1088,7 @@
       if (r.rise !== null && r.pitch !== null && Math.abs(r.pitch) > 1e-9) {
         solved = r.rise / (r.pitch / 12);
       } else if (r.diag !== null && r.rise !== null) {
-        if (r.diag <= r.rise) {
+        if (Math.abs(r.diag) <= Math.abs(r.rise)) {
           cState.errorMsg = 'Diag must be longer than Rise';
           renderCalcBody();
           return;
@@ -1106,14 +1108,14 @@
       }
     } else if (key === 'pitch') {
       let pitchInPerFt = r.pitch;
-      if (r.rise !== null && r.run !== null && r.run > 0) {
+      if (r.rise !== null && r.run !== null && Math.abs(r.run) > 1e-9) {
         pitchInPerFt = (r.rise / r.run) * 12;
         r.pitch = pitchInPerFt;
-      } else if (r.diag !== null && r.rise !== null && r.diag > r.rise) {
+      } else if (r.diag !== null && r.rise !== null && Math.abs(r.diag) > Math.abs(r.rise)) {
         r.run = Math.sqrt(r.diag * r.diag - r.rise * r.rise);
         pitchInPerFt = (r.rise / r.run) * 12;
         r.pitch = pitchInPerFt;
-      } else if (r.diag !== null && r.run !== null && r.diag > r.run && r.run > 0) {
+      } else if (r.diag !== null && r.run !== null && Math.abs(r.diag) > Math.abs(r.run) && Math.abs(r.run) > 1e-9) {
         r.rise = Math.sqrt(r.diag * r.diag - r.run * r.run);
         pitchInPerFt = (r.rise / r.run) * 12;
         r.pitch = pitchInPerFt;
@@ -2323,12 +2325,12 @@
       bodyHtml = `
         <div class="rounded-xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
           <div>
-            <div class="flex items-center justify-between mb-1">
+            <div class="flex flex-wrap items-center justify-between gap-1.5 mb-1">
               <label class="text-[11px] font-bold text-slate-400">Pier / Sonotube Diameter (inches)</label>
-              <div class="flex items-center gap-1">
+              <div class="flex flex-wrap items-center gap-1">
                 ${['12', '18', '24', '30', '36', '48']
                   .map(
-                    (d) => `<button type="button" data-quick-diam="${d}" class="px-1.5 py-0.5 rounded text-[10px] font-bold border">${d}"</button>`
+                    (d) => `<button type="button" data-quick-diam="${d}" class="px-2 py-1 rounded text-[11px] font-bold border">${d}"</button>`
                   )
                   .join('')}
               </div>
@@ -2441,7 +2443,7 @@
           ${renderFtInField('Slab Length', 'ccRbLenFt', rf.lenFt, 'ccRbLenIn', rf.lenIn)}
           ${renderFtInField('Slab Width', 'ccRbWidFt', rf.widFt, 'ccRbWidIn', rf.widIn)}
 
-          <div class="grid grid-cols-4 gap-1.5">
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
             <div>
               <label class="block text-[10px] font-bold text-slate-400 mb-1">Bar Size</label>
               <select id="ccRbBar" class="w-full h-9 px-2 rounded-lg bg-slate-950 border border-slate-700 text-xs font-bold text-white">
@@ -2893,13 +2895,15 @@
       } else if (f.dispenser === 'hde-22') {
         const clickTxt = res.smallClicks ? ' + 1 small click' : ' + 0 small clicks';
         const pullPrefix = res.pulls > 1 ? `${res.pulls} pulls at ` : 'Set dial to ';
+        const dispensedMl = res.wholeNum * 5 + res.smallClicks * 2.5;
         dialHeadline = `${pullPrefix}${res.nuronMlBase} mL${clickTxt}`;
-        dialSub = `${fmtNum(res.mlPerPull, 1)} mL (${fmtNum(res.mlPerPull / 29.5735, 2)} fl oz) per pull`;
+        dialSub = `${fmtNum(dispensedMl, 1)} mL (${fmtNum(dispensedMl / 29.5735, 2)} fl oz) dispensed/pull · req ${fmtNum(res.mlPerPull, 1)} mL`;
       } else {
         const clickTxt = res.smallClicks ? ' + 1 small click' : ' + 0 small clicks';
         const pullPrefix = res.pulls > 1 ? `${res.pulls} pulls at ` : 'Turn dial to ';
+        const dispensedMl = res.wholeNum * 5 + res.smallClicks * 2.5;
         dialHeadline = `${pullPrefix}${res.wholeNum}${clickTxt}`;
-        dialSub = `Setting ${res.wholeNum}${res.smallClicks ? '.5' : ''} (~${fmtNum(res.mlPerPull, 1)} mL / ${fmtNum(res.mlPerPull / 29.5735, 2)} fl oz per pull)`;
+        dialSub = `Setting ${res.wholeNum}${res.smallClicks ? '.5' : ''} (${fmtNum(dispensedMl, 1)} mL / ${fmtNum(dispensedMl / 29.5735, 2)} fl oz dispensed · req ${fmtNum(res.mlPerPull, 1)} mL)`;
       }
     } else if (res.holeError) {
       dialHeadline = 'Hole diameter must be larger than bar/rod diameter';

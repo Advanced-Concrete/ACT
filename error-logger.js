@@ -115,8 +115,12 @@
 
     if (extraContext && typeof extraContext === 'object') {
       try {
-        const cleanExtra = JSON.parse(JSON.stringify(extraContext));
-        Object.assign(out, cleanExtra);
+        const serialized = JSON.stringify(extraContext);
+        if (serialized && serialized.length <= 4096) {
+          Object.assign(out, JSON.parse(serialized));
+        } else if (serialized) {
+          out.truncatedContext = serialized.slice(0, 3600) + '…';
+        }
       } catch {
         out.extra = String(extraContext).slice(0, 300);
       }
@@ -221,9 +225,12 @@
         _rpcVerifiedAvailable = true;
         return { ok: false, error: { status: 429, message: rpcRes.data.error || 'Error log rate limited' } };
       }
+      const errMsg = String(rpcRes.data?.error || 'Client error log rejected');
+      const isAuthErr = /session|unauthoriz|expired|auth|shop code|forbidden/i.test(errMsg);
       return {
         ok: false,
-        error: { status: 400, message: rpcRes.data?.error || 'Client error log rejected' }
+        noSession: isAuthErr,
+        error: { status: isAuthErr ? 401 : 400, message: errMsg }
       };
     }
 
@@ -242,90 +249,97 @@
     const sb = getSupabase();
     if (!sb || !isAppOnline() || !getSessionToken()) return;
 
-    const fullQueue = readQueue();
-    if (!fullQueue.length) return;
-    // Server RPC accepts up to 20 entries per batch
-    const snapshot = fullQueue.slice(0, 20);
+    if (!readQueue().length) return;
 
     isFlushing = true;
     try {
-      const userCtx = getActiveUserContext();
-      const rows = snapshot.map((entry) => {
-        const p = entry.payload || entry;
-        return {
-          occurred_at: p.occurred_at || new Date().toISOString(),
-          employee_id: p.employee_id || userCtx.employeeId,
-          user_name: p.user_name || userCtx.userName,
-          user_role: p.user_role || userCtx.userRole,
-          module: p.module || 'global',
-          action: p.action || 'queued',
-          message: String(p.message || 'Unknown error').slice(0, 500),
-          stack: p.stack || null,
-          context: p.context || {},
-          user_agent: String(p.user_agent || navigator.userAgent || '').slice(0, 300),
-          online: typeof p.online === 'boolean' ? p.online : false
-        };
-      });
-
-      const batchRes = await sendErrorEntries(sb, rows);
-      if (batchRes.ok) {
-        const sentIds = new Set(snapshot.map((entry) => entry._qid).filter(Boolean));
-        const remaining = readQueue().filter((entry) => entry._qid && !sentIds.has(entry._qid));
-        writeQueue(remaining);
-        return;
-      }
-      if (batchRes.noSession) return;
-
-      const error = batchRes.error;
-      const dropIds = new Set();
-      const bumpedIds = new Set();
-
-      if (rows.length === 1) {
-        const qid = snapshot[0]._qid;
-        if (isPermanentErrorFailure(error) || (Number(snapshot[0].attempts) || 0) + 1 >= MAX_ERROR_RETRIES) {
-          if (qid) dropIds.add(qid);
-        } else if (qid) {
-          bumpedIds.add(qid);
-        }
-      } else if (isTransientOutageError(error)) {
-        // Outage/auth/rate-limit failure: do not hammer 20 sequential failing HTTP requests
-        snapshot.forEach((entry) => {
-          if (!entry._qid) return;
-          if ((Number(entry.attempts) || 0) + 1 >= MAX_ERROR_RETRIES) dropIds.add(entry._qid);
-          else bumpedIds.add(entry._qid);
+      const MAX_BATCHES_PER_FLUSH = 5;
+      for (let batchNum = 0; batchNum < MAX_BATCHES_PER_FLUSH; batchNum += 1) {
+        if (!isAppOnline() || !getSessionToken()) break;
+        const fullQueue = readQueue();
+        if (!fullQueue.length) break;
+        // Server RPC accepts up to 20 entries per batch
+        const snapshot = fullQueue.slice(0, 20);
+        const userCtx = getActiveUserContext();
+        const rows = snapshot.map((entry) => {
+          const p = entry.payload || entry;
+          return {
+            occurred_at: p.occurred_at || new Date().toISOString(),
+            employee_id: p.employee_id || userCtx.employeeId,
+            user_name: p.user_name || userCtx.userName,
+            user_role: p.user_role || userCtx.userRole,
+            module: p.module || 'global',
+            action: p.action || 'queued',
+            message: String(p.message || 'Unknown error').slice(0, 500),
+            stack: p.stack || null,
+            context: p.context || {},
+            user_agent: String(p.user_agent || navigator.userAgent || '').slice(0, 300),
+            online: typeof p.online === 'boolean' ? p.online : false
+          };
         });
-      } else {
-        // Isolate malformed row(s) while stopping immediately on any network/server outage
-        for (let i = 0; i < rows.length; i++) {
-          const entry = snapshot[i];
-          const qid = entry._qid;
-          const singleRes = await sendErrorEntries(sb, [rows[i]]);
-          if (singleRes.noSession) break;
-          if (singleRes.ok || isPermanentErrorFailure(singleRes.error)) {
-            if (qid) dropIds.add(qid);
-            continue;
-          }
-          if (qid) {
-            if ((Number(entry.attempts) || 0) + 1 >= MAX_ERROR_RETRIES) dropIds.add(qid);
-            else bumpedIds.add(qid);
-          }
-          if (isTransientOutageError(singleRes.error)) break;
-        }
-      }
 
-      if (dropIds.size > 0 || bumpedIds.size > 0) {
-        const updated = [];
-        for (const entry of readQueue()) {
-          if (!entry._qid || dropIds.has(entry._qid)) continue;
-          if (bumpedIds.has(entry._qid)) {
-            const nextAttempts = (Number(entry.attempts) || 0) + 1;
-            if (nextAttempts >= MAX_ERROR_RETRIES) continue;
-            updated.push({ ...entry, attempts: nextAttempts });
-          } else {
-            updated.push(entry);
+        const batchRes = await sendErrorEntries(sb, rows);
+        if (batchRes.ok) {
+          const sentIds = new Set(snapshot.map((entry) => entry._qid).filter(Boolean));
+          const remaining = readQueue().filter((entry) => entry._qid && !sentIds.has(entry._qid));
+          writeQueue(remaining);
+          if (!remaining.length) break;
+          continue;
+        }
+        if (batchRes.noSession) break;
+
+        const error = batchRes.error;
+        const dropIds = new Set();
+        const bumpedIds = new Set();
+
+        if (rows.length === 1) {
+          const qid = snapshot[0]._qid;
+          if (isPermanentErrorFailure(error) || (Number(snapshot[0].attempts) || 0) + 1 >= MAX_ERROR_RETRIES) {
+            if (qid) dropIds.add(qid);
+          } else if (qid) {
+            bumpedIds.add(qid);
+          }
+        } else if (isTransientOutageError(error)) {
+          // Outage/auth/rate-limit failure: do not hammer 20 sequential failing HTTP requests
+          snapshot.forEach((entry) => {
+            if (!entry._qid) return;
+            if ((Number(entry.attempts) || 0) + 1 >= MAX_ERROR_RETRIES) dropIds.add(entry._qid);
+            else bumpedIds.add(entry._qid);
+          });
+        } else {
+          // Isolate malformed row(s) while stopping immediately on any network/server outage
+          for (let i = 0; i < rows.length; i++) {
+            const entry = snapshot[i];
+            const qid = entry._qid;
+            const singleRes = await sendErrorEntries(sb, [rows[i]]);
+            if (singleRes.noSession) break;
+            if (singleRes.ok || isPermanentErrorFailure(singleRes.error)) {
+              if (qid) dropIds.add(qid);
+              continue;
+            }
+            if (qid) {
+              if ((Number(entry.attempts) || 0) + 1 >= MAX_ERROR_RETRIES) dropIds.add(qid);
+              else bumpedIds.add(qid);
+            }
+            if (isTransientOutageError(singleRes.error)) break;
           }
         }
-        writeQueue(updated);
+
+        if (dropIds.size > 0 || bumpedIds.size > 0) {
+          const updated = [];
+          for (const entry of readQueue()) {
+            if (!entry._qid || dropIds.has(entry._qid)) continue;
+            if (bumpedIds.has(entry._qid)) {
+              const nextAttempts = (Number(entry.attempts) || 0) + 1;
+              if (nextAttempts >= MAX_ERROR_RETRIES) continue;
+              updated.push({ ...entry, attempts: nextAttempts });
+            } else {
+              updated.push(entry);
+            }
+          }
+          writeQueue(updated);
+        }
+        break;
       }
     } catch {
       // Retry on next online event or app boot
@@ -413,6 +427,10 @@
 
   window.addEventListener('act:login', () => {
     flushErrorQueue();
+  });
+
+  window.addEventListener('act:logout', () => {
+    recentSigs.clear();
   });
 
   function waitForSupabaseAndFlush() {

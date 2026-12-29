@@ -21,7 +21,8 @@
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function isAppOnline() {
@@ -390,7 +391,12 @@
       html.act-ios-standalone #bpCalloutModal,
       html.act-ios-standalone #actMissingReceiptModal,
       html.act-ios-standalone #actCloseoutEmployeeAlertModal,
-      html.act-ios-standalone #actCloseoutAdminAlertModal {
+      html.act-ios-standalone #actCloseoutAdminAlertModal,
+      html.act-ios-standalone #actDocsViewerModal,
+      html.act-ios-standalone #actPushAdminModal,
+      html.act-ios-standalone #actCalSettingsModal,
+      html.act-ios-standalone #actCalEventModal,
+      html.act-ios-standalone #actCalDayModal {
         padding-top: calc(var(--act-safe-top) + 10px) !important;
       }
 
@@ -400,6 +406,10 @@
 
       html.act-ios-standalone body.bp-focus-fullscreen #viewBlueprints {
         top: var(--act-safe-top) !important;
+        height: calc(100vh - var(--act-safe-top)) !important;
+        height: calc(100dvh - var(--act-safe-top)) !important;
+        max-height: calc(100vh - var(--act-safe-top)) !important;
+        max-height: calc(100dvh - var(--act-safe-top)) !important;
       }
 
       .act-tb-legacy-hidden {
@@ -1692,18 +1702,26 @@
       if (nav.observerTimer) return;
       const stageEl = document.getElementById('bpDrawingStage');
       const hasRelevant = mutations.some((m) => {
+        const t = m.target;
+        if (!t) return false;
         if (m.type === 'attributes' && m.attributeName === 'style') {
-          if (stageEl && (m.target === stageEl || stageEl.contains(m.target))) return false;
-          if (m.target.id === 'fullscreenZoomImg') return false;
+          if (stageEl && (t === stageEl || stageEl.contains(t))) return false;
+          if (t.id === 'fullscreenZoomImg') return false;
+        }
+        // Ignore rapid inner edits inside active content views unless a modal/overlay node itself changed
+        if (t !== document.body && t.closest && !t.closest('#sideMenuDrawer, [role="dialog"], [id$="Modal"], #bpFullscreenWrap, #actCalDayView')) {
+          if (t.closest('#viewCalc, #viewTimekeeping, #viewCrew, #viewAdmin, #viewCalendar, #viewDocuments')) {
+            return false;
+          }
         }
         return true;
       });
       if (!hasRelevant) return;
 
-      nav.observerTimer = requestAnimationFrame(() => {
+      nav.observerTimer = setTimeout(() => {
         nav.observerTimer = null;
-        onDomLayerMutation();
-      });
+        requestAnimationFrame(() => onDomLayerMutation());
+      }, 90);
     });
 
     observer.observe(document.body, {
@@ -2427,11 +2445,17 @@
       myCards.map((c) => String(c.last_four || c.last4 || '').trim()).filter(Boolean)
     );
 
+    const closedMonthsSet = new Set(
+      (window._actStatementArchive?.closedMonths || []).map((m) => String(m || '').trim()).filter(Boolean)
+    );
+
     // Strictly excludes closed-month / dismissed discrepancies and reconciled rows
     const missing = lines.filter((l) => {
       if (!l || !l.is_statement_row) return false;
       if (l.reconciled_with_statement === true) return false;
       if (l.discrepancy_dismissed === true) return false;
+      const stmtMonth = String(l.statement_month || '').trim();
+      if (stmtMonth && closedMonthsSet.has(stmtMonth)) return false;
       const hasImg = Boolean(l.receipt_image && String(l.receipt_image).trim().length > 0);
       if (hasImg) return false;
 
@@ -2483,18 +2507,31 @@
 
     // 1. Employee 24-hour post-export alert (2 missing = diligent reminder; 3+ = consistent submission required)
     try {
-      const { data: empRows, error: empErr } = await sb
-        .from('employee_monthly_missing_receipts')
-        .select('*')
-        .eq('employee_id', empId)
-        .eq('month_closed', true)
-        .gte('missing_count', 2)
-        .lte('notify_after', nowIso)
-        .is('employee_notified_at', null)
-        .order('statement_month', { ascending: false });
+      const empQueryRes = typeof window.fetchAllSupabaseRows === 'function'
+        ? await window.fetchAllSupabaseRows('employee_monthly_missing_receipts', {
+            select: '*',
+            tieBreakerColumn: null,
+            filter: (q) =>
+              q
+                .eq('employee_id', empId)
+                .eq('month_closed', true)
+                .gte('missing_count', 2)
+                .lte('notify_after', nowIso)
+                .is('employee_notified_at', null),
+            orders: [{ column: 'statement_month', ascending: false }]
+          })
+        : await sb
+            .from('employee_monthly_missing_receipts')
+            .select('*')
+            .eq('employee_id', empId)
+            .eq('month_closed', true)
+            .gte('missing_count', 2)
+            .lte('notify_after', nowIso)
+            .is('employee_notified_at', null)
+            .order('statement_month', { ascending: false });
 
-      if (!empErr && Array.isArray(empRows)) {
-        empRows.forEach((row) => {
+      if (!empQueryRes.error && Array.isArray(empQueryRes.data)) {
+        empQueryRes.data.forEach((row) => {
           const ackKey = `emp::${empId}::${row.statement_month}`;
           if (!missingAlertState.sessionAckKeys.has(ackKey)) {
             alerts.push({ kind: 'closeout_employee', row, ackKey });
@@ -2506,14 +2543,21 @@
     // 2. Admin 24-hour post-export alert for any individuals missing 3+ receipts in a closed month
     if (getEffectiveRole() === 'admin') {
       try {
-        const { data: closeouts, error: closeErr } = await sb
-          .from('receipt_month_closeouts')
-          .select('*')
-          .lte('notify_after', nowIso)
-          .order('statement_month', { ascending: false });
+        const closeoutRes = typeof window.fetchAllSupabaseRows === 'function'
+          ? await window.fetchAllSupabaseRows('receipt_month_closeouts', {
+              select: '*',
+              tieBreakerColumn: 'statement_month',
+              filter: (q) => q.lte('notify_after', nowIso),
+              orders: [{ column: 'statement_month', ascending: false }]
+            })
+          : await sb
+              .from('receipt_month_closeouts')
+              .select('*')
+              .lte('notify_after', nowIso)
+              .order('statement_month', { ascending: false });
 
-        if (!closeErr && Array.isArray(closeouts)) {
-          const unackedMonths = closeouts.filter((c) => {
+        if (!closeoutRes.error && Array.isArray(closeoutRes.data)) {
+          const unackedMonths = closeoutRes.data.filter((c) => {
             const acked = Array.isArray(c.admin_acknowledged_ids)
               ? c.admin_acknowledged_ids.map(String)
               : [];
@@ -2523,17 +2567,36 @@
 
           if (unackedMonths.length > 0) {
             const monthList = unackedMonths.map((c) => c.statement_month);
-            const { data: offenders, error: offErr } = await sb
-              .from('employee_monthly_missing_receipts')
-              .select('*')
-              .in('statement_month', monthList)
-              .gte('missing_count', 3)
-              .order('missing_count', { ascending: false })
-              .order('employee_name', { ascending: true });
+            const MAX_OFFENDER_ROWS = 50000;
+            const offendersRes = typeof window.fetchAllSupabaseRows === 'function'
+              ? await window.fetchAllSupabaseRows('employee_monthly_missing_receipts', {
+                  select: '*',
+                  tieBreakerColumn: null,
+                  maxRows: MAX_OFFENDER_ROWS,
+                  filter: (q) => q.in('statement_month', monthList).gte('missing_count', 3),
+                  orders: [
+                    { column: 'statement_month', ascending: false },
+                    { column: 'missing_count', ascending: false },
+                    { column: 'employee_name', ascending: true },
+                    { column: 'employee_id', ascending: true }
+                  ]
+                })
+              : await sb
+                  .from('employee_monthly_missing_receipts')
+                  .select('*')
+                  .in('statement_month', monthList)
+                  .gte('missing_count', 3)
+                  .order('missing_count', { ascending: false })
+                  .order('employee_name', { ascending: true });
 
-            if (!offErr && Array.isArray(offenders)) {
+            if (!offendersRes.error && Array.isArray(offendersRes.data)) {
+              const possiblyTruncated =
+                typeof window.fetchAllSupabaseRows !== 'function'
+                  ? offendersRes.data.length >= 1000
+                  : offendersRes.data.length >= MAX_OFFENDER_ROWS;
+
               const byMonth = new Map();
-              offenders.forEach((r) => {
+              offendersRes.data.forEach((r) => {
                 const arr = byMonth.get(r.statement_month) || [];
                 arr.push(r);
                 byMonth.set(r.statement_month, arr);
@@ -2549,8 +2612,8 @@
                     employees: list,
                     ackKey
                   });
-                } else {
-                  // Nobody had 3+ missing receipts in this closed month; silently mark acknowledged
+                } else if (!possiblyTruncated) {
+                  // Nobody had 3+ missing receipts in this closed month (verified non-truncated); mark acknowledged
                   missingAlertState.sessionAckKeys.add(ackKey);
                   acknowledgeCloseoutAlertRemote(closeout.statement_month, 'admin').catch(() => {});
                 }
@@ -2953,8 +3016,16 @@
         await window._actBootReadyPromise.catch(() => {});
       }
 
+      const activeEmpId = getActiveEmployeeId();
+      const needsReceiptsResumeSync =
+        getEffectiveRole() === 'admin' ||
+        (typeof state !== 'undefined' &&
+          Array.isArray(state?.cards) &&
+          state.cards.some((c) => c && String(c.assigned_employee_id || c.employee_id || '') === activeEmpId));
+
       if (
         reason === 'resume' &&
+        needsReceiptsResumeSync &&
         isAppOnline() &&
         typeof window.pullFromSupabase === 'function' &&
         Date.now() - missingAlertState.lastRemoteRefreshAt > 120000
@@ -3083,11 +3154,13 @@
           syncNavUserChange();
           if (nav.viewStack.length === 0) captureHomeSnapshotIfAtBase();
 
+          const homeKey = nav.homeSnapshot?.featureKey || '';
           const isSubModule =
             featureKey === 'blueprints' ||
             featureKey === 'calendar' ||
             featureKey === 'documents' ||
-            featureKey === 'calc';
+            featureKey === 'calc' ||
+            (featureKey === 'timecards' && homeKey && homeKey !== 'timecards');
 
           if (isSubModule) {
             const top = nav.viewStack[nav.viewStack.length - 1];

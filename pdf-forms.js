@@ -692,7 +692,9 @@ function captureSignedDraftCanvases() {
   Object.entries(signaturePads).forEach(([fieldId, pad]) => {
     if (pad && pad.canvas && pad.hasInk && pad.hasInk()) {
       try {
-        signed[`id::sigCanvas_${fieldId}`] = pad.canvas.toDataURL('image/png');
+        signed[`id::sigCanvas_${fieldId}`] = typeof pad.getDataUrl === 'function'
+          ? pad.getDataUrl()
+          : pad.canvas.toDataURL('image/png');
       } catch {}
     }
   });
@@ -1125,21 +1127,30 @@ window.saveEmailWebhookUrl = async function(sendTest) {
   actEmailWebhookUrl = val;
   try { localStorage.removeItem('fieldops_email_webhook_url'); } catch (e) {}
 
+  let dbSaveFailed = false;
   if (typeof supabaseClient !== 'undefined' && supabaseClient && isOnline) {
     try {
       const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
-      await supabaseClient.rpc('act_upsert_app_setting', {
+      const { data: rpcData, error: rpcErr } = await supabaseClient.rpc('act_upsert_app_setting', {
         p_session_token: token,
         p_id: 'email_webhook_url',
         p_ocr_api_key: val
       });
-    } catch (e) {}
+      if (rpcErr || (rpcData && rpcData.ok === false)) {
+        dbSaveFailed = true;
+      }
+    } catch (e) {
+      dbSaveFailed = true;
+    }
   }
 
   injectEmailWebhookAdminButton();
 
   if (!sendTest) {
     closeModal();
+    if (dbSaveFailed) {
+      return showSimpleToast('Could not save Server Email Fallback to Supabase (Admin session required).', true);
+    }
     return showSimpleToast(val ? 'Server Email Fallback Saved!' : 'Server Fallback Cleared', false);
   }
 
@@ -1274,6 +1285,9 @@ window.loadMoreFormSubmissions = async function loadMoreFormSubmissions() {
   } finally {
     formSubmissionsLoadingMore = false;
     renderAvailableFormsList();
+    if (typeof renderPmPortalContent === 'function' && !document.getElementById('viewPmPortal')?.classList.contains('hidden')) {
+      try { renderPmPortalContent(); } catch {}
+    }
   }
 };
 
@@ -1391,41 +1405,63 @@ function promptDeleteFormItem(mode, id) {
 async function executeDeleteFormItem(mode, id) {
   if (mode === 'template') {
     const target = formTemplates.find(t => t.id === id);
+    let rpcFailed = false;
+    if (supabaseClient && isOnline) {
+      try {
+        const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+        const { data: rpcData, error: rpcErr } = await supabaseClient.rpc('act_delete_form_template', { p_session_token: token, p_id: id });
+        if (rpcErr || (rpcData && rpcData.ok === false)) {
+          rpcFailed = true;
+        }
+      } catch (e) {
+        rpcFailed = true;
+      }
+      if (!rpcFailed) {
+        try {
+          const storagePath = target ? extractFormsStoragePath(target.pdf_url) : `templates/${id}.pdf`;
+          if (storagePath) await supabaseClient.storage.from('forms').remove([storagePath]);
+        } catch (e) {}
+      }
+    }
+    if (rpcFailed) {
+      closeModal();
+      return showSimpleToast('Could not delete template in Supabase (Admin permission required).', true);
+    }
     formTemplates = formTemplates.filter(t => t.id !== id);
     try { localStorage.setItem('fieldops_form_templates', JSON.stringify(formTemplates)); } catch (e) {}
     idbDeleteCachedTemplatePdf(id).catch(() => {});
-
-    if (supabaseClient && isOnline) {
-      try {
-        const storagePath = target ? extractFormsStoragePath(target.pdf_url) : `templates/${id}.pdf`;
-        if (storagePath) await supabaseClient.storage.from('forms').remove([storagePath]);
-      } catch (e) {}
-      try {
-        const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
-        await supabaseClient.rpc('act_delete_form_template', { p_session_token: token, p_id: id });
-      } catch (e) {}
-    }
     closeModal();
     renderAvailableFormsList();
     showSimpleToast('Template Deleted from App & Supabase', true);
   } else {
     const target = formSubmissions.find(s => s.id === id);
+    let rpcFailed = false;
+    if (supabaseClient && isOnline) {
+      try {
+        const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+        const { data: rpcData, error: rpcErr } = await supabaseClient.rpc('act_delete_form_submission', { p_session_token: token, p_id: id });
+        if (rpcErr || (rpcData && rpcData.ok === false)) {
+          rpcFailed = true;
+        }
+      } catch (e) {
+        rpcFailed = true;
+      }
+      if (!rpcFailed) {
+        try {
+          const storagePath = target ? extractFormsStoragePath(target.filled_pdf_url) : null;
+          if (storagePath) await supabaseClient.storage.from('forms').remove([storagePath]);
+        } catch (e) {}
+      }
+    }
+    if (rpcFailed) {
+      closeModal();
+      return showSimpleToast('Could not delete completed form in Supabase (permission denied or offline).', true);
+    }
     formSubmissions = formSubmissions.filter(s => s.id !== id);
     if (typeof window.removeQueuedFormSubmission === 'function') {
       await window.removeQueuedFormSubmission(id);
     }
     try { localStorage.setItem('fieldops_form_submissions', JSON.stringify(formSubmissions)); } catch (e) {}
-
-    if (supabaseClient && isOnline) {
-      try {
-        const storagePath = target ? extractFormsStoragePath(target.filled_pdf_url) : null;
-        if (storagePath) await supabaseClient.storage.from('forms').remove([storagePath]);
-      } catch (e) {}
-      try {
-        const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
-        await supabaseClient.rpc('act_delete_form_submission', { p_session_token: token, p_id: id });
-      } catch (e) {}
-    }
     closeModal();
     renderAvailableFormsList();
     showSimpleToast('Completed Form Deleted from Supabase', true);
@@ -1666,19 +1702,45 @@ async function handleAdminTemplatePdfUpload(event) {
   }
 }
 
+let builderRenderTask = null;
+let builderRenderSerial = 0;
+const MAX_BUILDER_CANVAS_PIXELS = 12000000;
+
 async function renderBuilderPdfPage(pageNum) {
   if (!builderPdfDoc) return;
+  const serial = ++builderRenderSerial;
   builderCurrentPage = pageNum;
   document.getElementById('builderPageIndicator').textContent = `P. ${pageNum}/${builderTotalPages}`;
 
-  const page = await builderPdfDoc.getPage(pageNum);
-  const viewport = page.getViewport({ scale: 1.8 });
-  const canvas = document.getElementById('pdfBuilderCanvas');
-  canvas.width = viewport.width;
-  canvas.height = viewport.height;
-  await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
-  applyBuilderZoomStyle();
-  renderBuilderPinsAndList();
+  if (builderRenderTask) {
+    try { builderRenderTask.cancel(); } catch {}
+    builderRenderTask = null;
+  }
+
+  let page = null;
+  try {
+    page = await builderPdfDoc.getPage(pageNum);
+    if (serial !== builderRenderSerial) return;
+    const baseVp = page.getViewport({ scale: 1.0 });
+    const rawArea = Math.max(1, baseVp.width * baseVp.height);
+    const safeScale = Math.min(1.8, Math.sqrt(MAX_BUILDER_CANVAS_PIXELS / rawArea));
+    const viewport = page.getViewport({ scale: safeScale });
+    const canvas = document.getElementById('pdfBuilderCanvas');
+    canvas.width = Math.max(1, Math.round(viewport.width));
+    canvas.height = Math.max(1, Math.round(viewport.height));
+    const task = page.render({ canvasContext: canvas.getContext('2d'), viewport });
+    builderRenderTask = task;
+    await task.promise;
+    if (builderRenderTask === task) builderRenderTask = null;
+    if (serial !== builderRenderSerial) return;
+    applyBuilderZoomStyle();
+    renderBuilderPinsAndList();
+  } catch (err) {
+    if (err && err.name === 'RenderingCancelledException') return;
+    throw err;
+  } finally {
+    try { page?.cleanup?.(); } catch {}
+  }
 }
 
 function adjustBuilderZoom(delta) {
@@ -2089,17 +2151,27 @@ async function saveAdminPdfTemplate() {
   const tplId = editingTemplateId || ('tpl_' + Date.now());
   let storedPdfUrl = builderPdfDataUrl;
 
-  if (supabaseClient && isOnline && builderPdfDataUrl.startsWith('data:')) {
+  if (builderPdfDataUrl.startsWith('data:')) {
+    if (!supabaseClient || !isOnline) {
+      btn.disabled = false;
+      btn.textContent = '💾 Save & Publish PDF Template';
+      return showSimpleToast('Connect to the internet to upload a new PDF template.', true);
+    }
     try {
-      const res = await fetch(builderPdfDataUrl);
-      const blob = await res.blob();
+      const blob = builderPdfBytes && builderPdfBytes.byteLength > 0
+        ? new Blob([builderPdfBytes], { type: 'application/pdf' })
+        : await (await fetch(builderPdfDataUrl)).blob();
       const path = `templates/${tplId}.pdf`;
       const { error } = await supabaseClient.storage.from('forms').upload(path, blob, { contentType: 'application/pdf', upsert: true });
-      if (!error) {
-        const { data: pub } = supabaseClient.storage.from('forms').getPublicUrl(path);
-        if (pub?.publicUrl) storedPdfUrl = pub.publicUrl;
-      }
-    } catch (e) {}
+      if (error) throw error;
+      const { data: pub } = supabaseClient.storage.from('forms').getPublicUrl(path);
+      if (!pub?.publicUrl) throw new Error('Could not resolve template storage URL');
+      storedPdfUrl = pub.publicUrl;
+    } catch (e) {
+      btn.disabled = false;
+      btn.textContent = '💾 Save & Publish PDF Template';
+      return showSimpleToast(`Template PDF upload failed: ${e?.message || 'Check connection and retry.'}`, true);
+    }
   }
 
   const updatedTemplate = {
@@ -2111,6 +2183,23 @@ async function saveAdminPdfTemplate() {
     created_at: new Date().toISOString()
   };
 
+  if (supabaseClient && isOnline) {
+    try {
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      const { data: rpcRes, error: rpcErr } = await supabaseClient.rpc('act_upsert_form_template', {
+        p_session_token: token,
+        p_template: updatedTemplate
+      });
+      if (rpcErr || (rpcRes && rpcRes.ok === false)) {
+        throw new Error(rpcErr?.message || rpcRes?.error || 'Could not save template to database.');
+      }
+    } catch (e) {
+      btn.disabled = false;
+      btn.textContent = '💾 Save & Publish PDF Template';
+      return showSimpleToast(`Save failed: ${e?.message || 'Database error'}`, true);
+    }
+  }
+
   const existingIdx = formTemplates.findIndex(t => t.id === tplId);
   if (existingIdx >= 0) {
     formTemplates[existingIdx] = updatedTemplate;
@@ -2120,13 +2209,6 @@ async function saveAdminPdfTemplate() {
   try { localStorage.setItem('fieldops_form_templates', JSON.stringify(formTemplates)); } catch (e) {}
   if (builderPdfBytes && builderPdfBytes.byteLength > 0) {
     idbPutCachedTemplatePdf(updatedTemplate, builderPdfBytes).catch(() => {});
-  }
-
-  if (supabaseClient && isOnline) {
-    try {
-      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
-      await supabaseClient.rpc('act_upsert_form_template', { p_session_token: token, p_template: updatedTemplate });
-    } catch (e) {}
   }
 
   btn.disabled = false;
@@ -2270,8 +2352,11 @@ function initSignaturePad(fieldId) {
   const canvas = document.getElementById(`sigCanvas_${fieldId}`);
   if (!canvas) return;
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  canvas.width = Math.round(500 * dpr);
-  canvas.height = Math.round(150 * dpr);
+  const rect = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : null;
+  const cssW = Math.max(300, Math.round((rect && rect.width) ? rect.width : 500));
+  const cssH = Math.max(120, Math.round((rect && rect.height) ? rect.height : 150));
+  canvas.width = Math.round(cssW * dpr);
+  canvas.height = Math.round(cssH * dpr);
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
   ctx.strokeStyle = '#0f172a';
@@ -2281,6 +2366,7 @@ function initSignaturePad(fieldId) {
 
   let drawing = false;
   let hasInk = false;
+  let pendingDataUrl = '';
   let startPt = null;
   let lastPt = null;
   let loadSerial = 0;
@@ -2311,6 +2397,7 @@ function initSignaturePad(fieldId) {
     const p = getPos(e);
     if (startPt && Math.hypot(p.x - startPt.x, p.y - startPt.y) >= 2 * dpr) {
       hasInk = true;
+      pendingDataUrl = '';
     }
     const prev = lastPt || p;
     ctx.beginPath();
@@ -2337,30 +2424,41 @@ function initSignaturePad(fieldId) {
 
   signaturePads[fieldId] = {
     canvas,
-    hasInk: () => hasInk,
+    hasInk: () => hasInk || Boolean(pendingDataUrl),
+    getDataUrl: () => {
+      if (pendingDataUrl) return pendingDataUrl;
+      return canvas.toDataURL('image/png');
+    },
     loadDataUrl: (dataUrl) => {
       if (!dataUrl) return;
       const mySerial = ++loadSerial;
+      pendingDataUrl = String(dataUrl);
       const img = new Image();
       img.onload = () => {
         if (mySerial !== loadSerial) return;
         ctx.clearRect(0, 0, canvas.width, canvas.height);
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
         hasInk = true;
+        pendingDataUrl = '';
       };
       img.onerror = () => {
-        if (mySerial === loadSerial) hasInk = false;
+        if (mySerial === loadSerial) {
+          hasInk = false;
+          pendingDataUrl = '';
+        }
       };
       img.src = dataUrl;
     },
     clear: () => {
       loadSerial += 1;
+      pendingDataUrl = '';
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       hasInk = false;
       scheduleFormDraftAutosave();
     },
     destroy: () => {
       loadSerial += 1;
+      pendingDataUrl = '';
       canvas.removeEventListener('mousedown', start);
       canvas.removeEventListener('mousemove', move);
       window.removeEventListener('mouseup', end);
@@ -2497,7 +2595,7 @@ async function generateAndSendFilledPdf(mode) {
       if (f.type === 'signature') {
         const pad = signaturePads[f.id];
         if (pad && pad.hasInk()) {
-          const pngDataUrl = pad.canvas.toDataURL('image/png');
+          const pngDataUrl = typeof pad.getDataUrl === 'function' ? pad.getDataUrl() : pad.canvas.toDataURL('image/png');
           const pngImage = await pdfDoc.embedPng(pngDataUrl);
           // Match Builder preview box (width:18%, height:4.2%, translateY(-70%): 70% above line, 30% below)
           const sigW = Math.max(95, Math.min(160, basePos.visW * 0.18));
@@ -2724,7 +2822,22 @@ async function generateAndSendFilledPdf(mode) {
         } else {
           // Neither email-proxy nor direct webhook configured: fall back to native share/download
           await shareOrDownloadFallback();
-          showSimpleToast('Saved! (Configure Auto-Email Proxy/Webhook for silent sending)', false);
+          if (!uploadedToCloud || !savedToDb) {
+            await window.enqueueOfflineFormSubmission?.({
+              id: subId,
+              storagePath,
+              safeFileName,
+              pdfBytes: new Uint8Array(pdfBytes),
+              submissionRecord,
+              emailPayload: null,
+              needsUpload: !uploadedToCloud,
+              needsDb: !savedToDb,
+              needsEmail: false
+            });
+            showSimpleToast('Saved! Cloud backup queued for reconnect.', false);
+          } else {
+            showSimpleToast('Saved! (Configure Auto-Email Proxy/Webhook for silent sending)', false);
+          }
         }
       } catch (mailErr) {
         await window.enqueueOfflineFormSubmission?.({
@@ -2742,7 +2855,22 @@ async function generateAndSendFilledPdf(mode) {
       }
     } else {
       await shareOrDownloadFallback();
-      showSimpleToast('Saved!', false);
+      if (!uploadedToCloud || !savedToDb) {
+        await window.enqueueOfflineFormSubmission?.({
+          id: subId,
+          storagePath,
+          safeFileName,
+          pdfBytes: new Uint8Array(pdfBytes),
+          submissionRecord,
+          emailPayload: null,
+          needsUpload: !uploadedToCloud,
+          needsDb: !savedToDb,
+          needsEmail: false
+        });
+        showSimpleToast('Saved! Cloud backup queued for next reconnect.', false);
+      } else {
+        showSimpleToast('Saved!', false);
+      }
     }
 
     clearActiveDraftAfterSend();
@@ -2780,10 +2908,6 @@ window.addEventListener('DOMContentLoaded', () => {
 window.openPrivateFormPdf = async function openPrivateFormPdf(event, rawUrl) {
   if (event && typeof event.preventDefault === 'function') event.preventDefault();
   if (!rawUrl) return;
-  const tab = window.open('about:blank', '_blank');
-  if (tab) {
-    try { tab.opener = null; } catch {}
-  }
   try {
     const resolved = typeof window.actResolvePrivateStorageUrl === 'function'
       ? await window.actResolvePrivateStorageUrl(rawUrl)
@@ -2791,13 +2915,17 @@ window.openPrivateFormPdf = async function openPrivateFormPdf(event, rawUrl) {
     if (!/^https?:\/\//i.test(String(resolved || ''))) {
       throw new Error('Blocked unsafe PDF URL');
     }
-    if (tab && !tab.closed) {
-      tab.location.href = resolved;
-    } else {
-      window.open(resolved, '_blank', 'noopener');
+    const opened = window.open(resolved, '_blank', 'noopener,noreferrer');
+    if (!opened) {
+      const a = document.createElement('a');
+      a.href = resolved;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
     }
   } catch (e) {
-    if (tab && !tab.closed) tab.close();
     if (typeof showSimpleToast === 'function') showSimpleToast('Could not open PDF', true);
   }
 };
