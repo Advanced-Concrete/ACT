@@ -463,6 +463,14 @@
     activeBaseRenderTask: null,
     renderSerial: 0,
     detailRenderSerial: 0,
+    openDocSerial: 0,
+    _inFlightPdfLoads: new Map(),
+    keyNav: {
+      keys: new Set(),
+      rafId: null,
+      lastTs: 0,
+      shiftHeld: false
+    },
 
     addLinkMode: false,
     activePointers: new Map(),
@@ -518,7 +526,9 @@
   function clampPath(path = '') {
     const root = getLockedRoot();
     if (!path || path.trim() === '' || path.trim() === '/') return root;
-    const norm = (path.startsWith('/') ? path : `/${path}`).replace(/\/+$/, '');
+    const trimmed = String(path).trim();
+    if (trimmed.includes('..') || trimmed.includes('\\') || trimmed.includes('\0')) return root;
+    const norm = (trimmed.startsWith('/') ? trimmed : `/${trimmed}`).replace(/\/+$/, '');
     const lower = norm.toLowerCase();
     const rootLower = root.toLowerCase();
     if (lower === rootLower || lower.startsWith(`${rootLower}/`)) return norm;
@@ -1114,6 +1124,20 @@
     }
   };
 
+  const MAX_LOCALSTORAGE_CALLOUT_LINKS = 250;
+
+  function persistCalloutLinksLocalCapped() {
+    const activeDocId = bpState.activeDoc?.docId || null;
+    let list = Array.isArray(bpState.calloutLinks) ? bpState.calloutLinks : [];
+    if (list.length > MAX_LOCALSTORAGE_CALLOUT_LINKS) {
+      const activeLinks = activeDocId ? list.filter((l) => l && l.sourceDocId === activeDocId) : [];
+      const others = activeDocId ? list.filter((l) => l && l.sourceDocId !== activeDocId) : list;
+      const room = Math.max(0, MAX_LOCALSTORAGE_CALLOUT_LINKS - activeLinks.length);
+      list = [...activeLinks, ...others.slice(-room)];
+    }
+    SafeStorage.setJSON('prodraw_callout_links', list);
+  }
+
   function mergeLinksIntoState(incomingLinks, replaceSourceDocId = null, skipPersist = false) {
     if (!Array.isArray(incomingLinks)) return;
     const map = new Map();
@@ -1126,7 +1150,7 @@
     });
     bpState.calloutLinks = Array.from(map.values());
     if (!skipPersist) {
-      SafeStorage.setJSON('prodraw_callout_links', bpState.calloutLinks);
+      persistCalloutLinksLocalCapped();
     }
   }
 
@@ -1137,9 +1161,7 @@
         const remote = await CalloutRepo.fetchLinksForDoc(docId);
         if (Array.isArray(remote)) {
           mergeLinksIntoState(remote, docId);
-          if (bpState.offlineSets.has(docId)) {
-            await ProDrawOfflineDB.saveOverlays(docId, remote);
-          }
+          ProDrawOfflineDB.saveOverlays(docId, remote).catch(() => {});
           return remote;
         }
       } catch {}
@@ -2081,6 +2103,7 @@ STRICT RULES:
     let succeededTiles = 0;
     let modelUsed = '';
     let lastErrorReason = '';
+    let fatalAuthOrQuota = false;
 
     const extractCalloutsFromTile = (callouts, tile) => {
       for (const c of callouts) {
@@ -2123,7 +2146,7 @@ STRICT RULES:
     };
 
     const scanSingleTile = async (tile) => {
-      if (isAborted()) return;
+      if (isAborted() || fatalAuthOrQuota) return;
       const sx = Math.floor(tile.x0 * fullCanvas.width);
       const sy = Math.floor(tile.y0 * fullCanvas.height);
       const sw = Math.max(1, Math.min(fullCanvas.width - sx, Math.max(100, Math.floor((tile.x1 - tile.x0) * fullCanvas.width))));
@@ -2162,20 +2185,22 @@ STRICT RULES:
       let hitTokenCap = false;
 
       for (let attempt = 0; attempt < 3; attempt++) {
-        if (isAborted()) return;
+        if (isAborted() || fatalAuthOrQuota) return;
         if (attempt > 0) {
           if (typeof onProgress === 'function') {
             onProgress(completedTiles, totalPlannedTiles, modelUsed, `retrying ${tile.name}`);
           }
           const backoffMs = (attempt === 1 ? 1200 : 2600) + Math.round(Math.random() * 450);
           await new Promise((r) => setTimeout(r, backoffMs));
-          if (isAborted()) return;
+          if (isAborted() || fatalAuthOrQuota) return;
         }
 
         const res = await callGeminiForBlueprints(contents);
         if (!res.ok) {
           tileErr = res.errorReason || 'Gemini Vision scan failed.';
           if (/API Key|not available|rejected|401|403|429|quota|exhausted/i.test(tileErr)) {
+            fatalAuthOrQuota = true;
+            lastErrorReason = tileErr;
             break;
           }
           continue;
@@ -2202,7 +2227,7 @@ STRICT RULES:
       if (isAborted()) return;
 
       // If a dense tile hit MAX_TOKENS on depth 0, split it into two overlapping sub-tiles to capture every callout
-      if (hitTokenCap && tile.depth === 0) {
+      if (hitTokenCap && tile.depth === 0 && !fatalAuthOrQuota) {
         const midX = (tile.x0 + tile.x1) / 2;
         const subOverlap = (tile.x1 - tile.x0) * 0.08;
         const subA = { name: `${tile.name} (A)`, x0: tile.x0, y0: tile.y0, x1: Math.min(tile.x1, midX + subOverlap), y1: tile.y1, depth: 1 };
@@ -2236,10 +2261,10 @@ STRICT RULES:
     try {
       const batchSize = (iosDevice || isCoarseMobile) ? 1 : 2;
       for (let i = 0; i < tiles.length; i += batchSize) {
-        if (isAborted()) break;
+        if (isAborted() || fatalAuthOrQuota) break;
         const batch = tiles.slice(i, i + batchSize);
         await Promise.all(batch.map((t) => scanSingleTile(t)));
-        if (isAborted()) break;
+        if (isAborted() || fatalAuthOrQuota) break;
         if (i + batchSize < tiles.length) {
           await new Promise((r) => setTimeout(r, 300));
         }
@@ -2290,25 +2315,13 @@ STRICT RULES:
       return;
     }
 
-    if (!bpState.scannerSettingsLoaded) {
-      await loadScannerSettingsFromSupabase();
-    }
-
     const docMeta = bpState.activeDoc;
     const pageNum = bpState.activePage;
     const scanKey = `${docMeta.docId}::${pageNum}`;
 
     if (bpState.inFlightScans.has(scanKey)) return;
-
-    if (!isManualRescan) {
-      if (!isAutoScanEnabled()) return;
-      const alreadyScanned = await CalloutRepo.hasPageBeenScanned(docMeta.docId, pageNum);
-      if (alreadyScanned) return;
-    }
-
+    // Acquire in-flight lock synchronously before any await to prevent duplicate concurrent scans
     bpState.inFlightScans.add(scanKey);
-    bpState.isScanningNow = true;
-    updateRescanButtonUI();
 
     const busy = document.getElementById('bpPdfBusyIndicator');
     const busyText = document.getElementById('bpPdfBusyText');
@@ -2320,6 +2333,18 @@ STRICT RULES:
     };
 
     try {
+      if (!bpState.scannerSettingsLoaded) {
+        await loadScannerSettingsFromSupabase();
+      }
+      if (!isManualRescan) {
+        if (!isAutoScanEnabled()) return;
+        const alreadyScanned = await CalloutRepo.hasPageBeenScanned(docMeta.docId, pageNum);
+        if (alreadyScanned) return;
+      }
+
+      bpState.isScanningNow = true;
+      updateRescanButtonUI();
+
       setBusy(isManualRescan ? 'Re-scanning folder & sheet callouts...' : 'First-open Auto-Scan: checking sibling drawings...');
 
       const folderPath = getDocFolderPath(docMeta);
@@ -2417,12 +2442,15 @@ STRICT RULES:
 
       const combinedDetections = [...vectorDetections, ...ocrDetections];
 
+      // On manual rescan, preserve existing valid auto-links if the Vision scan failed completely
+      const canReplaceExistingAuto = isManualRescan && scanMethod !== 'failed_ocr';
+
       const existingLinksOnPage = bpState.calloutLinks.filter(
-        (l) => l.sourceDocId === docMeta.docId && Number(l.sourcePage) === Number(pageNum) && (!isManualRescan || !l.isAutoScanned)
+        (l) => l.sourceDocId === docMeta.docId && Number(l.sourcePage) === Number(pageNum) && (!canReplaceExistingAuto || !l.isAutoScanned)
       );
       const finalDetections = deduplicateDetections(combinedDetections, existingLinksOnPage);
 
-      if (isManualRescan) {
+      if (canReplaceExistingAuto) {
         try {
           await CalloutRepo.deleteAutoScannedForPage(docMeta.docId, pageNum);
         } catch (delErr) {
@@ -2455,19 +2483,15 @@ STRICT RULES:
 
       if (newLinkObjects.length > 0) {
         bpState.calloutLinks.push(...newLinkObjects);
-        SafeStorage.setJSON('prodraw_callout_links', bpState.calloutLinks);
+        persistCalloutLinksLocalCapped();
         await CalloutRepo.upsertManyLinks(newLinkObjects);
 
-        if (bpState.offlineSets.has(docMeta.docId)) {
-          const docLinks = bpState.calloutLinks.filter((l) => l.sourceDocId === docMeta.docId);
-          await ProDrawOfflineDB.saveOverlays(docMeta.docId, docLinks);
-        }
-      } else if (isManualRescan) {
-        SafeStorage.setJSON('prodraw_callout_links', bpState.calloutLinks);
-        if (bpState.offlineSets.has(docMeta.docId)) {
-          const docLinks = bpState.calloutLinks.filter((l) => l.sourceDocId === docMeta.docId);
-          await ProDrawOfflineDB.saveOverlays(docMeta.docId, docLinks);
-        }
+        const docLinks = bpState.calloutLinks.filter((l) => l.sourceDocId === docMeta.docId);
+        await ProDrawOfflineDB.saveOverlays(docMeta.docId, docLinks).catch(() => {});
+      } else if (canReplaceExistingAuto) {
+        persistCalloutLinksLocalCapped();
+        const docLinks = bpState.calloutLinks.filter((l) => l.sourceDocId === docMeta.docId);
+        await ProDrawOfflineDB.saveOverlays(docMeta.docId, docLinks).catch(() => {});
       }
 
       const hadTileFailures = failedTiles.length > 0;
@@ -2561,6 +2585,7 @@ STRICT RULES:
     const mobile = isMobileBlueprintViewport();
     const maxProxies = mobile ? 2 : 6;
     const maxBlobs = mobile ? 2 : 8;
+    const maxTotalBytes = mobile ? 48 * 1024 * 1024 : 160 * 1024 * 1024;
     const activeId = keepDocId || bpState.activeDoc?.docId || null;
 
     while (bpState.pdfProxies.size > maxProxies) {
@@ -2579,7 +2604,15 @@ STRICT RULES:
       } catch {}
     }
 
-    while (bpState.memoryBlobs.size > maxBlobs) {
+    const computeBlobBytes = () => {
+      let total = 0;
+      for (const buf of bpState.memoryBlobs.values()) {
+        total += Number(buf?.byteLength || buf?.size || 0);
+      }
+      return total;
+    };
+
+    while (bpState.memoryBlobs.size > maxBlobs || computeBlobBytes() > maxTotalBytes) {
       let victimKey = null;
       for (const k of bpState.memoryBlobs.keys()) {
         if (k !== activeId) {
@@ -2623,19 +2656,38 @@ STRICT RULES:
       touchLruMap(bpState.pdfProxies, docId, existing);
       return existing;
     }
+    if (bpState._inFlightPdfLoads.has(docId)) {
+      return bpState._inFlightPdfLoads.get(docId);
+    }
     const meta = bpState.projectFiles.get(docId) || bpState.offlineSets.get(docId);
     if (!meta) throw new Error('Drawing metadata not found.');
     if (!window.pdfjsLib) throw new Error('PDF.js engine is not loaded.');
 
-    const buf = await getDocumentBuffer(meta);
-    if (!buf) throw new Error(`Could not retrieve PDF data for "${meta.name}".`);
+    const loadPromise = (async () => {
+      const buf = await getDocumentBuffer(meta);
+      if (!buf) throw new Error(`Could not retrieve PDF data for "${meta.name}".`);
 
-    const loadingTask = window.pdfjsLib.getDocument({ data: buf.slice(0), isEvalSupported: false });
-    const proxy = await loadingTask.promise;
-    meta.numPages = proxy.numPages || 1;
-    touchLruMap(bpState.pdfProxies, docId, proxy);
-    evictPdfMemoryCaches(docId);
-    return proxy;
+      const mobile = isMobileBlueprintViewport();
+      const loadingTask = window.pdfjsLib.getDocument({
+        data: buf.slice(0),
+        isEvalSupported: false,
+        canvasMaxAreaInBytes: mobile ? 16 * 1024 * 1024 : 64 * 1024 * 1024
+      });
+      const proxy = await loadingTask.promise;
+      meta.numPages = proxy.numPages || 1;
+      touchLruMap(bpState.pdfProxies, docId, proxy);
+      evictPdfMemoryCaches(docId);
+      return proxy;
+    })();
+
+    bpState._inFlightPdfLoads.set(docId, loadPromise);
+    try {
+      return await loadPromise;
+    } finally {
+      if (bpState._inFlightPdfLoads.get(docId) === loadPromise) {
+        bpState._inFlightPdfLoads.delete(docId);
+      }
+    }
   }
 
   async function openBlueprintDocument(docId, pageNum = 1, pushHistory = false, linkFallback = null, options = null) {
@@ -2644,6 +2696,9 @@ STRICT RULES:
       notify('Target drawing not found.', 'error');
       return;
     }
+    const openSerial = ++bpState.openDocSerial;
+    const openEpoch = Number(window._actAuthEpoch) || 0;
+
     if (pushHistory && bpState.activeDoc) {
       bpState.historyStack.push({
         doc: bpState.activeDoc,
@@ -2675,20 +2730,30 @@ STRICT RULES:
         getOrLoadPdfProxy(meta.docId),
         syncDocOverlays(meta.docId)
       ]);
+      if (
+        openSerial !== bpState.openDocSerial ||
+        openEpoch !== (Number(window._actAuthEpoch) || 0) ||
+        !bpState.isOpen
+      ) {
+        return;
+      }
       bpState.activeDoc = meta;
       bpState.activePage = Math.min(Math.max(1, Number(pageNum) || 1), proxy.numPages || 1);
       await renderActivePageBase(true);
+      if (openSerial !== bpState.openDocSerial || !bpState.isOpen) return;
       updateViewerHeaderBar();
       openedOk = true;
     } catch (err) {
-      notify(`Error opening PDF: ${err.message}`, 'error');
+      if (openSerial === bpState.openDocSerial && bpState.isOpen) {
+        notify(`Error opening PDF: ${err.message}`, 'error');
+      }
     } finally {
-      if (!bpState.isScanningNow) {
+      if (openSerial === bpState.openDocSerial && !bpState.isScanningNow) {
         busy?.classList.add('hidden');
       }
     }
 
-    if (openedOk) {
+    if (openedOk && openSerial === bpState.openDocSerial && bpState.isOpen) {
       if (options && options.highlightQuery) {
         runViewerTextSearch(options.highlightQuery, {
           fromDropboxSearch: Boolean(options.fromDropboxSearch),
@@ -2698,15 +2763,17 @@ STRICT RULES:
         clearViewerSearch();
       }
       ensureActiveFolderSiblingsLoaded().then(() => {
+        if (openSerial !== bpState.openDocSerial || !bpState.isOpen) return;
         updateSheetNavButtons();
         prefetchAdjacentSheets();
       }).catch(() => {});
       if (isAppOnline()) {
         const openedDocId = meta.docId;
         const openedPageNum = bpState.activePage;
-        const delayMs = isMobileBlueprintViewport() ? 350 : 0;
+        const delayMs = 900;
         setTimeout(() => {
-          if (!bpState.isOpen) return;
+          if (!bpState.isOpen || openSerial !== bpState.openDocSerial) return;
+          if (openEpoch !== (Number(window._actAuthEpoch) || 0)) return;
           if (bpState.activeDoc?.docId !== openedDocId || bpState.activePage !== openedPageNum) return;
           scanActivePageForCallouts({ isManualRescan: false }).catch(() => {});
         }, delayMs);
@@ -2937,6 +3004,55 @@ STRICT RULES:
     bpState.panY = (viewport.clientHeight - bpState.stageH * bpState.zoom) / 2;
     applyStageTransform();
     scheduleViewportDetailRender();
+  }
+
+  function zoomViewportAroundCenter(factor) {
+    const viewport = document.getElementById('bpCanvasViewport');
+    if (!viewport || !bpState.activeDoc) return;
+    const cx = viewport.clientWidth / 2;
+    const cy = viewport.clientHeight / 2;
+    const nextZoom = Math.min(bpState.maxZoom, Math.max(bpState.minZoom, bpState.zoom * factor));
+    if (nextZoom === bpState.zoom) return;
+    bpState.panX = cx - (cx - bpState.panX) * (nextZoom / bpState.zoom);
+    bpState.panY = cy - (cy - bpState.panY) * (nextZoom / bpState.zoom);
+    bpState.zoom = nextZoom;
+    applyStageTransform();
+    scheduleViewportDetailRender();
+  }
+
+  function panViewportBy(dx, dy) {
+    const viewport = document.getElementById('bpCanvasViewport');
+    if (!viewport || !bpState.activeDoc) return;
+    const vw = viewport.clientWidth || 360;
+    const vh = viewport.clientHeight || 360;
+    const sheetW = (bpState.stageW || 0) * (bpState.zoom || 1);
+    const sheetH = (bpState.stageH || 0) * (bpState.zoom || 1);
+    const minPanX = vw * 0.5 - sheetW - 80;
+    const maxPanX = vw * 0.5 + 80;
+    const minPanY = vh * 0.5 - sheetH - 80;
+    const maxPanY = vh * 0.5 + 80;
+    bpState.panX = Math.max(minPanX, Math.min(maxPanX, bpState.panX + dx));
+    bpState.panY = Math.max(minPanY, Math.min(maxPanY, bpState.panY + dy));
+    applyStageTransform();
+  }
+
+  function stopKeyboardPan(triggerDetailRender = false) {
+    const kn = bpState.keyNav;
+    if (!kn) return;
+    const hadKeys = kn.keys.size > 0 || kn.rafId !== null;
+    kn.keys.clear();
+    kn.shiftHeld = false;
+    kn.lastTs = 0;
+    if (kn.rafId !== null) {
+      cancelAnimationFrame(kn.rafId);
+      kn.rafId = null;
+    }
+    if (bpState.activePointers.size === 0 && !bpState.isDraggingPan) {
+      bpState.isInteracting = false;
+    }
+    if (triggerDetailRender && hadKeys && bpState.isOpen && bpState.activeDoc) {
+      scheduleViewportDetailRender();
+    }
   }
 
   function applyStageTransform() {
@@ -3310,6 +3426,7 @@ STRICT RULES:
       bpState.isDraggingPan = false;
       bpState.isInteracting = false;
       viewport.classList.replace('cursor-grabbing', 'cursor-grab');
+      stopKeyboardPan(false);
     };
 
     viewport.addEventListener('pointerup', (e) => endPointer(e, false));
@@ -3318,6 +3435,150 @@ STRICT RULES:
     window.addEventListener('blur', resetViewportPointers);
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') resetViewportPointers();
+    });
+
+    // -------------------------------------------------------------------
+    // ALWAYS-ON KEYBOARD NAVIGATION (Works during viewing, callout linking,
+    // scale calibration, distance, and area measurement placement)
+    // -------------------------------------------------------------------
+    const ARROW_KEYS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
+    const BLOCKING_MODAL_IDS = [
+      'bpDropboxModal',
+      'bpCalloutModal',
+      'bpFolderOfflineModal',
+      'bpScaleModal',
+      'bpCalLengthModal',
+      'pinLoginModal',
+      'calcModal',
+      'receiptModal',
+      'timeModal'
+    ];
+
+    const isBlueprintTextInputTarget = (el) => {
+      if (!el || el === document.body || el === document.documentElement) return false;
+      if (el.isContentEditable) return true;
+      const tag = String(el.tagName || '').toUpperCase();
+      if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+      if (tag === 'INPUT') {
+        const type = String(el.type || 'text').toLowerCase();
+        // Never block arrow-key panning for non-text inputs (buttons/checkboxes/radios)
+        return !['button', 'submit', 'reset', 'checkbox', 'radio'].includes(type);
+      }
+      return false;
+    };
+
+    const hasBlockingBlueprintModalOpen = () => {
+      for (const id of BLOCKING_MODAL_IDS) {
+        const el = document.getElementById(id);
+        if (el && !el.classList.contains('hidden')) return true;
+      }
+      return false;
+    };
+
+    const stepKeyboardPan = (nowTs) => {
+      const kn = bpState.keyNav;
+      if (!bpState.isOpen || !bpState.activeDoc || kn.keys.size === 0 || hasBlockingBlueprintModalOpen()) {
+        stopKeyboardPan(true);
+        return;
+      }
+      const prevTs = kn.lastTs || nowTs;
+      kn.lastTs = nowTs;
+      const dtSec = Math.min(0.06, Math.max(0.001, (nowTs - prevTs) / 1000));
+
+      let dirX = 0;
+      let dirY = 0;
+      if (kn.keys.has('ArrowLeft')) dirX += 1;
+      if (kn.keys.has('ArrowRight')) dirX -= 1;
+      if (kn.keys.has('ArrowUp')) dirY += 1;
+      if (kn.keys.has('ArrowDown')) dirY -= 1;
+
+      if (dirX !== 0 || dirY !== 0) {
+        if (dirX !== 0 && dirY !== 0) {
+          dirX *= Math.SQRT1_2;
+          dirY *= Math.SQRT1_2;
+        }
+        const speedPxPerSec = kn.shiftHeld ? 1400 : 560;
+        panViewportBy(dirX * speedPxPerSec * dtSec, dirY * speedPxPerSec * dtSec);
+      }
+
+      kn.rafId = requestAnimationFrame(stepKeyboardPan);
+    };
+
+    document.addEventListener('keydown', (e) => {
+      if (!bpState.isOpen || !bpState.activeDoc) return;
+      if (e.ctrlKey || e.metaKey) return;
+      if (hasBlockingBlueprintModalOpen()) return;
+      const activeEl = document.activeElement;
+      if (isBlueprintTextInputTarget(e.target) || isBlueprintTextInputTarget(activeEl)) return;
+
+      // Alt + Left/Right flips adjacent sheet/page
+      if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+        e.preventDefault();
+        if (!e.repeat) {
+          navigateAdjacentSheet(e.key === 'ArrowLeft' ? 'prev' : 'next');
+        }
+        return;
+      }
+      if (e.altKey) return;
+
+      // Arrow keys ALWAYS pan the blueprint sheet — including while marking
+      // scale calibration, distance, area, or callout points
+      if (ARROW_KEYS.has(e.key)) {
+        e.preventDefault();
+        const kn = bpState.keyNav;
+        kn.shiftHeld = Boolean(e.shiftKey);
+        const wasEmpty = kn.keys.size === 0;
+        const isNewKey = !kn.keys.has(e.key);
+        kn.keys.add(e.key);
+        bpState.isInteracting = true;
+
+        // Immediate tactile nudge on initial key press for precision alignment
+        if (isNewKey && !e.repeat) {
+          const nudge = kn.shiftHeld ? 60 : 24;
+          const dx = e.key === 'ArrowLeft' ? nudge : e.key === 'ArrowRight' ? -nudge : 0;
+          const dy = e.key === 'ArrowUp' ? nudge : e.key === 'ArrowDown' ? -nudge : 0;
+          panViewportBy(dx, dy);
+        }
+
+        if (wasEmpty || kn.rafId === null) {
+          kn.lastTs = performance.now();
+          kn.rafId = requestAnimationFrame(stepKeyboardPan);
+        }
+        return;
+      }
+
+      // Keyboard zoom & fit shortcuts (centered on viewport)
+      if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        zoomViewportAroundCenter(1.2);
+      } else if (e.key === '-' || e.key === '_') {
+        e.preventDefault();
+        zoomViewportAroundCenter(1 / 1.2);
+      } else if (e.key === '0') {
+        e.preventDefault();
+        fitViewport('page');
+      } else if (e.key === 'PageUp' && !e.repeat) {
+        e.preventDefault();
+        navigateAdjacentSheet('prev');
+      } else if (e.key === 'PageDown' && !e.repeat) {
+        e.preventDefault();
+        navigateAdjacentSheet('next');
+      }
+    });
+
+    document.addEventListener('keyup', (e) => {
+      const kn = bpState.keyNav;
+      if (!kn) return;
+      if (e.key === 'Shift') {
+        kn.shiftHeld = false;
+      }
+      if (ARROW_KEYS.has(e.key)) {
+        kn.keys.delete(e.key);
+        kn.shiftHeld = Boolean(e.shiftKey);
+        if (kn.keys.size === 0) {
+          stopKeyboardPan(true);
+        }
+      }
     });
 
     window.addEventListener('resize', () => {
@@ -4118,7 +4379,14 @@ STRICT RULES:
         for (let p = 1; p <= limit; p++) {
           if (p === targetPage) continue;
           const candidatePage = await proxy.getPage(p);
-          const candidateMatches = await findTextMatchesOnPage(candidatePage, query);
+          let candidateMatches = [];
+          try {
+            candidateMatches = await findTextMatchesOnPage(candidatePage, query);
+          } finally {
+            if (candidateMatches.length === 0) {
+              try { candidatePage.cleanup?.(); } catch {}
+            }
+          }
           if (serial !== bpState.viewerSearch.searchSerial) return;
           if (candidateMatches.length > 0) {
             targetPage = p;
@@ -5257,8 +5525,8 @@ STRICT RULES:
     if (!canEditCallouts()) return;
     const existing = bpState.calloutLinks.find((l) => l.id === linkId);
     bpState.calloutLinks = bpState.calloutLinks.filter((l) => l.id !== linkId);
-    SafeStorage.setJSON('prodraw_callout_links', bpState.calloutLinks);
-    if (existing && bpState.offlineSets.has(existing.sourceDocId)) {
+    persistCalloutLinksLocalCapped();
+    if (existing) {
       const remaining = bpState.calloutLinks.filter((l) => l.sourceDocId === existing.sourceDocId);
       await ProDrawOfflineDB.saveOverlays(existing.sourceDocId, remaining);
     }
@@ -5397,8 +5665,10 @@ STRICT RULES:
 
   function closeBlueprintsView() {
     bpState.isOpen = false;
+    bpState.openDocSerial += 1;
     bpState.renderSerial += 1;
     bpState.detailRenderSerial += 1;
+    stopKeyboardPan(false);
     setAddLinkMode(false);
     if (bpState.folderSyncOp && !bpState.folderSyncOp.done) {
       bpState.folderSyncOp.cancelled = true;
@@ -5574,14 +5844,10 @@ STRICT RULES:
 
     // Zoom & Multi-Page Controls
     document.getElementById('bpZoomInBtn')?.addEventListener('click', () => {
-      bpState.zoom = Math.min(bpState.maxZoom, bpState.zoom * 1.25);
-      applyStageTransform();
-      scheduleViewportDetailRender();
+      zoomViewportAroundCenter(1.25);
     });
     document.getElementById('bpZoomOutBtn')?.addEventListener('click', () => {
-      bpState.zoom = Math.max(bpState.minZoom, bpState.zoom / 1.25);
-      applyStageTransform();
-      scheduleViewportDetailRender();
+      zoomViewportAroundCenter(1 / 1.25);
     });
     document.getElementById('bpZoomFitBtn')?.addEventListener('click', () => fitViewport('page'));
 
@@ -5798,12 +6064,10 @@ STRICT RULES:
 
       bpState.calloutLinks = bpState.calloutLinks.filter((l) => l.id !== linkObj.id);
       bpState.calloutLinks.push(linkObj);
-      SafeStorage.setJSON('prodraw_callout_links', bpState.calloutLinks);
+      persistCalloutLinksLocalCapped();
 
-      if (bpState.offlineSets.has(bpState.activeDoc.docId)) {
-        const docLinks = bpState.calloutLinks.filter((l) => l.sourceDocId === bpState.activeDoc.docId);
-        await ProDrawOfflineDB.saveOverlays(bpState.activeDoc.docId, docLinks);
-      }
+      const docLinks = bpState.calloutLinks.filter((l) => l.sourceDocId === bpState.activeDoc.docId);
+      await ProDrawOfflineDB.saveOverlays(bpState.activeDoc.docId, docLinks);
 
       let synced = false;
       try {
@@ -5947,7 +6211,7 @@ STRICT RULES:
         }
       });
       if (mergedAnyOverlay) {
-        SafeStorage.setJSON('prodraw_callout_links', bpState.calloutLinks);
+        persistCalloutLinksLocalCapped();
       }
 
       bpState.initialized = true;
@@ -5967,14 +6231,38 @@ STRICT RULES:
     bpState.activeDoc = null;
     bpState.activePage = 1;
     bpState.historyStack = [];
+    bpState.dbxPath = '';
     bpState.dbxEntries = [];
     bpState.folderCache.clear();
+    bpState.projectFiles.clear();
+    bpState.calloutLinks = [];
+    bpState.pinnedSets = [];
+    bpState.inFlightScans.clear();
+    bpState.scannedPagesCache.clear();
+    bpState._inFlightPdfLoads.clear();
+    bpState.prefetchInFlight.clear();
+    bpState.dbxSearchQuery = '';
+    bpState.dbxSearchResults = null;
+    bpState.dbxSearchError = '';
+    bpState.viewerSearch = {
+      query: '',
+      active: false,
+      matches: [],
+      activeIndex: -1,
+      pageNum: 1,
+      ocrOnly: false,
+      searchSerial: (bpState.viewerSearch?.searchSerial || 0) + 1
+    };
     bpState.pendingRedirectCode = '';
     bpState.memoryBlobs.clear();
     for (const proxy of bpState.pdfProxies.values()) {
       try { proxy?.destroy?.(); } catch {}
     }
     bpState.pdfProxies.clear();
+    const clientInp = document.getElementById('bpAdminClientIdInput');
+    if (clientInp) clientInp.value = '';
+    const codeInp = document.getElementById('bpAdminDirectCodeInput');
+    if (codeInp) codeInp.value = '';
     try {
       sessionStorage.removeItem('bp_dbx_pkce_verifier');
       sessionStorage.removeItem('bp_dbx_oauth_state');

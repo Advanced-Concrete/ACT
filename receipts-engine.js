@@ -278,10 +278,12 @@
           if (card) item.card_id = card.id;
         }
 
-        if (item.vendor) item.ocr_vendor = item.vendor;
-        if (item.amount !== null && item.amount !== undefined) item.ocr_amount = item.amount;
-        if (item.post_date) item.ocr_post_date = item.post_date;
-        item.ocr_last_four = bestLast4;
+        if (!item.ocr_vendor && item.vendor) item.ocr_vendor = item.vendor;
+        if ((item.ocr_amount === null || item.ocr_amount === undefined) && item.amount !== null && item.amount !== undefined) {
+          item.ocr_amount = item.amount;
+        }
+        if (!item.ocr_post_date && item.post_date) item.ocr_post_date = item.post_date;
+        if (!item.ocr_last_four && bestLast4) item.ocr_last_four = bestLast4;
       }
       return item;
     }
@@ -628,8 +630,15 @@
           const uploadConcurrency = isLowMemMobileDevice() ? 2 : 4;
           await runWorkerPool(toUpload, uploadConcurrency, async item => {
             try {
-              item.receipt_image = await ensureReceiptUploadedToStorage(item.id, item.receipt_image);
+              const nextUrl = await ensureReceiptUploadedToStorage(item.id, item.receipt_image);
+              if (nextUrl && !/^data:image\//i.test(nextUrl)) {
+                item.receipt_image = nextUrl;
+              } else {
+                // Never allow raw base64 data URLs to be upserted into Postgres statement_lines
+                failedIds.add(item.id);
+              }
             } catch (uploadErr) {
+              failedIds.add(item.id);
               console.warn('[Receipts] Storage upload failed for item:', item.id, uploadErr);
             }
             uploaded++;
@@ -638,7 +647,7 @@
         }
       }
 
-      // 2. Write local IndexedDB snapshot once (awaited so crash/close doesn't drop state)
+      // 2. Write local IndexedDB snapshot once (awaited so uploaded Storage URLs survive crash/close)
       if (typeof persistStateToIndexedDb === 'function') {
         await persistStateToIndexedDb();
       } else {
@@ -661,10 +670,18 @@
         return { ok: false, failedIds: Array.from(failedIds) };
       }
 
-      // 3. Upsert touched statement_lines FIRST (before deleting replaced/merged rows to prevent permanent data loss on failure)
-      if (uniqueTouched.length > 0) {
-        if (onStatus) onStatus(`Saving ${uniqueTouched.length} record(s) to Supabase...`);
-        const mapped = uniqueTouched.map(item => ({
+      // 3. Upsert touched statement_lines FIRST (skipping any row whose photo is still raw base64)
+      const safeToUpsert = uniqueTouched.filter(item => {
+        if (!item || failedIds.has(item.id)) return false;
+        if (item.receipt_image && /^data:image\//i.test(item.receipt_image)) {
+          failedIds.add(item.id);
+          return false;
+        }
+        return true;
+      });
+      if (safeToUpsert.length > 0) {
+        if (onStatus) onStatus(`Saving ${safeToUpsert.length} record(s) to Supabase...`);
+        const mapped = safeToUpsert.map(item => ({
           ...mapStatementLineForSupabase(item),
           statement_month: normalizeStatementMonth(item.statement_month),
           equipment_number: normalizeEquipmentNumber(item.equipment_number)
@@ -986,7 +1003,11 @@
         }
 
         const safeMaxHeight = lowMem ? 4200 : 5600;
-        const downscale = totalH > safeMaxHeight ? (safeMaxHeight / totalH) : 1;
+        // Enforce iOS Safari 16.7 MP hard canvas area ceiling (use 12 MP mobile / 16 MP desktop)
+        const maxAreaPixels = lowMem ? 12000000 : 16000000;
+        const heightScale = totalH > safeMaxHeight ? (safeMaxHeight / totalH) : 1;
+        const areaScale = (maxW * totalH) > maxAreaPixels ? Math.sqrt(maxAreaPixels / (maxW * totalH)) : 1;
+        const downscale = Math.min(heightScale, areaScale);
         stitched = document.createElement('canvas');
         stitched.width = Math.max(1, Math.round(maxW * downscale));
         stitched.height = Math.max(1, Math.round(totalH * downscale));
@@ -1241,8 +1262,9 @@
     function applyReceiptAccountingSign(rawAmount, isRefundFlag) {
       const amt = normalizeOcrAmount(rawAmount);
       if (amt === null) return null;
-      // Normal purchases/charges are positive (+); refunds/credits back to card are negative (-)
-      return isRefundFlag === true ? -Math.abs(amt) : Math.abs(amt);
+      // Normal purchases/charges are positive (+); refunds/credits back to card stay negative (-)
+      if (isRefundFlag === true || amt < 0) return -Math.abs(amt);
+      return Math.abs(amt);
     }
 
     function normalizeOcrLastFour(raw) {
@@ -1529,15 +1551,25 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
         if (validBoxes.length > 1) {
           return Promise.all(validBoxes.map(async (item, idx) => {
-            const cropCan = cropCanvasNormalized(processedMedia.sourceCanvas, item.box_2d);
-            const dispCan = scaleCanvasMax(cropCan, 1800);
-            const displayDataUrl = dispCan.toDataURL('image/jpeg', 0.86);
-            releaseCanvas(dispCan);
+            let cropCan = null;
+            let dispCan = null;
+            let ocrCan = null;
+            let displayDataUrl = '';
+            let ocrBase64 = '';
+            try {
+              cropCan = cropCanvasNormalized(processedMedia.sourceCanvas, item.box_2d);
+              dispCan = scaleCanvasMax(cropCan, 1800);
+              displayDataUrl = dispCan.toDataURL('image/jpeg', 0.86);
+              releaseCanvas(dispCan);
+              dispCan = null;
 
-            const ocrCan = scaleCanvasMax(cropCan, 1024);
-            const ocrBase64 = ocrCan.toDataURL('image/jpeg', 0.72).split(',')[1];
-            releaseCanvas(ocrCan);
-            releaseCanvas(cropCan);
+              ocrCan = scaleCanvasMax(cropCan, 1024);
+              ocrBase64 = ocrCan.toDataURL('image/jpeg', 0.72).split(',')[1];
+            } finally {
+              if (dispCan) releaseCanvas(dispCan);
+              if (ocrCan) releaseCanvas(ocrCan);
+              if (cropCan) releaseCanvas(cropCan);
+            }
 
             const initAmt = applyReceiptAccountingSign(item.amount, item.is_refund === true);
 
@@ -1608,10 +1640,20 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       return 0;
     }
 
+    function parseUtcIsoDateMs(rawDate) {
+      const norm = normalizeOcrDate(rawDate);
+      if (norm) {
+        const m = norm.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+        if (m) return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+      }
+      const fallback = Date.parse(String(rawDate || '').trim());
+      return isNaN(fallback) ? NaN : fallback;
+    }
+
     function dateProximityScore(d1, d2) {
       if (!d1 || !d2) return 0;
-      const t1 = Date.parse(d1);
-      const t2 = Date.parse(d2);
+      const t1 = parseUtcIsoDateMs(d1);
+      const t2 = parseUtcIsoDateMs(d2);
       if (isNaN(t1) || isNaN(t2)) return 0;
       const diffDays = Math.abs(t1 - t2) / (1000 * 60 * 60 * 24);
       if (diffDays === 0) return 30;
@@ -1746,9 +1788,9 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
         if (score > bestScore) {
           bestScore = score;
-          topMatches = [{ line: s, cardExactMatch, score }];
+          topMatches = [{ line: s, cardExactMatch, score, stmtLast4 }];
         } else if (score === bestScore) {
-          topMatches.push({ line: s, cardExactMatch, score });
+          topMatches.push({ line: s, cardExactMatch, score, stmtLast4 });
         }
       }
 
@@ -1757,6 +1799,25 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       if (topMatches.length > 1) {
         const cardMatchedTies = topMatches.filter(m => m.cardExactMatch);
         if (cardMatchedTies.length === 1) return cardMatchedTies[0];
+
+        // Deterministically break ties ONLY when all tied lines are identical same-card, same-date, same-vendor slots
+        const tiePool = cardMatchedTies.length > 1 ? cardMatchedTies : topMatches;
+        const first = tiePool[0];
+        const firstDate = normalizeOcrDate(first.line.post_date) || '';
+        const firstVendor = normalizeStatementVendorKey(first.line.vendor);
+        const firstLast4 = first.stmtLast4 || '';
+        const allIdenticalSlots = Boolean(firstDate) && tiePool.every(m => {
+          const mDate = normalizeOcrDate(m.line.post_date) || '';
+          const mVendor = normalizeStatementVendorKey(m.line.vendor);
+          const mLast4 = m.stmtLast4 || '';
+          if (mDate !== firstDate || mVendor !== firstVendor || mLast4 !== firstLast4) return false;
+          if (payloadLast4 && mLast4 !== payloadLast4) return false;
+          return true;
+        });
+        if (allIdenticalSlots) {
+          tiePool.sort((a, b) => String(a.line.id || '').localeCompare(String(b.line.id || '')));
+          return tiePool[0];
+        }
         return null;
       }
 
@@ -1771,7 +1832,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     function findPotentialDuplicateReceipt(payload, excludeId = null) {
       if (payload.amount === null || payload.amount === undefined) return null;
       const pAmt = Number(payload.amount);
-      const pDateMs = payload.post_date ? Date.parse(payload.post_date) : NaN;
+      const pDateMs = payload.post_date ? parseUtcIsoDateMs(payload.post_date) : NaN;
       const pCard = payload.last_four || null;
 
       const checkList = [
@@ -1794,7 +1855,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         if (fields.amount === null || fields.amount === undefined) continue;
         if (Math.abs(Number(fields.amount) - pAmt) > 0.02) continue;
 
-        const eDateMs = fields.date ? Date.parse(fields.date) : NaN;
+        const eDateMs = fields.date ? parseUtcIsoDateMs(fields.date) : NaN;
         const bothHaveDates = !isNaN(pDateMs) && !isNaN(eDateMs);
         if (bothHaveDates && Math.abs(pDateMs - eDateMs) / (1000 * 60 * 60 * 24) > 1) continue;
 
@@ -1841,10 +1902,19 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         if (matchedCard) targetStmt.card_id = matchedCard.id;
       }
 
-      targetStmt.ocr_vendor = targetStmt.vendor;
-      targetStmt.ocr_amount = targetStmt.amount;
-      targetStmt.ocr_post_date = targetStmt.post_date;
-      targetStmt.ocr_last_four = resolvedLast4;
+      // Preserve the receipt's original OCR values so unlinking never loses raw OCR evidence
+      const rawOcrVendor = receiptData.ocr_vendor || receiptData.vendor || null;
+      const rawOcrAmount = (receiptData.ocr_amount !== null && receiptData.ocr_amount !== undefined)
+        ? receiptData.ocr_amount
+        : ((receiptData.amount !== null && receiptData.amount !== undefined) ? receiptData.amount : null);
+      const rawOcrDate = normalizeOcrDate(receiptData.ocr_post_date || receiptData.post_date) || null;
+      const rawOcrLast4Candidate = receiptData.ocr_last_four || receiptData.last_four || null;
+      const rawOcrLast4 = (!rcptCardBogus && rawOcrLast4Candidate) ? rawOcrLast4Candidate : null;
+
+      targetStmt.ocr_vendor = rawOcrVendor || targetStmt.vendor;
+      targetStmt.ocr_amount = (rawOcrAmount !== null && rawOcrAmount !== undefined) ? rawOcrAmount : targetStmt.amount;
+      targetStmt.ocr_post_date = rawOcrDate || targetStmt.post_date;
+      targetStmt.ocr_last_four = rawOcrLast4 || resolvedLast4;
       targetStmt.is_statement_row = true;
       targetStmt.reconciled_with_statement = true;
       refreshItemStatus(targetStmt, knownSet);
@@ -2134,6 +2204,10 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     async function rescanSingleExistingReceipt(itemId) {
       const item = state.statementLines.find(x => x.id === itemId);
       if (!item || !item.receipt_image) return;
+      if (typeof window.isReceiptItemReadOnly === 'function' && window.isReceiptItemReadOnly(item)) {
+        showSimpleToast('This receipt is read-only and cannot be rescanned.', true);
+        return;
+      }
 
       const savedImg = item.receipt_image;
       const savedJob = item.job_id;
@@ -2223,6 +2297,10 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     async function splitExistingReceiptModal(itemId) {
       const item = state.statementLines.find(x => x.id === itemId);
       if (!item || !item.receipt_image) return;
+      if (typeof window.isReceiptItemReadOnly === 'function' && window.isReceiptItemReadOnly(item)) {
+        showSimpleToast('This receipt is read-only and cannot be split.', true);
+        return;
+      }
 
       const originalImg = item.receipt_image;
       const savedEquip = item.equipment_number || null;
@@ -2350,13 +2428,31 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       let clean = s;
       if (/^\(.*\)$/.test(clean)) { isNeg = true; clean = clean.slice(1, -1).trim(); }
       if (/\bCR$/i.test(clean)) { isNeg = true; clean = clean.replace(/\bCR$/i, '').trim(); }
-      if (clean.startsWith('-')) { isNeg = true; clean = clean.slice(1).trim(); }
-      else if (clean.endsWith('-')) { isNeg = true; clean = clean.slice(0, -1).trim(); }
+      if (/^\s*\$?\s*-/.test(clean)) {
+        isNeg = true;
+        clean = clean.replace(/^\s*\$?\s*-\s*/, '').trim();
+      } else if (clean.endsWith('-')) {
+        isNeg = true;
+        clean = clean.slice(0, -1).trim();
+      } else if (/^\s*\$?\s*\+/.test(clean)) {
+        clean = clean.replace(/^\s*\$?\s*\+\s*/, '').trim();
+      }
       clean = clean.replace(/[$,\s]/g, '');
       if (!/^\d+(\.\d{1,4})?$/.test(clean)) return null;
       const num = parseFloat(clean);
       if (isNaN(num)) return null;
       return isNeg ? -num : num;
+    }
+    window.parseStrictCurrencyCell = parseStrictCurrencyCell;
+
+    function shiftIsoDateDays(isoDate, deltaDays) {
+      const m = String(isoDate || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (!m) return null;
+      const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + Number(deltaDays || 0)));
+      const y = String(dt.getUTCFullYear()).padStart(4, '0');
+      const mo = String(dt.getUTCMonth() + 1).padStart(2, '0');
+      const dy = String(dt.getUTCDate()).padStart(2, '0');
+      return `${y}-${mo}-${dy}`;
     }
 
     function normalizeStatementVendorKey(vendor) {
@@ -2398,12 +2494,14 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         for (const file of files) {
           const rawText = await file.text();
           const cleanText = rawText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-          const lines = cleanText.split('\n').map(l => l.trim()).filter(Boolean);
-          if (!lines.length) continue;
+          const firstLine = cleanText.split('\n').find(l => l.trim().length > 0) || '';
+          if (!firstLine) continue;
 
-          const firstLine = lines[0];
           const delimiter = firstLine.includes('\t') ? '\t' : (firstLine.split(';').length > firstLine.split(',').length ? ';' : ',');
-          const rows = lines.map(l => splitCsvRow(l, delimiter));
+          const rows = typeof window.parseCsvRecords === 'function'
+            ? window.parseCsvRecords(cleanText, delimiter)
+            : cleanText.split('\n').map(l => l.trim()).filter(Boolean).map(l => splitCsvRow(l, delimiter));
+          if (!rows.length) continue;
 
           let headerIdx = -1;
           let colMap = { transDate: -1, postDate: -1, date: -1, card: -1, vendor: -1, amount: -1, debit: -1, credit: -1, category: -1, type: -1 };
@@ -2418,7 +2516,11 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
                 if (colMap.transDate === -1 && (col.includes('transaction date') || col.includes('trans date') || col.includes('trans. date') || col.includes('purchase date'))) colMap.transDate = idx;
                 if (colMap.postDate === -1 && (col.includes('posted date') || col.includes('post date'))) colMap.postDate = idx;
                 if (colMap.date === -1 && col === 'date') colMap.date = idx;
-                if (colMap.card === -1 && (col.includes('card') || col.includes('last 4') || col.includes('last four') || col.includes('account') || col.includes('acct'))) colMap.card = idx;
+                if (
+                  colMap.card === -1 &&
+                  (col.includes('card') || col.includes('last 4') || col.includes('last four') || col.includes('account') || col.includes('acct')) &&
+                  !/(member|holder|name|type|status|issuer|network)/.test(col)
+                ) colMap.card = idx;
                 if (colMap.vendor === -1 && (col.includes('vendor') || col.includes('merchant') || col.includes('description') || col.includes('payee') || col.includes('memo'))) colMap.vendor = idx;
                 if (colMap.debit === -1 && col.includes('debit')) colMap.debit = idx;
                 if (colMap.credit === -1 && col.includes('credit') && !col.includes('card')) colMap.credit = idx;
@@ -2517,7 +2619,10 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             if (amount === null) {
               for (let c = cols.length - 1; c >= 0; c--) {
                 if (c === colMap.date || c === colMap.transDate || c === colMap.postDate || c === colMap.card || c === colMap.vendor) continue;
-                const a = parseStrictCurrencyCell(cols[c]);
+                const rawCell = String(cols[c] || '').trim();
+                // Require explicit monetary formatting so bare MCC codes (e.g. 5812) or ref numbers are never parsed as dollar amounts
+                if (!/[.$()]|\bCR\b/i.test(rawCell)) continue;
+                const a = parseStrictCurrencyCell(rawCell);
                 if (a !== null && Math.abs(a) > 0) { amount = a; break; }
               }
             }
@@ -2546,19 +2651,58 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           const singleColAmts = stagingRows.filter(r => !r.fromSplitCols && r.amount !== null && r.amount !== 0);
           const negCount = singleColAmts.filter(r => r.amount < 0).length;
           const posCount = singleColAmts.filter(r => r.amount > 0).length;
-          const invertSingleColSigns = singleColAmts.length >= 2 && negCount > posCount && (negCount / singleColAmts.length) >= 0.6;
+          const invertSingleColSigns =
+            (singleColAmts.length >= 2 && negCount > posCount && (negCount / singleColAmts.length) >= 0.6) ||
+            (singleColAmts.length === 1 && singleColAmts[0].amount < 0 &&
+              /(sale|purchase|debit|charge)/i.test(singleColAmts[0].transType || '') &&
+              !/(refund|return|credit)/i.test(singleColAmts[0].transType || ''));
 
-          // Build per-file existing statement slots for occurrence-accurate duplicate protection
+          // Build per-file existing statement slots (including unloaded archived months in Supabase) for occurrence-accurate duplicate protection
+          const loadedStatementIds = new Set();
           const existingSlots = state.statementLines
             .filter(s => s.is_statement_row || s.reconciled_with_statement)
-            .map(s => ({
-              line: s,
-              date: normalizeOcrDate(s.post_date) || '',
-              amtKey: (s.amount !== null && s.amount !== undefined) ? Number(s.amount).toFixed(2) : '',
-              vendorKey: normalizeStatementVendorKey(s.vendor),
-              last4: isStoreNumberFromVendor(s.last_four, s.vendor, knownSet) ? '' : (s.last_four || ''),
-              claimed: false
-            }));
+            .map(s => {
+              if (s.id) loadedStatementIds.add(String(s.id));
+              return {
+                line: s,
+                isArchivedOnly: false,
+                date: normalizeOcrDate(s.post_date) || '',
+                amtKey: (s.amount !== null && s.amount !== undefined) ? Number(s.amount).toFixed(2) : '',
+                vendorKey: normalizeStatementVendorKey(s.vendor),
+                last4: isStoreNumberFromVendor(s.last_four, s.vendor, knownSet) ? '' : (s.last_four || ''),
+                claimed: false
+              };
+            });
+
+          const validDates = stagingRows.map(r => r.txnDate).filter(Boolean).sort();
+          if (validDates.length > 0 && supabaseClient && typeof window.fetchAllSupabaseRows === 'function') {
+            const minQueryDate = shiftIsoDateDays(validDates[0], -1) || validDates[0];
+            const maxQueryDate = shiftIsoDateDays(validDates[validDates.length - 1], 1) || validDates[validDates.length - 1];
+            try {
+              const { data: remoteRows, error: remoteErr } = await window.fetchAllSupabaseRows('statement_lines', {
+                select: 'id, post_date, amount, vendor, last_four, card_id, is_statement_row, reconciled_with_statement, statement_month',
+                filter: q => q.eq('is_statement_row', true).gte('post_date', minQueryDate).lte('post_date', maxQueryDate),
+                orders: [{ column: 'post_date', ascending: true }]
+              });
+              if (!remoteErr && Array.isArray(remoteRows)) {
+                for (const s of remoteRows) {
+                  if (!s || !s.id || loadedStatementIds.has(String(s.id))) continue;
+                  loadedStatementIds.add(String(s.id));
+                  existingSlots.push({
+                    line: s,
+                    isArchivedOnly: true,
+                    date: normalizeOcrDate(s.post_date) || '',
+                    amtKey: (s.amount !== null && s.amount !== undefined) ? Number(s.amount).toFixed(2) : '',
+                    vendorKey: normalizeStatementVendorKey(s.vendor),
+                    last4: isStoreNumberFromVendor(s.last_four, s.vendor, knownSet) ? '' : (s.last_four || ''),
+                    claimed: false
+                  });
+                }
+              }
+            } catch (archErr) {
+              console.warn('[Receipts] Archived duplicate check skipped (offline/network):', archErr);
+            }
+          }
 
           for (const r of stagingRows) {
             let finalAmt = r.amount;
@@ -2596,8 +2740,8 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             if (dupSlot) {
               dupSlot.claimed = true;
               skippedDuplicates++;
-              // Backfill missing card # on previously scrubbed rows (e.g. leading-zero cards)
-              if (!dupSlot.line.last_four && cardKey) {
+              // Backfill missing card # on loaded rows (never mutate/upsert partial archived projections)
+              if (!dupSlot.isArchivedOnly && !dupSlot.line.last_four && cardKey) {
                 dupSlot.line.last_four = cardKey;
                 const matchedCard = state.cards.find(c => c.last_four === cardKey);
                 if (matchedCard) dupSlot.line.card_id = matchedCard.id;

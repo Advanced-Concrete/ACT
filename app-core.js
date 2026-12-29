@@ -754,19 +754,40 @@
           reject(new Error('IndexedDB unavailable'));
           return;
         }
+        let settled = false;
+        let openTimer = null;
+        const finishResolve = (db) => {
+          if (settled) return;
+          settled = true;
+          if (openTimer) { clearTimeout(openTimer); openTimer = null; }
+          _coreDbOpening = null;
+          resolve(db);
+        };
+        const finishReject = (err) => {
+          if (settled) return;
+          settled = true;
+          if (openTimer) { clearTimeout(openTimer); openTimer = null; }
+          _coreDbOpening = null;
+          reject(err);
+        };
+        openTimer = setTimeout(() => {
+          finishReject(new Error('IndexedDB open timed out after 6000ms'));
+        }, 6000);
         const req = indexedDB.open(DB_NAME, 1);
         req.onupgradeneeded = e => {
           const db = e.target.result;
           if (!db.objectStoreNames.contains(STORE_NAME)) db.createObjectStore(STORE_NAME);
         };
         req.onblocked = () => {
-          _coreDbOpening = null;
-          reject(new Error('IndexedDB blocked by another tab'));
+          finishReject(new Error('IndexedDB blocked by another tab'));
         };
         req.onsuccess = e => {
           const db = e.target.result;
+          if (settled) {
+            try { db.close(); } catch (_) {}
+            return;
+          }
           _coreDb = db;
-          _coreDbOpening = null;
           db.onversionchange = () => {
             try { db.close(); } catch (_) {}
             if (_coreDb === db) _coreDb = null;
@@ -774,11 +795,10 @@
           db.onclose = () => {
             if (_coreDb === db) _coreDb = null;
           };
-          resolve(db);
+          finishResolve(db);
         };
         req.onerror = e => {
-          _coreDbOpening = null;
-          reject(e.target.error);
+          finishReject(e.target.error || new Error('IndexedDB open error'));
         };
       });
       return _coreDbOpening;
@@ -1305,7 +1325,16 @@
 
       try {
         if (item.receipt_image && /^data:image\/(jpeg|jpg|png|webp);base64,/i.test(item.receipt_image)) {
-          item.receipt_image = await ensureReceiptUploadedToStorage(item.id, item.receipt_image);
+          const uploadedUrl = await ensureReceiptUploadedToStorage(item.id, item.receipt_image);
+          if (!uploadedUrl || /^data:image\//i.test(uploadedUrl)) {
+            console.warn('Skipping statement_lines cloud upsert: receipt photo Storage upload did not complete for', item.id);
+            if (typeof showSimpleToast === 'function') {
+              showSimpleToast('Receipt photo saved locally — cloud photo upload failed and will retry when connection stabilizes.', true);
+            }
+            return;
+          }
+          item.receipt_image = uploadedUrl;
+          await persistStateToIndexedDb();
         }
         const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
         if (!token) return;
@@ -1637,6 +1666,50 @@
       result.push(current.trim());
       return result.map(c => c.replace(/^["']|["']$/g, '').trim());
     }
+
+    function parseCsvRecords(rawText, delimiter = ',') {
+      const text = String(rawText || '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      const rows = [];
+      let row = [];
+      let field = '';
+      let inQuotes = false;
+
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (inQuotes) {
+          if (ch === '"') {
+            if (text[i + 1] === '"') {
+              field += '"';
+              i++;
+            } else {
+              inQuotes = false;
+            }
+          } else {
+            field += ch;
+          }
+        } else if (ch === '"' && field.trim() === '') {
+          inQuotes = true;
+        } else if (ch === delimiter) {
+          row.push(field.replace(/[\r\n]+/g, ' ').trim());
+          field = '';
+        } else if (ch === '\n') {
+          row.push(field.replace(/[\r\n]+/g, ' ').trim());
+          if (row.some(cell => cell.length > 0)) {
+            rows.push(row.map(c => c.replace(/^["']|["']$/g, '').trim()));
+          }
+          row = [];
+          field = '';
+        } else {
+          field += ch;
+        }
+      }
+      row.push(field.replace(/[\r\n]+/g, ' ').trim());
+      if (row.some(cell => cell.length > 0)) {
+        rows.push(row.map(c => c.replace(/^["']|["']$/g, '').trim()));
+      }
+      return rows;
+    }
+    window.parseCsvRecords = parseCsvRecords;
 
     function isValidCalendarYmd(y, m, d) {
       const yr = Number(y), mo = Number(m), dy = Number(d);

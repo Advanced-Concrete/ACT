@@ -276,6 +276,7 @@ test('pm-hub-roles.js job auto-fill regex targets Job Name/Number/# without over
 test('calc.js parseNumericValue handles US thousands commas and computeHiltiEpoxy never under-fills', () => {
   const { parseNumericValue, computeHiltiEpoxy } = loadFunctions('calc.js', [
     'parseNumericValue',
+    'parseQuantityValue',
     'computeHiltiEpoxy'
   ]);
   assert.strictEqual(parseNumericValue('1,200'), 1200);
@@ -544,6 +545,252 @@ test('Calendar, Push, PDF Forms, PM Hub & Receipts P0 regression guards', () => 
 
   const recExpSrc = readRoot('receipts-export.js');
   assert(recExpSrc.includes('Partial Export (No Month Closeout)'), 'receipts-export.js must clearly label partial-scope Audit ZIP exports');
+});
+
+// ---------------------------------------------------------------------------
+// 5. Step 3B Deep Reliability, Offline, OOM, Math & Feature Regression Suite
+// ---------------------------------------------------------------------------
+test('Blueprints always-on arrow-key navigation, center zoom, path clamping & OOM caps', () => {
+  const bpSrc = readRoot('blueprints.js');
+  assert(bpSrc.includes('function panViewportBy('), 'blueprints.js must define panViewportBy for arrow-key panning');
+  assert(bpSrc.includes('function zoomViewportAroundCenter('), 'blueprints.js must define zoomViewportAroundCenter');
+  assert(bpSrc.includes('function stopKeyboardPan('), 'blueprints.js must define stopKeyboardPan');
+  assert(bpSrc.includes("'ArrowUp'") && bpSrc.includes("'ArrowDown'") && bpSrc.includes("'ArrowLeft'") && bpSrc.includes("'ArrowRight'"), 'blueprints.js must handle all 4 arrow keys');
+  assert(bpSrc.includes('MAX_LOCALSTORAGE_CALLOUT_LINKS = 250'), 'blueprints.js must cap localStorage callout links');
+  assert(bpSrc.includes('canvasMaxAreaInBytes'), 'blueprints.js must set pdf.js canvasMaxAreaInBytes cap');
+  assert(bpSrc.includes('candidatePage.cleanup?.()'), 'blueprints.js must release non-matching search pages');
+  assert(bpSrc.includes('fatalAuthOrQuota'), 'blueprints.js must abort Vision tile loops on auth/quota error');
+
+  const { clampPath } = loadFunctions('blueprints.js', ['clampPath'], {
+    LOCKED_ROOT: '/Current Jobs',
+    getLockedRoot: () => '/Current Jobs'
+  });
+  assert.strictEqual(clampPath('/Current Jobs/Plans/A1.pdf'), '/Current Jobs/Plans/A1.pdf');
+  assert.strictEqual(clampPath('/Current Jobs/../Secret/X.pdf'), '/Current Jobs');
+  assert.strictEqual(clampPath('/Current Jobs\\Secret'), '/Current Jobs');
+  assert.strictEqual(clampPath('/Current Jobs/\0evil'), '/Current Jobs');
+  assert.strictEqual(clampPath('/Current Jobs Archive/X.pdf'), '/Current Jobs');
+});
+
+test('Blueprint Measure bowtie self-intersection detection, scale cache cap & queue retry guards', () => {
+  const { segmentsStrictlyIntersect, hasSelfIntersectingEdges } = loadFunctions('blueprint-measure.js', [
+    'segmentsStrictlyIntersect',
+    'hasSelfIntersectingEdges'
+  ]);
+  const square = [
+    { x: 0, y: 0 },
+    { x: 1, y: 0 },
+    { x: 1, y: 1 },
+    { x: 0, y: 1 }
+  ];
+  assert.strictEqual(hasSelfIntersectingEdges(square), false, 'Convex square must not flag self-intersection');
+
+  const bowtie = [
+    { x: 0, y: 0 },
+    { x: 1, y: 1 },
+    { x: 1, y: 0 },
+    { x: 0, y: 1 }
+  ];
+  assert.strictEqual(hasSelfIntersectingEdges(bowtie), true, 'Bowtie polygon must flag self-intersection');
+  assert.strictEqual(segmentsStrictlyIntersect({ x: 0, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }, { x: 1, y: 0 }), true);
+
+  const bmSrc = readRoot('blueprint-measure.js');
+  assert(bmSrc.includes('MAX_LOCAL_SCALE_CACHE_KEYS = 150'), 'blueprint-measure.js must cap localStorage scale cache');
+  assert(bmSrc.includes('saveScaleCacheCapped'), 'blueprint-measure.js must persist scales via saveScaleCacheCapped');
+  assert(bmSrc.includes("addEventListener('act:login'"), 'blueprint-measure.js must flush queued measurements on act:login');
+  assert(bmSrc.includes('Crossed edges'), 'blueprint-measure.js must warn on crossed polygon edges');
+});
+
+test('Documents bounded PDF render queue & PDF Forms rotated/CropBox stamping + offline template cache', () => {
+  const docsSrc = readRoot('documents.js');
+  assert(docsSrc.includes('MAX_CONCURRENT_RENDERS'), 'documents.js must bound concurrent PDF page renders');
+  assert(docsSrc.includes('intersectingPages'), 'documents.js must protect visible pages from canvas eviction');
+  assert(docsSrc.includes('activePdfRenderTasks'), 'documents.js must track and cancel active PDF render tasks');
+  assert(docsSrc.includes('canvasMaxAreaInBytes'), 'documents.js must set pdf.js canvasMaxAreaInBytes cap');
+  assert(docsSrc.includes("endsWith('.pdf') ? 'application/pdf'"), 'documents.js must infer application/pdf for blank-MIME PDF uploads');
+
+  const formsSrc = readRoot('pdf-forms.js');
+  assert(formsSrc.includes('DRAFTS_IDB_VERSION = 2'), 'pdf-forms.js must upgrade drafts IDB to v2 for template_pdfs');
+  assert(formsSrc.includes('template_pdfs'), 'pdf-forms.js must store cached PDF templates in IDB for offline use');
+  assert(formsSrc.includes('fetchAndCacheTemplatePdfBytes'), 'pdf-forms.js must cache template PDFs offline');
+  assert(formsSrc.includes('manualRetry'), 'pdf-forms.js must reset retry attempts on manual retry');
+
+  const { mapVisualPointToPdf } = loadFunctions('pdf-forms.js', ['mapVisualPointToPdf']);
+  const makeMockPage = (bx, by, bw, bh, rot) => ({
+    getCropBox: () => ({ x: bx, y: by, width: bw, height: bh }),
+    getSize: () => ({ width: bw, height: bh }),
+    getRotation: () => ({ angle: rot })
+  });
+
+  // 0° with CropBox offset (10, 20), size 100x200: visual top-left (0, 0) -> PDF (10, 220)
+  const p0 = mapVisualPointToPdf(makeMockPage(10, 20, 100, 200, 0), 0.25, 0.5, 0, 0);
+  assert.strictEqual(p0.x, 35);
+  assert.strictEqual(p0.y, 120);
+  assert.strictEqual(p0.rot, 0);
+
+  // 90° CW: visual W=200, H=100; visual (0,0) top-left -> PDF (bx, by) = (10, 20); (1, 0) -> (10, 220)
+  const p90 = mapVisualPointToPdf(makeMockPage(10, 20, 100, 200, 90), 1, 0, 0, 0);
+  assert.strictEqual(p90.x, 10);
+  assert.strictEqual(p90.y, 220);
+  assert.strictEqual(p90.rot, 90);
+
+  // 180°: visual (0,0) -> PDF (bx+bw, by) = (110, 20)
+  const p180 = mapVisualPointToPdf(makeMockPage(10, 20, 100, 200, 180), 0, 0, 0, 0);
+  assert.strictEqual(p180.x, 110);
+  assert.strictEqual(p180.y, 20);
+  assert.strictEqual(p180.rot, 180);
+
+  // 270°: visual (0,0) -> PDF (bx+bw, by+bh) = (110, 220)
+  const p270 = mapVisualPointToPdf(makeMockPage(10, 20, 100, 200, 270), 0, 0, 0, 0);
+  assert.strictEqual(p270.x, 110);
+  assert.strictEqual(p270.y, 220);
+  assert.strictEqual(p270.rot, 270);
+});
+
+test('Receipts RFC-4180 CSV parser, currency formats, UTC date proximity, refund sign & read-only/RAM guards', () => {
+  const { parseCsvRecords } = loadFunctions('app-core.js', ['parseCsvRecords']);
+  const parsedCsv = parseCsvRecords('Date,Description,Amount\n"2026-12-01","HOME DEPOT\nSTORE #1234","$-45.20"\n"2026-12-02","ACME ""PRO"" SUPPLY","+$120.50"', ',');
+  assert.strictEqual(parsedCsv.length, 3);
+  assert.strictEqual(parsedCsv[1][1], 'HOME DEPOT STORE #1234');
+  assert.strictEqual(parsedCsv[2][1], 'ACME "PRO" SUPPLY');
+
+  const { normalizeOcrDate } = loadFunctions('app-core.js', ['isValidCalendarYmd', 'normalizeOcrDate']);
+  const {
+    parseStrictDateCell,
+    parseStrictCurrencyCell,
+    parseUtcIsoDateMs,
+    dateProximityScore,
+    applyReceiptAccountingSign
+  } = loadFunctions(
+    'receipts-engine.js',
+    ['normalizeOcrAmount', 'parseStrictDateCell', 'parseStrictCurrencyCell', 'parseUtcIsoDateMs', 'dateProximityScore', 'applyReceiptAccountingSign'],
+    { normalizeOcrDate }
+  );
+
+  assert.strictEqual(parseStrictCurrencyCell('$-45.20'), -45.2);
+  assert.strictEqual(parseStrictCurrencyCell('-$45.20'), -45.2);
+  assert.strictEqual(parseStrictCurrencyCell('+$45.20'), 45.2);
+  assert.strictEqual(parseStrictCurrencyCell('$+45.20'), 45.2);
+  assert.strictEqual(parseStrictCurrencyCell('($45.20)'), -45.2);
+  assert.strictEqual(parseStrictCurrencyCell('45.20 CR'), -45.2);
+  assert.strictEqual(parseStrictCurrencyCell('45.20-'), -45.2);
+  assert.strictEqual(parseStrictCurrencyCell('12/28/2026'), null);
+
+  assert.strictEqual(dateProximityScore('2026-12-28', '12/28/2026'), 30);
+  assert.strictEqual(dateProximityScore('2026-12-28', '2026-12-30'), 20);
+  assert.strictEqual(dateProximityScore('2026-12-01', '2026-12-20'), -40);
+  assert.strictEqual(applyReceiptAccountingSign(-45.2, false), -45.2, 'Negative OCR refund must stay negative even when is_refund is false');
+  assert.strictEqual(applyReceiptAccountingSign(45.2, true), -45.2);
+
+  const recEng = readRoot('receipts-engine.js');
+  assert(recEng.includes('!/(member|holder|name|type|status|issuer|network)/.test(col)'), 'CSV importer must reject Card Member/Name headers as card number');
+  assert(recEng.includes('isArchivedOnly'), 'CSV importer must check unloaded archived statement lines in Supabase');
+  assert(recEng.includes('if (item.receipt_image && /^data:image\\//i.test(item.receipt_image))'), 'receipts-engine.js must exclude raw base64 rows from Postgres upserts');
+
+  const coreSrc = readRoot('app-core.js');
+  assert(coreSrc.includes('if (!uploadedUrl || /^data:image\\//i.test(uploadedUrl))'), 'app-core.js must refuse upserting raw base64 to Postgres');
+
+  const recUi = readRoot('receipts-ui.js');
+  assert(recUi.includes('function isReceiptItemReadOnly('), 'receipts-ui.js must enforce read-only modal scope for non-admins');
+  assert(recUi.includes('function getEmployeeAssignedCards('), 'receipts-ui.js must support multi-card employees');
+
+  const recExp = readRoot('receipts-export.js');
+  assert(recExp.includes('onImageBytes'), 'receipts-export.js must stream receipt images directly into ZIP/PDF to avoid OOM');
+
+  const pmSrc = readRoot('pm-hub-roles.js');
+  assert(pmSrc.includes('PM_PORTAL_PAGE_SIZE = 50'), 'pm-hub-roles.js must paginate PM Hub tables');
+  const { formatPmCurrency, formatPmHours } = loadFunctions('pm-hub-roles.js', ['formatPmCurrency', 'formatPmHours']);
+  assert.strictEqual(formatPmCurrency(-45.2), '-$45.20');
+  assert.strictEqual(formatPmCurrency(45.2), '$45.20');
+  assert.strictEqual(formatPmHours(NaN), '0.00 hrs');
+});
+
+test('Timekeeping geofence accuracyM, PTO jobId, Realtime reconnect & UI guards', () => {
+  const { computeSoftGeofenceFlag } = loadFunctions('timekeeping-engine.js', [
+    'haversineMeters',
+    'computeSoftGeofenceFlag'
+  ]);
+  // Job at (40.0, -90.0), radius 500m. ~0.00585 deg lat is ~650m north.
+  const job = { lat: 40.0, lng: -90.0, geofence_radius_m: 500 };
+  const coarseOnSite = computeSoftGeofenceFlag(job, { lat: 40.00585, lng: -90.0, accuracyM: 200 }, null);
+  assert.strictEqual(coarseOnSite, '', 'Coarse cell-tower fix whose accuracy circle overlaps geofence must not false-alarm');
+
+  const accurateOffSite = computeSoftGeofenceFlag(job, { lat: 40.0085, lng: -90.0, accuracyM: 30 }, null);
+  assert(accurateOffSite.includes('Clock-in') && accurateOffSite.includes('off-site'), `Expected off-site flag, got: ${accurateOffSite}`);
+
+  const tkSrc = readRoot('timekeeping-engine.js');
+  assert(tkSrc.includes('ensureRealtimeConnected'), 'timekeeping-engine.js must reconnect Realtime on resume');
+  assert(tkSrc.includes('_pendingFollowupSync'), 'timekeeping-engine.js must upgrade coalesced syncs when broader scope is requested');
+  assert(tkSrc.includes("if (!token || getEffectiveRole() !== 'admin') return 0"), 'applyAnniversaryPtoGrants must be Admin-only');
+  assert(!extractFunctionSource(tkSrc, 'saveEmployeePto').includes('applyAnniversaryPtoGrants'), 'saveEmployeePto must not trigger company-wide anniversary grants');
+  assert(extractFunctionSource(tkSrc, 'addManualEntry').includes("jobId = 'PTO';"), 'addManualEntry must force jobId="PTO" for PTO');
+
+  const tkUiSrc = readRoot('timekeeping-ui.js');
+  assert(tkUiSrc.includes('te.injuryNotes'), 'timekeeping-ui.js must render injuryNotes in expanded Timecards');
+  assert(tkUiSrc.includes("'tkLogSearch'"), 'timekeeping-ui.js must preserve #tkLogSearch focus across Realtime syncs');
+  assert(tkUiSrc.includes('ui.crewExecuting'), 'timekeeping-ui.js must lock batch crew-execute against double-runs');
+  assert(tkUiSrc.includes('captureGpsNonBlocking'), 'timekeeping-ui.js must fetch GPS once per crew batch');
+});
+
+test('Calc fraction parser, Qty=0, Rebar Math.ceil & 20ft stick packing, Hilti #8=1-1/8" & overflow guards', () => {
+  const calcCtx = loadFunctions(
+    'calc.js',
+    ['parseNumericValue', 'parseQuantityValue', 'combineFtInToFeet', 'computeRebarEstimate', 'computeHiltiEpoxy'],
+    { REBAR_LB_PER_FT: { '#4': 0.668 } }
+  );
+  assert.strictEqual(calcCtx.parseNumericValue('3/4'), 0.75);
+  assert.strictEqual(calcCtx.parseNumericValue('1/2'), 0.5);
+  assert.strictEqual(calcCtx.parseNumericValue('5 1/2'), 5.5);
+  assert.strictEqual(calcCtx.parseNumericValue('1-1/8"'), 1.125);
+  assert.strictEqual(calcCtx.parseNumericValue('1e3'), 1000);
+  assert.strictEqual(calcCtx.parseQuantityValue('0', 1), 0);
+  assert.strictEqual(calcCtx.parseQuantityValue('', 1), 1);
+
+  // Rebar 10' x 10' at 16" O.C.: 10 / (16/12) = 7.5 -> Math.ceil(7.5)+1 = 9 bars each way (not 8)
+  // Each 10' bar fits 2 per 20' stick -> Math.ceil(9 / 2) = 5 sticks each way -> 10 total sticks (not 18!)
+  const rb10 = calcCtx.computeRebarEstimate({ lenFt: '10', lenIn: '', widFt: '10', widIn: '', oc: '16', mats: '1', lap: '24', bar: '#4' });
+  assert.strictEqual(rb10.barsAlongL, 9);
+  assert.strictEqual(rb10.barsAlongW, 9);
+  assert.strictEqual(rb10.sticksL, 5);
+  assert.strictEqual(rb10.sticksW, 5);
+  assert.strictEqual(rb10.totalSticks, 10);
+
+  // Rebar 4' wide x 20' long at 12" O.C.: 21 cross-bars of 4' pack 5 per 20' stick -> 5 sticks (not 21!)
+  const rbWalk = calcCtx.computeRebarEstimate({ lenFt: '20', lenIn: '', widFt: '4', widIn: '', oc: '12', mats: '1', lap: '24', bar: '#4' });
+  assert.strictEqual(rbWalk.barsAlongW, 21);
+  assert.strictEqual(rbWalk.sticksW, 5);
+
+  // Hilti scientific notation holes & huge hole count overflow protection
+  const hSci = calcCtx.computeHiltiEpoxy({ holeDia: '1-1/8"', barDia: '1', embedIn: '6', holes: '1e3', overfillPct: '10' });
+  assert.strictEqual(hSci.valid, true);
+  assert.strictEqual(hSci.qty, 1000);
+  const hHuge = calcCtx.computeHiltiEpoxy({ holeDia: '1.125', barDia: '1', embedIn: '6', holes: '1e308', overfillPct: '10' });
+  assert(hHuge.valid === false || Number.isFinite(hHuge.packs16), 'Hilti Epoxy must never produce Infinity packs');
+
+  // Policy invariant: Keep #8 rebar drill bit at 1-1/8" (1.125") per user's explicit instruction
+  const calcSrc = readRoot('calc.js');
+  assert(
+    /key:\s*'#8'[\s\S]{0,80}hole:\s*1\.125[\s\S]{0,40}holeFrac:\s*'1-1\/8"'/.test(calcSrc),
+    'calc.js must keep Hilti #8 rebar preset at 1-1/8" (1.125")'
+  );
+  assert(calcSrc.includes('if (e.ctrlKey || e.metaKey || e.altKey) return;'), 'calc.js keydown must ignore Ctrl/Cmd/Alt shortcuts');
+});
+
+test('Core IDB 6000ms timeouts, error-logger retry cap, rAF inputObserver & CSS safe-area/hidden fixes', () => {
+  for (const file of ['app-core.js', 'session-persist.js', 'timekeeping-engine.js', 'pdf-forms.js']) {
+    const src = readRoot(file);
+    assert(src.includes('6000'), `${file} must guard IndexedDB open with a 6000ms timeout`);
+  }
+  const errSrc = readRoot('error-logger.js');
+  assert(errSrc.includes('MAX_ERROR_RETRIES'), 'error-logger.js must cap offline retry attempts');
+  assert(errSrc.includes('isTransientOutageError'), 'error-logger.js must stop batch probes on transient outage');
+
+  const shellSrc = readRoot('ui-shell.js');
+  assert(shellSrc.includes('inputObserverRaf = requestAnimationFrame'), 'ui-shell.js must throttle inputObserver via rAF');
+
+  const css = readRoot('styles.css');
+  assert(css.includes('padding-bottom: env(safe-area-inset-bottom, 0px);'), 'styles.css must respect iOS standalone safe-area-inset-bottom in Blueprints fullscreen');
+  assert(css.includes('input[type="date"]:not(.hidden)'), 'styles.css must not override Tailwind .hidden on date inputs');
 });
 
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);

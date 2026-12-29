@@ -646,8 +646,13 @@
       const RIGHT_X = LEFT_X + LEFT_W + 18;
       const RIGHT_W = PAGE_W - RIGHT_X - MARGIN;
 
+      const embedCacheByUrl = new Map();
+      const canReleaseFromCache = !(imageCacheMap && imageCacheMap._keepBytes);
+      const onImageBytesReady = typeof imageCacheMap?.onImageBytes === 'function' ? imageCacheMap.onImageBytes : null;
+      const streamingMode = Boolean(imageCacheMap && imageCacheMap._streamFetch);
+
       for (let i = 0; i < entries.length; i++) {
-        if (onStatus && (i === 0 || (i + 1) % 5 === 0 || i === entries.length - 1)) {
+        if (onStatus && (i === 0 || (i + 1) % 3 === 0 || i === entries.length - 1)) {
           onStatus(`Building searchable Audit PDF page ${i + 1} of ${entries.length}...`);
           await new Promise(r => setTimeout(r, 0));
         }
@@ -679,15 +684,40 @@
           color: rgb(0.98, 0.98, 0.99), borderColor: cBorder, borderWidth: 1
         });
 
-        const imgData = e.line.receipt_image ? imageCacheMap.get(e.line.receipt_image) : null;
-        let embeddedImg = null;
-        if (imgData && imgData.bytes) {
-          try {
-            embeddedImg = imgData.format === 'png'
-              ? await pdfDoc.embedPng(imgData.bytes)
-              : await pdfDoc.embedJpg(imgData.bytes);
-          } catch (embedErr) {
-            console.warn('[PDF] Image embed failed for record:', e.line.id, embedErr?.message || embedErr);
+        const imgUrl = e.line.receipt_image || null;
+        let embeddedImg = imgUrl ? (embedCacheByUrl.get(imgUrl) || null) : null;
+        if (imgUrl && !embeddedImg) {
+          let imgData = null;
+          if (streamingMode) {
+            imgData = await fetchReceiptBytesForExport(imgUrl);
+          } else if (imageCacheMap instanceof Map) {
+            imgData = imageCacheMap.get(imgUrl) || null;
+          }
+          if (imgData && imgData.bytes) {
+            if (onImageBytesReady) {
+              try { onImageBytesReady(e, imgData); } catch {}
+            }
+            try {
+              embeddedImg = imgData.format === 'png'
+                ? await pdfDoc.embedPng(imgData.bytes)
+                : await pdfDoc.embedJpg(imgData.bytes);
+              if (embeddedImg) embedCacheByUrl.set(imgUrl, embeddedImg);
+            } catch (embedErr) {
+              console.warn('[PDF] Image embed failed for record:', e.line.id, embedErr?.message || embedErr);
+            } finally {
+              // Release raw Uint8Array reference immediately after embedding (and ZIP packing) to cap mobile RAM
+              if (streamingMode || canReleaseFromCache) {
+                imgData.bytes = null;
+                if (imageCacheMap instanceof Map) imageCacheMap.delete(imgUrl);
+              }
+            }
+          }
+        } else if (imgUrl && embeddedImg && onImageBytesReady && streamingMode && e.archiveFileName) {
+          // Shared image URL already embedded for an earlier page; fetch only if ZIP also needs a second filename
+          const dupData = await fetchReceiptBytesForExport(imgUrl);
+          if (dupData && dupData.bytes) {
+            try { onImageBytesReady(e, dupData); } catch {}
+            dupData.bytes = null;
           }
         }
 
@@ -813,6 +843,7 @@
         );
       }
 
+      embedCacheByUrl.clear();
       return pdfDoc.save();
     }
 
@@ -837,7 +868,8 @@
       if (!uniqueUrls.length) return imageCacheMap;
 
       let done = 0;
-      await runWorkerPool(uniqueUrls, 6, async url => {
+      const concurrency = (typeof isLowMemMobileDevice === 'function' && isLowMemMobileDevice()) ? 2 : 4;
+      await runWorkerPool(uniqueUrls, concurrency, async url => {
         const data = await fetchReceiptBytesForExport(url);
         if (data) imageCacheMap.set(url, data);
         done++;
@@ -861,8 +893,14 @@
         await ensurePdfLibLoaded();
         const totals = computeAuditTotals(entries);
         const periodLabel = formatExportPeriodDisplay(selectedExportPeriod);
-        const imageCache = await preloadExportImages(entries, msg => setExportProgressUi(msg, true));
-        const pdfBytes = await buildSearchableAuditPdfBytes(entries, totals, imageCache, periodLabel, msg => setExportProgressUi(msg, true));
+        // Stream-fetch and release each photo per page so mobile devices never hold all raw JPEGs in RAM at once
+        const pdfBytes = await buildSearchableAuditPdfBytes(
+          entries,
+          totals,
+          { _streamFetch: true },
+          periodLabel,
+          msg => setExportProgressUi(msg, true)
+        );
 
         const tag = getPeriodFileTag(selectedExportPeriod, selectedExportScope);
         triggerBlobDownload(new Blob([pdfBytes], { type: 'application/pdf' }), `ACT_Searchable_Receipts_${tag}.pdf`);
@@ -1110,29 +1148,34 @@
         const periodLabel = formatExportPeriodDisplay(period);
         const tag = getPeriodFileTag(period, scope);
 
-        const imageCache = await preloadExportImages(entries, msg => setExportProgressUi(msg, true));
-        const pdfBytes = await buildSearchableAuditPdfBytes(entries, totals, imageCache, periodLabel, msg => setExportProgressUi(msg, true));
-
-        setExportProgressUi('Packing Audit ZIP binder (CSV + Searchable PDF + JPEGs)...', true);
         const zip = new JSZipLib();
         zip.file(`01_Sage_Reconciled_${tag}.csv`, buildSageCsvText(entries), { compression: 'DEFLATE' });
-        zip.file(`02_Searchable_Receipt_Binder_${tag}.pdf`, pdfBytes, { compression: 'STORE' });
-
         const imgFolder = zip.folder('receipts');
         let packedImgs = 0;
-        for (const e of entries) {
-          if (!e.line.receipt_image || !e.archiveFileName) continue;
-          const imgData = imageCache.get(e.line.receipt_image);
-          if (!imgData || !imgData.bytes) continue;
-          const fileName = imgData.format === 'png'
-            ? e.archiveFileName.replace(/\.jpg$/i, '.png')
-            : e.archiveFileName;
-          imgFolder.file(fileName, imgData.bytes, { compression: 'STORE' });
-          packedImgs++;
-        }
+
+        // Stream each photo once into both the Audit PDF and ZIP folder, then immediately release raw buffers
+        const pdfBytes = await buildSearchableAuditPdfBytes(
+          entries,
+          totals,
+          {
+            _streamFetch: true,
+            onImageBytes: (entry, imgData) => {
+              if (!entry?.archiveFileName || !imgData?.bytes) return;
+              const fileName = imgData.format === 'png'
+                ? entry.archiveFileName.replace(/\.jpg$/i, '.png')
+                : entry.archiveFileName;
+              imgFolder.file(fileName, imgData.bytes.slice(0), { compression: 'STORE' });
+              packedImgs++;
+            }
+          },
+          periodLabel,
+          msg => setExportProgressUi(msg, true)
+        );
+
+        setExportProgressUi('Packing Audit ZIP binder (CSV + Searchable PDF + JPEGs)...', true);
+        zip.file(`02_Searchable_Receipt_Binder_${tag}.pdf`, pdfBytes, { compression: 'STORE' });
 
         const zipBlob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
-        imageCache.clear();
         triggerBlobDownload(zipBlob, `ACT_Audit_Binder_${tag}.zip`);
 
         if (shouldCloseoutMonth) {

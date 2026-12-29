@@ -400,6 +400,8 @@ body.bp-focus-fullscreen #viewBlueprints {
   height: 100dvh !important;
   max-height: 100vh !important;
   max-height: 100dvh !important;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  box-sizing: border-box;
 }
 body.bp-focus-fullscreen .bp-fs-chrome { display: none !important; }
 body.bp-focus-fullscreen #bpMeasureTotalsWrap .bp-totals-trigger-row {
@@ -996,11 +998,11 @@ textarea {
   box-sizing: border-box;
 }
 
-input[type="date"],
-input[type="time"],
-input[type="datetime-local"],
-input[type="month"],
-input[type="week"] {
+input[type="date"]:not(.hidden),
+input[type="time"]:not(.hidden),
+input[type="datetime-local"]:not(.hidden),
+input[type="month"]:not(.hidden),
+input[type="week"]:not(.hidden) {
   -webkit-appearance: none;
   appearance: none;
   display: block;
@@ -1053,6 +1055,14 @@ input[type="week"]::-webkit-datetime-edit {
 .max-h-\[90dvh\] {
   max-height: 90vh;
   max-height: 90dvh;
+}
+.max-h-\[82dvh\] {
+  max-height: 82vh;
+  max-height: 82dvh;
+}
+.max-h-\[72dvh\] {
+  max-height: 72vh;
+  max-height: 72dvh;
 }
 .max-h-\[65dvh\] {
   max-height: 65vh;

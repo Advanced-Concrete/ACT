@@ -1049,9 +1049,50 @@
         .join('');
     }
 
+    function getEmployeeAssignedCards(empId) {
+      if (!empId) return [];
+      const target = String(empId);
+      return (state.cards || []).filter(c => c && String(c.assigned_employee_id) === target);
+    }
+
+    function itemMatchesEmployeeCards(item, empId, empCards = null) {
+      if (!item || !empId) return false;
+      const cards = empCards || getEmployeeAssignedCards(empId);
+      const cardIds = new Set(cards.map(c => String(c.id)));
+      const cardLast4s = new Set(cards.map(c => String(c.last_four || '').trim()).filter(Boolean));
+      if (item.card_id && cardIds.has(String(item.card_id))) return true;
+      const l4 = String(item.last_four || '').trim();
+      const ocrL4 = String(item.ocr_last_four || '').trim();
+      if ((l4 && cardLast4s.has(l4)) || (ocrL4 && cardLast4s.has(ocrL4))) return true;
+      if (item.employee_id && String(item.employee_id) === String(empId)) return true;
+      return false;
+    }
+
+    function isReceiptItemReadOnly(item) {
+      if (!item) return true;
+      if (currentRole === 'admin') return false;
+      const currentEmpId = activeCrewEmployeeId || window.currentLoggedInEmployee?.id || null;
+      const isOwnedByCurrentUser = currentEmpId ? itemMatchesEmployeeCards(item, currentEmpId) : false;
+      if (!isOwnedByCurrentUser) return true;
+      if (item.reconciled_with_statement === true) return true;
+      const closedMonths = window._actStatementArchive?.closedMonths;
+      if (Array.isArray(closedMonths) && closedMonths.length > 0) {
+        const sm = typeof normalizeStatementMonth === 'function'
+          ? normalizeStatementMonth(item.statement_month)
+          : (item.statement_month || null);
+        if (sm && closedMonths.includes(sm)) return true;
+      }
+      return false;
+    }
+    window.isReceiptItemReadOnly = isReceiptItemReadOnly;
+
     function viewReceiptModal(itemId) {
       const item = state.statementLines.find(x => x.id === itemId);
       if (!item) return;
+
+      const isReadOnly = isReceiptItemReadOnly(item);
+      const disabledAttr = isReadOnly ? 'disabled' : '';
+      const readOnlyInputCls = isReadOnly ? ' opacity-75 cursor-not-allowed' : '';
 
       const maps = buildReceiptsLookupMaps();
       hydrateLinkedStatementFields(item);
@@ -1148,7 +1189,9 @@
       const safeIdJs = escCoreJsArg(item.id);
       const safeItemImg = sanitizeSafeReceiptImgUrl(item.receipt_image);
 
-      document.getElementById('modalTitle').textContent = 'Receipt, Coding & Statement Assignment';
+      document.getElementById('modalTitle').textContent = isReadOnly
+        ? 'Receipt Details (Read-Only)'
+        : 'Receipt, Coding & Statement Assignment';
       document.getElementById('modalBody').innerHTML = `
         <div class="space-y-3 min-w-0 overflow-x-hidden">
           ${safeItemImg
@@ -1159,48 +1202,56 @@
                      🔍 Tap Image for Full-Screen Zoom
                    </div>
                  </div>
-                 <div class="grid grid-cols-3 gap-2">
-                   <button onclick="openReceiptZoomById('${safeIdJs}')" class="py-2 px-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold text-[11px] border border-slate-700">
-                     Full-Screen Zoom
-                   </button>
-                   <button onclick="rescanSingleExistingReceipt('${safeIdJs}')" class="py-2 px-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] shadow">
-                     Rescan Blind OCR
-                   </button>
-                   <button onclick="splitExistingReceiptModal('${safeIdJs}')" class="py-2 px-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-[11px] shadow">
-                     Split Multi-Receipt
-                   </button>
-                 </div>
+                 ${isReadOnly
+                   ? `<button onclick="openReceiptZoomById('${safeIdJs}')" class="w-full py-2 px-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold text-[11px] border border-slate-700">
+                        Full-Screen Zoom
+                      </button>`
+                   : `<div class="grid grid-cols-3 gap-2">
+                        <button onclick="openReceiptZoomById('${safeIdJs}')" class="py-2 px-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold text-[11px] border border-slate-700">
+                          Full-Screen Zoom
+                        </button>
+                        <button onclick="rescanSingleExistingReceipt('${safeIdJs}')" class="py-2 px-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] shadow">
+                          Rescan Blind OCR
+                        </button>
+                        <button onclick="splitExistingReceiptModal('${safeIdJs}')" class="py-2 px-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-[11px] shadow">
+                          Split Multi-Receipt
+                        </button>
+                      </div>`
+                 }
                </div>`
             : `<div class="p-6 bg-slate-950 border border-slate-800 rounded-xl text-center text-slate-500">No receipt image attached to this statement transaction yet.</div>`
           }
 
           <div id="modalReconcileBanner_${safeIdAttr}" class="${bannerCfg.bannerClass}">
             <span id="modalReconcileText_${safeIdAttr}" class="font-bold">${escCoreHtml(bannerCfg.text)}</span>
-            ${currentRole === 'admin' ? `<span class="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-black/30 shrink-0">${item.reconciled_with_statement ? 'Linked to Statement' : 'Unlinked'}</span>` : ''}
+            ${currentRole === 'admin'
+              ? `<span class="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-black/30 shrink-0">${item.reconciled_with_statement ? 'Linked to Statement' : 'Unlinked'}</span>`
+              : (isReadOnly ? `<span class="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-black/30 shrink-0">Read-Only</span>` : '')
+            }
           </div>
 
           <div class="bg-slate-950 rounded-xl p-3 border border-slate-800 space-y-2.5 text-xs">
             <div class="grid grid-cols-2 gap-2.5">
               <div>
                 <label class="text-slate-400 block mb-1">Vendor</label>
-                <input type="text" value="${escCoreHtml(displayVendor || '')}" placeholder="Enter Vendor" onchange="updateItemField('${safeIdJs}', 'vendor', this.value)" class="w-full bg-slate-900 border ${displayVendor ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-bold" />
+                <input type="text" ${disabledAttr} value="${escCoreHtml(displayVendor || '')}" placeholder="Enter Vendor" onchange="updateItemField('${safeIdJs}', 'vendor', this.value)" class="w-full bg-slate-900 border ${displayVendor ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-bold${readOnlyInputCls}" />
               </div>
               <div>
                 <div class="flex items-center justify-between mb-1">
                   <label class="text-slate-400">Total ($)</label>
-                  <button type="button" onclick="toggleItemRefundSign('${safeIdJs}')" class="text-[10px] font-bold px-1.5 py-0.5 rounded ${isRefund ? 'bg-sky-500/25 text-sky-300 border border-sky-400/50' : 'bg-slate-800 text-slate-400 border border-slate-700'}">
+                  <button type="button" ${disabledAttr} onclick="toggleItemRefundSign('${safeIdJs}')" class="text-[10px] font-bold px-1.5 py-0.5 rounded ${isRefund ? 'bg-sky-500/25 text-sky-300 border border-sky-400/50' : 'bg-slate-800 text-slate-400 border border-slate-700'}${readOnlyInputCls}">
                     ${isRefund ? 'Refund (−)' : 'Charge (+)'}
                   </button>
                 </div>
-                <input type="number" step="0.01" value="${displayAmount !== null && displayAmount !== undefined ? Number(displayAmount).toFixed(2) : ''}" placeholder="0.00" onchange="updateItemField('${safeIdJs}', 'amount', this.value)" class="w-full bg-slate-900 border ${displayAmount !== null && displayAmount !== undefined ? (isRefund ? 'border-sky-500 text-sky-300' : 'border-slate-700 text-emerald-400') : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold" />
+                <input type="number" step="0.01" ${disabledAttr} value="${displayAmount !== null && displayAmount !== undefined ? Number(displayAmount).toFixed(2) : ''}" placeholder="0.00" onchange="updateItemField('${safeIdJs}', 'amount', this.value)" class="w-full bg-slate-900 border ${displayAmount !== null && displayAmount !== undefined ? (isRefund ? 'border-sky-500 text-sky-300' : 'border-slate-700 text-emerald-400') : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold${readOnlyInputCls}" />
               </div>
               <div>
                 <label class="text-slate-400 block mb-1">Transaction Date</label>
-                <input type="date" value="${escCoreHtml(displayDate || '')}" onchange="updateItemField('${safeIdJs}', 'post_date', this.value)" class="w-full bg-slate-900 border ${displayDate ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono" />
+                <input type="date" ${disabledAttr} value="${escCoreHtml(displayDate || '')}" onchange="updateItemField('${safeIdJs}', 'post_date', this.value)" class="w-full bg-slate-900 border ${displayDate ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono${readOnlyInputCls}" />
               </div>
               <div>
                 <label class="text-slate-400 block mb-1">Card Last 4 ${emp ? `(${escCoreHtml(emp.full_name)})` : ''}</label>
-                <input type="text" maxlength="4" value="${escCoreHtml(displayLast4 || '')}" placeholder="1234" onchange="updateItemField('${safeIdJs}', 'last_four', this.value)" class="w-full bg-slate-900 border ${displayLast4 ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold" />
+                <input type="text" maxlength="4" ${disabledAttr} value="${escCoreHtml(displayLast4 || '')}" placeholder="1234" onchange="updateItemField('${safeIdJs}', 'last_four', this.value)" class="w-full bg-slate-900 border ${displayLast4 ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold${readOnlyInputCls}" />
               </div>
             </div>
 
@@ -1226,33 +1277,33 @@
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-800/80">
               <div>
                 <label class="text-slate-300 font-semibold block mb-1">Job Name <span class="text-red-400">*</span></label>
-                <select onchange="updateItemCoding('${safeIdJs}', 'job_id', this.value)" class="w-full bg-slate-900 border ${item.job_id || isNotListed ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2 py-2 text-xs">
+                <select ${disabledAttr} onchange="updateItemCoding('${safeIdJs}', 'job_id', this.value)" class="w-full bg-slate-900 border ${item.job_id || isNotListed ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2 py-2 text-xs${readOnlyInputCls}">
                   ${jobOptions}
                 </select>
                 ${isNotListed ? `
-                  <input type="text" id="modalCustomJobInput_${safeIdAttr}" value="${escCoreHtml(customJobText)}" placeholder="Enter Job Name..."
+                  <input type="text" ${disabledAttr} id="modalCustomJobInput_${safeIdAttr}" value="${escCoreHtml(customJobText)}" placeholder="Enter Job Name..."
                     oninput="updateModalCustomCoding('${safeIdJs}', 'job_id', this, false)"
                     onchange="updateModalCustomCoding('${safeIdJs}', 'job_id', this, true)"
-                    class="mt-1.5 w-full bg-slate-900 border ${customJobText ? 'border-emerald-500/60 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-2 text-xs font-semibold focus:outline-none focus:border-emerald-400" />
+                    class="mt-1.5 w-full bg-slate-900 border ${customJobText ? 'border-emerald-500/60 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-2 text-xs font-semibold focus:outline-none focus:border-emerald-400${readOnlyInputCls}" />
                 ` : ''}
               </div>
               <div>
                 <label class="text-slate-300 font-semibold block mb-1">Cost Code <span class="text-red-400">*</span></label>
                 ${isNotListed ? `
-                  <input type="text" id="modalCustomCcInput_${safeIdAttr}" value="${escCoreHtml(customCcText)}" placeholder="Enter Cost Code..."
+                  <input type="text" ${disabledAttr} id="modalCustomCcInput_${safeIdAttr}" value="${escCoreHtml(customCcText)}" placeholder="Enter Cost Code..."
                     oninput="updateModalCustomCoding('${safeIdJs}', 'cost_code_id', this, false)"
                     onchange="updateModalCustomCoding('${safeIdJs}', 'cost_code_id', this, true)"
-                    class="w-full bg-slate-900 border ${customCcText ? 'border-emerald-500/60 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-2 text-xs font-semibold focus:outline-none focus:border-emerald-400" />
+                    class="w-full bg-slate-900 border ${customCcText ? 'border-emerald-500/60 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-2 text-xs font-semibold focus:outline-none focus:border-emerald-400${readOnlyInputCls}" />
                 ` : `
-                  <select onchange="updateItemCoding('${safeIdJs}', 'cost_code_id', this.value)" class="w-full bg-slate-900 border ${item.cost_code_id ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2 py-2 text-xs">
+                  <select ${disabledAttr} onchange="updateItemCoding('${safeIdJs}', 'cost_code_id', this.value)" class="w-full bg-slate-900 border ${item.cost_code_id ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2 py-2 text-xs${readOnlyInputCls}">
                     ${ccOptions}
                   </select>
                 `}
                 ${showEquipSubInput ? `
-                  <input type="text" id="modalEquipNumInput_${safeIdAttr}" value="${escCoreHtml(item.equipment_number || '')}" placeholder="${escCoreHtml(equipPlaceholder)}"
+                  <input type="text" ${disabledAttr} id="modalEquipNumInput_${safeIdAttr}" value="${escCoreHtml(item.equipment_number || '')}" placeholder="${escCoreHtml(equipPlaceholder)}"
                     oninput="updateItemEquipmentNumber('${safeIdJs}', this, false)"
                     onchange="updateItemEquipmentNumber('${safeIdJs}', this, true)"
-                    class="mt-1.5 w-full bg-slate-900 border border-sky-500/50 rounded-lg px-2.5 py-2 text-xs text-white placeholder-slate-400 font-semibold focus:outline-none focus:border-sky-400" />
+                    class="mt-1.5 w-full bg-slate-900 border border-sky-500/50 rounded-lg px-2.5 py-2 text-xs text-white placeholder-slate-400 font-semibold focus:outline-none focus:border-sky-400${readOnlyInputCls}" />
                 ` : ''}
               </div>
             </div>
@@ -1290,28 +1341,30 @@
             </div>
           ` : ''}
 
-          <div class="pt-2 border-t border-slate-800 space-y-2">
-            <div id="deleteConfirmBox_${safeIdAttr}" class="hidden p-3 rounded-xl bg-red-950 border border-red-500 space-y-2">
-              <p id="deleteConfirmText_${safeIdAttr}" class="text-xs font-bold text-red-200">Are you sure you want to delete this item?</p>
-              <div class="flex gap-2">
-                <button id="deleteConfirmYesBtn_${safeIdAttr}" class="flex-1 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white font-bold text-xs">Yes, Confirm Delete</button>
-                <button onclick="cancelDeleteConfirmation('${safeIdJs}')" class="flex-1 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs">Cancel</button>
+          ${!isReadOnly ? `
+            <div class="pt-2 border-t border-slate-800 space-y-2">
+              <div id="deleteConfirmBox_${safeIdAttr}" class="hidden p-3 rounded-xl bg-red-950 border border-red-500 space-y-2">
+                <p id="deleteConfirmText_${safeIdAttr}" class="text-xs font-bold text-red-200">Are you sure you want to delete this item?</p>
+                <div class="flex gap-2">
+                  <button id="deleteConfirmYesBtn_${safeIdAttr}" class="flex-1 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white font-bold text-xs">Yes, Confirm Delete</button>
+                  <button onclick="cancelDeleteConfirmation('${safeIdJs}')" class="flex-1 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs">Cancel</button>
+                </div>
+              </div>
+
+              <div class="flex flex-wrap gap-2">
+                ${item.receipt_image ? `
+                  <button onclick="promptDeleteConfirmation('${safeIdJs}', 'photo')" class="flex-1 py-2.5 px-3 rounded-xl bg-red-950/70 hover:bg-red-900/80 text-red-200 border border-red-500/40 font-bold text-xs transition">
+                    Delete Receipt Photo
+                  </button>
+                ` : ''}
+                ${currentRole === 'admin' ? `
+                  <button onclick="promptDeleteConfirmation('${safeIdJs}', 'entire')" class="flex-1 py-2.5 px-3 rounded-xl bg-red-900/40 hover:bg-red-900/70 text-red-300 border border-red-500/30 font-bold text-xs transition">
+                    Delete Entire Record
+                  </button>
+                ` : ''}
               </div>
             </div>
-
-            <div class="flex flex-wrap gap-2">
-              ${item.receipt_image ? `
-                <button onclick="promptDeleteConfirmation('${safeIdJs}', 'photo')" class="flex-1 py-2.5 px-3 rounded-xl bg-red-950/70 hover:bg-red-900/80 text-red-200 border border-red-500/40 font-bold text-xs transition">
-                  Delete Receipt Photo
-                </button>
-              ` : ''}
-              ${currentRole === 'admin' ? `
-                <button onclick="promptDeleteConfirmation('${safeIdJs}', 'entire')" class="flex-1 py-2.5 px-3 rounded-xl bg-red-900/40 hover:bg-red-900/70 text-red-300 border border-red-500/30 font-bold text-xs transition">
-                  Delete Entire Record
-                </button>
-              ` : ''}
-            </div>
-          </div>
+          ` : ''}
         </div>
       `;
       document.getElementById('appModal').classList.remove('hidden');
@@ -1334,7 +1387,7 @@
 
     function toggleItemRefundSign(itemId) {
       const item = state.statementLines.find(x => x.id === itemId);
-      if (!item) return;
+      if (!item || isReceiptItemReadOnly(item)) return;
       const resolved = getResolvedDisplayFields(item);
       if (resolved.amount === null || resolved.amount === undefined) return;
       const flipped = -Number(resolved.amount);
@@ -1348,7 +1401,7 @@
 
     function updateItemField(itemId, fieldKey, rawValue) {
       const item = state.statementLines.find(x => x.id === itemId);
-      if (!item) return;
+      if (!item || isReceiptItemReadOnly(item)) return;
       const val = String(rawValue || '').trim();
 
       if (fieldKey === 'amount') {
@@ -1381,7 +1434,7 @@
 
     function updateItemCoding(itemId, key, val) {
       const item = state.statementLines.find(x => x.id === itemId);
-      if (!item) return;
+      if (!item || isReceiptItemReadOnly(item)) return;
 
       if (key === 'job_id' && val === window.NOT_LISTED_JOB_ID) {
         modalNotListedItems.add(itemId);
@@ -1428,7 +1481,7 @@
 
     function updateItemEquipmentNumber(itemId, inputEl, isCommit = true) {
       const item = state.statementLines.find(x => x.id === itemId);
-      if (!item) return;
+      if (!item || isReceiptItemReadOnly(item)) return;
       const clean = String(inputEl?.value || '').trim();
       item.equipment_number = clean || null;
 
@@ -1443,7 +1496,7 @@
 
     function updateModalCustomCoding(itemId, key, inputEl, isCommit = true) {
       const item = state.statementLines.find(x => x.id === itemId);
-      if (!item) return;
+      if (!item || isReceiptItemReadOnly(item)) return;
       modalNotListedItems.add(itemId);
       const clean = String(inputEl?.value || '').trim();
       item[key] = window.makeCustomEntryId(clean);
@@ -1563,6 +1616,15 @@
     }
 
     function promptDeleteConfirmation(itemId, mode) {
+      const item = state.statementLines.find(x => x.id === itemId);
+      if (!item || isReceiptItemReadOnly(item)) {
+        showSimpleToast('This receipt is read-only and cannot be deleted.', true);
+        return;
+      }
+      if (mode === 'entire' && currentRole !== 'admin') {
+        showSimpleToast('Only Administrators can delete entire records.', true);
+        return;
+      }
       const box = document.getElementById(`deleteConfirmBox_${itemId}`);
       const txt = document.getElementById(`deleteConfirmText_${itemId}`);
       const yesBtn = document.getElementById(`deleteConfirmYesBtn_${itemId}`);
@@ -1583,6 +1645,10 @@
     async function executeConfirmedDelete(itemId, mode) {
       const item = state.statementLines.find(x => x.id === itemId);
       if (!item) return;
+      if (isReceiptItemReadOnly(item) || (mode === 'entire' && currentRole !== 'admin')) {
+        showSimpleToast('This receipt is read-only and cannot be deleted.', true);
+        return;
+      }
 
       const oldImgUrl = item.receipt_image;
       const touched = [];
@@ -1941,7 +2007,10 @@
     function renderCrewView() {
       const maps = buildReceiptsLookupMaps();
       const emp = activeCrewEmployeeId ? (maps.empById.get(activeCrewEmployeeId) || null) : null;
-      const card = emp ? state.cards.find(c => c.assigned_employee_id === emp.id) : null;
+      const empCards = emp ? getEmployeeAssignedCards(emp.id) : [];
+      const empCardIds = new Set(empCards.map(c => String(c.id)));
+      const empCardLast4s = new Set(empCards.map(c => String(c.last_four || '').trim()).filter(Boolean));
+      const hasAssignedCards = empCards.length > 0;
 
       if (emp?.id !== lastCrewViewEmpId) {
         lastCrewViewEmpId = emp?.id || null;
@@ -1953,34 +2022,38 @@
       const nameEl = document.getElementById('crewHeaderName');
       const cardEl = document.getElementById('crewHeaderCard');
       if (nameEl) nameEl.textContent = emp ? emp.full_name : 'No Employee Selected';
-      if (cardEl) cardEl.textContent = card ? `•••• ${card.last_four}` : 'No Card';
+      if (cardEl) {
+        cardEl.textContent = hasAssignedCards
+          ? empCards.map(c => `•••• ${c.last_four}`).join(' • ')
+          : 'No Card';
+      }
 
       const myMissing = [];
       const myUploaded = [];
       for (const s of state.statementLines) {
+        const sLast4 = String(s.last_four || '').trim();
+        const sOcrLast4 = String(s.ocr_last_four || '').trim();
+        const matchesAnyCard = Boolean(
+          hasAssignedCards && (
+            (s.card_id && empCardIds.has(String(s.card_id))) ||
+            (sLast4 && empCardLast4s.has(sLast4)) ||
+            (sOcrLast4 && empCardLast4s.has(sOcrLast4))
+          )
+        );
         if (!s.receipt_image) {
-          const isCardMatch = Boolean(
-            card &&
-            ((s.card_id && String(s.card_id) === String(card.id)) ||
-              (s.last_four && s.last_four === card.last_four))
-          );
           if (
-            isCardMatch &&
+            matchesAnyCard &&
             s.is_statement_row &&
             s.reconciled_with_statement !== true &&
             s.discrepancy_dismissed !== true
           ) {
             myMissing.push(s);
           }
-        } else if (card) {
-          const matchesCard = Boolean(
-            (s.card_id && String(s.card_id) === String(card.id)) ||
-            (s.last_four && s.last_four === card.last_four)
-          );
+        } else if (hasAssignedCards) {
           const matchesUploader = Boolean(
-            emp && !s.last_four && s.employee_id && String(s.employee_id) === String(emp.id)
+            emp && !sLast4 && s.employee_id && String(s.employee_id) === String(emp.id)
           );
-          if (matchesCard || matchesUploader) myUploaded.push(s);
+          if (matchesAnyCard || matchesUploader) myUploaded.push(s);
         } else if (emp && s.employee_id && String(s.employee_id) === String(emp.id)) {
           myUploaded.push(s);
         }
@@ -2140,7 +2213,7 @@
             </div>
           </div>
         `;
-      }).join('') || `<p class="text-xs text-slate-500 py-2">${card ? 'No receipts uploaded yet.' : 'No company card assigned to this profile.'}</p>`;
+      }).join('') || `<p class="text-xs text-slate-500 py-2">${hasAssignedCards ? 'No receipts uploaded yet.' : 'No company card assigned to this profile.'}</p>`;
     }
 
     function renderAdminReconcileRowHtml(line, stage, maps) {

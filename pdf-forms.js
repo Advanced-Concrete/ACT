@@ -24,11 +24,15 @@ let builderZoom = 1.0;
 let draggingFieldId = null;
 let justFinishedPinDrag = false;
 
-// Persistent Local Drafts state (IndexedDB-backed with automatic localStorage migration)
+// Persistent Local Drafts & Offline Template PDFs (IndexedDB-backed)
 const DRAFTS_IDB_NAME = 'ACT_FormDrafts_v1';
+const DRAFTS_IDB_VERSION = 2;
 const DRAFTS_IDB_STORE = 'drafts';
+const TEMPLATE_PDFS_IDB_STORE = 'template_pdfs';
 const LEGACY_DRAFTS_LS_KEY = 'act_field_form_drafts_v1';
 const MAX_LOCAL_DRAFTS = 40;
+let _draftsDb = null;
+let _draftsDbOpening = null;
 
 let formDraftsCache = [];
 let formDraftsReadyPromise = null;
@@ -291,7 +295,7 @@ function escapeFormHtml(str) {
 }
 
 // =========================================================================
-// INDEXEDDB LOCAL DRAFTS ENGINE (WITH LEGACY LOCALSTORAGE MIGRATION)
+// INDEXEDDB LOCAL DRAFTS & OFFLINE TEMPLATE PDF CACHE (SINGLE CACHED HANDLE)
 // =========================================================================
 function requestDraftPersistentStorage() {
   try {
@@ -302,21 +306,191 @@ function requestDraftPersistentStorage() {
 }
 
 function openDraftsIdb() {
-  return new Promise((resolve, reject) => {
+  if (_draftsDb) return Promise.resolve(_draftsDb);
+  if (_draftsDbOpening) return _draftsDbOpening;
+  _draftsDbOpening = new Promise((resolve, reject) => {
     if (typeof indexedDB === 'undefined') {
+      _draftsDbOpening = null;
       reject(new Error('IndexedDB unavailable'));
       return;
     }
-    const req = indexedDB.open(DRAFTS_IDB_NAME, 1);
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      _draftsDbOpening = null;
+      reject(new Error('IndexedDB open timed out'));
+    }, 6000);
+
+    const req = indexedDB.open(DRAFTS_IDB_NAME, DRAFTS_IDB_VERSION);
     req.onupgradeneeded = (e) => {
       const db = e.target.result;
       if (!db.objectStoreNames.contains(DRAFTS_IDB_STORE)) {
         db.createObjectStore(DRAFTS_IDB_STORE, { keyPath: 'id' });
       }
+      if (!db.objectStoreNames.contains(TEMPLATE_PDFS_IDB_STORE)) {
+        db.createObjectStore(TEMPLATE_PDFS_IDB_STORE, { keyPath: 'id' });
+      }
     };
-    req.onsuccess = (e) => resolve(e.target.result);
-    req.onerror = (e) => reject(e.target.error);
+    req.onblocked = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      _draftsDbOpening = null;
+      reject(new Error('Form drafts database blocked by another tab'));
+    };
+    req.onsuccess = (e) => {
+      const db = e.target.result;
+      if (settled) {
+        try { db.close(); } catch {}
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      _draftsDb = db;
+      _draftsDbOpening = null;
+      db.onversionchange = () => {
+        try { db.close(); } catch {}
+        if (_draftsDb === db) _draftsDb = null;
+      };
+      db.onclose = () => {
+        if (_draftsDb === db) _draftsDb = null;
+      };
+      resolve(db);
+    };
+    req.onerror = (e) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      _draftsDbOpening = null;
+      reject(e.target.error || new Error('IndexedDB open failed'));
+    };
   });
+  return _draftsDbOpening;
+}
+
+async function idbGetCachedTemplatePdf(templateId) {
+  if (!templateId) return null;
+  try {
+    const db = await openDraftsIdb();
+    if (!db.objectStoreNames.contains(TEMPLATE_PDFS_IDB_STORE)) return null;
+    return await new Promise((resolve) => {
+      const tx = db.transaction(TEMPLATE_PDFS_IDB_STORE, 'readonly');
+      const req = tx.objectStore(TEMPLATE_PDFS_IDB_STORE).get(String(templateId));
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+      tx.onabort = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function idbPutCachedTemplatePdf(tpl, arrayBuffer) {
+  if (!tpl || !tpl.id || !arrayBuffer || !(arrayBuffer.byteLength > 0)) return false;
+  try {
+    const db = await openDraftsIdb();
+    if (!db.objectStoreNames.contains(TEMPLATE_PDFS_IDB_STORE)) return false;
+    const copy = arrayBuffer.slice(0);
+    return await new Promise((resolve) => {
+      const tx = db.transaction(TEMPLATE_PDFS_IDB_STORE, 'readwrite');
+      tx.objectStore(TEMPLATE_PDFS_IDB_STORE).put({
+        id: String(tpl.id),
+        pdfUrl: String(tpl.pdf_url || ''),
+        createdAt: String(tpl.created_at || ''),
+        cachedAt: Date.now(),
+        bytes: copy
+      });
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+      tx.onabort = () => resolve(false);
+    });
+  } catch {
+    return false;
+  }
+}
+
+async function idbDeleteCachedTemplatePdf(templateId) {
+  if (!templateId) return;
+  try {
+    const db = await openDraftsIdb();
+    if (!db.objectStoreNames.contains(TEMPLATE_PDFS_IDB_STORE)) return;
+    await new Promise((resolve) => {
+      const tx = db.transaction(TEMPLATE_PDFS_IDB_STORE, 'readwrite');
+      tx.objectStore(TEMPLATE_PDFS_IDB_STORE).delete(String(templateId));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    });
+  } catch {}
+}
+
+async function fetchAndCacheTemplatePdfBytes(tpl, { allowStaleOffline = true } = {}) {
+  if (!tpl || !tpl.id) throw new Error('Form template metadata missing.');
+
+  const cached = await idbGetCachedTemplatePdf(tpl.id);
+  const cachedValid = Boolean(cached && cached.bytes && cached.bytes.byteLength > 0);
+  const cacheIsFresh =
+    cachedValid &&
+    String(cached.pdfUrl || '') === String(tpl.pdf_url || '') &&
+    String(cached.createdAt || '') === String(tpl.created_at || '');
+
+  if (cacheIsFresh) {
+    return cached.bytes.slice(0);
+  }
+
+  const onlineNow = typeof isOnline !== 'undefined' ? Boolean(isOnline) && navigator.onLine !== false : navigator.onLine !== false;
+  if (!onlineNow) {
+    if (allowStaleOffline && cachedValid) {
+      return cached.bytes.slice(0);
+    }
+    throw new Error('This blank form PDF is not cached offline yet. Open Field Forms once while online so it can be stored on this device.');
+  }
+
+  try {
+    const resolvedUrl = typeof window.actResolvePrivateStorageUrl === 'function'
+      ? await window.actResolvePrivateStorageUrl(tpl.pdf_url)
+      : tpl.pdf_url;
+    const fetchFn = typeof window.fetchWithTimeout === 'function' ? window.fetchWithTimeout : fetch;
+    const resp = await fetchFn(resolvedUrl, {}, 45000);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status} ${resp.statusText || ''}`.trim());
+    const bytes = await resp.arrayBuffer();
+    if (!bytes || bytes.byteLength === 0) throw new Error('Empty template PDF received.');
+    await idbPutCachedTemplatePdf(tpl, bytes);
+    return bytes;
+  } catch (err) {
+    if (allowStaleOffline && cachedValid) {
+      return cached.bytes.slice(0);
+    }
+    throw err;
+  }
+}
+
+let _templateWarmInFlight = false;
+async function warmOfflineTemplatePdfCache(templates) {
+  if (_templateWarmInFlight || !Array.isArray(templates) || !templates.length) return;
+  const onlineNow = typeof isOnline !== 'undefined' ? Boolean(isOnline) && navigator.onLine !== false : navigator.onLine !== false;
+  if (!onlineNow) return;
+  _templateWarmInFlight = true;
+  try {
+    const targets = templates.slice(0, 15);
+    for (const tpl of targets) {
+      if (!tpl || !tpl.id || !tpl.pdf_url) continue;
+      const cached = await idbGetCachedTemplatePdf(tpl.id);
+      const isFresh = Boolean(
+        cached &&
+        cached.bytes &&
+        cached.bytes.byteLength > 0 &&
+        String(cached.pdfUrl || '') === String(tpl.pdf_url || '') &&
+        String(cached.createdAt || '') === String(tpl.created_at || '')
+      );
+      if (!isFresh) {
+        await fetchAndCacheTemplatePdfBytes(tpl, { allowStaleOffline: false }).catch(() => {});
+      }
+    }
+  } finally {
+    _templateWarmInFlight = false;
+  }
 }
 
 async function idbGetAllDrafts() {
@@ -629,9 +803,7 @@ function restoreDraftIntoFiller(draft) {
       }
     });
   } finally {
-    setTimeout(() => {
-      draftState.isRestoring = false;
-    }, 80);
+    draftState.isRestoring = false;
   }
 }
 
@@ -1050,6 +1222,7 @@ async function loadFormTemplatesFromSupabase() {
       if (!tplRes.error && tplRes.data) {
         formTemplates = tplRes.data;
         try { localStorage.setItem('fieldops_form_templates', JSON.stringify(formTemplates)); } catch (e) {}
+        warmOfflineTemplatePdfCache(formTemplates).catch(() => {});
       }
       if (!subRes.error && Array.isArray(subRes.data)) {
         formSubmissions = subRes.data;
@@ -1160,7 +1333,7 @@ function renderAvailableFormsList() {
           <div class="text-[11px] text-slate-400 truncate">${escapeFormHtml(s.submitted_by || 'Crew')} • ${dateStr} ${s.job_name ? `• ${escapeFormHtml(s.job_name)}` : ''}</div>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
-          ${isQueued && typeof isOnline !== 'undefined' && isOnline ? `<button type="button" onclick="window.flushOfflineFormQueue && window.flushOfflineFormQueue(true)" class="px-2 py-1.5 rounded-lg bg-amber-600/30 hover:bg-amber-600/50 text-amber-200 border border-amber-500/40 font-bold text-[11px]">Retry</button>` : ''}
+          ${isQueued && typeof isOnline !== 'undefined' && isOnline ? `<button type="button" onclick="window.flushOfflineFormQueue && window.flushOfflineFormQueue(true, { manualRetry: true })" class="px-2 py-1.5 rounded-lg bg-amber-600/30 hover:bg-amber-600/50 text-amber-200 border border-amber-500/40 font-bold text-[11px]">Retry</button>` : ''}
           ${s.filled_pdf_url ? `<button type="button" onclick="openPrivateFormPdf(event, '${safeJsArg(s.filled_pdf_url)}')" class="px-2.5 py-1.5 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-bold text-[11px]">View PDF</button>` : ''}
           <button onclick="promptDeleteFormItem('submission', '${sidJs}')" title="Delete Completed Form" class="px-2.5 py-1.5 rounded-lg bg-red-950/60 hover:bg-red-900 text-red-300 border border-red-500/30 font-bold text-[11px]">
             ✕
@@ -1217,6 +1390,7 @@ async function executeDeleteFormItem(mode, id) {
     const target = formTemplates.find(t => t.id === id);
     formTemplates = formTemplates.filter(t => t.id !== id);
     try { localStorage.setItem('fieldops_form_templates', JSON.stringify(formTemplates)); } catch (e) {}
+    idbDeleteCachedTemplatePdf(id).catch(() => {});
 
     if (supabaseClient && isOnline) {
       try {
@@ -1416,14 +1590,7 @@ async function openEditFormTemplate(templateId) {
   showSimpleToast('Loading PDF for Pin Editing...', false);
 
   try {
-    const resolvedTplUrl = typeof window.actResolvePrivateStorageUrl === 'function'
-      ? await window.actResolvePrivateStorageUrl(tpl.pdf_url)
-      : tpl.pdf_url;
-    const fetchTpl = typeof window.fetchWithTimeout === 'function' ? window.fetchWithTimeout : fetch;
-    builderPdfBytes = await fetchTpl(resolvedTplUrl, {}, 45000).then(r => {
-      if (!r.ok) throw new Error(`HTTP ${r.status} ${r.statusText || ''}`.trim());
-      return r.arrayBuffer();
-    });
+    builderPdfBytes = await fetchAndCacheTemplatePdfBytes(tpl, { allowStaleOffline: true });
     if (window.pdfjsLib) {
       if (builderPdfDoc) {
         try { await builderPdfDoc.destroy?.(); } catch {}
@@ -1442,6 +1609,31 @@ async function handleAdminTemplatePdfUpload(event) {
   const file = event.target.files?.[0];
   if (!file) return;
 
+  const rawBytes = await file.arrayBuffer();
+
+  // Reject encrypted or password-protected PDFs before mapping/publishing
+  if (window.PDFLib && window.PDFLib.PDFDocument) {
+    try {
+      const checkDoc = await window.PDFLib.PDFDocument.load(rawBytes.slice(0));
+      if (checkDoc && checkDoc.isEncrypted) {
+        throw new Error('PDF is encrypted');
+      }
+    } catch (encErr) {
+      const msg = String(encErr?.message || '');
+      if (/encrypt|password/i.test(msg)) {
+        event.target.value = '';
+        showSimpleToast(
+          'This PDF is password-protected or encrypted. Export an unlocked PDF copy before uploading as a template.',
+          true
+        );
+        return;
+      }
+      event.target.value = '';
+      showSimpleToast(`Invalid or unreadable PDF file: ${msg || 'Could not parse PDF'}`, true);
+      return;
+    }
+  }
+
   editingTemplateId = null;
   const saveBtn = document.getElementById('btnSaveFormTemplate');
   if (saveBtn) saveBtn.textContent = '💾 Save & Publish PDF Template';
@@ -1451,7 +1643,7 @@ async function handleAdminTemplatePdfUpload(event) {
     titleInp.value = file.name.replace(/\.pdf$/i, '');
   }
 
-  builderPdfBytes = await file.arrayBuffer();
+  builderPdfBytes = rawBytes;
   builderPdfDataUrl = await new Promise(res => {
     const r = new FileReader();
     r.onload = e => res(e.target.result);
@@ -1923,6 +2115,9 @@ async function saveAdminPdfTemplate() {
     formTemplates.unshift(updatedTemplate);
   }
   try { localStorage.setItem('fieldops_form_templates', JSON.stringify(formTemplates)); } catch (e) {}
+  if (builderPdfBytes && builderPdfBytes.byteLength > 0) {
+    idbPutCachedTemplatePdf(updatedTemplate, builderPdfBytes).catch(() => {});
+  }
 
   if (supabaseClient && isOnline) {
     try {
@@ -1954,6 +2149,7 @@ function openFormFiller(templateId) {
   if (!tpl) return;
   activeFillerTemplate = tpl;
   cleanupSignaturePads();
+  fetchAndCacheTemplatePdfBytes(tpl, { allowStaleOffline: true }).catch(() => {});
 
   const resumeId = draftState.pendingResumeDraftId;
   draftState.pendingResumeDraftId = null;
@@ -2070,16 +2266,20 @@ function openFormFiller(templateId) {
 function initSignaturePad(fieldId) {
   const canvas = document.getElementById(`sigCanvas_${fieldId}`);
   if (!canvas) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(500 * dpr);
+  canvas.height = Math.round(150 * dpr);
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
   ctx.strokeStyle = '#0f172a';
-  ctx.lineWidth = 2.6;
+  ctx.lineWidth = 2.6 * dpr;
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
   let drawing = false;
   let hasInk = false;
   let startPt = null;
+  let lastPt = null;
   let loadSerial = 0;
 
   const getPos = e => {
@@ -2100,23 +2300,27 @@ function initSignaturePad(fieldId) {
     drawing = true;
     const p = getPos(e);
     startPt = p;
-    ctx.beginPath();
-    ctx.moveTo(p.x, p.y);
+    lastPt = p;
   };
   const move = e => {
     if (!drawing) return;
     e.preventDefault();
     const p = getPos(e);
-    if (startPt && Math.hypot(p.x - startPt.x, p.y - startPt.y) >= 2) {
+    if (startPt && Math.hypot(p.x - startPt.x, p.y - startPt.y) >= 2 * dpr) {
       hasInk = true;
     }
+    const prev = lastPt || p;
+    ctx.beginPath();
+    ctx.moveTo(prev.x, prev.y);
     ctx.lineTo(p.x, p.y);
     ctx.stroke();
+    lastPt = p;
   };
   const end = () => {
     if (!drawing) return;
     drawing = false;
     startPt = null;
+    lastPt = null;
     if (hasInk) scheduleFormDraftAutosave();
   };
 
@@ -2168,6 +2372,46 @@ function initSignaturePad(fieldId) {
 function clearSignaturePad(fieldId) {
   if (signaturePads[fieldId]) signaturePads[fieldId].clear();
 }
+
+/**
+ * Maps visual normalized coordinates (normX 0..1 left->right, normY 0..1 top->bottom)
+ * plus optional visual point offsets (offsetVisX right+, offsetVisY up+) into
+ * unrotated PDF user-space coordinates respecting CropBox origin and /Rotate (0/90/180/270).
+ */
+function mapVisualPointToPdf(page, normX, normY, offsetVisX = 0, offsetVisY = 0) {
+  const box = (typeof page.getCropBox === 'function' ? page.getCropBox() : null) ||
+    (typeof page.getMediaBox === 'function' ? page.getMediaBox() : null) ||
+    page.getSize();
+  const bx = Number(box?.x) || 0;
+  const by = Number(box?.y) || 0;
+  const bw = Number(box?.width) || Number(page.getSize?.().width) || 612;
+  const bh = Number(box?.height) || Number(page.getSize?.().height) || 792;
+  const rawRot = typeof page.getRotation === 'function' ? (Number(page.getRotation()?.angle) || 0) : 0;
+  const rot = ((Math.round(rawRot) % 360) + 360) % 360;
+
+  const isSwapped = rot === 90 || rot === 270;
+  const visW = isSwapped ? bh : bw;
+  const visH = isSwapped ? bw : bh;
+
+  const vx = (Number(normX) || 0) * visW + (Number(offsetVisX) || 0);
+  const vy = (1 - (Number(normY) || 0)) * visH + (Number(offsetVisY) || 0);
+
+  let x = bx + vx;
+  let y = by + vy;
+  if (rot === 90) {
+    x = bx + bw - vy;
+    y = by + vx;
+  } else if (rot === 180) {
+    x = bx + bw - vx;
+    y = by + bh - vy;
+  } else if (rot === 270) {
+    x = bx + vy;
+    y = by + bh - vx;
+  }
+
+  return { x, y, rot, visW, visH, vx, vy };
+}
+if (typeof window !== 'undefined') window.mapVisualPointToPdf = mapVisualPointToPdf;
 
 async function generateAndSendFilledPdf(mode) {
   if (!activeFillerTemplate || !window.PDFLib) return;
@@ -2231,61 +2475,67 @@ async function generateAndSendFilledPdf(mode) {
   };
 
   try {
-    const resolvedFillerUrl = typeof window.actResolvePrivateStorageUrl === 'function'
-      ? await window.actResolvePrivateStorageUrl(activeFillerTemplate.pdf_url)
-      : activeFillerTemplate.pdf_url;
-    const fetchFiller = typeof window.fetchWithTimeout === 'function' ? window.fetchWithTimeout : fetch;
-    const existingPdfBytes = await fetchFiller(resolvedFillerUrl, {}, 45000).then(r => {
-      if (!r.ok) throw new Error(`HTTP ${r.status} ${r.statusText || ''}`.trim());
-      return r.arrayBuffer();
-    });
+    const existingPdfBytes = await fetchAndCacheTemplatePdfBytes(activeFillerTemplate, { allowStaleOffline: true });
     const pdfDoc = await window.PDFLib.PDFDocument.load(existingPdfBytes, { ignoreEncryption: true });
+    // Flatten any pre-existing AcroForm widgets cleanly so stamped content never sits underneath form overlays
+    try { pdfDoc.getForm().flatten(); } catch (_) {}
     const font = await pdfDoc.embedFont(window.PDFLib.StandardFonts.HelveticaBold);
     const pages = pdfDoc.getPages();
+    const toDegrees = typeof window.PDFLib.degrees === 'function' ? window.PDFLib.degrees : null;
 
     for (const f of fields) {
       const pageIdx = Math.max(0, Math.min((f.page || 1) - 1, pages.length - 1));
       const page = pages[pageIdx];
-      const { width, height } = page.getSize();
-
-      const pdfX = (f.x / 1000) * width;
-      const pdfY = height - ((f.y / 1000) * height);
+      const normX = (Number(f.x) || 0) / 1000;
+      const normY = (Number(f.y) || 0) / 1000;
+      const basePos = mapVisualPointToPdf(page, normX, normY, 0, 0);
+      const rotOpt = basePos.rot && toDegrees ? { rotate: toDegrees(basePos.rot) } : {};
 
       if (f.type === 'signature') {
         const pad = signaturePads[f.id];
         if (pad && pad.hasInk()) {
           const pngDataUrl = pad.canvas.toDataURL('image/png');
           const pngImage = await pdfDoc.embedPng(pngDataUrl);
+          // Match Builder preview box (width:18%, height:4.2%, translateY(-70%): 70% above line, 30% below)
+          const sigW = Math.max(95, Math.min(160, basePos.visW * 0.18));
+          const sigH = Math.max(26, Math.min(44, basePos.visH * 0.042));
+          const offsetY = -sigH * 0.30;
+          const clampedOffsetY = basePos.vy + offsetY < 8 ? (8 - basePos.vy) : offsetY;
+          const sigPos = mapVisualPointToPdf(page, normX, normY, 0, clampedOffsetY);
           page.drawImage(pngImage, {
-            x: pdfX,
-            y: Math.max(10, pdfY - 22),
-            width: 115,
-            height: 32
+            x: sigPos.x,
+            y: sigPos.y,
+            width: sigW,
+            height: sigH,
+            ...rotOpt
           });
         }
       } else if (f.type === 'checkbox') {
         const el = document.getElementById(`fill_${f.id}`);
         if (el && el.checked) {
-          page.drawText('X', { x: pdfX, y: pdfY - 2, size: 11, font });
+          const chkPos = mapVisualPointToPdf(page, normX, normY, 0, -2);
+          page.drawText('X', { x: chkPos.x, y: chkPos.y, size: 11, font, ...rotOpt });
         }
       } else if (f.type === 'textarea') {
         const el = document.getElementById(`fill_${f.id}`);
         const textVal = el ? el.value.trim() : '';
         if (textVal) {
           const m = getTextareaMetrics(f);
-          const boxWidthPts = Math.min((m.w / 1000) * width, Math.max(40, width - pdfX - 18));
-          const lineStepPts = (m.lineGap / 1000) * height;
+          const boxWidthPts = Math.min((m.w / 1000) * basePos.visW, Math.max(40, basePos.visW - basePos.vx - 18));
+          const lineStepPts = (m.lineGap / 1000) * basePos.visH;
           const fitted = autoFitWrappedLines(textVal, font, m.fontSize, boxWidthPts, m.maxLines);
 
           fitted.lines.forEach((lineText, idx) => {
             if (!lineText) return;
-            const lineY = pdfY + 1.5 - (idx * lineStepPts);
-            if (lineY < 10) return;
+            const offsetY = 1.5 - (idx * lineStepPts);
+            if (basePos.vy + offsetY < 10) return;
+            const linePos = mapVisualPointToPdf(page, normX, normY, 0, offsetY);
             page.drawText(lineText, {
-              x: pdfX,
-              y: lineY,
+              x: linePos.x,
+              y: linePos.y,
               size: fitted.fontSize,
-              font
+              font,
+              ...rotOpt
             });
           });
         }
@@ -2295,19 +2545,21 @@ async function generateAndSendFilledPdf(mode) {
           : (document.getElementById(`fill_${f.id}`)?.value.trim() || '');
         const textVal = sanitizeForPdfWinAnsi(rawVal).replace(/\n+/g, ' ');
         if (textVal) {
-          const rightPad = pdfX < width * 0.7 ? 42 : 18;
-          const maxW = Math.max(40, width - pdfX - rightPad);
+          const rightPad = basePos.vx < basePos.visW * 0.7 ? 42 : 18;
+          const maxW = Math.max(40, basePos.visW - basePos.vx - rightPad);
           let size = Number(f.fontSize) > 0 ? Number(f.fontSize) : 9.5;
           while (size > 7.0 && font.widthOfTextAtSize(textVal, size) > maxW) {
             size = +(size - 0.5).toFixed(1);
           }
+          const txtPos = mapVisualPointToPdf(page, normX, normY, 0, 1.5);
           page.drawText(textVal, {
-            x: pdfX,
-            y: pdfY + 1.5,
+            x: txtPos.x,
+            y: txtPos.y,
             size,
             font,
             maxWidth: maxW,
-            lineHeight: size + 2.5
+            lineHeight: size + 2.5,
+            ...rotOpt
           });
         }
       }
@@ -2565,25 +2817,29 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
         draftState.pendingResumeDraftId = null;
         draftState.initialSnapshotJson = '';
       }
-      if (typeof indexedDB !== 'undefined') {
-        const req = indexedDB.open(DRAFTS_IDB_NAME, 1);
-        req.onupgradeneeded = (e) => {
-          const db = e.target.result;
-          if (!db.objectStoreNames.contains(DRAFTS_IDB_STORE)) {
-            db.createObjectStore(DRAFTS_IDB_STORE, { keyPath: 'id' });
-          }
-        };
-        req.onsuccess = () => {
+      openDraftsIdb()
+        .then((db) => {
           try {
-            const db = req.result;
             if (db.objectStoreNames.contains(DRAFTS_IDB_STORE)) {
               const tx = db.transaction(DRAFTS_IDB_STORE, 'readwrite');
               tx.objectStore(DRAFTS_IDB_STORE).clear();
+              tx.oncomplete = () => {
+                try { db.close(); } catch {}
+                if (_draftsDb === db) _draftsDb = null;
+              };
+            } else {
+              try { db.close(); } catch {}
+              if (_draftsDb === db) _draftsDb = null;
             }
-            db.close();
           } catch (_) {}
-        };
-      }
+        })
+        .catch(() => {
+          if (_draftsDb) {
+            try { _draftsDb.close(); } catch {}
+            _draftsDb = null;
+          }
+          _draftsDbOpening = null;
+        });
     } catch (_) {}
   });
 }
@@ -2610,6 +2866,14 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
         reject(new Error('IndexedDB unavailable'));
         return;
       }
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        _queueDbOpening = null;
+        reject(new Error('Form queue database timed out'));
+      }, 6000);
+
       const req = indexedDB.open(FORM_QUEUE_DB, 1);
       req.onupgradeneeded = (e) => {
         const db = e.target.result;
@@ -2618,11 +2882,20 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
         }
       };
       req.onblocked = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         _queueDbOpening = null;
         reject(new Error('Form queue database blocked'));
       };
       req.onsuccess = (e) => {
         const db = e.target.result;
+        if (settled) {
+          try { db.close(); } catch {}
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
         _queueDb = db;
         _queueDbOpening = null;
         db.onversionchange = () => {
@@ -2635,8 +2908,11 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
         resolve(db);
       };
       req.onerror = (e) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         _queueDbOpening = null;
-        reject(e.target.error);
+        reject(e.target.error || new Error('Form queue open failed'));
       };
     });
     return _queueDbOpening;
@@ -2678,15 +2954,14 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
         proxyErrMsg = proxyErr?.message || String(proxyErr);
       }
 
-      if (proxyErrMsg && !actEmailWebhookUrl) {
-        throw new Error(proxyErrMsg);
-      }
-      if (!proxyNotFound && !actEmailWebhookUrl) {
-        throw new Error('email-proxy did not confirm delivery');
+      // Never bypass email-proxy auth (401/403), rate-limit (429), or server errors
+      // by falling back to an unauthenticated direct webhook URL.
+      if (!proxyNotFound) {
+        throw new Error(proxyErrMsg || 'email-proxy did not confirm delivery');
       }
     }
 
-    // 2. Backwards-compatible fallback to direct Google Apps Script webhook URL
+    // 2. Backwards-compatible fallback ONLY if email-proxy is not deployed (404) or Supabase unavailable
     if (!actEmailWebhookUrl) return false;
     const fetchMail = typeof window.fetchWithTimeout === 'function' ? window.fetchWithTimeout : fetch;
     const response = await fetchMail(actEmailWebhookUrl, {
@@ -2719,6 +2994,10 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
       return true;
     } catch (e) {
       console.warn('Could not enqueue offline form submission:', e);
+      const isQuota = e?.name === 'QuotaExceededError' || /quota/i.test(String(e?.message || ''));
+      if (isQuota && typeof showSimpleToast === 'function') {
+        showSimpleToast('Device storage is full — clear old drafts or offline blueprints to queue this PDF.', true);
+      }
       return false;
     }
   };
@@ -2759,12 +3038,13 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
     } catch {}
   };
 
-  window.flushOfflineFormQueue = async function flushOfflineFormQueue(showToast = false) {
+  window.flushOfflineFormQueue = async function flushOfflineFormQueue(showToast = false, options = {}) {
     if (formsFlushInFlight || typeof isOnline === 'undefined' || !isOnline) return;
     if (typeof supabaseClient === 'undefined' || !supabaseClient) return;
     const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
     if (!token) return;
 
+    const manualRetry = Boolean(options && options.manualRetry);
     formsFlushInFlight = true;
     try {
       const db = await openFormQueueDb();
@@ -2777,10 +3057,19 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
       });
       if (!jobs.length) return;
 
+      const persistJobCheckpoint = (updatedJob) =>
+        new Promise((resolve) => {
+          const tx = db.transaction(FORM_QUEUE_STORE, 'readwrite');
+          tx.objectStore(FORM_QUEUE_STORE).put(updatedJob);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
+        });
+
       let completedCount = 0;
       for (const job of jobs) {
-        const attempts = Number(job.attempts) || 0;
-        if (attempts >= MAX_FORM_QUEUE_ATTEMPTS) continue;
+        let attempts = manualRetry ? 0 : (Number(job.attempts) || 0);
+        if (!manualRetry && attempts >= MAX_FORM_QUEUE_ATTEMPTS) continue;
 
         let needsUpload = Boolean(job.needsUpload);
         let needsDb = Boolean(job.needsDb);
@@ -2798,6 +3087,16 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
               const { data: pub } = supabaseClient.storage.from('forms').getPublicUrl(job.storagePath);
               rec.filled_pdf_url = pub?.publicUrl || rec.filled_pdf_url || null;
               needsUpload = false;
+              // Checkpoint uploaded URL to IDB immediately so DB/email retry never re-uploads
+              await persistJobCheckpoint({
+                ...job,
+                submissionRecord: rec,
+                needsUpload,
+                needsDb,
+                needsEmail,
+                attempts,
+                lastAttemptAt: Date.now()
+              });
             }
           } catch {}
         }
@@ -2863,6 +3162,8 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
         if (showToast && typeof showSimpleToast === 'function') {
           showSimpleToast(`Synced ${completedCount} queued field form(s)!`, false);
         }
+      } else if (manualRetry && showToast && typeof showSimpleToast === 'function') {
+        showSimpleToast('Queued form retry attempted — check connection or session and try again.', true);
       }
     } catch (e) {
       console.warn('Offline form queue flush warning:', e);
@@ -2901,6 +3202,9 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
     } catch {}
   });
 
+  window.addEventListener('act:login', () => {
+    window.flushOfflineFormQueue(false).catch(() => {});
+  });
   window.addEventListener('online', () => {
     window.flushOfflineFormQueue(true).catch(() => {});
   });
