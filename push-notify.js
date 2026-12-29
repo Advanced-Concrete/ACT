@@ -1627,17 +1627,21 @@
         const capturedToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
         const preSentEndpoint = cachedSubEndpoint || '';
         const client = getSupabaseClient();
+        const pushDeleteTasks = [];
         if (client && preSentEndpoint && capturedToken) {
           try {
-            Promise.resolve(
-              client.rpc('act_delete_push_subscription', {
-                p_session_token: capturedToken,
-                p_endpoint: preSentEndpoint
-              })
-            ).catch(() => {});
+            pushDeleteTasks.push(
+              Promise.resolve(
+                client.rpc('act_delete_push_subscription', {
+                  p_session_token: capturedToken,
+                  p_endpoint: preSentEndpoint
+                })
+              ).catch(() => {})
+            );
           } catch (_) {}
         }
-        unregisterPushForLogout(capturedToken, preSentEndpoint).catch(() => {});
+        pushDeleteTasks.push(unregisterPushForLogout(capturedToken, preSentEndpoint).catch(() => {}));
+        window._actPreLogoutPushPromise = Promise.all(pushDeleteTasks).catch(() => {});
         adminLoadSerial += 1;
         adminDataCache = null;
         cachedSubEndpoint = '';

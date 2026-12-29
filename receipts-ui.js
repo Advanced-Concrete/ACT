@@ -927,8 +927,12 @@
               if (targetLine && targetLine.receipt_image && !/^data:/i.test(targetLine.receipt_image)) {
                 payload.receipt_image = targetLine.receipt_image;
               }
-              if (targetLine && targetLine.id && !payload.target_statement_id) {
-                payload.target_statement_id = targetLine.id;
+              if (targetLine && targetLine.id) {
+                if (targetLine.is_statement_row === true) {
+                  if (!payload.target_statement_id) payload.target_statement_id = targetLine.id;
+                } else {
+                  payload.local_receipt_id = targetLine.id;
+                }
               }
               state.offlineQueue.unshift(payload);
               requeued++;

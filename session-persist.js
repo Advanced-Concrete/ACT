@@ -199,9 +199,14 @@
     return null;
   }
 
+  let sessionWriteSeq = 0;
+  let sessionIdbChain = Promise.resolve();
+
   async function saveSession(sessionToken, employee) {
     const cleanEmp = sanitizeCachedEmployee(employee);
     if (!sessionToken || !cleanEmp) return;
+    const mySeq = ++sessionWriteSeq;
+    const myEpoch = Number(window._actAuthEpoch) || 0;
     try {
       requestPersistentStorage();
       const record = {
@@ -210,20 +215,35 @@
         expiresAt: Date.now() + SESSION_TTL_MS,
         savedAt: new Date().toISOString()
       };
+      if (mySeq !== sessionWriteSeq || (Number(window._actAuthEpoch) || 0) !== myEpoch) return;
       try {
         window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(record));
       } catch {}
-      await idbWriteSession(record);
+      sessionIdbChain = sessionIdbChain.then(
+        () => {
+          if (mySeq !== sessionWriteSeq || (Number(window._actAuthEpoch) || 0) !== myEpoch) return;
+          return idbWriteSession(record);
+        },
+        () => {
+          if (mySeq !== sessionWriteSeq || (Number(window._actAuthEpoch) || 0) !== myEpoch) return;
+          return idbWriteSession(record);
+        }
+      );
+      await sessionIdbChain;
     } catch {}
   }
 
   function clearSavedSession() {
+    const mySeq = ++sessionWriteSeq;
     needsOnlineRevalidation = false;
     try {
       window.localStorage.removeItem(SESSION_STORAGE_KEY);
       window.localStorage.removeItem(LEGACY_STORAGE_KEY);
     } catch {}
-    idbDeleteSession().catch(() => {});
+    sessionIdbChain = sessionIdbChain.then(
+      () => (mySeq === sessionWriteSeq ? idbDeleteSession().catch(() => {}) : undefined),
+      () => (mySeq === sessionWriteSeq ? idbDeleteSession().catch(() => {}) : undefined)
+    );
   }
 
   function setRestoringUi(showSpinner) {

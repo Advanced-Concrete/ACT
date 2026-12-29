@@ -355,9 +355,31 @@
           let res = null;
           if (item.target_statement_id) {
             const target = state.statementLines.find(
-              s => s.id === item.target_statement_id && (!s.receipt_image || s.receipt_image === item.receipt_image)
+              s => s.id === item.target_statement_id && s.is_statement_row === true && (!s.receipt_image || s.receipt_image === item.receipt_image)
             );
-            if (target) res = applyReceiptOntoStatementLine(target, item);
+            if (target) {
+              res = applyReceiptOntoStatementLine(target, item);
+            } else {
+              // Guard against legacy queued items whose target_statement_id pointed to a standalone receipt
+              const legacyStandalone = state.statementLines.find(
+                s => s.id === item.target_statement_id && s.is_statement_row !== true
+              );
+              if (legacyStandalone) {
+                if (item.receipt_image) legacyStandalone.receipt_image = item.receipt_image;
+                refreshItemStatus(legacyStandalone, getKnownCardSet(state.cards));
+                res = legacyStandalone;
+              }
+            }
+          }
+          if (!res && item.local_receipt_id) {
+            const existingStandalone = state.statementLines.find(
+              s => s.id === item.local_receipt_id && s.is_statement_row !== true
+            );
+            if (existingStandalone) {
+              if (item.receipt_image) existingStandalone.receipt_image = item.receipt_image;
+              refreshItemStatus(existingStandalone, getKnownCardSet(state.cards));
+              res = existingStandalone;
+            }
           }
           if (!res) res = integrateUploadedReceipt(item);
           if (res) {
@@ -380,8 +402,13 @@
             if (targetLine && targetLine.receipt_image && !/^data:/i.test(targetLine.receipt_image)) {
               item.receipt_image = targetLine.receipt_image;
             }
-            if (targetLine && targetLine.id && !item.target_statement_id) {
-              item.target_statement_id = targetLine.id;
+            if (targetLine && targetLine.id) {
+              if (targetLine.is_statement_row === true) {
+                if (!item.target_statement_id) item.target_statement_id = targetLine.id;
+              } else {
+                delete item.target_statement_id;
+                item.local_receipt_id = targetLine.id;
+              }
             }
             remaining.push(item);
           }
@@ -420,6 +447,27 @@
     // =========================================================================
     // 2. BROADCAST + TAB-FOCUS SYNC, STORAGE ORPHAN CLEANUP & PARALLEL PERSIST
     // =========================================================================
+    function teardownReceiptsBroadcastChannel(ch, opts = {}) {
+      if (!ch) return;
+      if (receiptsBroadcastChannel === ch) {
+        receiptsBroadcastChannel = null;
+      }
+      if (ch._actCleaningUp) return;
+      ch._actCleaningUp = true;
+      const runRemove = () => {
+        try {
+          if (supabaseClient && typeof supabaseClient.removeChannel === 'function') {
+            Promise.resolve(supabaseClient.removeChannel(ch)).catch(() => {});
+          }
+        } catch (_) {}
+      };
+      if (opts && opts.defer) {
+        setTimeout(runRemove, 0);
+      } else {
+        runRemove();
+      }
+    }
+
     function initReceiptsRealtime() {
       if (!supabaseClient || !isOnline || receiptsBroadcastChannel) return;
       const activeToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
@@ -432,15 +480,14 @@
           });
         receiptsBroadcastChannel = ch;
         ch.subscribe((status) => {
-          if (status === 'CLOSED' || status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          if (status === 'CLOSED') {
+            // CLOSED fires synchronously inside removeChannel() -> leave(); never re-enter removeChannel()
+            ch._actCleaningUp = true;
             if (receiptsBroadcastChannel === ch) {
               receiptsBroadcastChannel = null;
             }
-            try {
-              if (supabaseClient && typeof supabaseClient.removeChannel === 'function') {
-                supabaseClient.removeChannel(ch);
-              }
-            } catch (_) {}
+          } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+            teardownReceiptsBroadcastChannel(ch, { defer: true });
           }
         });
       } catch (e) {
@@ -451,10 +498,9 @@
     window.addEventListener('act:logout', () => {
       try { clearTimeout(receiptsLivePullTimer); } catch (_) {}
       receiptsLivePullTimer = null;
-      if (receiptsBroadcastChannel && supabaseClient && typeof supabaseClient.removeChannel === 'function') {
-        try { supabaseClient.removeChannel(receiptsBroadcastChannel); } catch (_) {}
-      }
+      const ch = receiptsBroadcastChannel;
       receiptsBroadcastChannel = null;
+      if (ch) teardownReceiptsBroadcastChannel(ch, { defer: false });
     });
 
     function broadcastReceiptsChange() {
@@ -1872,6 +1918,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     }
 
     function applyReceiptOntoStatementLine(targetStmt, receiptData) {
+      if (!targetStmt || targetStmt.is_statement_row !== true) return null;
       const knownSet = getKnownCardSet(state.cards);
       targetStmt.receipt_image = receiptData.receipt_image;
       targetStmt.job_id = receiptData.job_id || targetStmt.job_id;
