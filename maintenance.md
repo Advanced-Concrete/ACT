@@ -1,7 +1,7 @@
 # ACT Master — Operations & Maintenance Runbook
 
 Internal reference for keeping **ACT Master** running reliably for 10+ years with minimal maintenance.  
-**Security note:** Never commit raw API keys, passwords, or `CRON_SECRET` values into this file or repository.
+**Security note:** Never commit raw API keys, passwords, webhook secrets, or `CRON_SECRET` values into this file or repository.
 
 ---
 
@@ -9,109 +9,131 @@ Internal reference for keeping **ACT Master** running reliably for 10+ years wit
 
 | Component | Host / Location | Purpose |
 | :--- | :--- | :--- |
-| **Frontend PWA** | GitHub Pages (`advanced-concrete.github.io/ACT/`) | Static HTML/CSS/JS app; all 7 third-party libraries vendored in `/vendor/` + local versioned `tailwind.min.css` (zero runtime CDNs). Heavy HEIC decoders (`heic-to.js`, `heic2any.min.js`) are lazy-loaded on demand via `actConvertHeicToJpegBlob()`. |
-| **Backend & Storage** | Supabase (`vvrhtbhpzkvslwqrhsam.supabase.co`) | PostgreSQL DB, Storage buckets (`receipts`, `forms`, `company-documents`, `daily-log-photos`, `time-punch-photos`), Auth RPCs, `pg_cron` |
-| **AI / OCR Proxy** | Supabase Edge Function: `gemini-proxy` | Server-side Gemini proxy for Receipt OCR, PDF form field mapping, and Blueprint AI Callout Scanning (multi-model retry waterfall; zero Gemini API keys stored on client devices) |
-| **Blueprints Source** | Dropbox (`/Current Jobs`) via Edge Function: `dropbox-proxy` | Read-only server-proxied OAuth connection configured under **Admin → Cloud, Sage & OCR Tools → Dropbox Blueprints Setup**. Shared callout links (`blueprint_callout_links`, including centered custom `detail_title` pills on manual links) and first-open scan tracking (`blueprint_scanned_pages`) sync via Supabase and cache offline in IndexedDB. |
-| **Scheduled Cleanup** | Supabase Edge Function: `receipts-cleanup` | Weekly purge of receipt photos older than 24 months via Storage API (keeps `statement_lines` accounting rows intact) |
-| **Push Alerts** | Supabase Edge Function: `send-receipt-alerts` | Scheduled missing-receipt notifications every 15 minutes (paired with in-app persistent Missing Receipts popup on open/resume) |
-| **Sage 300 CRE Sync** | Office PC: `[FILL IN PC NAME]` • Task: `[FILL IN TASK SCHEDULER NAME / SCRIPT PATH]` | Pushes Employees, Jobs, and 39 Standard Cost Codes every 15 minutes into Supabase (`sync_status.id = 'sage'`) |
-| **Email Webhook** | Google Apps Script URL (stored in `app_settings.email_webhook_url`) | Silently emails completed PDF field forms to Job PMs / office |
+| **Frontend PWA** | GitHub Pages (`advanced-concrete.github.io/ACT/`) | Static HTML/CSS/JS PWA (`manifest.json` `id: "./"`, `scope: "./"`, plus maskable adaptive icons). All 7 third-party libraries vendored in `/vendor/` + compiled `tailwind.min.css` (zero runtime CDNs). Heavy HEIC decoders (`heic-to.js`, `heic2any.min.js`) lazy-load on demand via `actConvertHeicToJpegBlob()`. |
+| **Backend & Storage** | Supabase (`vvrhtbhpzkvslwqrhsam.supabase.co`) | PostgreSQL DB, 5 **private** Storage buckets (`receipts`, `forms`, `company-documents`, `daily-log-photos`, `time-punch-photos` — all `Public = OFF`, served via signed URLs), RPCs, `pg_cron`. |
+| **AI / OCR Proxy** | Edge Function: `gemini-proxy` | Server-side Gemini proxy for Receipt OCR, PDF form field mapping, and Blueprint AI Callout Scanning (multi-model retry waterfall; zero Gemini API keys stored on client devices). |
+| **Blueprints Source** | Dropbox (`/Current Jobs`) via Edge Function: `dropbox-proxy` | Read-only server-proxied OAuth connection configured under **Admin → Cloud, Sage & OCR Tools → Dropbox Blueprints Setup**. Shared callout links (`blueprint_callout_links`), manual measurements (`blueprint_measure_*`), and scan tracking (`blueprint_scanned_pages`) sync via Supabase and cache offline in IndexedDB (`ProDrawOfflineDB`). |
+| **Calendar Feeds** | Edge Function: `calendar-proxy` | Authenticated server-side ICS/Google/iCloud calendar fetcher with 10-minute server cache, HTTP `429` backoff, and `force_refresh` support. |
+| **Email Proxy** | Edge Function: `email-proxy` | Authenticated server-side email forwarder for completed Field Form PDFs (reads `EMAIL_WEBHOOK_URL` from Supabase Secrets; browser clients never call Google Apps Script directly). |
+| **Scheduled Cleanup** | Edge Function: `receipts-cleanup` | Weekly purge of receipt photos older than 24 months via Storage API (keeps `statement_lines` accounting rows intact indefinitely). |
+| **Push Alerts** | Edge Function: `send-receipt-alerts` | Scheduled missing-receipt Web Push notifications every 15 minutes (skips closed months in `receipt_month_closeouts`, paired with in-app Missing Receipts popup). |
+| **Sage 300 CRE Sync** | Office PC Windows Task Scheduler | Pushes Employees, Jobs, and Standard Cost Codes every 15 minutes into Supabase (`sync_status.id = 'sage'`). |
 
 ---
 
-## 2. Shipping an App Update (10-Second Release Process)
+## 2. Shipping an App Update (CI-Verified Zero-Downtime Release)
 
-Every CSS/JS module shares one unified release tag so phones and iPads never run mismatched files:
+Every CSS/JS module shares one unified release tag (`APP_VERSION`) so phones and iPads never run mismatched files, and GitHub Actions (`.github/workflows/deploy.yml`, with SHA-pinned Actions and an explicit `_site/` runtime allowlist) verifies everything before publishing:
 
-1. Edit and save your modified `.js` / `.css` / `index.html` files.
-2. Run a quick syntax check on any edited `.js` file before committing:
+1. Edit and save your modified `.js` / `.css` / `index.html` files on a feature branch (never push untested changes straight to `main`).
+2. Run syntax checks and the automated regression suite locally:
    ```bash
-   node --check blueprints.js ui-shell.js
+   for f in *.js; do node --check "$f"; done
+   node tests/run-tests.js
    ```
-3. In **`sw.js`**, bump `APP_VERSION` (format `YYYY.MM.DD-N`, e.g., `2026.12.09-2` → `2026.12.09-3`).
-4. In **`index.html`**, run **Find & Replace All** on the old `?v=` string (updates `tailwind.min.css`, `styles.css`, and all 17 `.js` scripts — 19 versioned shell files total).
-5. Commit modified JS/CSS files before (or together with) `index.html` and `sw.js` to `main`. Online devices precache the new bundle, delete the old shell cache, and display **"Update Ready — Tap to Refresh"**.
-   - **Always bump `?v=` even on single-file hotfixes:** GitHub Pages caches unchanged `?v=` URLs for up to 10 minutes; bumping the tag forces immediate delivery.
-   - **Vendor Cache:** Leave `VENDOR_CACHE` (`act-vendor-v1`) untouched unless you upgrade a file inside `/vendor/`.
+3. In **`sw.js`**, bump `APP_VERSION` (format `YYYY.MM.DD-N`, e.g., `2026.12.28-3` → `2026.12.28-4`).
+4. In **`index.html`**, update all 19 `?v=` tags (`tailwind.min.css`, `styles.css`, and all 17 root `.js` scripts) to match `sw.js` `APP_VERSION` (CI also enforces sync and verifies every `sw.js` precache entry exists inside `_site/`).
+5. Merge via Pull Request to `main`. Online devices atomically precache the new release (validating HTML version match before swapping caches), remove old shell caches, and display **"Update Ready — Tap to Refresh"**.
+   - **Always bump `?v=` even on single-file hotfixes:** GitHub Pages caches unchanged `?v=` URLs for up to 10 minutes; bumping `APP_VERSION` forces immediate atomic delivery.
+   - **Vendor Cache:** Leave `VENDOR_CACHE` (`act-vendor-v1`) untouched unless upgrading a library inside `/vendor/`.
 
 ---
 
-## 3. Rotating Secrets & Updating AI Models (Zero App Redeploy)
+## 3. Core Step 4 Security & Reliability RPCs
+
+| RPC Function | Purpose |
+| :--- | :--- |
+| `public.act_get_pto_ledger(p_session_token)` | Computes exact all-time PTO `worked_hours`, per-entry tiered `accrued_hours`, and `used_hours` server-side in Postgres (eliminates 180-day client window drift and Year-5 retroactive tier doubling). |
+| `public.act_log_client_error(p_session_token, p_entries)` | Authenticated, size-capped, rate-limited (30 rows / 5 min per employee) client crash logger deriving `employee_id`/`user_name`/`user_role` strictly server-side. |
+| `public.act_verify_kiosk_pin_v2(p_session_token, p_employee_id, p_pin)` | Authenticated 4–6 digit non-SSN Kiosk PIN verifier with atomic `FOR UPDATE` 5-attempt / 15-minute per-employee lockout (smoothly honors legacy SSN-4 only until an Admin sets `kiosk_pin_hash`). |
+| `public.act_admin_set_kiosk_pin(...)` / `act_admin_unlock_kiosk_pin(...)` | Admin-only RPCs wired into **Admin → Employees & Cards → Edit → Kiosk PIN Security** to assign custom 4–6 digit PINs, generate random 6-digit PINs, or clear a lockout immediately. |
+
+---
+
+## 4. Rotating Secrets & Updating AI Models (Zero App Redeploy)
 
 Manage all server secrets in **Supabase Dashboard → Edge Functions → Secrets**.  
-*(All 4 Edge Functions — `gemini-proxy`, `dropbox-proxy`, `send-receipt-alerts`, and `receipts-cleanup` — run with **Verify JWT = OFF** because they verify custom `x-fieldops-code` + `act_validate_session` or `x-cron-secret` headers directly.)*
+*(All 6 Edge Functions — `gemini-proxy`, `dropbox-proxy`, `calendar-proxy`, `email-proxy`, `send-receipt-alerts`, and `receipts-cleanup` — run with **Verify JWT = OFF** because they verify custom `x-fieldops-code` + `act_validate_session` or timing-safe `x-cron-secret` headers directly.)*
 
 | Secret Name | Where to Update | When to Change |
 | :--- | :--- | :--- |
-| `GEMINI_API_KEY` | Google AI Studio (Paid-tier project) → Supabase Secrets | Key rotation or billing account change. Verify afterward via **Admin → Cloud, Sage & OCR Tools → OCR Proxy Status → Test Server OCR Connection**. |
-| `GEMINI_OCR_MODELS` | Supabase Secrets (comma-separated, e.g. `gemini-4-hydrogen,gemini-3.8-flash,gemini-4-neon`) | When Google deprecates a model or changes pricing/availability for strict receipt OCR. Takes effect immediately—no Git commit needed. |
+| `GEMINI_API_KEY` | Google AI Studio (Paid-tier project) → Supabase Secrets | Key rotation or billing account change. Verify via **Admin → Cloud, Sage & OCR Tools → OCR Proxy Status → Test Server OCR Connection**. |
+| `GEMINI_OCR_MODELS` | Supabase Secrets (comma-separated) | When Google deprecates a model or adjusts pricing for strict receipt OCR. Takes effect immediately—no Git commit needed. |
 | `GEMINI_FALLBACK_MODELS` | Supabase Secrets | Fallback chain for Blueprint AI Callout Scanning, PDF form field mapping, and non-strict vision calls. |
-| `CRON_SECRET` | **Both** Supabase Edge Function Secrets **and** Supabase Vault (`act_cron_secret`) | Must match in both places or `send-receipt-alerts` and `receipts-cleanup` will return HTTP `401`. |
-| `FIELDOPS_SHOP_CODE` | Supabase Secrets + `app-core.js` + DB `has_valid_shop_code()` | Only rotate if the shop code is compromised (requires updating all three together). |
+| `EMAIL_WEBHOOK_URL` | Supabase Secrets (Google Apps Script `.../exec` URL) | Used server-side by `email-proxy`. Never exposed to client browsers or `localStorage`. |
+| `CRON_SECRET` | **Both** Supabase Edge Function Secrets **and** Supabase Vault (`act_cron_secret`) | Must match in both places or `send-receipt-alerts` and `receipts-cleanup` return HTTP `401`. |
+| `FIELDOPS_SHOP_CODE` | Supabase Secrets + `app-core.js` + DB `has_valid_shop_code()` | Only rotate if the shop code is compromised (update all three together). |
 | `RECEIPT_RETENTION_MONTHS` | Supabase Secrets (default: `24`) | Only if changing the live Storage retention window for receipt photos. |
 
 ---
 
-## 4. Automated Background Jobs & Data Retention
+## 5. Vendored Library & 10-Year Browser Compatibility Policy
+
+- **PDF.js (`vendor/pdf.min.js` + `vendor/pdf.worker.min.js`, v3.11.174 UMD):**
+  - **Why pinned to v3.11.174:** v3.11.174 is the final classic `<script>` UMD release of PDF.js. PDF.js v4.x+ is ES-module-only (`.mjs`) and requires newer JS primitives (`Promise.withResolvers`, etc.) that break older/budget Android WebViews and legacy iOS Safari devices.
+  - **Security mitigation (CVE-2024-4367):** Every `pdfjsLib.getDocument(...)` callsite across ACT (`blueprints.js`, `documents.js`, `pdf-forms.js`, `receipts-engine.js`) enforces `isEvalSupported: false` — verified on every PR by `tests/run-tests.js`.
+  - **Future upgrade path:** Only migrate to PDF.js v4.x/v5.x ESM once all active field tablets/phones run iOS 17.4+ / Chrome 119+ and `index.html` moves to `<script type="module">` bootstrapping (bumping `VENDOR_CACHE` to `act-vendor-v2`).
+- **Clickjacking & Optional HTTP Security Headers:**
+  - `index.html` enforces a tightened `<meta>` CSP (`connect-src` restricted to Supabase + temporary Dropbox file download links only) plus an early `<head>` frame-busting guard.
+  - Because GitHub Pages does not support custom HTTP response headers (`frame-ancestors`), fronting a custom domain with **Cloudflare Free Tier** Transform Rules (`X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`) can be added anytime without touching app code.
+
+---
+
+## 6. Automated Background Jobs & Data Retention
 
 | Job Name (`cron.job`) | Schedule (UTC) | What It Does |
 | :--- | :--- | :--- |
-| `act-missing-receipt-alerts` | `*/15 * * * *` | Calls `send-receipt-alerts` using Vault secret `act_cron_secret` |
-| `act_weekly_maintenance_cleanup` | `0 3 * * 0` (Sun 3:00 AM) | Deletes `app_error_logs` > 90 days, expired/revoked `app_sessions` > 7 days, and `cron.job_run_details` > 30 days |
-| `act_weekly_receipt_image_cleanup` | `5 3 * * 0` (Sun 3:05 AM) | Calls `receipts-cleanup` to delete `receipts` bucket images > 24 months and clear their `statement_lines.receipt_image` URLs |
+| `act-missing-receipt-alerts` | `*/15 * * * *` | Calls `send-receipt-alerts` using Vault secret `act_cron_secret` (skips closed months in `receipt_month_closeouts`). |
+| `act_weekly_maintenance_cleanup` | `0 3 * * 0` (Sun 3:00 AM) | Deletes `app_error_logs` > 90 days, expired/revoked `app_sessions` > 7 days, and `cron.job_run_details` > 30 days. |
+| `act_weekly_receipt_image_cleanup` | `5 3 * * 0` (Sun 3:05 AM) | Calls `receipts-cleanup` to delete `receipts` bucket images > 24 months and clear their `statement_lines.receipt_image` URLs. |
 
 **Retention Policy:**
 - **Accounting & Timekeeping DB Rows** (`statement_lines`, `time_entries`, `job_time_entries`, `form_submissions`): Retained indefinitely in PostgreSQL.
+- **Client Error Logs (`app_error_logs`):** Auto-pruned weekly after **90 days** (or manually via **Admin → System Health → Prune >90d**).
 - **Live Receipt Photos (`receipts` bucket):** Auto-pruned after **24 months**.
-- **7-Year IRS Audit Archive:** Saved monthly off-Supabase at `[FILL IN ARCHIVE FOLDER PATH, e.g., \\Server\Accounting\Credit Cards\YYYY\YYYY-MM\]`.
+- **7-Year IRS Audit Archive:** Export monthly via **Admin → Credit Card Receipts → Export Sage / CSV → Full Audit ZIP Binder** and file in the office accounting archive share.
 
 ---
 
-## 5. Routine Admin Checklist
+## 7. Routine Admin Checklist
 
 - **Monthly (After Credit Card Closeout — 5 min):**
   1. Open **Admin → Credit Card Receipts → Statement Reconciler** and review the 5-bucket KPI cards (`Matched / Complete`, `Filled / Unlinked`, `Linked / Missing`, `Unmatched Stmts`, `Unmatched Images`).
-  2. Open **Admin → Credit Card Receipts → Export Sage / CSV**, select the closed month, and download the **Full Audit ZIP Binder** (Sage CSV, tie-out summary TXT, searchable PDF, and raw JPEGs).
-  3. File the ZIP into the 7-year archive folder.
+  2. Open **Admin → Credit Card Receipts → Export Sage / CSV**, select the closed month (`All Lines` scope to record month closeout), and download the **Full Audit ZIP Binder**.
+  3. File the ZIP into your 7-year accounting archive folder.
 - **Quarterly (5 min):**
-  1. Open **Supabase Dashboard → Usage** to verify Database size, Storage GB, and Edge Function invocations are well within plan limits.
+  1. Open **Supabase Dashboard → Usage** to verify Database size, Storage GB, Egress, and Edge Function invocations are comfortably within plan limits.
   2. Spot-check **SQL Editor** for recent `app_error_logs` spikes:
      ```sql
-     select module, count(*) from app_error_logs
-     where created_at > now() - interval '30 days'
+     select module, count(*) from public.app_error_logs
+     where occurred_at > now() - interval '30 days'
      group by 1 order by 2 desc;
      ```
-- **Employee Offboarding (Immediate):**
-  1. Open **Admin → Employees & Cards → Edit → Set Inactive**.
-  2. Immediately revokes all active sessions (`app_sessions`), blocks Kiosk PINs, and blocks `gemini-proxy` calls while preserving all historical receipts, forms, and time cards.
+- **Employee Onboarding / Offboarding:**
+  - **Onboarding:** Assign a dedicated 4–6 digit non-SSN Kiosk PIN via **Admin → Employees & Cards → Edit → Kiosk PIN Security** (`Generate 6-Digit PIN` or custom PIN).
+  - **Offboarding (Immediate):** Open **Admin → Employees & Cards → Edit → Set Inactive**. Immediately revokes all active sessions (`app_sessions`), blocks Kiosk PINs, and blocks Edge Function calls while preserving all historical receipts, forms, and time cards.
 
 ---
 
-## 6. Troubleshooting & Recovery
+## 8. Troubleshooting & Recovery
 
+- **Employee Locked Out of Kiosk Mode (5 Failed PIN Attempts):**
+  - Open **Admin → Employees & Cards → Edit → Kiosk PIN Security → Clear Lockout** (or assign/generate a fresh 4–6 digit PIN, which also clears the lockout immediately).
 - **App Stuck on "Signing you back in..." After a Push:**
   - Query the latest client errors in **Supabase → SQL Editor**:
     ```sql
-    select created_at, module, message, stack
+    select occurred_at, module, message, stack
     from public.app_error_logs
-    order by created_at desc
+    order by occurred_at desc
     limit 10;
     ```
-  - If a `SyntaxError` appears, run `node --check` on the recently edited file, commit the fix, and **bump `?v=`** in `index.html` and `sw.js` so devices do not wait 10 minutes on GitHub Pages' cache.
+  - Run `node tests/run-tests.js`, fix any syntax/test regression, and bump `APP_VERSION` in `sw.js` and `index.html`.
 - **Red/Amber "Sage 300 CRE Sync Overdue / Failed" Banner on Admin Pages:**
-  - Check the office PC (`[FILL IN PC NAME]`): confirm it is powered on, running the Task Scheduler job, and online.
-  - Inspect the sync script log, trigger one manual run, and click **Refresh** in **Admin → Cloud, Sage & OCR Tools → Supabase & Sage Sync**.
+  - Check the office PC running the Sage sync Task Scheduler job: confirm it is powered on, online, and inspect the script log, trigger one manual run, and click **Refresh** in **Admin → Cloud, Sage & OCR Tools → Supabase & Sage Sync**.
 - **Receipt OCR or Blueprint AI Callout Scan Fails:**
   - Open **Admin → Cloud, Sage & OCR Tools → OCR Proxy Status → Test Server OCR Connection**.
-  - If `401/403`: verify `GEMINI_API_KEY` in Supabase Secrets and confirm Paid billing is active in Google AI Studio.
-  - If `404` or repeated `503`: update `GEMINI_OCR_MODELS` / `GEMINI_FALLBACK_MODELS` in Supabase Secrets to current GA Gemini models.
-  - **Partial Blueprint Tile Warning** (e.g., *"Bottom-Left tile(s) failed"*): `blueprints.js` automatically retries each quadrant once and skips marking the page complete if any quadrant still fails. Tap **Re-Scan Links** (Admin) to retry the sheet cleanly.
-- **iPadOS Standalone (Home Screen) Top Bar / Liquid Glass Overlap:**
-  - `ui-shell.js` detects iPadOS standalone mode (`act-ipad-standalone`) and enforces a minimum `--act-safe-top` clearance (`38px`) on the header, drawer, modals, and Blueprints Full Screen (`bp-focus-fullscreen`), paired with `apple-mobile-web-app-status-bar-style: black-translucent` in `index.html`.
-  - If a future iPadOS update increases the Liquid Glass / window-control bar height, raise the `38px` floor on `html.act-ipad-standalone` in `ui-shell.js` and bump `?v=`.
-- **Custom Menu Order / Startup Page Reset (Per Device):**
-  - Open **Menu → Edit** (next to `FEATURES`) and tap **Reset** to restore default menu ordering and startup page for the signed-in user on that device.
+  - `401/403`: verify `GEMINI_API_KEY` in Supabase Secrets and confirm Paid billing is active in Google AI Studio.
+  - `404` or repeated `503`: update `GEMINI_OCR_MODELS` / `GEMINI_FALLBACK_MODELS` in Supabase Secrets to current GA Gemini models.
 - **Crew Phone Stuck on Old UI Version:**
   - Tap **"Update Ready — Tap to Refresh"** if shown, or force-close and reopen the PWA online. Worst case: clear site data for `advanced-concrete.github.io` and sign back in.
 - **Dropbox Blueprints Disconnected:**

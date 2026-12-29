@@ -2385,7 +2385,7 @@
     });
   }
 
-  /* ---------- TAB 6: KIOSK MODE (SERVER-VERIFIED SSN-LAST-4 PIN) ---------- */
+  /* ---------- TAB 6: KIOSK MODE (SERVER-VERIFIED 4-6 DIGIT KIOSK PIN) ---------- */
   function viewKiosk() {
     const locked = Boolean(E().state.kioskLocked);
     const photoReq = Boolean(E().state.rules.kioskRequirePhoto);
@@ -2405,22 +2405,20 @@
           Admin Exit
         </button>
       </div>
-    ` : `
+    ` : (r.isAdmin ? `
       <div class="max-w-md mx-auto rounded-2xl bg-slate-900 border border-slate-800 p-3 flex flex-wrap items-center justify-between gap-2">
-        ${r.isAdmin ? `
-          <button type="button" data-tk-act="toggle-kiosk-photo"
-            class="h-9 px-3 rounded-xl text-xs font-bold border ${
-              photoReq ? 'bg-sky-500/20 text-sky-300 border-sky-500/40' : 'bg-slate-800 text-slate-400 border-slate-700'
-            }">
-            Photo Check: ${photoReq ? 'ON' : 'OFF'}
-          </button>
-        ` : '<span></span>'}
+        <button type="button" data-tk-act="toggle-kiosk-photo"
+          class="h-9 px-3 rounded-xl text-xs font-bold border ${
+            photoReq ? 'bg-sky-500/20 text-sky-300 border-sky-500/40' : 'bg-slate-800 text-slate-400 border-slate-700'
+          }">
+          Photo Check: ${photoReq ? 'ON' : 'OFF'}
+        </button>
         <button type="button" data-tk-act="lock-kiosk"
           class="h-9 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-extrabold">
           Lock Into Kiosk Mode
         </button>
       </div>
-    `;
+    ` : '');
 
     if (!emp) {
       return `
@@ -2428,7 +2426,7 @@
         <div class="max-w-sm mx-auto rounded-3xl bg-slate-900 border border-slate-800 p-5 space-y-4">
           <div class="text-center">
             <h3 class="text-base font-extrabold text-white">Kiosk Sign-In</h3>
-            <p class="text-[11px] text-slate-400 mt-0.5">Select your name and enter your 4-digit Kiosk PIN (last 4 of SSN)</p>
+            <p class="text-[11px] text-slate-400 mt-0.5">Select your name and enter your 4–6 digit Kiosk PIN</p>
           </div>
 
           <div>
@@ -2440,14 +2438,21 @@
             </select>
           </div>
 
-          <div class="flex justify-center gap-3">
-            ${[0, 1, 2, 3].map((i) => `
-              <div class="w-11 h-12 rounded-xl border-2 flex items-center justify-center text-xl font-extrabold ${
-                ui.kioskPin.length > i ? 'border-sky-400 bg-sky-500/20 text-white' : 'border-slate-700 bg-slate-950 text-slate-600'
-              }">
-                ${ui.kioskPin.length > i ? '•' : ''}
-              </div>
-            `).join('')}
+          <div class="space-y-1.5">
+            <div class="flex justify-center gap-2">
+              ${[0, 1, 2, 3, 4, 5].map((i) => `
+                <div class="w-9 h-11 rounded-xl border-2 flex items-center justify-center text-lg font-extrabold ${
+                  ui.kioskPin.length > i
+                    ? 'border-sky-400 bg-sky-500/20 text-white'
+                    : i >= 4
+                      ? 'border-slate-800 border-dashed bg-slate-950/60 text-slate-700'
+                      : 'border-slate-700 bg-slate-950 text-slate-600'
+                }">
+                  ${ui.kioskPin.length > i ? '•' : ''}
+                </div>
+              `).join('')}
+            </div>
+            <div class="text-center text-[10px] text-slate-500">Enter 4–6 digits, then tap <strong class="text-emerald-400">Go</strong></div>
           </div>
 
           ${ui.kioskVerifying ? `
@@ -4350,16 +4355,16 @@
       return;
     }
 
-    // Kiosk actions (Server-Verified SSN-Last-4 PINs)
+    // Kiosk actions (Server-Verified 4-6 Digit Kiosk PINs with Lockout)
     if (act === 'toggle-kiosk-photo' && r.isAdmin) {
       await E().saveTimeRules({ kioskRequirePhoto: !E().state.rules.kioskRequirePhoto });
       renderBody();
       return;
     }
-    if (act === 'lock-kiosk' && r.isLead) {
+    if (act === 'lock-kiosk' && r.isAdmin) {
       confirmModal({
         title: 'Lock Into Kiosk Mode',
-        message: 'Hides app navigation and locks this screen to Kiosk Mode until an Admin enters their 4-digit Kiosk PIN (last 4 of SSN).',
+        message: 'Hides app navigation and locks this screen to Kiosk Mode until an Admin enters their 4–6 digit Kiosk PIN.',
         confirmLabel: 'Lock Kiosk',
         onConfirm: async () => {
           clearKioskIdleTimer();
@@ -4384,7 +4389,7 @@
       openModal({
         title: 'Admin Kiosk PIN Required',
         bodyHtml: `
-          <p class="text-xs text-slate-400">Select an Administrator and enter their 4-digit Kiosk PIN (last 4 of SSN) to unlock Kiosk Mode.</p>
+          <p class="text-xs text-slate-400">Select an Administrator and enter their 4–6 digit Kiosk PIN to unlock Kiosk Mode.</p>
           ${admins.length > 1 ? `
             <div>
               <label for="tkExitAdmin" class="block text-[11px] font-bold text-slate-300 mb-1">Administrator</label>
@@ -4396,8 +4401,8 @@
             <input id="tkExitAdmin" type="hidden" value="${esc(admins[0].id)}" />
             <div class="text-xs font-bold text-white">Admin: ${esc(admins[0].full_name)}</div>
           `}
-          <input id="tkExitPin" type="password" inputmode="numeric" maxlength="4" placeholder="••••"
-            class="w-full h-11 rounded-xl bg-slate-950 border border-slate-700 text-center text-lg font-mono font-extrabold tracking-[0.5em] text-amber-300" />
+          <input id="tkExitPin" type="password" inputmode="numeric" maxlength="6" placeholder="••••••"
+            class="w-full h-11 rounded-xl bg-slate-950 border border-slate-700 text-center text-lg font-mono font-extrabold tracking-[0.4em] text-amber-300" />
         `,
         footerHtml: `
           <button id="tkExitCancel" type="button" class="h-9 px-3.5 rounded-xl bg-slate-800 text-xs font-bold text-slate-300">Cancel</button>
@@ -4410,7 +4415,7 @@
         if (unlockBtn.disabled) return;
         const adminId = document.getElementById('tkExitAdmin')?.value || admins[0].id;
         const pin = (document.getElementById('tkExitPin')?.value || '').trim();
-        if (!/^\d{4}$/.test(pin)) return toast('Enter a 4-digit Admin Kiosk PIN.', true);
+        if (!/^\d{4,6}$/.test(pin)) return toast('Enter a 4 to 6 digit Admin Kiosk PIN.', true);
         if (typeof window.actVerifyKioskPin !== 'function') {
           return toast('PIN verification service unavailable.', true);
         }
@@ -4453,8 +4458,8 @@
           toast('Select your name first.', true);
           return;
         }
-        if (ui.kioskPin.length !== 4) {
-          toast('Enter your 4-digit Kiosk PIN (last 4 of SSN).', true);
+        if (ui.kioskPin.length < 4 || ui.kioskPin.length > 6) {
+          toast('Enter your 4 to 6 digit Kiosk PIN.', true);
           return;
         }
         if (typeof window.actVerifyKioskPin !== 'function') {
@@ -4482,7 +4487,7 @@
         renderBody();
         return;
       }
-      if (ui.kioskPin.length < 4) {
+      if (ui.kioskPin.length < 6) {
         ui.kioskPin += k;
         renderBody();
       }

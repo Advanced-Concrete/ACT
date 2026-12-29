@@ -793,5 +793,142 @@ test('Core IDB 6000ms timeouts, error-logger retry cap, rAF inputObserver & CSS 
   assert(css.includes('input[type="date"]:not(.hidden)'), 'styles.css must not override Tailwind .hidden on date inputs');
 });
 
+// ---------------------------------------------------------------------------
+// 6. Step 4 Backend & 10-Year Architectural Hardening Regression Suite
+// ---------------------------------------------------------------------------
+test('Timekeeping server PTO ledger blending, per-entry tier cutoff & logout scrub', () => {
+  const tkSrc = readRoot('timekeeping-engine.js');
+  assert(tkSrc.includes("sb.rpc('act_get_pto_ledger'"), 'timekeeping-engine.js must fetch act_get_pto_ledger RPC');
+  assert(tkSrc.includes('ptoLedgerByEmp: {}'), 'timekeeping-engine.js must initialize and scrub ptoLedgerByEmp');
+  assert(tkSrc.includes('tkState.ptoLedgerByEmp = {};'), 'timekeeping-engine.js must wipe ptoLedgerByEmp on act:logout');
+
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const formatIsoDateLocal = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  const DEFAULT_RULES = { ptoPolicy: { annualGrantHours: 40, tier1Rate: 0.02, tier1MaxYears: 5, tier2Rate: 0.04 } };
+  const tkState = {
+    rules: DEFAULT_RULES,
+    ptoLedgerByEmp: {},
+    timeEntries: [],
+    activeClocks: {},
+    outbox: []
+  };
+
+  const ptoCtx = loadFunctions(
+    'timekeeping-engine.js',
+    ['parseTimeToMinutes', 'isPtoPayId', 'calcEntryHours', 'getEmployeePtoPolicy', 'getYearsOfService', 'getNextAnniversary', 'getEmployeeTier2StartIso', 'applyPtoLedgerRows', 'calcEmployeePtoStatus'],
+    { DEFAULT_RULES, tkState, formatIsoDateLocal, getActiveClockHours: () => 0 }
+  );
+
+  const emp = { id: 'EMP-1', hire_date: '2020-01-01', pto_bal: 40, pto_override: null };
+  // Fallback mode: Year-5 tier bump must NOT retroactively double pre-2025 hours
+  tkState.timeEntries = [
+    { id: 'TE-OLD', employeeId: 'EMP-1', date: '2024-06-01', startTime: '07:00', endTime: '17:00', unpaidBreakMin: 0, payId: 'REG' }, // 10h @ 0.02 = 0.20
+    { id: 'TE-NEW', employeeId: 'EMP-1', date: '2026-06-01', startTime: '07:00', endTime: '17:00', unpaidBreakMin: 0, payId: 'REG' }, // 10h @ 0.04 = 0.40
+    { id: 'TE-CONF', employeeId: 'EMP-1', date: '2026-06-02', startTime: '07:00', endTime: '17:00', unpaidBreakMin: 0, payId: 'REG', conflictOfId: 'TE-NEW' } // skipped
+  ];
+  const fallbackRes = ptoCtx.calcEmployeePtoStatus(emp);
+  assert.strictEqual(fallbackRes.ledgerSource, 'window');
+  assert.strictEqual(fallbackRes.workedHours, 20);
+  assert.strictEqual(fallbackRes.accruedHours, 0.6, 'Pre-year-5 hours must accrue at tier1Rate and post-year-5 at tier2Rate');
+
+  // Server ledger mode: uses all-time server totals + blends brand-new offline outbox entry only
+  ptoCtx.applyPtoLedgerRows([{
+    employee_id: 'EMP-1',
+    worked_hours: 2000,
+    tier1_worked_hours: 1500,
+    tier2_worked_hours: 500,
+    accrued_hours: 50,
+    used_hours: 16,
+    entry_count: 250
+  }], '2026-12-29T00:00:00Z');
+  tkState.outbox = [
+    // New offline shift (expectedVersion: null) -> blended (+10h @ 0.04 = +0.40 accrued)
+    { type: 'UPSERT_TIME_ENTRY', expectedVersion: null, entry: { id: 'TE-OFFLINE', employeeId: 'EMP-1', date: '2026-12-29', startTime: '07:00', endTime: '17:00', unpaidBreakMin: 0, payId: 'REG' } },
+    // Offline edit of existing synced entry (expectedVersion: 1) -> not double-counted
+    { type: 'UPSERT_TIME_ENTRY', expectedVersion: 1, entry: { id: 'TE-EXISTING', employeeId: 'EMP-1', date: '2026-12-28', startTime: '07:00', endTime: '15:00', unpaidBreakMin: 0, payId: 'REG' } }
+  ];
+  const serverRes = ptoCtx.calcEmployeePtoStatus(emp);
+  assert.strictEqual(serverRes.ledgerSource, 'server');
+  assert.strictEqual(serverRes.workedHours, 2010);
+  assert.strictEqual(serverRes.accruedHours, 50.4);
+  assert.strictEqual(serverRes.usedHours, 16);
+  assert.strictEqual(serverRes.availableHours, 74.4);
+});
+
+test('Error logger uses authenticated act_log_client_error RPC, session gating & act:login flush', () => {
+  const errSrc = readRoot('error-logger.js');
+  assert(errSrc.includes("sb.rpc('act_log_client_error'"), 'error-logger.js must log via act_log_client_error RPC');
+  assert(errSrc.includes('!getSessionToken()'), 'error-logger.js must gate remote writes on an active session token');
+  assert(errSrc.includes("addEventListener('act:login'"), 'error-logger.js must flush queued errors after act:login');
+  assert(errSrc.includes('isMissingRpcError'), 'error-logger.js must limit legacy table fallback strictly to missing RPC (PGRST202)');
+});
+
+test('Non-SSN 4-6 digit Kiosk PIN verification, Admin PIN tools & Admin-only Kiosk Lock', () => {
+  const coreSrc = readRoot('app-core.js');
+  assert(coreSrc.includes("rpc('act_verify_kiosk_pin_v2'"), 'app-core.js must call act_verify_kiosk_pin_v2 first');
+  assert(coreSrc.includes("rpc('act_admin_set_kiosk_pin'"), 'app-core.js must expose actAdminSetKioskPin');
+  assert(coreSrc.includes("rpc('act_admin_unlock_kiosk_pin'"), 'app-core.js must expose actAdminUnlockKioskPin');
+  assert(coreSrc.includes('Kiosk PIN Security (Admin Tool)'), 'Edit Employee modal must include Admin Kiosk PIN tools');
+  assert(!coreSrc.includes('>SSN 4<'), 'Admin roster table must not hardcode SSN 4 label');
+  assert(!coreSrc.includes('last 4 of SSN'), 'app-core.js must not prompt users for last 4 of SSN');
+
+  const tkUiSrc = readRoot('timekeeping-ui.js');
+  assert(tkUiSrc.includes("if (act === 'lock-kiosk' && r.isAdmin)"), 'Only Admins may lock Kiosk Mode');
+  assert(!tkUiSrc.includes("if (act === 'lock-kiosk' && r.isLead)"), 'Supervisors/PMs must not be able to lock Kiosk Mode');
+  assert(tkUiSrc.includes('/^\\d{4,6}$/'), 'Kiosk Admin exit modal must accept 4-6 digit PINs');
+  assert(tkUiSrc.includes('ui.kioskPin.length < 6'), 'Kiosk keypad must allow up to 6-digit PINs');
+  assert(!tkUiSrc.includes('last 4 of SSN'), 'timekeeping-ui.js must not reference last 4 of SSN in user prompts');
+});
+
+test('CI supply chain SHA pins, least-privilege Pages permissions, explicit _site allowlist & tailwind exclusion', () => {
+  const yml = readRoot('.github/workflows/deploy.yml');
+  const usesLines = [...yml.matchAll(/uses:\s*([^\s#]+)/g)].map((m) => m[1]);
+  assert(usesLines.length >= 5, `Expected at least 5 GitHub Actions uses lines, found ${usesLines.length}`);
+  for (const ref of usesLines) {
+    assert(/@[0-9a-f]{40}$/.test(ref), `GitHub Action must be pinned to a full 40-char commit SHA: ${ref}`);
+  }
+  assert(!yml.includes('cp *.js _site/'), 'deploy.yml must use an explicit file allowlist instead of cp *.js');
+  assert(yml.includes('icon-192-maskable.png') && yml.includes('icon-512-maskable.png'), 'deploy.yml must copy maskable icons to _site/');
+  const topPermsMatch = yml.match(/^permissions:\n([\s\S]*?)\nconcurrency:/m);
+  assert(topPermsMatch, 'deploy.yml must define top-level permissions');
+  assert(!topPermsMatch[1].includes('pages: write') && !topPermsMatch[1].includes('id-token: write'), 'Top-level workflow permissions must remain read-only (scope pages/id-token write to deploy job only)');
+
+  const twCfg = readRoot('tailwind.config.js');
+  assert(twCfg.includes("'!./_site/**'"), 'tailwind.config.js must exclude !./_site/**');
+});
+
+test('Tightened CSP, clickjacking guard, email-proxy enforcement, maskable icons & runbook alignment', () => {
+  const html = readRoot('index.html');
+  assert(html.includes('actFrameBustGuard'), 'index.html must include early clickjacking frame-busting guard');
+  const cspMatch = html.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/);
+  assert(cspMatch, 'index.html must define Content-Security-Policy meta tag');
+  const csp = cspMatch[1];
+  assert(!csp.includes('dropboxapi.com'), 'CSP connect-src must not allow browser calls to dropboxapi.com');
+  assert(!csp.includes('script.google.com') && !csp.includes('script.googleusercontent.com'), 'CSP connect-src must not allow browser calls to Google Apps Script');
+  assert(csp.includes('https://*.dropboxusercontent.com'), 'CSP connect-src must keep dropboxusercontent.com for temporary blueprint downloads');
+  assert(html.includes('auto-pruned weekly after 90 days'), 'index.html System Health copy must match weekly 90-day pruning');
+
+  const formsSrc = readRoot('pdf-forms.js');
+  assert(!formsSrc.includes("localStorage.setItem('fieldops_email_webhook_url'"), 'pdf-forms.js must never cache email webhook URL in localStorage');
+  assert(!formsSrc.includes('fetchMail(actEmailWebhookUrl'), 'pdf-forms.js must route all emails strictly through email-proxy');
+
+  const manifest = JSON.parse(readRoot('manifest.json'));
+  const maskableSizes = new Set(
+    (manifest.icons || [])
+      .filter((ic) => String(ic.purpose || '').includes('maskable'))
+      .map((ic) => ic.sizes)
+  );
+  assert(maskableSizes.has('192x192') && maskableSizes.has('512x512'), 'manifest.json must declare 192x192 and 512x512 maskable icons');
+  for (const ic of manifest.icons || []) {
+    assert(fs.existsSync(path.join(ROOT, ic.src)), `Manifest icon missing on disk: ${ic.src}`);
+  }
+
+  const maint = readRoot('maintenance.md');
+  assert(!maint.includes('[FILL IN'), 'maintenance.md must have no unfilled [FILL IN ...] placeholders');
+  for (const fn of ['gemini-proxy', 'dropbox-proxy', 'calendar-proxy', 'email-proxy', 'send-receipt-alerts', 'receipts-cleanup']) {
+    assert(maint.includes(fn), `maintenance.md must document Edge Function ${fn}`);
+  }
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);

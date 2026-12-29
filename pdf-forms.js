@@ -1044,28 +1044,12 @@ window.ACTFormDrafts = {
 };
 
 // =========================================================================
-// SILENT BACKGROUND EMAIL WEBHOOK CONFIG (GOOGLE APPS SCRIPT + SUPABASE)
+// SILENT BACKGROUND EMAIL CONFIG (SERVER-PROXIED VIA `email-proxy`)
 // =========================================================================
 async function loadEmailWebhookFromSupabase() {
-  try {
-    const cached = localStorage.getItem('fieldops_email_webhook_url');
-    if (cached) actEmailWebhookUrl = cached.trim();
-  } catch (e) {}
-
-  if (typeof supabaseClient !== 'undefined' && supabaseClient && isOnline) {
-    try {
-      const { data, error } = await supabaseClient
-        .from('app_settings')
-        .select('ocr_api_key')
-        .eq('id', 'email_webhook_url')
-        .maybeSingle();
-      if (!error && data?.ocr_api_key) {
-        actEmailWebhookUrl = data.ocr_api_key.trim();
-        try { localStorage.setItem('fieldops_email_webhook_url', actEmailWebhookUrl); } catch (e) {}
-      }
-      emailWebhookLoaded = true;
-    } catch (e) {}
-  }
+  // Scrub any legacy cached webhook secret from localStorage so browsers never retain it
+  try { localStorage.removeItem('fieldops_email_webhook_url'); } catch (e) {}
+  emailWebhookLoaded = true;
   injectEmailWebhookAdminButton();
 }
 
@@ -1087,15 +1071,34 @@ function injectEmailWebhookAdminButton() {
     : (typeof currentRole !== 'undefined' && currentRole === 'admin');
 
   hookBtn.classList.toggle('hidden', !isAdmin);
-  hookBtn.textContent = actEmailWebhookUrl ? '✉ Auto-Email: Active' : '✉ Auto-Email (Proxy)';
+  hookBtn.textContent = '✉ Auto-Email (Proxy)';
 }
 
-window.openEmailWebhookConfigModal = function() {
+window.openEmailWebhookConfigModal = async function() {
+  const isAdmin = (typeof getActiveUserEffectiveRole === 'function')
+    ? getActiveUserEffectiveRole() === 'admin'
+    : (typeof currentRole !== 'undefined' && currentRole === 'admin');
+  if (!isAdmin) return;
+
+  // Only Admins fetch the legacy app_settings fallback URL when explicitly opening setup
+  if (typeof supabaseClient !== 'undefined' && supabaseClient && isOnline) {
+    try {
+      const { data, error } = await supabaseClient
+        .from('app_settings')
+        .select('ocr_api_key')
+        .eq('id', 'email_webhook_url')
+        .maybeSingle();
+      if (!error && data?.ocr_api_key) {
+        actEmailWebhookUrl = data.ocr_api_key.trim();
+      }
+    } catch (e) {}
+  }
+
   document.getElementById('modalTitle').textContent = 'Silent Background PDF Email Setup';
   document.getElementById('modalBody').innerHTML = `
     <div class="space-y-3.5 text-xs">
       <p class="text-slate-300 leading-relaxed">
-        Paste your <strong>Google Apps Script Web App URL</strong> below. Once saved, it syncs to Supabase so every user's phone automatically emails completed PDF forms in the background with one tap.
+        All completed Field Forms are emailed strictly through the authenticated <strong>email-proxy</strong> Supabase Edge Function. Configure <span class="font-mono text-emerald-400">EMAIL_WEBHOOK_URL</span> in Supabase Edge Function Secrets (recommended) or save a server fallback URL below.
       </p>
       <div>
         <label class="block font-bold text-slate-300 mb-1">Google Apps Script Web App URL (<span class="font-mono text-emerald-400">.../exec</span>)</label>
@@ -1103,10 +1106,10 @@ window.openEmailWebhookConfigModal = function() {
       </div>
       <div class="flex flex-wrap gap-2 pt-2">
         <button onclick="saveEmailWebhookUrl(false)" class="flex-1 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold shadow">
-          💾 Save & Sync to All Devices
+          💾 Save Server Fallback URL
         </button>
         <button onclick="saveEmailWebhookUrl(true)" id="btnTestEmailWebhook" class="px-4 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold shadow">
-          ✉ Save & Send Test Email
+          ✉ Test email-proxy
         </button>
         <button onclick="closeModal()" class="px-4 py-3 rounded-xl bg-slate-800 text-slate-300 font-bold border border-slate-700">
           Cancel
@@ -1120,7 +1123,7 @@ window.openEmailWebhookConfigModal = function() {
 window.saveEmailWebhookUrl = async function(sendTest) {
   const val = (document.getElementById('inpEmailWebhookUrl')?.value || '').trim();
   actEmailWebhookUrl = val;
-  try { localStorage.setItem('fieldops_email_webhook_url', val); } catch (e) {}
+  try { localStorage.removeItem('fieldops_email_webhook_url'); } catch (e) {}
 
   if (typeof supabaseClient !== 'undefined' && supabaseClient && isOnline) {
     try {
@@ -1137,7 +1140,7 @@ window.saveEmailWebhookUrl = async function(sendTest) {
 
   if (!sendTest) {
     closeModal();
-    return showSimpleToast(val ? 'Auto-Email Webhook Synced!' : 'Webhook Cleared', false);
+    return showSimpleToast(val ? 'Server Email Fallback Saved!' : 'Server Fallback Cleared', false);
   }
 
   const hasProxyAuth = Boolean(
@@ -1146,8 +1149,8 @@ window.saveEmailWebhookUrl = async function(sendTest) {
     typeof window.getActSessionToken === 'function' &&
     window.getActSessionToken()
   );
-  if (!val && !hasProxyAuth) {
-    return showSimpleToast('Paste your Web App URL first (or sign in to test server email-proxy).', true);
+  if (!hasProxyAuth) {
+    return showSimpleToast('Sign in as an Admin online to test the server email-proxy.', true);
   }
 
   const testBtn = document.getElementById('btnTestEmailWebhook');
@@ -2804,6 +2807,9 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
   window._actPdfFormsLogoutHookInstalled = true;
   window.addEventListener('act:logout', () => {
     try {
+      actEmailWebhookUrl = '';
+      emailWebhookLoaded = false;
+      try { localStorage.removeItem('fieldops_email_webhook_url'); } catch {}
       cleanupSignaturePads();
       if (typeof resetTemplateBuilder === 'function') {
         try { resetTemplateBuilder(); } catch {}
@@ -2921,62 +2927,31 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
   window.sendFormEmailViaProxyOrWebhook = async function sendFormEmailViaProxyOrWebhook(emailPayload) {
     if (!emailPayload || !emailPayload.recipientEmail) return false;
     const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
-
-    // 1. Prefer authenticated Supabase Edge Function `email-proxy`
-    if (typeof supabaseClient !== 'undefined' && supabaseClient && token) {
-      let proxyErrMsg = null;
-      let proxyNotFound = false;
-      try {
-        const { data, error } = await supabaseClient.functions.invoke('email-proxy', {
-          body: { ...emailPayload, sessionToken: token },
-          headers: {
-            'x-act-session': token,
-            'x-act-session-token': token
-          }
-        });
-        if (!error && data && data.ok === true) {
-          return true;
-        }
-        const status = error?.context?.status;
-        let bodyMsg = data?.error || null;
-        if (!bodyMsg && error?.context && typeof error.context.json === 'function') {
-          try {
-            const errJson = await error.context.json();
-            bodyMsg = errJson?.error || errJson?.message || null;
-          } catch {}
-        }
-        if (status === 404) {
-          proxyNotFound = true;
-        } else {
-          proxyErrMsg = bodyMsg || error?.message || (status ? `email-proxy HTTP ${status}` : 'email-proxy rejected request');
-        }
-      } catch (proxyErr) {
-        proxyErrMsg = proxyErr?.message || String(proxyErr);
-      }
-
-      // Never bypass email-proxy auth (401/403), rate-limit (429), or server errors
-      // by falling back to an unauthenticated direct webhook URL.
-      if (!proxyNotFound) {
-        throw new Error(proxyErrMsg || 'email-proxy did not confirm delivery');
-      }
+    if (typeof supabaseClient === 'undefined' || !supabaseClient || !token) {
+      throw new Error('Active authenticated session required to send email via email-proxy.');
     }
 
-    // 2. Backwards-compatible fallback ONLY if email-proxy is not deployed (404) or Supabase unavailable
-    if (!actEmailWebhookUrl) return false;
-    const fetchMail = typeof window.fetchWithTimeout === 'function' ? window.fetchWithTimeout : fetch;
-    const response = await fetchMail(actEmailWebhookUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify(emailPayload)
+    // All Field Form emails flow exclusively through the authenticated `email-proxy` Edge Function
+    const { data, error } = await supabaseClient.functions.invoke('email-proxy', {
+      body: { ...emailPayload, sessionToken: token },
+      headers: {
+        'x-act-session': token,
+        'x-act-session-token': token
+      }
     });
-    if (!response.ok) {
-      throw new Error(`Email webhook HTTP ${response.status}`);
+    if (!error && data && data.ok === true) {
+      return true;
     }
-    const resJson = await response.json();
-    if (!resJson || !resJson.ok) {
-      throw new Error(resJson?.error || 'Email webhook rejected request');
+
+    const status = error?.context?.status;
+    let bodyMsg = data?.error || null;
+    if (!bodyMsg && error?.context && typeof error.context.json === 'function') {
+      try {
+        const errJson = await error.context.json();
+        bodyMsg = errJson?.error || errJson?.message || null;
+      } catch {}
     }
-    return true;
+    throw new Error(bodyMsg || error?.message || (status ? `email-proxy HTTP ${status}` : 'email-proxy did not confirm delivery'));
   };
 
   window.enqueueOfflineFormSubmission = async function enqueueOfflineFormSubmission(job) {

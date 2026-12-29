@@ -9,8 +9,6 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: "pages"
@@ -21,10 +19,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Setup Node.js
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "24"
 
@@ -74,16 +72,36 @@ jobs:
       - name: Compile minified Tailwind CSS
         run: /tmp/tailwindcss -c ./tailwind.config.js -i ./tailwind.input.css -o ./tailwind.min.css --minify
 
-      - name: Stage public runtime assets only (exclude maintenance.md, tests, unused source art & build configs)
+      - name: Stage explicit allowlist of public runtime assets only
         run: |
+          rm -rf _site
           mkdir -p _site
           cp index.html manifest.json sw.js styles.css tailwind.min.css _site/
-          cp *.js _site/
-          rm -f _site/tailwind.config.js
+          for f in \
+            error-logger.js \
+            app-core.js \
+            receipts-engine.js \
+            receipts-ui.js \
+            receipts-export.js \
+            pdf-forms.js \
+            pm-hub-roles.js \
+            blueprints.js \
+            blueprint-measure.js \
+            session-persist.js \
+            push-notify.js \
+            calendar.js \
+            documents.js \
+            calc.js \
+            timekeeping-engine.js \
+            timekeeping-ui.js \
+            ui-shell.js; do
+            cp "$f" _site/
+          done
           cp -r vendor _site/
           [ -d assets ] && cp -r assets _site/ || true
-          [ -f icon-192.png ] && cp icon-192.png _site/ || true
-          [ -f icon-512.png ] && cp icon-512.png _site/ || true
+          for icon in icon-192.png icon-512.png icon-192-maskable.png icon-512-maskable.png; do
+            [ -f "$icon" ] && cp "$icon" _site/ || true
+          done
 
       - name: Verify all sw.js precache entries exist in _site
         run: |
@@ -107,24 +125,26 @@ jobs:
           console.log('All sw.js precache entries verified in _site/');
           EOF
 
-      - name: Setup Pages
-        if: github.event_name != 'pull_request'
-        uses: actions/configure-pages@v6
-
       - name: Upload artifact
         if: github.event_name != 'pull_request'
-        uses: actions/upload-pages-artifact@v5
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5
         with:
           path: './_site'
 
   deploy:
     needs: build
     if: github.event_name != 'pull_request'
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
+      - name: Setup Pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
+
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
