@@ -653,6 +653,7 @@
     },
 
     async load() {
+      try { await this._saveChain; } catch {}
       const db = await this.open();
       if (db) {
         try {
@@ -673,6 +674,27 @@
       } catch {
         return null;
       }
+    },
+
+    clearForLogout() {
+      try { window.localStorage.removeItem(LS_CACHE_KEY); } catch {}
+      const run = async () => {
+        const db = await this.open();
+        if (db) {
+          try {
+            await new Promise((resolve) => {
+              const tx = db.transaction('kv', 'readwrite');
+              tx.objectStore('kv').clear();
+              tx.oncomplete = () => resolve();
+              tx.onerror = () => resolve();
+              tx.onabort = () => resolve();
+            });
+          } catch {}
+        }
+        this.close();
+      };
+      this._saveChain = this._saveChain.then(run, run);
+      return this._saveChain;
     },
 
     _saveChain: Promise.resolve(),
@@ -1309,7 +1331,7 @@
 
   function getYearsOfService(hireDateStr, refDate = new Date()) {
     if (!hireDateStr) return 0;
-    const parts = String(hireDateStr).split('-').map(Number);
+    const parts = String(hireDateStr).slice(0, 10).split('-').map(Number);
     if (parts.length !== 3 || parts.some(Number.isNaN)) return 0;
     const [hy, hm, hdDay] = parts;
     const hireDate = new Date(hy, hm - 1, hdDay);
@@ -1330,8 +1352,8 @@
 
   function getNextAnniversary(hireDateStr, refDate = new Date()) {
     if (!hireDateStr) return '';
-    const parts = String(hireDateStr).split('-').map(Number);
-    if (parts.length !== 3) return '';
+    const parts = String(hireDateStr).slice(0, 10).split('-').map(Number);
+    if (parts.length !== 3 || parts.some(Number.isNaN)) return '';
     const [, m, d] = parts;
     const today = new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate());
     let next = new Date(today.getFullYear(), m - 1, d);
@@ -1644,8 +1666,8 @@
 
     getEmployees(true).forEach((emp) => {
       if (!emp.hire_date) return;
-      const parts = String(emp.hire_date).split('-').map(Number);
-      if (parts.length !== 3) return;
+      const parts = String(emp.hire_date).slice(0, 10).split('-').map(Number);
+      if (parts.length !== 3 || parts.some(Number.isNaN)) return;
       const [hy, hm, hd] = parts;
       if (curYear <= hy) return;
       const thisYearAnniv = new Date(curYear, hm - 1, hd);
@@ -1653,7 +1675,10 @@
       if (today >= thisYearAnniv && lastGrantYear < curYear) {
         const pol = getEmployeePtoPolicy(emp);
         const grant = Number(pol.annualGrantHours) || 0;
-        emp.pto_bal = +((Number(emp.pto_bal) || 0) + grant).toFixed(2);
+        const baseBal = (emp.pto_bal !== null && emp.pto_bal !== undefined && emp.pto_bal !== '' && Number.isFinite(Number(emp.pto_bal)))
+          ? Number(emp.pto_bal)
+          : 40;
+        emp.pto_bal = +(baseBal + grant).toFixed(2);
         emp.last_anniversary_grant_year = curYear;
         updatedEmps.push(emp);
       }
@@ -2179,35 +2204,58 @@
               }
             }
           } else if (op.type === 'UPLOAD_PUNCH_PHOTOS') {
-            const uploadedPunchPhotos = await uploadPunchPhotosToStorage(
-              sb,
-              op.entryId || op.employeeId,
-              op.punchPhotos
-            );
-            syncUploadedPunchPhotosIntoLocalState(op.entryId, op.employeeId, uploadedPunchPhotos);
-            const stillHasInline = uploadedPunchPhotos.some((p) => String(p.url || '').startsWith('data:'));
-            if (stillHasInline) {
-              err = new Error('Punch photo upload deferred');
-            } else if (op.target === 'active_clock') {
-              const curClock = tkState.activeClocksByEntry[op.entryId];
-              if (curClock) {
-                curClock.punchPhotos = uploadedPunchPhotos;
-                const res = await sb.rpc('act_upsert_active_clock', {
-                  p_session_token: token,
-                  p_clock: toDbActiveClock(curClock)
-                });
-                err = checkRpc(res, 'Active clock photo patch failed');
-              }
-            } else if (op.target === 'time_entry') {
-              const curEntry = tkState.timeEntries.find((t) => t.id === op.entryId);
-              if (curEntry) {
-                curEntry.punchPhotos = uploadedPunchPhotos;
-                const res = await sb.rpc('act_upsert_time_entry', {
-                  p_session_token: token,
-                  p_entry: toDbTimeEntry(curEntry),
-                  p_expected_version: null
-                });
-                err = checkRpc(res, 'Time entry photo patch failed');
+            if (op._photosInIdb === true && (!Array.isArray(op.punchPhotos) || op.punchPhotos.length === 0)) {
+              err = new Error('Punch photos awaiting IndexedDB hydration');
+            } else {
+              const uploadedPunchPhotos = await uploadPunchPhotosToStorage(
+                sb,
+                op.entryId || op.employeeId,
+                op.punchPhotos
+              );
+              syncUploadedPunchPhotosIntoLocalState(op.entryId, op.employeeId, uploadedPunchPhotos);
+              const stillHasInline = uploadedPunchPhotos.some((p) => String(p.url || '').startsWith('data:'));
+              const mergePunchPhotosById = (existingList, nextList) => {
+                const byId = new Map();
+                normalizePunchPhotos(existingList).forEach((p) => { if (p && p.id) byId.set(p.id, p); });
+                normalizePunchPhotos(nextList).forEach((p) => { if (p && p.id) byId.set(p.id, p); });
+                return Array.from(byId.values());
+              };
+              if (stillHasInline) {
+                err = new Error('Punch photo upload deferred');
+              } else if (op.target === 'active_clock') {
+                const curClock = tkState.activeClocksByEntry[op.entryId];
+                if (curClock) {
+                  const merged = mergePunchPhotosById(curClock.punchPhotos, uploadedPunchPhotos);
+                  curClock.punchPhotos = merged;
+                  const remoteMerged = merged.filter((p) => !String(p.url || '').startsWith('data:'));
+                  const res = await sb.rpc('act_upsert_active_clock', {
+                    p_session_token: token,
+                    p_clock: toDbActiveClock({ ...curClock, punchPhotos: remoteMerged })
+                  });
+                  err = checkRpc(res, 'Active clock photo patch failed');
+                }
+              } else if (op.target === 'time_entry') {
+                const curEntry = tkState.timeEntries.find((t) => t.id === op.entryId);
+                if (curEntry) {
+                  const merged = mergePunchPhotosById(curEntry.punchPhotos, uploadedPunchPhotos);
+                  curEntry.punchPhotos = merged;
+                  const remoteMerged = merged.filter((p) => !String(p.url || '').startsWith('data:'));
+                  const expectedVer = Number.isFinite(Number(curEntry.version)) ? Number(curEntry.version) : null;
+                  const res = await sb.rpc('act_upsert_time_entry', {
+                    p_session_token: token,
+                    p_entry: toDbTimeEntry({ ...curEntry, punchPhotos: remoteMerged }),
+                    p_expected_version: expectedVer
+                  });
+                  err = checkRpc(res, 'Time entry photo patch failed');
+                  if (!err) {
+                    const resolution = res.data?.resolution || 'saved';
+                    if (resolution === 'saved' && Number.isFinite(Number(res.data?.version))) {
+                      curEntry.version = Number(res.data.version);
+                    } else if (resolution === 'conflict_copy' || resolution === 'quarantined') {
+                      needsRefreshAfterFlush = true;
+                    }
+                  }
+                }
               }
             }
           } else if (op.type === 'DELETE_TIME_ENTRY') {
@@ -2259,33 +2307,37 @@
           } else if (op.type === 'UPLOAD_DAILY_LOG_PHOTOS') {
             const localLog = tkState.dailyLogs.find((dl) => dl.id === op.logId);
             const sourceLog = localLog ? { ...localLog, photos: normalizeDailyLogPhotos(localLog.photos.length ? localLog.photos : op.log?.photos) } : op.log;
-            const uploadedPhotos = await uploadDailyLogPhotosToStorage(sb, sourceLog);
-            if (op.log) op.log.photos = uploadedPhotos;
-            if (localLog) localLog.photos = uploadedPhotos;
+            if (op._photosInIdb === true && (!sourceLog || !Array.isArray(sourceLog.photos) || sourceLog.photos.length === 0)) {
+              err = new Error('Daily log photos awaiting IndexedDB hydration');
+            } else {
+              const uploadedPhotos = await uploadDailyLogPhotosToStorage(sb, sourceLog);
+              if (op.log) op.log.photos = uploadedPhotos;
+              if (localLog) localLog.photos = uploadedPhotos;
 
-            const stillHasInline = uploadedPhotos.some((p) => String(p.url || '').startsWith('data:'));
-            const remotePhotos = uploadedPhotos.filter((p) => !String(p.url || '').startsWith('data:'));
-            if (remotePhotos.length > 0 && sourceLog) {
-              const patchRes = await sb.rpc('act_upsert_daily_log', {
-                p_session_token: token,
-                p_log: {
-                  id: sourceLog.id,
-                  log_date: sourceLog.date,
-                  job_id: sourceLog.jobId,
-                  author_id: sourceLog.authorId || null,
-                  author: sourceLog.author,
-                  weather: sourceLog.weather || '',
-                  crew_count: Number(sourceLog.crewCount) || 1,
-                  concrete_yards: Number(sourceLog.concreteYards) || 0,
-                  notes: sourceLog.notes || '',
-                  photos: remotePhotos,
-                  created_at: sourceLog.createdAt || new Date().toISOString()
-                }
-              });
-              err = checkRpc(patchRes, 'Daily log photo patch failed');
-            }
-            if (!err && stillHasInline) {
-              err = new Error('Some daily log photos deferred for retry');
+              const stillHasInline = uploadedPhotos.some((p) => String(p.url || '').startsWith('data:'));
+              const remotePhotos = uploadedPhotos.filter((p) => !String(p.url || '').startsWith('data:'));
+              if (remotePhotos.length > 0 && sourceLog) {
+                const patchRes = await sb.rpc('act_upsert_daily_log', {
+                  p_session_token: token,
+                  p_log: {
+                    id: sourceLog.id,
+                    log_date: sourceLog.date,
+                    job_id: sourceLog.jobId,
+                    author_id: sourceLog.authorId || null,
+                    author: sourceLog.author,
+                    weather: sourceLog.weather || '',
+                    crew_count: Number(sourceLog.crewCount) || 1,
+                    concrete_yards: Number(sourceLog.concreteYards) || 0,
+                    notes: sourceLog.notes || '',
+                    photos: remotePhotos,
+                    created_at: sourceLog.createdAt || new Date().toISOString()
+                  }
+                });
+                err = checkRpc(patchRes, 'Daily log photo patch failed');
+              }
+              if (!err && stillHasInline) {
+                err = new Error('Some daily log photos deferred for retry');
+              }
             }
           } else if (op.type === 'DELETE_DAILY_LOG') {
             const res = await sb.rpc('act_delete_daily_log', {
@@ -2781,14 +2833,30 @@
     return _syncInFlightPromise;
   }
 
+  function teardownRealtimeChannel(sb, ch, { defer = false } = {}) {
+    if (!ch || ch._actCleaningUp) return;
+    ch._actCleaningUp = true;
+    if (realtimeChannel === ch) realtimeChannel = null;
+    if (!sb || typeof sb.removeChannel !== 'function') return;
+    const doRemove = () => {
+      try {
+        Promise.resolve(sb.removeChannel(ch)).catch(() => {});
+      } catch (_) {}
+    };
+    if (defer) {
+      setTimeout(doRemove, 0);
+    } else {
+      doRemove();
+    }
+  }
+
   function ensureRealtimeConnected() {
     const sb = getSupabase();
     if (!sb || !isAppOnline() || !getSessionToken()) return;
     if (realtimeChannel) {
       const chState = String(realtimeChannel.state || '').toLowerCase();
       if (chState === 'closed' || chState === 'errored' || chState === 'leaving') {
-        try { sb.removeChannel(realtimeChannel); } catch {}
-        realtimeChannel = null;
+        teardownRealtimeChannel(sb, realtimeChannel);
       }
     }
     if (!realtimeChannel) {
@@ -2822,10 +2890,13 @@
         .on('postgres_changes', { event: '*', schema: 'public', table: 'time_entries' }, () => schedulePull(false))
         .on('postgres_changes', { event: '*', schema: 'public', table: 'daily_logs' }, () => schedulePull(true))
         .subscribe((status) => {
-          if (status === 'CLOSED' || status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          if (status === 'CLOSED') {
+            if (realtimeChannel === ch) realtimeChannel = null;
+            return;
+          }
+          if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
             if (realtimeChannel === ch) {
-              try { sb.removeChannel(ch); } catch {}
-              realtimeChannel = null;
+              teardownRealtimeChannel(sb, ch, { defer: true });
             }
           }
         });
@@ -4469,7 +4540,6 @@
 
   window.addEventListener('act:logout', () => {
     try {
-      const logoutEpoch = Number(window._actAuthEpoch) || 0;
       clearTimeout(realtimePullTimer);
       realtimePullTimer = null;
       _syncInFlightPromise = null;
@@ -4480,10 +4550,9 @@
       _lastRealtimePullAt = 0;
       _lastVisibilitySyncAt = 0;
       const sb = getSupabase();
-      if (realtimeChannel && sb && typeof sb.removeChannel === 'function') {
-        try { sb.removeChannel(realtimeChannel); } catch (_) {}
+      if (realtimeChannel) {
+        teardownRealtimeChannel(sb, realtimeChannel);
       }
-      realtimeChannel = null;
 
       const preservedOutbox = [...(Array.isArray(tkState.outbox) ? tkState.outbox : []), ..._otherUserOutbox];
       tkState.initialized = false;
@@ -4510,22 +4579,7 @@
       if (preservedOutbox.length > 0) {
         LocalStore.save({ outbox: preservedOutbox }).catch(() => {});
       } else {
-        try { window.localStorage.removeItem(LS_CACHE_KEY); } catch (_) {}
-        LocalStore.close();
-        if (typeof indexedDB !== 'undefined') {
-          const req = indexedDB.open(IDB_NAME, IDB_VERSION);
-          req.onsuccess = () => {
-            try {
-              const db = req.result;
-              if ((Number(window._actAuthEpoch) || 0) === logoutEpoch) {
-                Array.from(db.objectStoreNames).forEach((storeName) => {
-                  try { db.transaction(storeName, 'readwrite').objectStore(storeName).clear(); } catch (_) {}
-                });
-              }
-              db.close();
-            } catch (_) {}
-          };
-        }
+        LocalStore.clearForLogout().catch(() => {});
       }
     } catch (_) {}
   });

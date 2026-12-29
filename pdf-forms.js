@@ -2957,10 +2957,18 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
   window.enqueueOfflineFormSubmission = async function enqueueOfflineFormSubmission(job) {
     if (!job || !job.id) return false;
     try {
+      const ownerEmpId = (typeof activeCrewEmployeeId !== 'undefined' && activeCrewEmployeeId)
+        ? String(activeCrewEmployeeId)
+        : null;
       const db = await openFormQueueDb();
       await new Promise((resolve, reject) => {
         const tx = db.transaction(FORM_QUEUE_STORE, 'readwrite');
-        tx.objectStore(FORM_QUEUE_STORE).put({ ...job, attempts: Number(job.attempts) || 0, queuedAt: Date.now() });
+        tx.objectStore(FORM_QUEUE_STORE).put({
+          ...job,
+          ownerEmployeeId: job.ownerEmployeeId || ownerEmpId,
+          attempts: Number(job.attempts) || 0,
+          queuedAt: Date.now()
+        });
         tx.oncomplete = () => resolve();
         tx.onerror = (e) => reject(e.target.error || tx.error);
         tx.onabort = (e) => reject(e.target.error || tx.error || new Error('Form queue write aborted'));
@@ -2994,14 +3002,20 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
 
   window.syncQueuedFormState = async function syncQueuedFormState() {
     try {
+      const syncEpoch = Number(window._actAuthEpoch) || 0;
+      const curEmpId = (typeof activeCrewEmployeeId !== 'undefined' && activeCrewEmployeeId)
+        ? String(activeCrewEmployeeId)
+        : null;
       const db = await openFormQueueDb();
-      const jobs = await new Promise((resolve) => {
+      const allJobs = await new Promise((resolve) => {
         const tx = db.transaction(FORM_QUEUE_STORE, 'readonly');
         const req = tx.objectStore(FORM_QUEUE_STORE).getAll();
         req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
         req.onerror = () => resolve([]);
         tx.onabort = () => resolve([]);
       });
+      if ((Number(window._actAuthEpoch) || 0) !== syncEpoch) return;
+      const jobs = allJobs.filter(j => !j?.ownerEmployeeId || !curEmpId || String(j.ownerEmployeeId) === curEmpId);
       window._actQueuedFormIds = new Set(jobs.map(j => j.id).filter(Boolean));
       const existingIds = new Set((formSubmissions || []).map(s => s.id));
       jobs.forEach(j => {
@@ -3019,17 +3033,23 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
     const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
     if (!token) return;
 
+    const flushEpoch = Number(window._actAuthEpoch) || 0;
+    const curEmpId = (typeof activeCrewEmployeeId !== 'undefined' && activeCrewEmployeeId)
+      ? String(activeCrewEmployeeId)
+      : null;
     const manualRetry = Boolean(options && options.manualRetry);
     formsFlushInFlight = true;
     try {
       const db = await openFormQueueDb();
-      const jobs = await new Promise((resolve) => {
+      const allJobs = await new Promise((resolve) => {
         const tx = db.transaction(FORM_QUEUE_STORE, 'readonly');
         const req = tx.objectStore(FORM_QUEUE_STORE).getAll();
         req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
         req.onerror = () => resolve([]);
         tx.onabort = () => resolve([]);
       });
+      if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) return;
+      const jobs = allJobs.filter(j => !j?.ownerEmployeeId || !curEmpId || String(j.ownerEmployeeId) === curEmpId);
       if (!jobs.length) return;
 
       const persistJobCheckpoint = (updatedJob) =>
@@ -3043,6 +3063,7 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
 
       let completedCount = 0;
       for (const job of jobs) {
+        if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) return;
         let attempts = manualRetry ? 0 : (Number(job.attempts) || 0);
         if (!manualRetry && attempts >= MAX_FORM_QUEUE_ATTEMPTS) continue;
 
@@ -3058,6 +3079,7 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
               contentType: 'application/pdf',
               upsert: true
             });
+            if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) return;
             if (!error) {
               const { data: pub } = supabaseClient.storage.from('forms').getPublicUrl(job.storagePath);
               rec.filled_pdf_url = pub?.publicUrl || rec.filled_pdf_url || null;
@@ -3076,6 +3098,8 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
           } catch {}
         }
 
+        if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) return;
+
         if (needsDb && rec.id) {
           try {
             const { data: subRes, error: subErr } = await supabaseClient.rpc('act_insert_form_submission', {
@@ -3087,6 +3111,8 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
             }
           } catch {}
         }
+
+        if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) return;
 
         if (needsEmail && job.emailPayload) {
           try {
@@ -3117,6 +3143,8 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
           tx.onabort = () => resolve();
         });
 
+        if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) return;
+
         if (done) {
           window._actQueuedFormIds.delete(job.id);
           const idx = (formSubmissions || []).findIndex(s => s.id === job.id);
@@ -3130,6 +3158,8 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
           window._actQueuedFormIds.add(job.id);
         }
       }
+
+      if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) return;
 
       if (completedCount > 0) {
         try { localStorage.setItem('fieldops_form_submissions', JSON.stringify(formSubmissions)); } catch (e) {}
@@ -3149,13 +3179,22 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
 
   window.addEventListener('act:logout', () => {
     try {
-      const hasPending = window._actQueuedFormIds && window._actQueuedFormIds.size > 0;
+      // Clear in-memory form caches immediately so the next user on a shared device sees nothing
+      if (Array.isArray(formSubmissions)) formSubmissions.length = 0;
+      if (Array.isArray(formTemplates)) formTemplates.length = 0;
+      if (window._actQueuedFormIds && typeof window._actQueuedFormIds.clear === 'function') {
+        window._actQueuedFormIds.clear();
+      }
       if (_queueDb) {
         try { _queueDb.close(); } catch {}
         _queueDb = null;
       }
       _queueDbOpening = null;
-      if (!hasPending && typeof indexedDB !== 'undefined') {
+
+      // Never destroy unsynced offline forms on logout even if Field Forms was never opened
+      // in this session: inspect IndexedDB count() directly and preserve any pending jobs
+      // (which are ownerEmployeeId-tagged and only flush when their owner signs back in).
+      if (typeof indexedDB !== 'undefined') {
         const req = indexedDB.open(FORM_QUEUE_DB, 1);
         req.onupgradeneeded = (e) => {
           const db = e.target.result;
@@ -3167,10 +3206,26 @@ if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
           try {
             const db = req.result;
             if (db.objectStoreNames.contains(FORM_QUEUE_STORE)) {
-              const tx = db.transaction(FORM_QUEUE_STORE, 'readwrite');
-              tx.objectStore(FORM_QUEUE_STORE).clear();
+              const countTx = db.transaction(FORM_QUEUE_STORE, 'readonly');
+              const countReq = countTx.objectStore(FORM_QUEUE_STORE).count();
+              countReq.onsuccess = () => {
+                if (Number(countReq.result || 0) === 0) {
+                  try {
+                    const clearTx = db.transaction(FORM_QUEUE_STORE, 'readwrite');
+                    clearTx.objectStore(FORM_QUEUE_STORE).clear();
+                    clearTx.oncomplete = () => { try { db.close(); } catch {} };
+                    clearTx.onerror = () => { try { db.close(); } catch {} };
+                  } catch {
+                    try { db.close(); } catch {}
+                  }
+                } else {
+                  try { db.close(); } catch {}
+                }
+              };
+              countReq.onerror = () => { try { db.close(); } catch {} };
+            } else {
+              db.close();
             }
-            db.close();
           } catch {}
         };
       }

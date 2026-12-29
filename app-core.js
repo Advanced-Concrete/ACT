@@ -853,14 +853,24 @@
         stagedReceiptsList.length = 0;
       }
 
+      // Scrub sensitive DOM containers & sessionStorage immediately on shared devices
+      try { window.sessionStorage.clear(); } catch (_) {}
+      try {
+        ['modalBody', 'actDocsBody', 'actPushModalBody'].forEach((elId) => {
+          const el = document.getElementById(elId);
+          if (el) el.innerHTML = '';
+        });
+        const calFeedUrlEl = document.getElementById('actCalFeedUrl');
+        if (calFeedUrlEl && 'value' in calFeedUrlEl) calFeedUrlEl.value = '';
+      } catch (_) {}
+
       // Clear all user/company localStorage caches synchronously BEFORE any async IDB work
-      // so a rapid next-user login can never race with a delayed localStorage wipe
+      // (do NOT retain act_pending_error_logs_v1 across users on shared devices)
       const SAFE_DEVICE_KEYS = new Set([
         'act_theme_mode',
         'act_device_id',
         'act_device_nav_prefs_v1',
         'act_calc_state_v1',
-        'act_pending_error_logs_v1',
         'act_missing_receipt_halfday_v1'
       ]);
       try {
@@ -879,18 +889,23 @@
         window.dispatchEvent(new CustomEvent('act:logout'));
       } catch (_) {}
 
-      // Clear main IndexedDB cache (epoch-guarded so a fast subsequent login is never wiped)
-      try {
-        const db = await openDatabase();
-        if (expectedEpoch !== null && window._actAuthEpoch !== expectedEpoch) return;
-        await new Promise((resolve) => {
-          const tx = db.transaction(STORE_NAME, 'readwrite');
-          tx.objectStore(STORE_NAME).clear();
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => resolve();
-          tx.onabort = () => resolve();
-        });
-      } catch (_) {}
+      // Always clear User A's main IndexedDB cache; completeAuthenticatedLogin & loadStateFromDB
+      // await window._actLogoutCleanupPromise so User B never races with or gets wiped by this clear.
+      const prevClear = window._actLogoutCleanupPromise || Promise.resolve();
+      const clearPromise = prevClear.catch(() => {}).then(async () => {
+        try {
+          const db = await openDatabase();
+          await new Promise((resolve) => {
+            const tx = db.transaction(STORE_NAME, 'readwrite');
+            tx.objectStore(STORE_NAME).clear();
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+            tx.onabort = () => resolve();
+          });
+        } catch (_) {}
+      });
+      window._actLogoutCleanupPromise = clearPromise;
+      await clearPromise;
     }
 
     function initSupabaseClient() {
@@ -1554,6 +1569,11 @@
     };
 
     async function loadStateFromDB() {
+      try {
+        if (window._actLogoutCleanupPromise) {
+          await window._actLogoutCleanupPromise;
+        }
+      } catch (_) {}
       let localState = getDefaultRosterState();
       try {
         const db = await openDatabase();
@@ -1674,8 +1694,22 @@
         if (showToast) showSimpleToast('Database Not Configured', true);
         return false;
       }
-      state = await loadStateFromDB();
+      const pullEpoch = Number(window._actAuthEpoch) || 0;
+      const pullToken = typeof window.getActSessionToken === 'function'
+        ? window.getActSessionToken()
+        : activeSessionToken;
+      const nextState = await loadStateFromDB();
+      const curToken = typeof window.getActSessionToken === 'function'
+        ? window.getActSessionToken()
+        : activeSessionToken;
+      if ((Number(window._actAuthEpoch) || 0) !== pullEpoch || curToken !== pullToken) {
+        return false;
+      }
+      state = nextState;
       await persistStateToIndexedDb();
+      if ((Number(window._actAuthEpoch) || 0) !== pullEpoch || (typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : activeSessionToken) !== pullToken) {
+        return false;
+      }
       renderAll();
       if (showToast) showSimpleToast('Data Synced', false);
       return true;
@@ -2197,6 +2231,13 @@
       const loginEpoch = window.bumpActAuthEpoch();
       installReceiptsAccessGuard();
 
+      try {
+        if (window._actLogoutCleanupPromise) {
+          await window._actLogoutCleanupPromise;
+          if (window._actAuthEpoch !== loginEpoch) return false;
+        }
+      } catch (_) {}
+
       const cleanEmp = stripSensitiveEmployeeFields({ ...empRecord });
       cleanEmp.role = resolveCoreEmployeeRole(cleanEmp);
 
@@ -2393,10 +2434,22 @@
       }
       pendingSingleLineItems.clear();
 
+      const preLogoutPush = window._actPreLogoutPushPromise;
+      window._actPreLogoutPushPromise = null;
       if (token && supabaseClient && isOnline) {
-        Promise.resolve(
-          supabaseClient.rpc('act_logout', { p_session_token: token })
-        ).catch(() => {});
+        (async () => {
+          try {
+            if (preLogoutPush) {
+              await Promise.race([
+                Promise.resolve(preLogoutPush).catch(() => {}),
+                new Promise((resolve) => setTimeout(resolve, 1200))
+              ]);
+            }
+          } catch (_) {}
+          try {
+            await supabaseClient.rpc('act_logout', { p_session_token: token });
+          } catch (_) {}
+        })();
       }
 
       activeCrewEmployeeId = null;

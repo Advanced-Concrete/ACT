@@ -930,5 +930,159 @@ test('Tightened CSP, clickjacking guard, email-proxy enforcement, maskable icons
   }
 });
 
+// ---------------------------------------------------------------------------
+// 4. Phase B P0 Hotfix Regression Suite (v2026.12.29-1)
+// ---------------------------------------------------------------------------
+test('P0-1: Realtime teardown guards prevent synchronous removeChannel -> CLOSED recursion in receipts and timekeeping', () => {
+  const recSrc = readRoot('receipts-engine.js');
+  const tkSrc = readRoot('timekeeping-engine.js');
+  assert(recSrc.includes('function teardownReceiptsBroadcastChannel'), 'receipts-engine.js must define teardownReceiptsBroadcastChannel');
+  assert(recSrc.includes("if (status === 'CLOSED')"), 'receipts-engine.js must isolate CLOSED status without calling removeChannel');
+  assert(tkSrc.includes('function teardownRealtimeChannel'), 'timekeeping-engine.js must define teardownRealtimeChannel');
+  assert(tkSrc.includes("if (status === 'CLOSED')"), 'timekeeping-engine.js must isolate CLOSED status without calling removeChannel');
+
+  // Behavioral test: simulate Supabase removeChannel() synchronously firing CLOSED callback
+  let recRemoveCount = 0;
+  let recChannelRef = { name: 'act-receipts-broadcast' };
+  const recCtx = loadFunctions('receipts-engine.js', ['teardownReceiptsBroadcastChannel'], {
+    receiptsBroadcastChannel: recChannelRef,
+    supabaseClient: {
+      removeChannel(ch) {
+        recRemoveCount += 1;
+        assert.strictEqual(recCtx.receiptsBroadcastChannel, null, 'receiptsBroadcastChannel must be cleared before removeChannel');
+        // Simulate re-entrant teardown attempt while CLOSED fires synchronously
+        recCtx.teardownReceiptsBroadcastChannel(ch, { defer: false });
+        return Promise.resolve('ok');
+      }
+    },
+    setTimeout
+  });
+  recCtx.teardownReceiptsBroadcastChannel(recChannelRef, { defer: false });
+  recCtx.teardownReceiptsBroadcastChannel(recChannelRef, { defer: false });
+  assert.strictEqual(recRemoveCount, 1, 'teardownReceiptsBroadcastChannel must invoke removeChannel exactly once');
+
+  let tkRemoveCount = 0;
+  let tkChannelRef = { name: 'act-timekeeping-live' };
+  const tkCtx = loadFunctions('timekeeping-engine.js', ['teardownRealtimeChannel'], {
+    realtimeChannel: tkChannelRef,
+    setTimeout
+  });
+  const fakeSb = {
+    removeChannel(ch) {
+      tkRemoveCount += 1;
+      assert.strictEqual(tkCtx.realtimeChannel, null, 'realtimeChannel must be cleared before removeChannel');
+      tkCtx.teardownRealtimeChannel(fakeSb, ch, { defer: false });
+      return Promise.resolve('ok');
+    }
+  };
+  tkCtx.teardownRealtimeChannel(fakeSb, tkChannelRef, { defer: false });
+  tkCtx.teardownRealtimeChannel(fakeSb, tkChannelRef, { defer: false });
+  assert.strictEqual(tkRemoveCount, 1, 'teardownRealtimeChannel must invoke removeChannel exactly once');
+});
+
+test('P0-7: Standalone offline receipts are never misclassified as statement rows on retry', () => {
+  const recSrc = readRoot('receipts-engine.js');
+  const uiSrc = readRoot('receipts-ui.js');
+  assert(uiSrc.includes('payload.local_receipt_id = targetLine.id'), 'receipts-ui.js must tag standalone offline retries with local_receipt_id');
+  assert(recSrc.includes('item.local_receipt_id = targetLine.id'), 'receipts-engine.js must tag failed standalone retries with local_receipt_id');
+  assert(recSrc.includes('if (!res && item.local_receipt_id)'), 'flushOfflineReceiptsQueue must reconcile local_receipt_id standalone receipts');
+
+  const ctx = loadFunctions('receipts-engine.js', ['applyReceiptOntoStatementLine'], {
+    state: { cards: [] },
+    getKnownCardSet: () => new Set(),
+    normalizeEquipmentNumber: (v) => String(v || '').trim(),
+    normalizeOcrDate: (v) => v || null,
+    normalizeStatementMonth: (v) => v || null,
+    isKnownRosterCard: () => false,
+    isStoreNumberFromVendor: () => false,
+    refreshItemStatus: () => {}
+  });
+  const standalone = { id: 'REC-1', is_statement_row: false, reconciled_with_statement: false };
+  const resStandalone = ctx.applyReceiptOntoStatementLine(standalone, { receipt_image: 'receipts/x.jpg' });
+  assert.strictEqual(resStandalone, null, 'applyReceiptOntoStatementLine must reject non-statement rows');
+  assert.strictEqual(standalone.reconciled_with_statement, false, 'Standalone row must not be flipped to reconciled');
+
+  const stmtRow = { id: 'STMT-1', is_statement_row: true, reconciled_with_statement: false };
+  const resStmt = ctx.applyReceiptOntoStatementLine(stmtRow, { receipt_image: 'receipts/x.jpg', job_id: 'JOB-1' });
+  assert.strictEqual(resStmt, stmtRow, 'applyReceiptOntoStatementLine must accept real bank statement rows');
+  assert.strictEqual(stmtRow.reconciled_with_statement, true);
+});
+
+test('P0-8: Offline Field Forms queue is owner-tagged, epoch-guarded, and preserved on logout via IDB count()', () => {
+  const formsSrc = readRoot('pdf-forms.js');
+  assert(formsSrc.includes('ownerEmployeeId: job.ownerEmployeeId || ownerEmpId'), 'enqueueOfflineFormJob must stamp ownerEmployeeId');
+  assert(formsSrc.includes('String(j.ownerEmployeeId) === curEmpId'), 'pdf-forms.js must scope queued forms to active ownerEmployeeId');
+  assert(formsSrc.includes('tx.objectStore(FORM_QUEUE_STORE).count()') || formsSrc.includes('countTx.objectStore(FORM_QUEUE_STORE).count()'), 'pdf-forms.js act:logout must inspect IDB count() before clearing');
+  assert(formsSrc.includes('if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) return;'), 'flushOfflineFormQueue must abort on auth epoch change');
+});
+
+test('P0-9: Timekeeping punch & daily-log photo sync guards _photosInIdb fallback, merges by id, and enforces expectedVersion', () => {
+  const tkSrc = readRoot('timekeeping-engine.js');
+  assert(tkSrc.includes("if (op._photosInIdb === true && (!Array.isArray(op.punchPhotos) || op.punchPhotos.length === 0))"), 'UPLOAD_PUNCH_PHOTOS must not patch empty photos when stripped to IDB');
+  assert(tkSrc.includes("if (op._photosInIdb === true && (!sourceLog || !Array.isArray(sourceLog.photos) || sourceLog.photos.length === 0))"), 'UPLOAD_DAILY_LOG_PHOTOS must not drop stripped IDB photos');
+  assert(tkSrc.includes('mergePunchPhotosById'), 'UPLOAD_PUNCH_PHOTOS must merge uploaded photos with existing photos by id');
+  assert(tkSrc.includes('p_expected_version: expectedVer'), 'UPLOAD_PUNCH_PHOTOS must pass curEntry.version for optimistic locking');
+});
+
+test('P0-10: Shared-device logout/login race, session-persist ordering, and pre-logout push cleanup are serialized', () => {
+  const coreSrc = readRoot('app-core.js');
+  assert(coreSrc.includes('window._actLogoutCleanupPromise = clearPromise'), 'clearLocalUserDataOnLogout must expose _actLogoutCleanupPromise');
+  assert(coreSrc.includes('await window._actLogoutCleanupPromise'), 'loadStateFromDB and completeAuthenticatedLogin must await _actLogoutCleanupPromise');
+  assert(coreSrc.includes('window.sessionStorage.clear()'), 'clearLocalUserDataOnLogout must scrub sessionStorage');
+  assert(!coreSrc.includes("'act_pending_error_logs_v1'"), 'clearLocalUserDataOnLogout must not preserve pending error logs across shared-device users');
+  assert(coreSrc.includes('const pullEpoch = Number(window._actAuthEpoch) || 0;'), 'pullFromSupabase must guard state replacement with auth epoch');
+  assert(coreSrc.includes('const preLogoutPush = window._actPreLogoutPushPromise;'), 'logoutUser must await pre-logout push unsubscribe before act_logout');
+
+  const pushSrc = readRoot('push-notify.js');
+  assert(pushSrc.includes('window._actPreLogoutPushPromise = Promise.all(pushDeleteTasks)'), 'push-notify.js must expose _actPreLogoutPushPromise before origLogout');
+
+  const sessSrc = readRoot('session-persist.js');
+  assert(sessSrc.includes('let sessionWriteSeq = 0;') && sessSrc.includes('let sessionIdbChain = Promise.resolve();'), 'session-persist.js must serialize IDB writes/deletes with sequence guard');
+
+  const tkSrc = readRoot('timekeeping-engine.js');
+  assert(tkSrc.includes('clearForLogout()'), 'timekeeping-engine.js LocalStore must expose serialized clearForLogout()');
+  assert(tkSrc.includes('try { await this._saveChain; } catch {}'), 'timekeeping-engine.js LocalStore.load() must await _saveChain');
+  assert(tkSrc.includes('LocalStore.clearForLogout().catch(() => {});'), 'timekeeping-engine.js act:logout must use LocalStore.clearForLogout()');
+});
+
+test('P0-11: Anniversary PTO grant preserves 40h base balance for null pto_bal, respects explicit 0, and parses ISO hire_date timestamps', () => {
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const formatIsoDateLocal = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  const DEFAULT_RULES = { ptoPolicy: { annualGrantHours: 40, tier1Rate: 0.02, tier1MaxYears: 5, tier2Rate: 0.04 } };
+  const queued = [];
+  const employees = [
+    { id: 'EMP-NULL', hire_date: '2025-01-15T00:00:00Z', pto_bal: null, last_anniversary_grant_year: null },
+    { id: 'EMP-ZERO', hire_date: '2025-01-15', pto_bal: 0, last_anniversary_grant_year: null },
+    { id: 'EMP-EXISTING', hire_date: '2024-01-15T08:00:00.000Z', pto_bal: 65, last_anniversary_grant_year: 2025 }
+  ];
+  const ctx = loadFunctions(
+    'timekeeping-engine.js',
+    ['getYearsOfService', 'getNextAnniversary', 'getEmployeePtoPolicy', 'applyAnniversaryPtoGrants'],
+    {
+      DEFAULT_RULES,
+      tkState: { rules: DEFAULT_RULES },
+      formatIsoDateLocal,
+      window: { getActSessionToken: () => 'tok-admin' },
+      getEffectiveRole: () => 'admin',
+      getEmployees: () => employees,
+      queueOutboxOp: (op) => queued.push(op),
+      persistLocal: () => Promise.resolve(),
+      flushOutbox: () => {}
+    }
+  );
+
+  // ISO timestamp hire_date parsing
+  assert(ctx.getYearsOfService('2020-06-15T00:00:00Z', new Date(2026, 6, 1)) >= 6, 'getYearsOfService must parse ISO timestamps');
+  assert.strictEqual(ctx.getNextAnniversary('2020-06-15T00:00:00Z', new Date(2026, 5, 1)), '2026-06-15', 'getNextAnniversary must parse ISO timestamps');
+
+  // Synchronous body runs up to first await (persistLocal), updating employee balances & queueing ops
+  ctx.applyAnniversaryPtoGrants(new Date(2026, 2, 1));
+  assert.strictEqual(employees[0].pto_bal, 80, 'Employee with null pto_bal must retain 40h default base + 40h anniversary grant = 80h');
+  assert.strictEqual(employees[0].last_anniversary_grant_year, 2026);
+  assert.strictEqual(employees[1].pto_bal, 40, 'Employee with explicit 0 pto_bal must receive 0 + 40h = 40h');
+  assert.strictEqual(employees[2].pto_bal, 105, 'Employee with existing 65h pto_bal must receive 65 + 40h = 105h');
+  assert.strictEqual(queued.length, 3, 'All 3 eligible employees should queue UPDATE_EMPLOYEE ops');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);
