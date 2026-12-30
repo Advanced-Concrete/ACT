@@ -1317,5 +1317,28 @@ test('Phase C-6: Calc division-by-zero & triangle pitch, L-shape polygon centroi
   assert(html.includes('<option value="fast">') && html.includes('<option value="accurate">'), 'index.html Blueprint Gemini model dropdown must use durable tier aliases');
 });
 
+test('Tier 1 Hardening: error-logger appVersion tagging, System Health pill, browser smoke CI & Storage backup CLI', () => {
+  const errSrc = readRoot('error-logger.js');
+  assert(errSrc.includes('detectRunningAppVersion'), 'error-logger.js must detect running ?v= appVersion');
+  assert(errSrc.includes('window.ACT_APP_VERSION = RUNNING_APP_VERSION'), 'error-logger.js must expose window.ACT_APP_VERSION');
+  assert(errSrc.includes('appVersion: RUNNING_APP_VERSION'), 'error-logger.js safeContext must stamp appVersion');
+
+  const coreSrc = readRoot('app-core.js');
+  assert(coreSrc.includes('l.context.appVersion'), 'app-core.js System Health panel must display appVersion badge');
+
+  assert(fs.existsSync(path.join(ROOT, 'tests/smoke-browser.mjs')), 'tests/smoke-browser.mjs must exist');
+  assert(fs.existsSync(path.join(ROOT, 'scripts/backup-storage.mjs')), 'scripts/backup-storage.mjs must exist');
+  execFileSync(process.execPath, ['--check', path.join(ROOT, 'tests/smoke-browser.mjs')], { stdio: 'pipe' });
+  execFileSync(process.execPath, ['--check', path.join(ROOT, 'scripts/backup-storage.mjs')], { stdio: 'pipe' });
+
+  const yml = readRoot('.github/workflows/deploy.yml');
+  assert(yml.includes('node tests/smoke-browser.mjs _site'), 'deploy.yml must run headless browser smoke tests against staged _site');
+  assert(!yml.includes('cp -r scripts _site'), 'deploy.yml must never copy scripts/ into public _site/');
+
+  const maint = readRoot('maintenance.md');
+  assert(maint.includes('act_sage_sync_health_hourly'), 'maintenance.md must document hourly Sage sync outage alert cron');
+  assert(maint.includes('scripts/backup-storage.mjs'), 'maintenance.md must document off-Supabase Storage backup script');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);
