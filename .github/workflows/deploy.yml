@@ -125,6 +125,9 @@ jobs:
           console.log('All sw.js precache entries verified in _site/');
           EOF
 
+      - name: Run headless Chrome browser smoke tests against _site
+        run: node tests/smoke-browser.mjs _site
+
       - name: Upload artifact
         if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5

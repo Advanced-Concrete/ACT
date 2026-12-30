@@ -105,8 +105,35 @@
     };
   }
 
+  function detectRunningAppVersion() {
+    try {
+      if (typeof window !== 'undefined' && window.ACT_APP_VERSION) {
+        return String(window.ACT_APP_VERSION);
+      }
+      if (typeof document !== 'undefined') {
+        const curSrc = document.currentScript?.getAttribute?.('src') || '';
+        const scripts = [curSrc];
+        if (!curSrc) {
+          const el = document.querySelector('script[src*="error-logger.js?v="], script[src*="app-core.js?v="]');
+          if (el) scripts.push(el.getAttribute('src') || '');
+        }
+        for (const s of scripts) {
+          const m = String(s || '').match(/[?&]v=([0-9A-Za-z._-]+)/);
+          if (m && m[1]) return m[1];
+        }
+      }
+    } catch {}
+    return 'unknown';
+  }
+
+  const RUNNING_APP_VERSION = detectRunningAppVersion();
+  if (typeof window !== 'undefined' && RUNNING_APP_VERSION !== 'unknown') {
+    window.ACT_APP_VERSION = RUNNING_APP_VERSION;
+  }
+
   function safeContext(extraContext) {
     const out = {
+      appVersion: RUNNING_APP_VERSION,
       screen: document.getElementById('topBarPageTitle')?.textContent?.trim() || '',
       viewport: `${window.innerWidth}x${window.innerHeight}`,
       dpr: window.devicePixelRatio || 1,
@@ -118,6 +145,7 @@
         const serialized = JSON.stringify(extraContext);
         if (serialized && serialized.length <= 4096) {
           Object.assign(out, JSON.parse(serialized));
+          out.appVersion = RUNNING_APP_VERSION;
         } else if (serialized) {
           out.truncatedContext = serialized.slice(0, 3600) + '…';
         }

@@ -1437,9 +1437,10 @@
         listEl.innerHTML = logs.map((l) => {
           const ts = l.created_at ? new Date(l.created_at).toLocaleString() : '';
           const who = [l.user_name, l.user_role].filter(Boolean).join(' · ') || 'Unknown';
+          const appVer = l.context && typeof l.context === 'object' && l.context.appVersion ? String(l.context.appVersion) : '';
           return `<div class="p-2.5 rounded-xl bg-slate-900 border border-slate-700/80 space-y-1">
             <div class="flex items-center justify-between gap-2 text-[11px]">
-              <span class="font-bold text-rose-300">${escCoreHtml(l.module || 'app')} · ${escCoreHtml(l.action || 'error')}</span>
+              <span class="font-bold text-rose-300">${escCoreHtml(l.module || 'app')} · ${escCoreHtml(l.action || 'error')}${appVer ? ` <span class="ml-1 px-1.5 py-0.5 rounded bg-slate-800 text-sky-300 font-mono text-[10px]">v${escCoreHtml(appVer)}</span>` : ''}</span>
               <span class="text-slate-400 font-mono">${escCoreHtml(ts)}</span>
             </div>
             <div class="text-slate-200 break-words">${escCoreHtml(l.message || '')}</div>
