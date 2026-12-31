@@ -10,11 +10,26 @@
 // =========================================================================
 
     let bulkOperationInFlight = false;
+    let activeReceiptWriteCount = 0;
     let receiptsBroadcastChannel = null;
     let receiptsLivePullTimer = null;
     let receiptsLivePullInFlight = false;
     let lastLocalReceiptWriteAt = 0;
     let lastFocusSyncAt = 0;
+
+    function isReceiptUploadOrInspectionActive() {
+      if (bulkOperationInFlight || activeReceiptWriteCount > 0 || receiptsFlushInFlight) return true;
+      if (window._actCrewSubmitInFlight === true) return true;
+      if (typeof stagedReceiptsList !== 'undefined' && Array.isArray(stagedReceiptsList) && stagedReceiptsList.length > 0) {
+        return true;
+      }
+      if (typeof document !== 'undefined') {
+        const box = document.getElementById('crewInspectionBox');
+        if (box && !box.classList.contains('hidden')) return true;
+      }
+      return false;
+    }
+    window.isReceiptUploadOrInspectionActive = isReceiptUploadOrInspectionActive;
 
     const STATEMENT_MONTH_NAMES = [
       'January', 'February', 'March', 'April', 'May', 'June',
@@ -227,6 +242,7 @@
         manuallyEditedFields = [],
         errorReason = null,
         cardAutoFilled = false,
+        uploaderEmployeeId = null,
         cardsList = (typeof state !== 'undefined' ? state.cards : []),
         knownSet = null
       } = opts || {};
@@ -274,6 +290,22 @@
         reasons.add('unassigned_card');
       }
 
+      // If non-admin uploader submits a receipt whose card last 4 belongs exclusively to another employee,
+      // flag card_mismatch for Admin Review instead of silently losing the upload.
+      if (uploaderEmployeeId && finLast4 && Array.isArray(cardsList)) {
+        const ownersOfCard = cardsList.filter(c => {
+          if (!c || !c.assigned_employee_id) return false;
+          const c4 = String(c.last_four || '').replace(/\D/g, '').slice(-4);
+          return c4 === finLast4;
+        });
+        if (
+          ownersOfCard.length > 0 &&
+          !ownersOfCard.some(c => String(c.assigned_employee_id) === String(uploaderEmployeeId))
+        ) {
+          reasons.add('card_mismatch');
+        }
+      }
+
       const edited = Array.isArray(manuallyEditedFields)
         ? manuallyEditedFields
         : (manuallyEditedFields instanceof Set ? Array.from(manuallyEditedFields) : []);
@@ -309,7 +341,8 @@
         ocr_missing_vendor: 'OCR Missing Vendor',
         ocr_missing_amount: 'OCR Missing Total',
         ocr_missing_date: 'OCR Missing Date',
-        unassigned_card: 'Unassigned Card #'
+        unassigned_card: 'Unassigned Card #',
+        card_mismatch: 'Card # Belongs to Another User'
       };
       return map[code] || String(code || 'Manual Entry');
     }
@@ -378,7 +411,9 @@
         if (isStoreNumberFromVendor(s.last_four, s.vendor, knownSet)) {
           if (s.reconciled_with_statement && isKnownRosterCard(s.ocr_last_four, knownSet)) {
             s.last_four = s.ocr_last_four;
-            const c = cardsList.find(x => x.last_four === s.last_four);
+            const c = typeof window.findPreferredCardByLast4 === 'function'
+              ? window.findPreferredCardByLast4(s.last_four, s.uploaded_by_employee_id || s.employee_id || null, cardsList)
+              : cardsList.find(x => x.last_four === s.last_four);
             s.card_id = c ? c.id : null;
           } else {
             s.last_four = null;
@@ -423,7 +458,9 @@
 
         item.last_four = bestLast4;
         if (bestLast4 && Array.isArray(cardsList)) {
-          const card = cardsList.find(c => c.last_four === bestLast4);
+          const card = typeof window.findPreferredCardByLast4 === 'function'
+            ? window.findPreferredCardByLast4(bestLast4, item.uploaded_by_employee_id || item.employee_id || null, cardsList)
+            : cardsList.find(c => c.last_four === bestLast4);
           if (card) item.card_id = card.id;
         }
 
@@ -463,17 +500,26 @@
     };
 
     let receiptsFlushInFlight = false;
-    window.flushOfflineReceiptsQueue = async function flushOfflineReceiptsQueue(showToast = false) {
+    window.flushOfflineReceiptsQueue = async function flushOfflineReceiptsQueue(showToast = false, opts = {}) {
       if (receiptsFlushInFlight || !isOnline || !Array.isArray(state.offlineQueue) || state.offlineQueue.length === 0) return;
       const activeToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
       if (!activeToken) return;
       const flushEpoch = Number(window._actAuthEpoch) || 0;
+      const includeErrored = opts && typeof opts.includeErrored === 'boolean' ? opts.includeErrored : Boolean(showToast);
+
+      const allQueued = state.offlineQueue.slice();
+      const pending = includeErrored
+        ? allQueued
+        : allQueued.filter(q => q && !q.permanent_error);
+      if (pending.length === 0) return;
+      const skippedPermanent = includeErrored
+        ? []
+        : allQueued.filter(q => q && q.permanent_error);
 
       receiptsFlushInFlight = true;
       const prevBulkInFlight = bulkOperationInFlight;
       bulkOperationInFlight = true;
       try {
-        const pending = state.offlineQueue.slice();
         pending.forEach((item, idx) => {
           if (item && !item.id) {
             item.id = `OFF_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`;
@@ -494,7 +540,7 @@
               target.equipment_number = normalizeEquipmentNumber(item.equipment_number);
               refreshItemStatus(target, knownSet);
               touched.push(target);
-              itemResults.push({ item, targetLine: target, targetId: target.id });
+              itemResults.push({ item, targetLine: target, targetId: target.id, wasInsertedLocally: false });
             } else {
               // Target line no longer exists; drop stale coding patch cleanly
               itemResults.push({ item, targetLine: null, targetId: item.target_statement_id, dropIfMissing: true });
@@ -531,7 +577,9 @@
                     if (ocr.post_date) item.post_date = ocr.post_date;
                     if (ocr.last_four && !item.last_four) {
                       item.last_four = ocr.last_four;
-                      const matchedCard = (state.cards || []).find(c => c.last_four === ocr.last_four);
+                      const matchedCard = typeof window.findPreferredCardByLast4 === 'function'
+                        ? window.findPreferredCardByLast4(ocr.last_four, item.uploaded_by_employee_id || item.employee_id || null)
+                        : (state.cards || []).find(c => c.last_four === ocr.last_four);
                       if (matchedCard && !item.card_id) item.card_id = matchedCard.id;
                     }
                   }
@@ -546,6 +594,7 @@
                     manuallyEditedFields: item.manual_entry_fields || [],
                     errorReason: ocr.errorReason || null,
                     cardAutoFilled: Boolean(!ocr.last_four && item.last_four && hadCardAutoFill),
+                    uploaderEmployeeId: currentRole === 'admin' ? null : (item.uploaded_by_employee_id || item.employee_id || null),
                     cardsList: state.cards,
                     knownSet
                   });
@@ -568,6 +617,7 @@
           if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) return;
 
           let res = null;
+          let wasInsertedLocally = false;
           if (item.target_statement_id) {
             const target = state.statementLines.find(
               s => s.id === item.target_statement_id && s.is_statement_row === true && (!s.receipt_image || s.receipt_image === item.receipt_image)
@@ -596,7 +646,11 @@
               res = existingStandalone;
             }
           }
-          if (!res) res = integrateUploadedReceipt(item);
+          if (!res) {
+            const countBefore = state.statementLines.length;
+            res = integrateUploadedReceipt(item);
+            wasInsertedLocally = Boolean(res && state.statementLines.length > countBefore && res.is_statement_row !== true);
+          }
           if (res) {
             if (!res.employee_id && item.employee_id) res.employee_id = item.employee_id;
             if (!res.uploaded_by_employee_id && (item.uploaded_by_employee_id || item.employee_id)) {
@@ -604,19 +658,25 @@
             }
             touched.push(res);
           }
-          itemResults.push({ item, targetLine: res || null, targetId: res?.id || null });
+          itemResults.push({ item, targetLine: res || null, targetId: res?.id || null, wasInsertedLocally });
         }
 
-        const syncResult = touched.length > 0 ? await persistBatchStatementLines(touched, []) : { ok: true, failedIds: [] };
+        const syncResult = touched.length > 0 ? await persistBatchStatementLines(touched, []) : { ok: true, failedIds: [], errors: {} };
         if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) return;
 
         const failedSet = new Set(syncResult?.failedIds || []);
         const batchFailedOverall = !syncResult || syncResult.ok === false;
         const remaining = [];
-        for (const { item, targetLine, targetId, dropIfMissing } of itemResults) {
+        const unsyncedStandaloneIdsToRemove = new Set();
+
+        for (const { item, targetLine, targetId, dropIfMissing, wasInsertedLocally } of itemResults) {
           if (dropIfMissing) continue;
           const itemFailed = !targetId || failedSet.has(targetId) || (batchFailedOverall && failedSet.size === 0);
           if (itemFailed) {
+            const errMsg = (targetId && syncResult?.errors?.[targetId]) || syncResult?.firstError || 'Cloud sync failed — tap Retry when connected.';
+            item.last_error = errMsg;
+            item.last_attempt_at = new Date().toISOString();
+            item.permanent_error = /permission denied|unauthorized device|invalid or expired session/i.test(errMsg);
             if (item.kind === 'coding_patch') {
               remaining.push(item);
               continue;
@@ -631,18 +691,25 @@
               } else {
                 delete item.target_statement_id;
                 item.local_receipt_id = targetLine.id;
+                if (wasInsertedLocally) unsyncedStandaloneIdsToRemove.add(targetLine.id);
               }
             }
             remaining.push(item);
           }
         }
 
+        // Keep unsynced standalone uploads solely in offlineQueue (shown in Pending Sync UI) to avoid ghost duplicates
+        if (unsyncedStandaloneIdsToRemove.size > 0) {
+          state.statementLines = state.statementLines.filter(s => !unsyncedStandaloneIdsToRemove.has(s.id));
+        }
+
         const pendingSet = new Set(pending);
         const processedIds = new Set(pending.map(p => p?.id).filter(Boolean));
+        const skippedSet = new Set(skippedPermanent);
         const newlyAddedDuringSync = state.offlineQueue.filter(
-          q => !pendingSet.has(q) && !(q && q.id && processedIds.has(q.id))
+          q => !pendingSet.has(q) && !skippedSet.has(q) && !(q && q.id && processedIds.has(q.id))
         );
-        state.offlineQueue = [...newlyAddedDuringSync, ...remaining];
+        state.offlineQueue = [...newlyAddedDuringSync, ...remaining, ...skippedPermanent];
 
         if (typeof persistStateToIndexedDb === 'function') {
           await persistStateToIndexedDb();
@@ -653,12 +720,18 @@
           } catch (e) {}
         }
 
+        if (typeof renderAll === 'function') renderAll();
+
         const syncedCount = pending.length - remaining.length;
         if (showToast) {
           if (remaining.length > 0) {
-            showSimpleToast(`Synced ${syncedCount} offline item(s); ${remaining.length} failed and stayed queued`, true);
+            const firstErr = remaining.find(r => r.last_error)?.last_error || '';
+            showSimpleToast(
+              `Synced ${syncedCount}; ${remaining.length} still pending${firstErr ? ` (${firstErr})` : ''}`,
+              true
+            );
           } else if (syncedCount > 0) {
-            showSimpleToast(`Synced ${syncedCount} Offline Receipt / Coding Item(s)`, false);
+            showSimpleToast(`Synced ${syncedCount} Pending Receipt / Coding Item(s)`, false);
           }
         }
       } finally {
@@ -739,14 +812,14 @@
     }
 
     function scheduleReceiptsLivePull(delayMs = 500) {
-      if (bulkOperationInFlight || receiptsFlushInFlight) return;
+      if (isReceiptUploadOrInspectionActive()) return;
       if (Date.now() - lastLocalReceiptWriteAt < 1400) return;
       clearTimeout(receiptsLivePullTimer);
       receiptsLivePullTimer = setTimeout(pullStatementLinesRealtime, delayMs);
     }
 
     async function pullStatementLinesRealtime() {
-      if (!supabaseClient || !isOnline || receiptsLivePullInFlight || bulkOperationInFlight || receiptsFlushInFlight) return;
+      if (!supabaseClient || !isOnline || receiptsLivePullInFlight || isReceiptUploadOrInspectionActive()) return;
       const activeToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
       if (!activeToken) return;
       if (typeof pendingSingleLineSaveTimer !== 'undefined' && pendingSingleLineSaveTimer) return;
@@ -754,6 +827,7 @@
       if (typeof pendingSingleLineItem !== 'undefined' && pendingSingleLineItem) return;
 
       const reqEpoch = Number(window._actAuthEpoch) || 0;
+      const pullStartedAt = Date.now();
       receiptsLivePullInFlight = true;
       try {
         const activeFilter = typeof window.buildActiveStatementLinesFilter === 'function'
@@ -771,6 +845,8 @@
 
         const liveToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
         if ((Number(window._actAuthEpoch) || 0) !== reqEpoch || liveToken !== activeToken) return;
+        // Abort overwriting state if an upload or write started while this pull was in flight
+        if (isReceiptUploadOrInspectionActive() || lastLocalReceiptWriteAt >= pullStartedAt) return;
         if (error || !Array.isArray(data)) return;
 
         const knownSet = getKnownCardSet(state.cards);
@@ -833,7 +909,7 @@
     }
 
     function handleAppFocusSync() {
-      if (!isOnline || !supabaseClient || bulkOperationInFlight || receiptsFlushInFlight) return;
+      if (!isOnline || !supabaseClient || isReceiptUploadOrInspectionActive()) return;
       if (document.visibilityState === 'hidden') return;
       const activeToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
       if (!activeToken) return;
@@ -841,13 +917,20 @@
       if (now - lastFocusSyncAt < 8000) return;
       lastFocusSyncAt = now;
       initReceiptsRealtime();
-      scheduleReceiptsLivePull(250);
+      const hasRetryableQueued = Array.isArray(state.offlineQueue) && state.offlineQueue.some(q => q && !q.permanent_error);
+      if (hasRetryableQueued && typeof window.flushOfflineReceiptsQueue === 'function') {
+        window.flushOfflineReceiptsQueue(false, { includeErrored: false })
+          .then(() => scheduleReceiptsLivePull(350))
+          .catch(() => scheduleReceiptsLivePull(350));
+      } else {
+        scheduleReceiptsLivePull(250);
+      }
     }
 
     window.addEventListener('online', () => {
       initReceiptsRealtime();
       if (Array.isArray(state.offlineQueue) && state.offlineQueue.length > 0 && typeof window.flushOfflineReceiptsQueue === 'function') {
-        window.flushOfflineReceiptsQueue(true).then(() => scheduleReceiptsLivePull(400)).catch(() => {});
+        window.flushOfflineReceiptsQueue(true, { includeErrored: false }).then(() => scheduleReceiptsLivePull(400)).catch(() => {});
       } else {
         scheduleReceiptsLivePull(400);
       }
@@ -930,126 +1013,182 @@
     }
 
     async function persistBatchStatementLines(touchedItems = [], deletedIds = [], onStatus = null) {
+      activeReceiptWriteCount++;
       lastLocalReceiptWriteAt = Date.now();
       const failedIds = new Set();
+      const itemErrors = {};
+      let firstError = '';
       let deleteFailed = false;
-      const liveIds = new Set(state.statementLines.map(s => s.id));
-      const uniqueMap = new Map();
-      (touchedItems || []).forEach(item => {
-        if (item && liveIds.has(item.id)) uniqueMap.set(item.id, item);
-      });
-      const uniqueTouched = Array.from(uniqueMap.values());
-      const cleanDeleted = [...new Set((deletedIds || []).filter(Boolean))];
+      let succeededUpserts = 0;
 
-      // 1. Upload any new base64 receipt JPEGs to Supabase Storage (bounded concurrency, per-item fault isolation)
-      if (supabaseClient && isOnline) {
-        const toUpload = uniqueTouched.filter(
-          item => item.receipt_image && /^data:image\/(jpeg|jpg|png|webp);base64,/i.test(item.receipt_image)
-        );
-        if (toUpload.length > 0) {
-          let uploaded = 0;
-          const uploadConcurrency = isLowMemMobileDevice() ? 2 : 4;
-          await runWorkerPool(toUpload, uploadConcurrency, async item => {
-            try {
-              const nextUrl = await ensureReceiptUploadedToStorage(item.id, item.receipt_image);
-              if (nextUrl && !/^data:image\//i.test(nextUrl)) {
-                item.receipt_image = nextUrl;
-              } else {
-                // Never allow raw base64 data URLs to be upserted into Postgres statement_lines
-                failedIds.add(item.id);
+      const recordItemError = (id, msg) => {
+        const cleanMsg = String(msg || 'Cloud sync failed').trim();
+        if (id) {
+          failedIds.add(id);
+          if (!itemErrors[id]) itemErrors[id] = cleanMsg;
+        }
+        if (!firstError && cleanMsg) firstError = cleanMsg;
+      };
+
+      try {
+        // Deduplicate all explicitly passed items directly (never drop them due to a concurrent pull race)
+        const deletedSet = new Set((deletedIds || []).filter(Boolean));
+        const uniqueMap = new Map();
+        (touchedItems || []).forEach(item => {
+          if (item && item.id && !deletedSet.has(item.id)) uniqueMap.set(item.id, item);
+        });
+        const uniqueTouched = Array.from(uniqueMap.values());
+        const cleanDeleted = Array.from(deletedSet);
+
+        // 1. Upload any new base64 receipt JPEGs to Supabase Storage (bounded concurrency, per-item fault isolation)
+        if (supabaseClient && isOnline) {
+          const toUpload = uniqueTouched.filter(
+            item => item.receipt_image && /^data:image\/(jpeg|jpg|png|webp);base64,/i.test(item.receipt_image)
+          );
+          if (toUpload.length > 0) {
+            let uploaded = 0;
+            const uploadConcurrency = isLowMemMobileDevice() ? 2 : 4;
+            if (onStatus) onStatus(`Uploading receipt photo${toUpload.length > 1 ? 's' : ''} (0/${toUpload.length})...`);
+            await runWorkerPool(toUpload, uploadConcurrency, async item => {
+              try {
+                if (typeof window.actUploadReceiptImageDetailed === 'function') {
+                  const uploadRes = await window.actUploadReceiptImageDetailed(item.id, item.receipt_image);
+                  if (uploadRes && uploadRes.ok && uploadRes.url && !/^data:image\//i.test(uploadRes.url)) {
+                    item.receipt_image = uploadRes.url;
+                  } else {
+                    recordItemError(item.id, uploadRes?.error || 'Photo upload to cloud storage failed.');
+                  }
+                } else {
+                  const nextUrl = await ensureReceiptUploadedToStorage(item.id, item.receipt_image);
+                  if (nextUrl && !/^data:image\//i.test(nextUrl)) {
+                    item.receipt_image = nextUrl;
+                  } else {
+                    // Never allow raw base64 data URLs to be upserted into Postgres statement_lines
+                    recordItemError(item.id, window._actLastReceiptUploadError || 'Photo upload to cloud storage failed.');
+                  }
+                }
+              } catch (uploadErr) {
+                recordItemError(item.id, uploadErr?.message || 'Network error uploading receipt photo.');
+                console.warn('[Receipts] Storage upload failed for item:', item.id, uploadErr);
               }
-            } catch (uploadErr) {
-              failedIds.add(item.id);
-              console.warn('[Receipts] Storage upload failed for item:', item.id, uploadErr);
-            }
-            uploaded++;
-            if (onStatus) onStatus(`Uploading receipt photos ${uploaded}/${toUpload.length}...`);
-          });
-        }
-      }
-
-      // 2. Write local IndexedDB snapshot once (awaited so uploaded Storage URLs survive crash/close)
-      if (typeof persistStateToIndexedDb === 'function') {
-        await persistStateToIndexedDb();
-      } else {
-        try {
-          const db = await openDatabase();
-          db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
-        } catch (e) {}
-      }
-
-      if (!supabaseClient || !isOnline) {
-        uniqueTouched.forEach(item => { if (item?.id) failedIds.add(item.id); });
-        return { ok: false, failedIds: Array.from(failedIds) };
-      }
-
-      const sessionToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
-      if (!sessionToken) {
-        console.warn('Skipping statement_lines cloud sync: no active session token.');
-        uniqueTouched.forEach(item => { if (item?.id) failedIds.add(item.id); });
-        broadcastReceiptsChange();
-        return { ok: false, failedIds: Array.from(failedIds) };
-      }
-
-      // 3. Upsert touched statement_lines FIRST (skipping any row whose photo is still raw base64)
-      const safeToUpsert = uniqueTouched.filter(item => {
-        if (!item || failedIds.has(item.id)) return false;
-        if (item.receipt_image && /^data:image\//i.test(item.receipt_image)) {
-          failedIds.add(item.id);
-          return false;
-        }
-        return true;
-      });
-      if (safeToUpsert.length > 0) {
-        if (onStatus) onStatus(`Saving ${safeToUpsert.length} record(s) to Supabase...`);
-        const mapped = safeToUpsert.map(item => ({
-          ...mapStatementLineForSupabase(item),
-          statement_month: normalizeStatementMonth(item.statement_month),
-          equipment_number: normalizeEquipmentNumber(item.equipment_number)
-        }));
-        for (let i = 0; i < mapped.length; i += 50) {
-          const slice = mapped.slice(i, i + 50);
-          try {
-            const { data: upRes, error: upErr } = await supabaseClient.rpc('act_upsert_statement_lines', {
-              p_session_token: sessionToken,
-              p_rows: slice
+              uploaded++;
+              lastLocalReceiptWriteAt = Date.now();
+              if (onStatus) onStatus(`Uploading receipt photos ${uploaded}/${toUpload.length}...`);
             });
-            if (upErr || (upRes && upRes.ok === false)) {
-              console.warn('Batch statement_lines upsert warning:', upErr || upRes?.error);
-              slice.forEach(row => { if (row?.id) failedIds.add(row.id); });
-            }
-          } catch (err) {
-            console.warn('Batch statement_lines upsert warning:', err);
-            slice.forEach(row => { if (row?.id) failedIds.add(row.id); });
           }
         }
-      }
 
-      // 4. Delete merged/removed rows ONLY if all upserts succeeded
-      if (cleanDeleted.length > 0 && failedIds.size === 0) {
-        if (onStatus) onStatus(`Finalizing ${cleanDeleted.length} removed record(s)...`);
-        for (let i = 0; i < cleanDeleted.length; i += 50) {
-          const slice = cleanDeleted.slice(i, i + 50);
+        // 2. Write local IndexedDB snapshot once (awaited so uploaded Storage URLs survive crash/close)
+        if (typeof persistStateToIndexedDb === 'function') {
+          await persistStateToIndexedDb();
+        } else {
           try {
-            const { data: delRes, error: delErr } = await supabaseClient.rpc('act_delete_statement_lines', {
-              p_session_token: sessionToken,
-              p_ids: slice
-            });
-            if (delErr || (delRes && delRes.ok === false)) {
+            const db = await openDatabase();
+            db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
+          } catch (e) {}
+        }
+
+        if (!supabaseClient || !isOnline) {
+          uniqueTouched.forEach(item => { if (item?.id) recordItemError(item.id, 'Device is offline.'); });
+          return { ok: false, failedIds: Array.from(failedIds), errors: itemErrors, firstError: firstError || 'Device is offline.' };
+        }
+
+        const sessionToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+        if (!sessionToken) {
+          console.warn('Skipping statement_lines cloud sync: no active session token.');
+          uniqueTouched.forEach(item => { if (item?.id) recordItemError(item.id, 'Session expired — please sign in again.'); });
+          return { ok: false, failedIds: Array.from(failedIds), errors: itemErrors, firstError: firstError || 'Session expired — please sign in again.' };
+        }
+
+        // 3. Upsert touched statement_lines FIRST (skipping any row whose photo is still raw base64)
+        const safeToUpsert = uniqueTouched.filter(item => {
+          if (!item || failedIds.has(item.id)) return false;
+          if (item.receipt_image && /^data:image\//i.test(item.receipt_image)) {
+            recordItemError(item.id, 'Photo did not finish uploading to cloud storage.');
+            return false;
+          }
+          return true;
+        });
+        if (safeToUpsert.length > 0) {
+          if (onStatus) onStatus(`Confirming ${safeToUpsert.length} record(s) in cloud...`);
+          const mapped = safeToUpsert.map(item => ({
+            ...mapStatementLineForSupabase(item),
+            statement_month: normalizeStatementMonth(item.statement_month),
+            equipment_number: normalizeEquipmentNumber(item.equipment_number)
+          }));
+          for (let i = 0; i < mapped.length; i += 50) {
+            const slice = mapped.slice(i, i + 50);
+            try {
+              const { data: upRes, error: upErr } = await supabaseClient.rpc('act_upsert_statement_lines', {
+                p_session_token: sessionToken,
+                p_rows: slice
+              });
+              if (upErr || !upRes || upRes.ok !== true) {
+                const errMsg = upErr?.message || upRes?.error || 'Server rejected receipt save.';
+                console.warn('Batch statement_lines upsert warning:', errMsg);
+                try {
+                  window.ACTErrorLogger?.log?.('receipts', 'batch_upsert_failed', errMsg, {
+                    rowCount: slice.length,
+                    sampleIds: slice.slice(0, 5).map(r => r?.id)
+                  });
+                } catch (_) {}
+                slice.forEach(row => { if (row?.id) recordItemError(row.id, errMsg); });
+              } else {
+                succeededUpserts += slice.length;
+              }
+            } catch (err) {
+              const errMsg = err?.message || 'Network error saving receipt record.';
+              console.warn('Batch statement_lines upsert warning:', err);
+              try {
+                window.ACTErrorLogger?.log?.('receipts', 'batch_upsert_exception', errMsg, {
+                  rowCount: slice.length,
+                  sampleIds: slice.slice(0, 5).map(r => r?.id)
+                });
+              } catch (_) {}
+              slice.forEach(row => { if (row?.id) recordItemError(row.id, errMsg); });
+            }
+          }
+        }
+
+        // 4. Delete merged/removed rows ONLY if all upserts succeeded
+        if (cleanDeleted.length > 0 && failedIds.size === 0) {
+          if (onStatus) onStatus(`Finalizing ${cleanDeleted.length} removed record(s)...`);
+          for (let i = 0; i < cleanDeleted.length; i += 50) {
+            const slice = cleanDeleted.slice(i, i + 50);
+            try {
+              const { data: delRes, error: delErr } = await supabaseClient.rpc('act_delete_statement_lines', {
+                p_session_token: sessionToken,
+                p_ids: slice
+              });
+              if (delErr || (delRes && delRes.ok === false)) {
+                deleteFailed = true;
+                const errMsg = delErr?.message || delRes?.error || 'Delete rejected.';
+                if (!firstError) firstError = errMsg;
+                console.warn('Batch statement_lines delete warning:', errMsg);
+              }
+            } catch (e) {
               deleteFailed = true;
-              console.warn('Batch statement_lines delete warning:', delErr || delRes?.error);
+              if (!firstError) firstError = e?.message || 'Delete network error.';
+              console.warn('Batch statement_lines delete warning:', e);
             }
-          } catch (e) {
-            deleteFailed = true;
-            console.warn('Batch statement_lines delete warning:', e);
           }
+        } else if (cleanDeleted.length > 0 && failedIds.size > 0) {
+          console.warn('[Receipts] Aborting delete step because upsert failed for', failedIds.size, 'row(s)');
         }
-      } else if (cleanDeleted.length > 0 && failedIds.size > 0) {
-        console.warn('[Receipts] Aborting delete step because upsert failed for', failedIds.size, 'row(s)');
-      }
 
-      broadcastReceiptsChange();
-      return { ok: failedIds.size === 0 && !deleteFailed, failedIds: Array.from(failedIds) };
+        if (succeededUpserts > 0 || (cleanDeleted.length > 0 && !deleteFailed)) {
+          broadcastReceiptsChange();
+        }
+        return {
+          ok: failedIds.size === 0 && !deleteFailed,
+          failedIds: Array.from(failedIds),
+          errors: itemErrors,
+          firstError
+        };
+      } finally {
+        activeReceiptWriteCount = Math.max(0, activeReceiptWriteCount - 1);
+        lastLocalReceiptWriteAt = Date.now();
+      }
     }
 
     // =========================================================================
@@ -1565,7 +1704,7 @@
     function normalizeOcrAmount(raw) {
       if (raw === null || raw === undefined || raw === '') return null;
       if (typeof raw === 'number') {
-        if (!Number.isFinite(raw) || raw === 0) return null;
+        if (!Number.isFinite(raw) || raw === 0 || Math.abs(raw) > 9999999.99) return null;
         return Math.round(raw * 100) / 100;
       }
       const str = String(raw).trim();
@@ -1575,7 +1714,7 @@
       const match = str.match(/\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?/);
       if (!match) return null;
       const val = parseFloat(match[0].replace(/,/g, ''));
-      if (!Number.isFinite(val) || val === 0) return null;
+      if (!Number.isFinite(val) || val === 0 || Math.abs(val) > 9999999.99) return null;
       const rounded = Math.round(Math.abs(val) * 100) / 100;
       return isNeg ? -rounded : rounded;
     }
@@ -2172,7 +2311,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
       const checkList = [
         ...state.statementLines.filter(s => Boolean(s.receipt_image)),
-        ...(state.offlineQueue || []).filter(q => Boolean(q.receipt_image))
+        ...(state.offlineQueue || []).filter(q => Boolean(q && q.receipt_image && !q.last_error))
       ];
 
       for (const existing of checkList) {
@@ -2306,8 +2445,9 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     }
 
     function integrateUploadedReceipt(payload) {
-      if (payload?.id) {
-        const existingById = state.statementLines.find(s => s.id === payload.id);
+      const lookupId = payload?.local_receipt_id || payload?.id;
+      if (lookupId) {
+        const existingById = state.statementLines.find(s => s.id === lookupId);
         if (existingById) return existingById;
       }
       const match = findBestStatementMatch(payload);
@@ -2342,7 +2482,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       }
 
       const newItem = {
-        id: payload.id || ('stmt-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6)),
+        id: payload.local_receipt_id || payload.id || ('stmt-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6)),
         post_date: normalizeOcrDate(payload.post_date) || null,
         statement_month: normalizeStatementMonth(payload.statement_month),
         card_id: payload.card_id,

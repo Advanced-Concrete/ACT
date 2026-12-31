@@ -1482,25 +1482,105 @@
       }
     }
 
-    async function ensureReceiptUploadedToStorage(itemId, imageStr) {
-      if (!supabaseClient || !isOnline || !imageStr) return imageStr;
-      if (!/^data:image\/(jpeg|jpg|png|webp);base64,/i.test(imageStr)) return imageStr;
-      try {
-        const res = await fetch(imageStr);
-        const blob = await res.blob();
-        const mime = (blob && blob.type && /^image\/(jpeg|png|webp)$/i.test(blob.type)) ? blob.type : 'image/jpeg';
-        const ext = mime === 'image/webp' ? 'webp' : (mime === 'image/png' ? 'png' : 'jpg');
-        const filePath = `receipt_${itemId}_${Date.now()}.${ext}`;
-        const { error } = await supabaseClient.storage
-          .from('receipts')
-          .upload(filePath, blob, { contentType: mime, cacheControl: '31536000', upsert: true });
-        if (error) return imageStr;
-
-        const { data: pub } = supabaseClient.storage.from('receipts').getPublicUrl(filePath);
-        return pub?.publicUrl || imageStr;
-      } catch (e) {
-        return imageStr;
+    function dataUrlToImageBlob(imageStr) {
+      const m = String(imageStr || '').match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,([\s\S]+)$/i);
+      if (!m) return null;
+      const rawMime = m[1].toLowerCase();
+      const mime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+      const b64 = m[2].replace(/\s+/g, '');
+      const binary = atob(b64);
+      const len = binary.length;
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i++) {
+        bytes[i] = binary.charCodeAt(i);
       }
+      return new Blob([bytes], { type: mime });
+    }
+
+    async function actUploadReceiptImageDetailed(itemId, imageStr) {
+      if (!imageStr) return { ok: false, url: imageStr, error: 'Missing receipt image data.' };
+      if (!/^data:image\/(jpeg|jpg|png|webp);base64,/i.test(imageStr)) {
+        return { ok: true, url: imageStr, error: null };
+      }
+      if (!supabaseClient || !isOnline) {
+        return { ok: false, url: imageStr, error: 'Device is offline — photo will upload when connection returns.' };
+      }
+
+      let blob = null;
+      try {
+        blob = dataUrlToImageBlob(imageStr);
+        if (!blob || !blob.size) {
+          const res = await fetch(imageStr);
+          blob = await res.blob();
+        }
+      } catch (decodeErr) {
+        const msg = `Could not prepare receipt photo for upload: ${decodeErr?.message || decodeErr}`;
+        console.warn('[Receipts] Photo blob decode error:', decodeErr);
+        try { window.ACTErrorLogger?.log?.('receipts', 'photo_blob_decode_failed', msg, { itemId }); } catch (_) {}
+        return { ok: false, url: imageStr, error: msg };
+      }
+
+      if (!blob || !blob.size) {
+        return { ok: false, url: imageStr, error: 'Receipt image was empty after encoding.' };
+      }
+
+      const mime = (blob.type && /^image\/(jpeg|png|webp)$/i.test(blob.type)) ? blob.type : 'image/jpeg';
+      const ext = mime === 'image/webp' ? 'webp' : (mime === 'image/png' ? 'png' : 'jpg');
+      const safeItemId = String(itemId || 'rcpt').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) || 'rcpt';
+      const filePath = `receipt_${safeItemId}_${Date.now()}.${ext}`;
+
+      const retryDelays = [700, 1800];
+      let lastErrorMsg = 'Photo upload failed.';
+
+      for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+        try {
+          const { error } = await supabaseClient.storage
+            .from('receipts')
+            .upload(filePath, blob, { contentType: mime, cacheControl: '31536000', upsert: true });
+
+          if (!error) {
+            const { data: pub } = supabaseClient.storage.from('receipts').getPublicUrl(filePath);
+            if (pub?.publicUrl) {
+              window._actLastReceiptUploadError = null;
+              return { ok: true, url: pub.publicUrl, error: null };
+            }
+            lastErrorMsg = 'Photo uploaded but storage URL could not be resolved.';
+            break;
+          }
+
+          lastErrorMsg = error.message || error.error || 'Storage upload rejected.';
+          const status = Number(error.statusCode || error.status || 0);
+          const isAuthOrPolicyErr =
+            status === 401 ||
+            status === 403 ||
+            /row-level security|unauthorized|permission|jwt|session|expired/i.test(lastErrorMsg);
+          if (isAuthOrPolicyErr || attempt === retryDelays.length) {
+            break;
+          }
+          await new Promise(r => setTimeout(r, retryDelays[attempt]));
+        } catch (uploadErr) {
+          lastErrorMsg = uploadErr?.message || 'Network error uploading receipt photo.';
+          if (attempt === retryDelays.length) break;
+          await new Promise(r => setTimeout(r, retryDelays[attempt]));
+        }
+      }
+
+      window._actLastReceiptUploadError = lastErrorMsg;
+      console.warn('[Receipts] Storage upload failed for', itemId, ':', lastErrorMsg);
+      try {
+        window.ACTErrorLogger?.log?.('receipts', 'storage_upload_failed', lastErrorMsg, {
+          itemId,
+          sizeBytes: blob.size,
+          mime
+        });
+      } catch (_) {}
+      return { ok: false, url: imageStr, error: lastErrorMsg };
+    }
+    window.actUploadReceiptImageDetailed = actUploadReceiptImageDetailed;
+
+    async function ensureReceiptUploadedToStorage(itemId, imageStr) {
+      const res = await actUploadReceiptImageDetailed(itemId, imageStr);
+      return res.ok ? res.url : imageStr;
     }
 
     function mapStatementLineForSupabase(s) {
@@ -1550,11 +1630,12 @@
 
       try {
         if (item.receipt_image && /^data:image\/(jpeg|jpg|png|webp);base64,/i.test(item.receipt_image)) {
-          const uploadedUrl = await ensureReceiptUploadedToStorage(item.id, item.receipt_image);
+          const uploadRes = await actUploadReceiptImageDetailed(item.id, item.receipt_image);
+          const uploadedUrl = uploadRes.ok ? uploadRes.url : null;
           if (!uploadedUrl || /^data:image\//i.test(uploadedUrl)) {
-            console.warn('Skipping statement_lines cloud upsert: receipt photo Storage upload did not complete for', item.id);
+            console.warn('Skipping statement_lines cloud upsert: receipt photo Storage upload did not complete for', item.id, uploadRes.error);
             if (typeof showSimpleToast === 'function') {
-              showSimpleToast('Receipt photo saved locally — cloud photo upload failed and will retry when connection stabilizes.', true);
+              showSimpleToast(`Photo upload failed (${uploadRes.error || 'network error'}) — saved locally for retry.`, true);
             }
             return;
           }
@@ -1574,17 +1655,25 @@
           p_rows: [mapStatementLineForSupabase(item)]
         });
         if (rpcErr || (rpcRes && rpcRes.ok === false)) {
-          console.warn('Single receipt sync warning:', rpcErr || rpcRes?.error);
+          const errMsg = rpcErr?.message || rpcRes?.error || 'Sync rejected';
+          console.warn('Single receipt sync warning:', errMsg);
+          try {
+            window.ACTErrorLogger?.log?.('receipts', 'single_line_upsert_failed', errMsg, { itemId: item.id });
+          } catch (_) {}
           if (isNoPhotoCodingEdit && typeof window.queueOfflineStatementCoding === 'function') {
             window.queueOfflineStatementCoding(item);
             await persistStateToIndexedDb();
           }
           if (typeof showSimpleToast === 'function') {
-            showSimpleToast('Receipt change saved locally — will auto-sync when connection stabilizes.', true);
+            showSimpleToast(`Could not sync receipt change: ${errMsg}`, true);
           }
         }
       } catch (err) {
+        const errMsg = err?.message || 'Network error';
         console.warn('Single receipt sync warning:', err);
+        try {
+          window.ACTErrorLogger?.log?.('receipts', 'single_line_upsert_exception', errMsg, { itemId: item.id });
+        } catch (_) {}
         if (isNoPhotoCodingEdit && typeof window.queueOfflineStatementCoding === 'function') {
           window.queueOfflineStatementCoding(item);
           await persistStateToIndexedDb();
@@ -1911,11 +2000,17 @@
         if (showToast) showSimpleToast('Database Not Configured', true);
         return false;
       }
+      if (!showToast && typeof window.isReceiptUploadOrInspectionActive === 'function' && window.isReceiptUploadOrInspectionActive()) {
+        return false;
+      }
       const pullEpoch = Number(window._actAuthEpoch) || 0;
       const pullToken = typeof window.getActSessionToken === 'function'
         ? window.getActSessionToken()
         : activeSessionToken;
       const nextState = await loadStateFromDB();
+      if (!showToast && typeof window.isReceiptUploadOrInspectionActive === 'function' && window.isReceiptUploadOrInspectionActive()) {
+        return false;
+      }
       const curToken = typeof window.getActSessionToken === 'function'
         ? window.getActSessionToken()
         : activeSessionToken;

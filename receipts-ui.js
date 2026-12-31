@@ -18,6 +18,8 @@
     let crewAutoSelectedJobName = '';
     let lastCrewViewEmpId = null;
     let crewSubmitInFlight = false;
+    let retryQueueInFlight = false;
+    let pendingDiscardQueueId = null;
     let adminSearchDebounceTimer = null;
 
     // Preserves expanded/collapsed state of Statement Reconciler monthly folders across re-renders
@@ -62,6 +64,9 @@
       crewJobUserTouched = false;
       crewAutoSelectedJobName = '';
       crewSubmitInFlight = false;
+      retryQueueInFlight = false;
+      pendingDiscardQueueId = null;
+      window._actCrewSubmitInFlight = false;
       if (adminSearchDebounceTimer) {
         clearTimeout(adminSearchDebounceTimer);
         adminSearchDebounceTimer = null;
@@ -382,17 +387,47 @@
         videoEl.srcObject = stream;
         await videoEl.play();
 
+        // Wait briefly for real video dimensions so tapping shutter never silently no-ops
+        let waitMs = 0;
+        while ((!videoEl.videoWidth || !videoEl.videoHeight) && waitMs < 2500) {
+          if (actReceiptCameraClosing || !document.getElementById('actReceiptCameraModal')) return;
+          await new Promise(r => setTimeout(r, 80));
+          waitMs += 80;
+        }
+
         if (statusEl) statusEl.classList.add('hidden');
         snapBtn.disabled = false;
       } catch (err) {
-        closeActReceiptCamera();
-        showSimpleToast('Opening phone camera...', false);
-        triggerNativeCamera();
+        if (actReceiptCameraClosing || !document.getElementById('actReceiptCameraModal')) return;
+        // Show an explicit tap target instead of calling #cameraInput.click() asynchronously
+        // after await getUserMedia() rejection, which iOS Safari / Android Chrome can silently block.
+        if (statusEl) {
+          statusEl.classList.remove('hidden');
+          statusEl.innerHTML = `
+            <div class="space-y-3 max-w-xs text-center">
+              <div class="text-sm font-bold text-amber-200">In-App Camera Unavailable</div>
+              <div class="text-[11px] text-slate-300 leading-relaxed">Tap below to take a picture with your phone's native camera instead.</div>
+              <button type="button" id="actCamTapNativeBtn" class="w-full py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs shadow-lg">
+                📷 Open Phone Camera
+              </button>
+            </div>
+          `;
+          statusEl.querySelector('#actCamTapNativeBtn')?.addEventListener('click', () => {
+            closeActReceiptCamera();
+            triggerNativeCamera();
+          });
+        } else {
+          closeActReceiptCamera();
+          triggerNativeCamera();
+        }
         return;
       }
 
       snapBtn.onclick = async () => {
-        if (!videoEl || !videoEl.videoWidth || !videoEl.videoHeight) return;
+        if (!videoEl || !videoEl.videoWidth || !videoEl.videoHeight) {
+          showSimpleToast('Camera still focusing — tap shutter again or use Phone Camera.', true);
+          return;
+        }
         snapBtn.disabled = true;
 
         try {
@@ -756,6 +791,10 @@
         </div>
       ` : '';
 
+      const activeEmpCardForUi = activeCrewEmployeeId
+        ? (state.cards || []).find(c => c && String(c.assigned_employee_id || '') === String(activeCrewEmployeeId))
+        : null;
+
       container.innerHTML = targetBannerHtml + stagedReceiptsList.map((r, idx) => {
         const isRefund = r.amount !== null && r.amount < 0;
         const safeImgAttr = buildSafeReceiptImgAttr(r.receipt_image);
@@ -777,7 +816,18 @@
             ${stagedReceiptsList.length > 1 ? `<div class="text-xs font-bold text-emerald-400">Receipt ${idx + 1} of ${stagedReceiptsList.length}</div>` : ''}
             ${r.pageCount > 1 ? `<div class="text-[11px] font-bold text-sky-300">Stitched ${r.pageCount}-Page PDF Invoice</div>` : ''}
             ${r.errorReason ? `<div class="p-2 rounded-lg bg-red-950 border border-red-500/60 text-[11px] text-red-200 font-semibold">${escCoreHtml(r.errorReason)}</div>` : ''}
-            ${r.cardMismatchWarning ? `<div class="p-2 rounded-lg bg-amber-950/80 border border-amber-500/50 text-[11px] text-amber-200 font-semibold">⚠ ${escCoreHtml(r.cardMismatchWarning)}</div>` : ''}
+            ${r.cardMismatchWarning ? `
+              <div class="p-2.5 rounded-lg bg-amber-950/85 border border-amber-500/60 text-[11px] text-amber-100 space-y-2">
+                <div class="font-bold text-amber-200">⚠ ${escCoreHtml(r.cardMismatchWarning)}</div>
+                <div class="text-[10px] text-amber-100/85 leading-snug">If OCR misread your card number, tap below to switch to your card. Submitting as-is will still upload safely and flag for Admin review.</div>
+                ${activeEmpCardForUi?.last_four ? `
+                  <button type="button" onclick="applyMyCardToStagedReceipt(${idx})"
+                    class="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-[11px] shadow transition">
+                    Use My Card (•••• ${escCoreHtml(activeEmpCardForUi.last_four)})
+                  </button>
+                ` : ''}
+              </div>
+            ` : ''}
             <div onclick="openFullscreenZoom(stagedReceiptsList[${idx}].receipt_image)" class="relative cursor-pointer rounded-xl overflow-auto border border-slate-800 bg-black flex items-center justify-center max-h-72">
               ${safeImgAttr ? `<img ${safeImgAttr} decoding="async" class="w-auto h-auto max-h-64 object-contain mx-auto" alt="Receipt Preview" />` : ''}
               <div class="sticky bottom-2 right-2 bg-black/80 text-white text-[11px] font-semibold px-2.5 py-1 rounded-lg pointer-events-none border border-slate-700">Tap to Full-Screen Zoom</div>
@@ -794,7 +844,7 @@
                     ${isRefund ? 'Refund (−)' : 'Charge (+)'}
                   </button>
                 </div>
-                <input type="number" step="0.01" value="${r.amount !== null ? r.amount.toFixed(2) : ''}" placeholder="Missing" oninput="handleStagedFieldFix(${idx}, 'amount', this)" class="${aClass}" />
+                <input type="number" step="0.01" max="9999999.99" min="-9999999.99" value="${r.amount !== null ? r.amount.toFixed(2) : ''}" placeholder="Missing" oninput="handleStagedFieldFix(${idx}, 'amount', this)" class="${aClass}" />
               </div>
             </div>
             <div class="grid grid-cols-2 gap-2">
@@ -814,6 +864,23 @@
       }).join('');
     }
 
+    function applyMyCardToStagedReceipt(idx) {
+      const target = stagedReceiptsList[idx];
+      if (!target) return;
+      const empId = activeCrewEmployeeId || window.currentLoggedInEmployee?.id || null;
+      const myCard = empId
+        ? (state.cards || []).find(c => c && String(c.assigned_employee_id || '') === String(empId))
+        : null;
+      if (!myCard || !myCard.last_four) return;
+      target.last_four = String(myCard.last_four).replace(/\D/g, '').slice(-4) || null;
+      target.cardAutoFilled = false;
+      target.cardMismatchWarning = '';
+      if (!Array.isArray(target.manuallyEditedFields)) target.manuallyEditedFields = [];
+      if (!target.manuallyEditedFields.includes('last_four')) target.manuallyEditedFields.push('last_four');
+      renderCrewStagedReceiptsUI();
+    }
+    window.applyMyCardToStagedReceipt = applyMyCardToStagedReceipt;
+
     function toggleStagedRefundSign(idx) {
       const target = stagedReceiptsList[idx];
       if (!target || target.amount === null) return;
@@ -831,7 +898,12 @@
       const val = inputEl.value.trim();
       if (key === 'amount') {
         const n = parseFloat(val);
-        target.amount = (!isNaN(n) && n !== 0) ? n : null;
+        if (!isNaN(n) && Math.abs(n) > 9999999.99) {
+          target.amount = null;
+          showSimpleToast('Total amount is out of range (max $9,999,999.99). Check decimal point.', true);
+        } else {
+          target.amount = (!isNaN(n) && n !== 0) ? Math.round(n * 100) / 100 : null;
+        }
         styleFieldForOcrStatus(inputEl, target.amount !== null, 'Missing');
       } else if (key === 'last_four') {
         const d = val.replace(/\D/g, '').slice(0, 4);
@@ -882,10 +954,14 @@
       }
 
       crewSubmitInFlight = true;
-      if (submitBtn) {
-        submitBtn.disabled = true;
-        submitBtn.textContent = 'Saving Receipt(s)...';
-      }
+      window._actCrewSubmitInFlight = true;
+      const setSubmitProgress = (msg) => {
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.textContent = msg;
+        }
+      };
+      setSubmitProgress('Saving receipt locally...');
 
       try {
         const targetStmt = effectiveTargetId
@@ -913,6 +989,8 @@
         const createdOrUpdated = [];
         const payloadPairs = [];
         let linkedDirectly = false;
+        let anyFlaggedForReview = false;
+        const baseTs = Date.now();
 
         for (let i = 0; i < stagedReceiptsList.length; i++) {
           const r = stagedReceiptsList[i];
@@ -934,24 +1012,36 @@
                 manuallyEditedFields: r.manuallyEditedFields || [],
                 errorReason: r.errorReason || null,
                 cardAutoFilled: Boolean(r.cardAutoFilled),
+                uploaderEmployeeId: currentRole === 'admin' ? null : uploaderEmpId,
                 cardsList: state.cards,
                 knownSet
               })
             : [];
-          // Admin-authored manual entries auto-approve; crew entries with incomplete OCR, manual edits, or unassigned card flag for Admin review
+          const hasCardMismatch = reviewReasons.includes('card_mismatch');
+          // Admin-authored manual entries auto-approve; crew entries with incomplete OCR, manual edits, unassigned card, or cross-card mismatch flag for Admin review
           const reviewStatus = reviewReasons.length > 0
             ? (currentRole === 'admin' ? 'approved' : 'pending')
             : 'none';
+          if (reviewStatus === 'pending') anyFlaggedForReview = true;
+
+          // Never attach another employee's card_id on a non-admin cross-card upload
+          const effectiveCardId = (currentRole !== 'admin' && hasCardMismatch)
+            ? null
+            : (matchedCard ? matchedCard.id : null);
+
+          const safeAmt = (r.amount !== null && r.amount !== undefined && Math.abs(Number(r.amount)) <= 9999999.99)
+            ? Math.round(Number(r.amount) * 100) / 100
+            : null;
 
           const payload = {
-            id: 'rcpt-' + Date.now() + '-' + i,
+            id: `rcpt-${baseTs}-${i}`,
             employee_id: uploaderEmpId,
             uploaded_by_employee_id: uploaderEmpId,
-            card_id: matchedCard ? matchedCard.id : null,
+            card_id: effectiveCardId,
             last_four: r.last_four,
             post_date: r.post_date,
             vendor: r.vendor,
-            amount: r.amount,
+            amount: safeAmt,
             job_id: jobId,
             cost_code_id: costCodeId,
             equipment_number: equipmentNumber,
@@ -960,31 +1050,33 @@
             ocr_raw_snapshot: r.ocrRaw || null,
             manual_entry_fields: reviewReasons,
             admin_review_status: reviewStatus,
-            target_statement_id: isDirectTarget ? targetStmt.id : null
+            target_statement_id: isDirectTarget ? targetStmt.id : null,
+            queued_at: new Date().toISOString()
           };
 
           if (!isOnline) {
+            payload.last_error = null;
             state.offlineQueue.unshift(payload);
+            payloadPairs.push({ payload, targetLine: null, wasInsertedLocally: false });
           } else if (isDirectTarget) {
             const updated = applyReceiptOntoStatementLine(targetStmt, payload);
             if (updated) {
               createdOrUpdated.push(updated);
-              payloadPairs.push({ payload, targetLine: updated });
+              payloadPairs.push({ payload, targetLine: updated, wasInsertedLocally: false });
             }
             linkedDirectly = true;
           } else {
+            const countBefore = state.statementLines.length;
             const item = integrateUploadedReceipt(payload);
+            const wasInsertedLocally = Boolean(item && state.statementLines.length > countBefore && item.is_statement_row !== true);
             if (item) {
               item.employee_id = uploaderEmpId;
               item.uploaded_by_employee_id = uploaderEmpId;
               createdOrUpdated.push(item);
-              payloadPairs.push({ payload, targetLine: item });
+              payloadPairs.push({ payload, targetLine: item, wasInsertedLocally });
             }
           }
         }
-
-        resetCrewFormInputs();
-        renderAll();
 
         if (!isOnline) {
           if (typeof persistStateToIndexedDb === 'function') {
@@ -992,15 +1084,43 @@
           } else {
             saveState();
           }
-          showSimpleToast('Upload Queued Offline — will sync automatically', true);
+          resetCrewFormInputs();
+          renderAll();
+          showSimpleToast('Saved Offline — visible in Pending Sync & will upload when online', true);
           return;
         }
 
-        const syncRes = await persistBatchStatementLines(createdOrUpdated, []);
+        // Durable recovery checkpoint BEFORE network upload:
+        // If mobile Safari/Chrome kills the tab mid-upload (user locks phone / switches apps),
+        // the receipt is already safely stored in IndexedDB offlineQueue and will auto-upload on next open.
+        const checkpointIds = new Set();
+        for (const pair of payloadPairs) {
+          const cp = {
+            ...pair.payload,
+            local_receipt_id: pair.targetLine && pair.targetLine.is_statement_row !== true ? pair.targetLine.id : undefined,
+            target_statement_id: pair.targetLine && pair.targetLine.is_statement_row === true ? pair.targetLine.id : pair.payload.target_statement_id
+          };
+          pair.checkpoint = cp;
+          checkpointIds.add(cp.id);
+          state.offlineQueue.unshift(cp);
+        }
+        if (typeof persistStateToIndexedDb === 'function') {
+          await persistStateToIndexedDb();
+        }
+
+        setSubmitProgress('Uploading receipt photo to cloud...');
+        const syncRes = await persistBatchStatementLines(createdOrUpdated, [], (statusMsg) => {
+          setSubmitProgress(statusMsg);
+        });
+
+        // Remove temporary recovery checkpoints before committing final success/failure state
+        state.offlineQueue = (state.offlineQueue || []).filter(q => !q || !checkpointIds.has(q.id));
+
         if (!syncRes || !syncRes.ok) {
           const failedSet = new Set(syncRes?.failedIds || []);
+          const unsyncedStandaloneIds = new Set();
           let requeued = 0;
-          for (const { payload, targetLine } of payloadPairs) {
+          for (const { payload, targetLine, wasInsertedLocally } of payloadPairs) {
             if (!failedSet.size || (targetLine && failedSet.has(targetLine.id))) {
               if (!payload.id) {
                 payload.id = `OFF_${Date.now()}_${requeued}_${Math.random().toString(36).slice(2, 7)}`;
@@ -1013,28 +1133,73 @@
                   if (!payload.target_statement_id) payload.target_statement_id = targetLine.id;
                 } else {
                   payload.local_receipt_id = targetLine.id;
+                  if (wasInsertedLocally) unsyncedStandaloneIds.add(targetLine.id);
                 }
               }
+              const errDetail = (targetLine && syncRes?.errors?.[targetLine.id]) || syncRes?.firstError || 'Could not reach cloud server.';
+              payload.last_error = errDetail;
+              payload.last_attempt_at = new Date().toISOString();
+              payload.permanent_error = /permission denied|unauthorized device|invalid or expired session/i.test(errDetail);
               state.offlineQueue.unshift(payload);
               requeued++;
             }
+          }
+          // Keep unsynced standalone rows in Pending Sync card only (no ghost duplicates, never vanishes on sync)
+          if (unsyncedStandaloneIds.size > 0) {
+            state.statementLines = state.statementLines.filter(s => !unsyncedStandaloneIds.has(s.id));
           }
           if (typeof persistStateToIndexedDb === 'function') {
             await persistStateToIndexedDb();
           } else {
             saveState();
           }
+          resetCrewFormInputs();
+          renderAll();
+          const errSnippet = syncRes?.firstError ? ` (${syncRes.firstError})` : '';
           showSimpleToast(
             requeued > 0
-              ? `Cloud sync interrupted — ${requeued} receipt(s) saved offline and will auto-retry`
-              : 'Cloud sync interrupted — please verify connection',
+              ? `Saved to Pending Retry (${requeued})${errSnippet}`
+              : `Upload could not be confirmed${errSnippet}`,
             true
           );
         } else {
-          showSimpleToast(linkedDirectly ? 'Receipt Linked to Statement!' : 'Upload Complete', false);
+          // Ensure every newly synced item is present in state.statementLines and persisted cleanly
+          const presentIds = new Set(state.statementLines.map(s => s.id));
+          createdOrUpdated.forEach(item => {
+            if (item && item.id && !presentIds.has(item.id)) {
+              state.statementLines.unshift(item);
+              presentIds.add(item.id);
+            }
+          });
+          if (typeof persistStateToIndexedDb === 'function') {
+            await persistStateToIndexedDb();
+          }
+          resetCrewFormInputs();
+          renderAll();
+          showSimpleToast(
+            linkedDirectly
+              ? '✓ Receipt Linked to Statement!'
+              : (anyFlaggedForReview ? '✓ Uploaded — Flagged for Admin Review' : '✓ Upload Complete'),
+            false
+          );
         }
+      } catch (submitErr) {
+        const msg = submitErr?.message || 'Unexpected error saving receipt.';
+        console.warn('[Receipts] submitCrewReceipt error:', submitErr);
+        try {
+          window.ACTErrorLogger?.log?.('receipts', 'submit_crew_receipt_failed', msg, {
+            stagedCount: stagedReceiptsList.length
+          });
+        } catch (_) {}
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.className = 'w-full py-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white font-bold text-sm shadow-lg transition cursor-pointer';
+          submitBtn.textContent = 'Retry Submit Receipt';
+        }
+        showSimpleToast(`Upload failed: ${msg}`, true);
       } finally {
         crewSubmitInFlight = false;
+        window._actCrewSubmitInFlight = false;
       }
     }
 
@@ -1869,7 +2034,12 @@
 
       if (fieldKey === 'amount') {
         const num = parseFloat(val);
-        const parsed = (!isNaN(num) && num !== 0) ? num : null;
+        if (!isNaN(num) && Math.abs(num) > 9999999.99) {
+          showSimpleToast('Amount exceeds maximum ($9,999,999.99) — please enter the receipt total.', true);
+          viewReceiptModal(itemId);
+          return;
+        }
+        const parsed = (!isNaN(num) && num !== 0) ? Math.round(num * 100) / 100 : null;
         item.amount = parsed;
         if (item.receipt_image) item.ocr_amount = parsed;
       } else if (fieldKey === 'last_four') {
@@ -1877,12 +2047,23 @@
         const clean4 = d.length === 4 ? d : null;
         item.last_four = clean4;
         if (item.receipt_image) item.ocr_last_four = clean4;
+        const callerEmpId = activeCrewEmployeeId || window.currentLoggedInEmployee?.id || null;
         const card = clean4
           ? (typeof window.findPreferredCardByLast4 === 'function'
-              ? window.findPreferredCardByLast4(clean4, activeCrewEmployeeId || window.currentLoggedInEmployee?.id || null)
+              ? window.findPreferredCardByLast4(clean4, callerEmpId)
               : state.cards.find(c => c.last_four === clean4))
           : null;
-        item.card_id = card ? card.id : null;
+        const isOtherEmpCard = Boolean(
+          currentRole !== 'admin' &&
+          callerEmpId &&
+          card &&
+          card.assigned_employee_id &&
+          String(card.assigned_employee_id) !== String(callerEmpId)
+        );
+        item.card_id = (card && !isOtherEmpCard) ? card.id : null;
+        if (isOtherEmpCard) {
+          markItemManualOcrEdit(item, 'card_mismatch');
+        }
       } else if (fieldKey === 'post_date') {
         const norm = normalizeOcrDate(val) || val || null;
         item.post_date = norm;
@@ -2708,6 +2889,8 @@
         };
       }
 
+      renderCrewPendingSyncBox(emp, empCardIds, empCardLast4s, maps);
+
       const histEl = document.getElementById('crewHistoryList');
       if (!histEl) return;
 
@@ -2763,6 +2946,206 @@
         `;
       }).join('') || `<p class="text-xs text-slate-500 py-2">${hasAssignedCards ? 'No receipts uploaded yet.' : 'No company card assigned to this profile.'}</p>`;
     }
+
+    function getCrewVisibleOfflineQueue(emp, empCardIds, empCardLast4s) {
+      const queue = Array.isArray(state.offlineQueue) ? state.offlineQueue : [];
+      const photos = [];
+      let codingPatches = 0;
+      for (let i = 0; i < queue.length; i++) {
+        const q = queue[i];
+        if (!q || typeof q !== 'object') continue;
+        if (!q.id) q.id = `OFF_LEGACY_${i}_${Date.now()}`;
+        if (q.kind === 'coding_patch') {
+          codingPatches++;
+          continue;
+        }
+        if (!q.receipt_image) continue;
+
+        if (!emp) {
+          if (currentRole === 'admin') photos.push(q);
+          continue;
+        }
+
+        const qEmpId = String(q.uploaded_by_employee_id || q.employee_id || '').trim();
+        const qCardId = String(q.card_id || '').trim();
+        const qLast4 = String(q.last_four || '').trim();
+        const belongsToEmp = Boolean(
+          (qEmpId && qEmpId === String(emp.id)) ||
+          (qCardId && empCardIds.has(qCardId)) ||
+          (qLast4 && empCardLast4s.has(qLast4)) ||
+          (!qEmpId && !qCardId)
+        );
+        if (belongsToEmp || currentRole === 'admin') {
+          photos.push(q);
+        }
+      }
+      return { photos, codingPatches };
+    }
+
+    function renderCrewPendingSyncBox(emp, empCardIds, empCardLast4s, maps) {
+      const box = document.getElementById('crewPendingSyncBox');
+      if (!box) return;
+      const { photos, codingPatches } = getCrewVisibleOfflineQueue(emp, empCardIds, empCardLast4s);
+      if (photos.length === 0 && codingPatches === 0) {
+        box.classList.add('hidden');
+        box.innerHTML = '';
+        return;
+      }
+
+      const failedCount = photos.filter(q => Boolean(q.last_error)).length;
+      const busy = Boolean(retryQueueInFlight || crewSubmitInFlight);
+      const headerTone = failedCount > 0 ? 'text-red-200' : 'text-amber-200';
+      const boxTone = failedCount > 0
+        ? 'bg-red-950/60 border border-red-500/60 rounded-2xl p-3.5 space-y-2.5'
+        : 'bg-amber-950/50 border border-amber-500/60 rounded-2xl p-3.5 space-y-2.5';
+      box.className = boxTone;
+
+      const cardsHtml = photos.map(q => {
+        const qId = String(q.id || '');
+        const safeIdJs = escCoreJsArg(qId);
+        const isFailed = Boolean(q.last_error);
+        const isConfirmingDiscard = pendingDiscardQueueId === qId;
+        const safeImgAttr = buildSafeReceiptImgAttr(q.receipt_image);
+        const job = resolveJobFast(q.job_id, maps.jobById);
+        const cc = resolveCostCodeFast(q.cost_code_id, maps.ccById);
+        const hasAmt = q.amount !== null && q.amount !== undefined && q.amount !== '' && Number.isFinite(Number(q.amount));
+
+        return `
+          <div class="p-2.5 rounded-xl bg-slate-900/90 border ${isFailed ? 'border-red-500/60' : 'border-amber-500/40'} space-y-2 text-xs">
+            <div class="flex items-start gap-2.5">
+              ${safeImgAttr
+                ? `<img ${safeImgAttr} decoding="async" class="w-11 h-11 rounded-lg object-cover border border-slate-700 shrink-0 bg-black" />`
+                : `<div class="w-11 h-11 rounded-lg bg-slate-950 border border-slate-700 shrink-0"></div>`
+              }
+              <div class="flex-1 min-w-0 space-y-1">
+                <div class="flex items-baseline justify-between gap-2">
+                  <div class="font-bold text-white truncate">${escCoreHtml(q.vendor || 'Pending Receipt Photo')}</div>
+                  ${hasAmt ? `<div class="font-mono font-extrabold text-amber-300 shrink-0">${formatSignedCurrency(q.amount)}</div>` : ''}
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                  ${q.post_date ? `<span class="font-mono text-slate-300">${escCoreHtml(q.post_date)}</span>` : `<span>Pending OCR</span>`}
+                  ${q.last_four ? `<span>• •••• ${escCoreHtml(q.last_four)}</span>` : ''}
+                  ${isFailed
+                    ? `<span class="inline-block px-1.5 py-0.5 rounded bg-red-600/80 text-white font-bold text-[10px]">⚠ Upload Failed</span>`
+                    : `<span class="inline-block px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold text-[10px]">⏳ Waiting to Sync</span>`
+                  }
+                </div>
+                ${(job || cc) ? `
+                  <div class="text-[10px] text-emerald-300/90 truncate">
+                    ${job ? escCoreHtml(job.name) : ''}${job && cc ? ' • ' : ''}${cc ? escCoreHtml(formatReceiptCcLabel(cc)) : ''}
+                  </div>
+                ` : ''}
+              </div>
+            </div>
+            ${isFailed ? `
+              <div class="px-2 py-1.5 rounded-lg bg-red-950/90 border border-red-500/50 text-[11px] text-red-100 leading-snug break-words">
+                <strong class="text-red-300">Reason:</strong> ${escCoreHtml(q.last_error)}
+              </div>
+            ` : ''}
+            <div class="flex items-center justify-end gap-1.5">
+              ${isConfirmingDiscard ? `
+                <button type="button" onclick="discardOfflineReceiptItem('${safeIdJs}', true)"
+                  class="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 text-white font-bold text-[10px] transition">
+                  Confirm Discard
+                </button>
+                <button type="button" onclick="cancelDiscardOfflineReceiptItem()"
+                  class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-[10px] transition">
+                  Cancel
+                </button>
+              ` : `
+                <button type="button" onclick="discardOfflineReceiptItem('${safeIdJs}', false)" ${busy ? 'disabled' : ''}
+                  class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-red-900/70 text-slate-300 hover:text-red-200 border border-slate-700 font-bold text-[10px] transition">
+                  ✕ Discard
+                </button>
+              `}
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      const codingNoteHtml = codingPatches > 0
+        ? `<p class="text-[11px] text-amber-200/90">+ ${codingPatches} pending job/cost-code update${codingPatches === 1 ? '' : 's'} queued for sync.</p>`
+        : '';
+
+      box.innerHTML = `
+        <div class="flex items-center justify-between gap-2">
+          <div class="min-w-0">
+            <p class="text-xs font-extrabold uppercase tracking-wide ${headerTone}">
+              ${failedCount > 0 ? `Upload Needs Retry (${photos.length})` : `Pending Sync (${photos.length + codingPatches})`}
+            </p>
+            <p class="text-[11px] text-slate-300 leading-snug">
+              ${failedCount > 0
+                ? 'Saved safely on this device so your photo is not lost. Tap Retry when ready.'
+                : 'Saved safely on this device — will upload automatically when connected.'}
+            </p>
+          </div>
+          <button type="button" onclick="retryOfflineReceiptQueueNow(this)" ${busy ? 'disabled' : ''}
+            class="shrink-0 px-3 py-2 rounded-xl ${busy ? 'bg-slate-700 text-slate-400 cursor-wait' : 'bg-amber-500 hover:bg-amber-400 text-slate-950'} font-extrabold text-xs shadow transition">
+            ${busy ? 'Retrying...' : '↻ Retry Now'}
+          </button>
+        </div>
+        ${cardsHtml}
+        ${codingNoteHtml}
+      `;
+    }
+
+    async function retryOfflineReceiptQueueNow(btnEl = null) {
+      if (retryQueueInFlight || crewSubmitInFlight) return;
+      if (!isOnline) {
+        showSimpleToast('Still offline — connect to cellular or Wi-Fi and tap Retry again.', true);
+        return;
+      }
+      retryQueueInFlight = true;
+      pendingDiscardQueueId = null;
+      if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.textContent = 'Retrying...';
+      }
+      renderAll();
+      try {
+        if (typeof window.flushOfflineReceiptsQueue === 'function') {
+          await window.flushOfflineReceiptsQueue(true, { includeErrored: true });
+        }
+      } catch (err) {
+        showSimpleToast(`Retry failed: ${err?.message || 'Unexpected error'}`, true);
+      } finally {
+        retryQueueInFlight = false;
+        renderAll();
+      }
+    }
+    window.retryOfflineReceiptQueueNow = retryOfflineReceiptQueueNow;
+
+    function cancelDiscardOfflineReceiptItem() {
+      pendingDiscardQueueId = null;
+      renderAll();
+    }
+    window.cancelDiscardOfflineReceiptItem = cancelDiscardOfflineReceiptItem;
+
+    async function discardOfflineReceiptItem(queueId, confirmed = false) {
+      if (!queueId) return;
+      if (!confirmed) {
+        pendingDiscardQueueId = queueId;
+        renderAll();
+        return;
+      }
+      pendingDiscardQueueId = null;
+      const list = Array.isArray(state.offlineQueue) ? state.offlineQueue : [];
+      const target = list.find(q => q && String(q.id) === String(queueId));
+      state.offlineQueue = list.filter(q => !q || String(q.id) !== String(queueId));
+      if (target && target.receipt_image && !/^data:/i.test(target.receipt_image) && typeof deleteReceiptStorageFile === 'function') {
+        try {
+          await deleteReceiptStorageFile(target.receipt_image);
+        } catch (_) {}
+      }
+      if (typeof persistStateToIndexedDb === 'function') {
+        await persistStateToIndexedDb();
+      } else {
+        saveState();
+      }
+      renderAll();
+      showSimpleToast('Removed from Pending Sync', false);
+    }
+    window.discardOfflineReceiptItem = discardOfflineReceiptItem;
 
     function renderAdminReconcileRowHtml(line, stage, maps) {
       const fields = getResolvedDisplayFields(line);
