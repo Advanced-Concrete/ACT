@@ -1540,5 +1540,30 @@ test('Receipts Scoped Export Blocking, Mandatory Coding Dismiss Lock, 24m Reject
   assert(html.includes('id="btnAdminNeedsReviewFilter"'), 'index.html Admin Reconciler must define #btnAdminNeedsReviewFilter');
 });
 
+test('Browser Password Manager isolation: only #loginScreen uses type="password" or credential autocomplete tokens', () => {
+  const html = readRoot('index.html');
+  // Exactly 1 type="password" in index.html, and it must live inside #loginScreen (#loginPasswordInput)
+  const htmlPwdMatches = [...html.matchAll(/type=["']password["']/gi)];
+  assert.strictEqual(htmlPwdMatches.length, 1, `index.html must contain exactly 1 type="password" (only #loginPasswordInput), found ${htmlPwdMatches.length}`);
+  assert(!html.includes('type="email"'), 'index.html must use type="text" inputmode="email" instead of type="email" to prevent Save Password prompts on PDF forms');
+  assert(html.includes('id="sbKeyInput"') && !/id="sbKeyInput"[^>]*type="password"|type="password"[^>]*id="sbKeyInput"/.test(html), 'sbKeyInput must not use type="password"');
+  assert(html.includes('id="loginUsernameInput"') && html.includes('autocomplete="username"'), '#loginScreen must keep username autocomplete');
+  assert(html.includes('id="loginPasswordInput"') && html.includes('autocomplete="current-password"'), '#loginScreen must keep current-password autocomplete');
+
+  for (const file of ['app-core.js', 'pm-hub-roles.js', 'timekeeping-ui.js', 'pdf-forms.js', 'receipts-ui.js']) {
+    const src = readRoot(file);
+    assert(!/type=["']password["']/i.test(src), `${file} must not emit type="password" inputs outside #loginScreen`);
+    assert(!/type=["']email["']/i.test(src), `${file} must not emit type="email" inputs outside #loginScreen`);
+    assert(!/autocomplete=["'](?:new-password|current-password|username)["']/i.test(src), `${file} must not emit credential autocomplete tokens`);
+  }
+
+  const shellSrc = readRoot('ui-shell.js');
+  assert(!shellSrc.includes("'autocomplete', 'new-password'"), 'ui-shell.js hardenManualInput must never stamp autocomplete="new-password" on non-login inputs');
+  assert(shellSrc.includes('loginPwdDisarmTimer'), 'ui-shell.js must disarm hidden #loginPasswordInput after real login save window');
+
+  const css = readRoot('styles.css');
+  assert(css.includes('.act-masked-secret') && css.includes('-webkit-text-security: disc'), 'styles.css must define .act-masked-secret visual bullet masking');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);

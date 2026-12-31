@@ -411,7 +411,7 @@
 
           <div class="p-3.5 rounded-xl bg-slate-900 border border-slate-700 space-y-2">
             <label class="block text-xs font-bold text-emerald-300">Email Completed PDF To:</label>
-            <input type="email" id="fillerRecipientEmail" placeholder="recipient@company.com" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-emerald-500" />
+            <input type="text" inputmode="email" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" id="fillerRecipientEmail" placeholder="recipient@company.com" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-emerald-500" />
             <p id="fillerRoutingHint" class="hidden text-[11px] font-semibold"></p>
             <p class="text-[11px] text-slate-400">Generates a flattened PDF copy with your inputs and signatures stamped directly onto the form.</p>
           </div>
@@ -455,7 +455,7 @@
 
               <div>
                 <label id="adminTemplateEmailLabel" class="block text-xs font-bold text-slate-300 mb-1">Designated Email Recipient (Optional)</label>
-                <input type="email" id="adminTemplateEmail" placeholder="hr@company.com" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono" />
+                <input type="text" inputmode="email" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" id="adminTemplateEmail" placeholder="hr@company.com" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono" />
                 <p id="adminTemplateEmailHelp" class="text-[11px] text-slate-400 mt-1">Always pre-fills this recipient even when a Job is selected on the form.</p>
               </div>
             </div>
@@ -901,7 +901,7 @@
             <div>
               <label class="block text-xs font-semibold text-slate-300 mb-1">Supabase Publishable Key <span class="text-[10px] text-emerald-400 font-normal">(Managed in Code)</span></label>
               <div class="flex gap-2">
-                <input type="password" id="sbKeyInput" readonly placeholder="sb_publishable_..." class="flex-1 bg-slate-900/70 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-slate-300 font-mono focus:outline-none cursor-not-allowed" />
+                <input type="text" id="sbKeyInput" readonly autocomplete="off" placeholder="sb_publishable_..." class="flex-1 bg-slate-900/70 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-slate-300 font-mono focus:outline-none cursor-not-allowed" />
                 <button type="button" onclick="toggleSbKeyVisibility()" id="btnToggleSbKeyVis" class="px-3 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-700 text-slate-300 border border-slate-700 text-xs font-semibold">Show</button>
               </div>
             </div>

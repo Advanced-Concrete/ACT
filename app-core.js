@@ -684,8 +684,11 @@
       const inputEl = document.getElementById('sbKeyInput');
       const btnEl = document.getElementById('btnToggleSbKeyVis');
       if (!inputEl || !btnEl) return;
-      inputEl.type = inputEl.type === 'password' ? 'text' : 'password';
-      btnEl.textContent = inputEl.type === 'password' ? 'Show' : 'Hide';
+      const realKey = inputEl.dataset.realKey || '';
+      const showing = inputEl.dataset.revealed === '1';
+      inputEl.dataset.revealed = showing ? '0' : '1';
+      inputEl.value = showing ? (realKey ? '•'.repeat(Math.min(realKey.length, 32)) : '') : realKey;
+      btnEl.textContent = showing ? 'Show' : 'Hide';
     }
 
     async function testActiveKeyConnection() {
@@ -1025,7 +1028,14 @@
       const urlInp = document.getElementById("sbUrlInput");
       const keyInp = document.getElementById("sbKeyInput");
       if (urlInp) urlInp.value = url;
-      if (keyInp) keyInp.value = key;
+      if (keyInp) {
+        keyInp.dataset.realKey = key;
+        if (keyInp.dataset.revealed !== '1') {
+          keyInp.value = key ? '•'.repeat(Math.min(key.length, 32)) : '';
+        } else {
+          keyInp.value = key;
+        }
+      }
 
       if (supabaseClient && _sbActiveUrl === url && _sbActiveKey === key) {
         return true;
@@ -2642,25 +2652,25 @@
       const emp = activeCrewEmployeeId ? state.employees.find(e => e.id === activeCrewEmployeeId) : null;
       document.getElementById('modalTitle').textContent = isRequired ? 'Set Your New Password' : 'Change Password';
       document.getElementById('modalBody').innerHTML = `
-        <form onsubmit="submitChangePassword(event)" class="space-y-3.5">
+        <form onsubmit="submitChangePassword(event)" autocomplete="off" class="space-y-3.5">
           <div class="p-3 rounded-xl bg-slate-950/80 border border-slate-800 text-[11px] text-slate-300">
             Signed in as <strong class="text-white">${escCoreHtml(emp?.full_name || 'Current User')}</strong>${emp?.username ? ` (<span class="font-mono text-emerald-300">${escCoreHtml(emp.username)}</span>)` : ''}.
             ${isRequired ? '<div class="text-amber-300 font-semibold mt-1">Please choose a personal password (at least 6 characters).</div>' : ''}
           </div>
           <div>
             <label class="block text-xs font-bold text-slate-300 mb-1">Current Password</label>
-            <input type="password" id="changePwdCurrent" autocomplete="current-password" required
-              class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
+            <input type="text" id="changePwdCurrent" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" required
+              class="act-masked-secret w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
           </div>
           <div>
             <label class="block text-xs font-bold text-slate-300 mb-1">New Password (min 6 characters)</label>
-            <input type="password" id="changePwdNew" autocomplete="new-password" minlength="6" required
-              class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
+            <input type="text" id="changePwdNew" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" minlength="6" required
+              class="act-masked-secret w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
           </div>
           <div>
             <label class="block text-xs font-bold text-slate-300 mb-1">Confirm New Password</label>
-            <input type="password" id="changePwdConfirm" autocomplete="new-password" minlength="6" required
-              class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
+            <input type="text" id="changePwdConfirm" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" minlength="6" required
+              class="act-masked-secret w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
           </div>
           <div id="changePwdErr" class="hidden p-2.5 rounded-xl bg-red-950 border border-red-500/60 text-red-200 text-xs font-semibold"></div>
           <button type="submit" id="btnSubmitChangePwd" class="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition">
@@ -2857,7 +2867,7 @@
 
             <div>
               <label class="block text-xs font-bold text-slate-300 mb-1">Email <span class="text-slate-400 font-normal">(PM / Admin PDF routing)</span></label>
-              <input type="email" id="editEmpEmail_${safeEmpIdAttr}" value="${escCoreHtml(emp.email || '')}" placeholder="name@advconcrete.com" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white" />
+              <input type="text" inputmode="email" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" id="editEmpEmail_${safeEmpIdAttr}" value="${escCoreHtml(emp.email || '')}" placeholder="name@advconcrete.com" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white" />
             </div>
           </div>
 
@@ -2869,8 +2879,8 @@
             <div class="text-xs font-bold text-amber-300">Reset Login Password (Admin Tool)</div>
             <p class="text-[11px] text-slate-400">Set a new login password for this employee if they forgot theirs. Never affects their Kiosk PIN.</p>
             <div class="flex gap-2">
-              <input type="password" id="adminResetPwdInput_${safeEmpIdAttr}" minlength="6" placeholder="New password (min 6 chars)"
-                class="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-500" />
+              <input type="text" id="adminResetPwdInput_${safeEmpIdAttr}" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" minlength="6" placeholder="New password (min 6 chars)"
+                class="act-masked-secret flex-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-500" />
               <button type="button" onclick="adminResetEmployeePassword('${safeEmpIdJs}')"
                 class="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-slate-950 font-bold text-xs shrink-0 transition">
                 Reset Password
@@ -2882,8 +2892,8 @@
             <div class="text-xs font-bold text-sky-300">Kiosk PIN Security (Admin Tool)</div>
             <p class="text-[11px] text-slate-400">Assign a dedicated 4–6 digit non-SSN Kiosk PIN (replaces legacy SSN-4) or clear a 5-attempt lockout.</p>
             <div class="flex gap-2">
-              <input type="password" inputmode="numeric" maxlength="6" id="adminKioskPinInput_${safeEmpIdAttr}" placeholder="4–6 digit Kiosk PIN"
-                class="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-sky-500" />
+              <input type="text" inputmode="numeric" maxlength="6" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" id="adminKioskPinInput_${safeEmpIdAttr}" placeholder="4–6 digit Kiosk PIN"
+                class="act-masked-secret flex-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-sky-500" />
               <button type="button" onclick="adminSetEmployeeKioskPin('${safeEmpIdJs}', false)"
                 class="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs shrink-0 transition">
                 Set PIN

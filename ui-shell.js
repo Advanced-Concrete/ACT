@@ -1754,6 +1754,7 @@
   );
 
   let noAutofillInitialized = false;
+  let loginPwdDisarmTimer = null;
 
   function isInsideMainLogin(el) {
     return Boolean(el && el.closest && el.closest('#loginScreen'));
@@ -1763,12 +1764,42 @@
     const loginScreen = document.getElementById('loginScreen');
     if (!loginScreen) return;
     const isHidden = loginScreen.classList.contains('hidden');
-    ['loginUsernameInput', 'loginPasswordInput'].forEach((id) => {
-      const inp = document.getElementById(id);
-      if (inp && inp.disabled !== isHidden) {
-        inp.disabled = isHidden;
+    const userInp = document.getElementById('loginUsernameInput');
+    const pwdInp = document.getElementById('loginPasswordInput');
+
+    if (userInp && userInp.disabled !== isHidden) {
+      userInp.disabled = isHidden;
+    }
+
+    if (!pwdInp) return;
+    if (!isHidden) {
+      if (loginPwdDisarmTimer) {
+        clearTimeout(loginPwdDisarmTimer);
+        loginPwdDisarmTimer = null;
       }
-    });
+      if (pwdInp.disabled) pwdInp.disabled = false;
+      if (pwdInp.getAttribute('type') !== 'password') {
+        try { pwdInp.type = 'password'; } catch (_) {}
+      }
+      return;
+    }
+
+    if (!pwdInp.disabled) pwdInp.disabled = true;
+    // Allow ~2.5s after login submit for browser Password Manager to offer Save Password on the real login screen,
+    // then clear & disarm #loginPasswordInput while hidden so browsers NEVER pair it with in-app inputs (e.g. PDF form emails).
+    if (!loginPwdDisarmTimer && (pwdInp.getAttribute('type') === 'password' || pwdInp.value)) {
+      loginPwdDisarmTimer = setTimeout(() => {
+        loginPwdDisarmTimer = null;
+        const ls = document.getElementById('loginScreen');
+        const p = document.getElementById('loginPasswordInput');
+        if (!ls || !p || !ls.classList.contains('hidden')) return;
+        p.value = '';
+        p.disabled = true;
+        if (p.getAttribute('type') === 'password') {
+          try { p.type = 'text'; } catch (_) {}
+        }
+      }, 2500);
+    }
   }
 
   function hardenManualInput(el) {
@@ -1787,21 +1818,25 @@
       if (!TEXT_ENTRY_INPUT_TYPES.has(rawType)) return;
 
       if (rawType === 'password') {
-        el.setAttribute('autocomplete', 'new-password');
+        // Never leave autocomplete="new-password" or type="password" on non-login inputs when CSS masking is available;
+        // browsers treat unowned password fields as credential-change forms when any email/text input is edited.
+        if (supportsCssTextSecurity) {
+          try { el.type = 'text'; } catch (_) {}
+          el.classList.add('act-masked-secret');
+        }
         el.setAttribute('autocapitalize', 'none');
         el.setAttribute('autocorrect', 'off');
         el.setAttribute('spellcheck', 'false');
       } else if (rawType === 'email') {
         if (!el.getAttribute('inputmode')) el.setAttribute('inputmode', 'email');
+        try { el.type = 'text'; } catch (_) {}
         el.setAttribute('autocapitalize', 'none');
         el.setAttribute('autocorrect', 'off');
         el.setAttribute('spellcheck', 'false');
       }
     }
 
-    if (el.getAttribute('autocomplete') !== 'new-password') {
-      el.setAttribute('autocomplete', 'off');
-    }
+    el.setAttribute('autocomplete', 'off');
     el.setAttribute('aria-autocomplete', 'none');
     el.setAttribute('data-lpignore', 'true');
     el.setAttribute('data-1p-ignore', 'true');

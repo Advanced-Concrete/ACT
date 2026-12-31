@@ -4422,8 +4422,8 @@
             <input id="tkExitAdmin" type="hidden" value="${esc(admins[0].id)}" />
             <div class="text-xs font-bold text-white">Admin: ${esc(admins[0].full_name)}</div>
           `}
-          <input id="tkExitPin" type="password" inputmode="numeric" maxlength="6" placeholder="••••••"
-            class="w-full h-11 rounded-xl bg-slate-950 border border-slate-700 text-center text-lg font-mono font-extrabold tracking-[0.4em] text-amber-300" />
+          <input id="tkExitPin" type="text" inputmode="numeric" maxlength="6" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="••••••"
+            class="act-masked-secret w-full h-11 rounded-xl bg-slate-950 border border-slate-700 text-center text-lg font-mono font-extrabold tracking-[0.4em] text-amber-300" />
         `,
         footerHtml: `
           <button id="tkExitCancel" type="button" class="h-9 px-3.5 rounded-xl bg-slate-800 text-xs font-bold text-slate-300">Cancel</button>
