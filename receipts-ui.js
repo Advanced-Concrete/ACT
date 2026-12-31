@@ -575,6 +575,15 @@
             cardAutoFilled: false,
             cardMismatchWarning: '',
             errorReason: fallbackMsg,
+            ocrRaw: {
+              vendor: null,
+              amount: null,
+              post_date: null,
+              last_four: null,
+              cardAutoFilled: false,
+              errorReason: fallbackMsg
+            },
+            manuallyEditedFields: [],
             pageCount: processed.pageCount || 1
           }];
           renderCrewStagedReceiptsUI();
@@ -630,6 +639,15 @@
         : null;
 
       stagedReceiptsList = splitItems.map((item, i) => {
+        const ocrRaw = {
+          vendor: item.ocr.vendor || null,
+          amount: (item.ocr.amount !== null && item.ocr.amount !== undefined) ? item.ocr.amount : null,
+          post_date: item.ocr.post_date || null,
+          last_four: item.ocr.last_four || null,
+          cardAutoFilled: false,
+          errorReason: item.ocr.errorReason || null
+        };
+
         let vendor = item.ocr.vendor;
         let amount = item.ocr.amount;
         let postDate = item.ocr.post_date;
@@ -647,6 +665,7 @@
         if ((!lastFour || isStoreNumberFromVendor(lastFour, vendor, knownSet)) && activeEmpCard?.last_four) {
           lastFour = activeEmpCard.last_four;
           cardAutoFilled = true;
+          ocrRaw.cardAutoFilled = true;
         } else if (lastFour && activeEmpCard?.last_four && lastFour !== activeEmpCard.last_four && isKnownRosterCard(lastFour, knownSet)) {
           const otherCard = state.cards.find(c => c.last_four === lastFour);
           const otherEmp = otherCard ? state.employees.find(e => e.id === otherCard.assigned_employee_id) : null;
@@ -665,6 +684,8 @@
           cardAutoFilled,
           cardMismatchWarning,
           errorReason: item.ocr.errorReason,
+          ocrRaw,
+          manuallyEditedFields: [],
           pageCount: processed.pageCount || 1
         };
       });
@@ -786,12 +807,16 @@
       const target = stagedReceiptsList[idx];
       if (!target || target.amount === null) return;
       target.amount = -target.amount;
+      if (!Array.isArray(target.manuallyEditedFields)) target.manuallyEditedFields = [];
+      if (!target.manuallyEditedFields.includes('amount')) target.manuallyEditedFields.push('amount');
       renderCrewStagedReceiptsUI();
     }
 
     function handleStagedFieldFix(idx, key, inputEl) {
       const target = stagedReceiptsList[idx];
       if (!target) return;
+      if (!Array.isArray(target.manuallyEditedFields)) target.manuallyEditedFields = [];
+      if (!target.manuallyEditedFields.includes(key)) target.manuallyEditedFields.push(key);
       const val = inputEl.value.trim();
       if (key === 'amount') {
         const n = parseFloat(val);
@@ -872,6 +897,8 @@
           }
         }
 
+        const knownSet = getKnownCardSet(state.cards);
+        const uploaderEmpId = activeCrewEmployeeId || window.currentLoggedInEmployee?.id || null;
         const createdOrUpdated = [];
         const payloadPairs = [];
         let linkedDirectly = false;
@@ -880,9 +907,31 @@
           const r = stagedReceiptsList[i];
           const matchedCard = r.last_four ? state.cards.find(c => c.last_four === r.last_four) : null;
           const isDirectTarget = Boolean(targetStmt && i === targetReceiptIdx);
+          const reviewReasons = typeof window.computeReceiptReviewReasons === 'function'
+            ? window.computeReceiptReviewReasons({
+                ocrRaw: r.ocrRaw || null,
+                finalFields: {
+                  vendor: r.vendor,
+                  amount: r.amount,
+                  post_date: r.post_date,
+                  last_four: r.last_four
+                },
+                manuallyEditedFields: r.manuallyEditedFields || [],
+                errorReason: r.errorReason || null,
+                cardAutoFilled: Boolean(r.cardAutoFilled),
+                cardsList: state.cards,
+                knownSet
+              })
+            : [];
+          // Admin-authored manual entries auto-approve; crew entries with incomplete OCR, manual edits, or unassigned card flag for Admin review
+          const reviewStatus = reviewReasons.length > 0
+            ? (currentRole === 'admin' ? 'approved' : 'pending')
+            : 'none';
+
           const payload = {
             id: 'rcpt-' + Date.now() + '-' + i,
-            employee_id: activeCrewEmployeeId,
+            employee_id: uploaderEmpId,
+            uploaded_by_employee_id: uploaderEmpId,
             card_id: matchedCard ? matchedCard.id : null,
             last_four: r.last_four,
             post_date: r.post_date,
@@ -892,6 +941,10 @@
             cost_code_id: costCodeId,
             equipment_number: equipmentNumber,
             receipt_image: r.receipt_image,
+            cardAutoFilled: Boolean(r.cardAutoFilled),
+            ocr_raw_snapshot: r.ocrRaw || null,
+            manual_entry_fields: reviewReasons,
+            admin_review_status: reviewStatus,
             target_statement_id: isDirectTarget ? targetStmt.id : null
           };
 
@@ -907,7 +960,8 @@
           } else {
             const item = integrateUploadedReceipt(payload);
             if (item) {
-              item.employee_id = activeCrewEmployeeId;
+              item.employee_id = uploaderEmpId;
+              item.uploaded_by_employee_id = uploaderEmpId;
               createdOrUpdated.push(item);
               payloadPairs.push({ payload, targetLine: item });
             }
@@ -1081,6 +1135,7 @@
       const ocrL4 = String(item.ocr_last_four || '').trim();
       if ((l4 && cardLast4s.has(l4)) || (ocrL4 && cardLast4s.has(ocrL4))) return true;
       if (item.employee_id && String(item.employee_id) === String(empId)) return true;
+      if (item.uploaded_by_employee_id && String(item.uploaded_by_employee_id) === String(empId)) return true;
       return false;
     }
 
@@ -1102,13 +1157,324 @@
     }
     window.isReceiptItemReadOnly = isReceiptItemReadOnly;
 
+    function buildAdminReviewPanelHtml(item, safeIdAttr, safeIdJs) {
+      if (currentRole !== 'admin' || !item) return '';
+      const status = String(item.admin_review_status || 'none').toLowerCase();
+      const reasons = Array.isArray(item.manual_entry_fields) ? item.manual_entry_fields : [];
+      const hasPhoto = Boolean(item.receipt_image);
+      const snap = (item.ocr_raw_snapshot && typeof item.ocr_raw_snapshot === 'object') ? item.ocr_raw_snapshot : null;
+
+      // Show panel if pending, approved, rejected, or any receipt with a photo (so Admin can always reject a bad photo)
+      if (status === 'none' && !hasPhoto && reasons.length === 0) return '';
+
+      const reasonBadgesHtml = reasons.length > 0
+        ? `<div class="flex flex-wrap gap-1">
+            ${reasons.map(code => {
+              const lbl = typeof window.formatReviewReasonLabel === 'function' ? window.formatReviewReasonLabel(code) : code;
+              return `<span class="px-2 py-0.5 rounded-md bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold text-[10px]">${escCoreHtml(lbl)}</span>`;
+            }).join('')}
+          </div>`
+        : '';
+
+      const ocrCompareHtml = snap ? `
+        <div class="p-2 rounded-lg bg-slate-950/90 border border-slate-800 text-[11px] space-y-1">
+          <div class="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">Original Gemini OCR Scan</div>
+          <div class="grid grid-cols-2 gap-x-2 gap-y-0.5 font-mono text-[10px]">
+            <div><span class="text-slate-500">Vendor:</span> <span class="${snap.vendor ? 'text-slate-200' : 'text-red-300'}">${escCoreHtml(snap.vendor || '(Not Read)')}</span></div>
+            <div><span class="text-slate-500">Total:</span> <span class="${snap.amount !== null && snap.amount !== undefined ? 'text-slate-200' : 'text-red-300'}">${snap.amount !== null && snap.amount !== undefined ? escCoreHtml(formatSignedCurrency(snap.amount)) : '(Not Read)'}</span></div>
+            <div><span class="text-slate-500">Date:</span> <span class="${snap.post_date ? 'text-slate-200' : 'text-red-300'}">${escCoreHtml(snap.post_date || '(Not Read)')}</span></div>
+            <div><span class="text-slate-500">Card:</span> <span class="${snap.last_four ? 'text-slate-200' : 'text-slate-400'}">${snap.last_four ? '•••• ' + escCoreHtml(snap.last_four) : (snap.cardAutoFilled ? '(Auto-Filled)' : '(Not Read)')}</span></div>
+          </div>
+          ${snap.errorReason ? `<div class="text-[10px] text-red-300 font-semibold">OCR Error: ${escCoreHtml(snap.errorReason)}</div>` : ''}
+        </div>
+      ` : '';
+
+      const presetReasons = [
+        'Blurry or unreadable receipt photo',
+        'Wrong receipt attached to this charge',
+        'Total or date does not match receipt',
+        'Missing itemized purchase details',
+        'Card number does not match assigned company card'
+      ];
+
+      const rejectDrawerHtml = `
+        <div id="adminRejectBox_${safeIdAttr}" class="hidden p-3 rounded-xl bg-red-950/90 border border-red-500/70 space-y-2">
+          <div class="text-xs font-extrabold text-red-200">Reject Receipt &amp; Re-Prompt Cardholder</div>
+          <p class="text-[11px] text-red-200/85 leading-snug">
+            The current image will be archived in Supabase for 24 months (hidden from the app), unlinked from the statement line, and the cardholder will immediately receive a Missing Receipt prompt showing your reason below.
+          </p>
+          <div class="flex flex-wrap gap-1">
+            ${presetReasons.map(pr => `
+              <button type="button" onclick="setRejectReasonChip('${safeIdJs}', '${escCoreJsArg(pr)}')"
+                class="px-2 py-1 rounded-md bg-slate-900/90 hover:bg-slate-800 text-red-200 border border-red-500/40 text-[10px] font-semibold transition">
+                ${escCoreHtml(pr)}
+              </button>
+            `).join('')}
+          </div>
+          <textarea id="adminRejectReasonInput_${safeIdAttr}" rows="2" maxlength="500"
+            placeholder="Required: Explain why this receipt image is being rejected..."
+            class="w-full bg-slate-950 border border-red-500/60 rounded-lg px-2.5 py-2 text-xs text-white placeholder-slate-400 focus:outline-none focus:border-red-400"></textarea>
+          <div class="flex gap-2">
+            <button type="button" id="btnConfirmReject_${safeIdAttr}" onclick="rejectReceiptReview('${safeIdJs}')"
+              class="flex-1 py-2.5 px-3 rounded-lg bg-red-600 hover:bg-red-500 text-white font-extrabold text-xs shadow transition">
+              Confirm Reject &amp; Archive Photo
+            </button>
+            <button type="button" onclick="document.getElementById('adminRejectBox_${safeIdAttr}')?.classList.add('hidden')"
+              class="px-3 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs">
+              Cancel
+            </button>
+          </div>
+        </div>
+      `;
+
+      if (status === 'pending') {
+        return `
+          <div class="p-3 rounded-xl bg-amber-950/70 border-2 border-amber-500/75 space-y-2.5 text-xs">
+            <div class="flex items-center justify-between gap-2">
+              <div class="font-extrabold text-amber-200 flex items-center gap-1.5">
+                <span>⚠</span>
+                <span>Admin Review Required Before Export</span>
+              </div>
+              <span class="px-2 py-0.5 rounded bg-amber-500 text-slate-950 font-extrabold text-[10px] uppercase shrink-0">Pending</span>
+            </div>
+            <p class="text-[11px] text-amber-100/90 leading-snug">
+              Verify the receipt photo against the entered values below. Batches containing this line cannot be exported until individually approved or rejected.
+            </p>
+            ${reasonBadgesHtml}
+            ${ocrCompareHtml}
+            <div class="grid grid-cols-2 gap-2 pt-0.5">
+              <button type="button" id="btnApproveReview_${safeIdAttr}" onclick="approveReceiptReview('${safeIdJs}')"
+                class="py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs shadow transition">
+                ✓ Approve Entry
+              </button>
+              <button type="button" onclick="openRejectReceiptBox('${safeIdJs}')"
+                class="py-2.5 px-3 rounded-xl bg-red-600/90 hover:bg-red-500 text-white font-extrabold text-xs shadow transition">
+                ✕ Reject Receipt
+              </button>
+            </div>
+            ${rejectDrawerHtml}
+          </div>
+        `;
+      }
+
+      if (status === 'approved') {
+        const revDate = item.admin_reviewed_at
+          ? new Date(item.admin_reviewed_at).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' })
+          : '';
+        return `
+          <div class="p-3 rounded-xl bg-emerald-950/45 border border-emerald-500/45 space-y-2 text-xs">
+            <div class="flex items-center justify-between gap-2">
+              <div class="font-extrabold text-emerald-300">✓ Admin Approved for Export</div>
+              ${hasPhoto ? `
+                <button type="button" onclick="openRejectReceiptBox('${safeIdJs}')"
+                  class="px-2 py-1 rounded-lg bg-red-950/80 hover:bg-red-900 text-red-200 border border-red-500/40 font-bold text-[10px]">
+                  Reject Photo
+                </button>
+              ` : ''}
+            </div>
+            <div class="text-[11px] text-emerald-100/85">
+              ${item.admin_reviewed_by ? `Approved by <strong>${escCoreHtml(item.admin_reviewed_by)}</strong>` : 'Approved by Admin'}${revDate ? ` • ${escCoreHtml(revDate)}` : ''}
+              ${item.admin_review_note ? ` — ${escCoreHtml(item.admin_review_note)}` : ''}
+            </div>
+            ${reasonBadgesHtml}
+            ${ocrCompareHtml}
+            ${rejectDrawerHtml}
+          </div>
+        `;
+      }
+
+      if (status === 'rejected') {
+        return `
+          <div class="p-3 rounded-xl bg-red-950/75 border border-red-500/70 space-y-1.5 text-xs">
+            <div class="flex items-center justify-between gap-2">
+              <div class="font-extrabold text-red-200">✕ Receipt Rejected — Awaiting Cardholder Re-Upload</div>
+              <span class="px-2 py-0.5 rounded bg-red-600 text-white font-extrabold text-[10px] uppercase shrink-0">Rejected</span>
+            </div>
+            <div class="text-[11px] text-red-100 font-semibold">Reason: "${escCoreHtml(item.rejection_reason || item.admin_review_note || 'Rejected by Admin')}"</div>
+            <div class="text-[10px] text-red-200/80">
+              Previous image archived in Supabase Storage (24-month retention). Cardholder is being prompted to submit a replacement photo.
+            </div>
+          </div>
+        `;
+      }
+
+      // Clean receipt ('none') with photo — offer a quiet Admin Reject Photo option if Admin spots a bad photo
+      return `
+        <div class="p-2.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2 text-xs">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[11px] text-slate-400 font-semibold">OCR verified — no manual overrides flagged.</span>
+            <button type="button" onclick="openRejectReceiptBox('${safeIdJs}')"
+              class="px-2.5 py-1 rounded-lg bg-red-950/70 hover:bg-red-900/80 text-red-200 border border-red-500/40 font-bold text-[10px] shrink-0">
+              ✕ Reject Photo
+            </button>
+          </div>
+          ${rejectDrawerHtml}
+        </div>
+      `;
+    }
+
+    function openRejectReceiptBox(itemId) {
+      const box = document.getElementById(`adminRejectBox_${itemId}`);
+      if (!box) return;
+      box.classList.remove('hidden');
+      const inp = document.getElementById(`adminRejectReasonInput_${itemId}`);
+      if (inp) {
+        try { inp.focus(); inp.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (_) {}
+      }
+    }
+    window.openRejectReceiptBox = openRejectReceiptBox;
+
+    function setRejectReasonChip(itemId, text) {
+      const inp = document.getElementById(`adminRejectReasonInput_${itemId}`);
+      if (!inp) return;
+      inp.value = text;
+      inp.focus();
+    }
+    window.setRejectReasonChip = setRejectReasonChip;
+
+    function applyServerRowToLocalState(serverRow) {
+      if (!serverRow || !serverRow.id) return null;
+      const normalized = {
+        ...serverRow,
+        statement_month: typeof normalizeStatementMonth === 'function' ? normalizeStatementMonth(serverRow.statement_month) : (serverRow.statement_month || null),
+        equipment_number: typeof normalizeEquipmentNumber === 'function' ? normalizeEquipmentNumber(serverRow.equipment_number) : (serverRow.equipment_number || null),
+        amount: serverRow.amount !== null && serverRow.amount !== undefined ? Number(serverRow.amount) : null,
+        ocr_amount: serverRow.ocr_amount !== null && serverRow.ocr_amount !== undefined ? Number(serverRow.ocr_amount) : null,
+        admin_review_status: serverRow.admin_review_status || 'none',
+        manual_entry_fields: Array.isArray(serverRow.manual_entry_fields) ? serverRow.manual_entry_fields : [],
+        ocr_raw_snapshot: (serverRow.ocr_raw_snapshot && typeof serverRow.ocr_raw_snapshot === 'object' && !Array.isArray(serverRow.ocr_raw_snapshot)) ? serverRow.ocr_raw_snapshot : null,
+        rejected_receipt_history: Array.isArray(serverRow.rejected_receipt_history) ? serverRow.rejected_receipt_history : [],
+        employee_id: serverRow.uploaded_by_employee_id || null
+      };
+      const idx = state.statementLines.findIndex(x => x.id === normalized.id);
+      if (idx >= 0) {
+        state.statementLines[idx] = normalized;
+      } else {
+        state.statementLines.unshift(normalized);
+      }
+      refreshItemStatus(normalized);
+      return normalized;
+    }
+
+    async function approveReceiptReview(itemId) {
+      if (currentRole !== 'admin') {
+        showSimpleToast('Administrator access required.', true);
+        return;
+      }
+      if (!supabaseClient || !isOnline) {
+        showSimpleToast('Must be online to approve entries for export.', true);
+        return;
+      }
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      if (!token) {
+        showSimpleToast('Session expired — please sign in again.', true);
+        return;
+      }
+
+      const btn = document.getElementById(`btnApproveReview_${itemId}`);
+      if (btn) { btn.disabled = true; btn.textContent = 'Approving...'; }
+
+      try {
+        // Flush any pending unsaved edits on this line first so DB matches what Admin sees
+        const localItem = state.statementLines.find(x => x.id === itemId);
+        if (localItem) {
+          await saveSingleStatementLine(localItem);
+        }
+
+        const { data, error } = await supabaseClient.rpc('act_review_statement_line', {
+          p_session_token: token,
+          p_line_id: itemId,
+          p_decision: 'approved',
+          p_reason: null,
+          p_archived_image_path: null
+        });
+        if (error || !data || data.ok !== true) {
+          throw new Error(error?.message || data?.error || 'Could not approve receipt.');
+        }
+
+        if (data.row) applyServerRowToLocalState(data.row);
+        if (typeof persistStateToIndexedDb === 'function') await persistStateToIndexedDb();
+        if (typeof broadcastReceiptsChange === 'function') broadcastReceiptsChange();
+        renderAll();
+        viewReceiptModal(itemId);
+        showSimpleToast('✓ Entry Approved for Export', false);
+      } catch (err) {
+        console.warn('[Receipts] Approve error:', err);
+        showSimpleToast(`Approve failed: ${err?.message || err}`, true);
+        if (btn) { btn.disabled = false; btn.textContent = '✓ Approve Entry'; }
+      }
+    }
+    window.approveReceiptReview = approveReceiptReview;
+
+    async function rejectReceiptReview(itemId) {
+      if (currentRole !== 'admin') {
+        showSimpleToast('Administrator access required.', true);
+        return;
+      }
+      if (!supabaseClient || !isOnline) {
+        showSimpleToast('Must be online to reject and archive receipts.', true);
+        return;
+      }
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      if (!token) {
+        showSimpleToast('Session expired — please sign in again.', true);
+        return;
+      }
+
+      const inp = document.getElementById(`adminRejectReasonInput_${itemId}`);
+      const reason = String(inp?.value || '').trim();
+      if (reason.length < 2) {
+        showSimpleToast('Please enter a rejection reason for the cardholder.', true);
+        inp?.focus();
+        return;
+      }
+
+      const btn = document.getElementById(`btnConfirmReject_${itemId}`);
+      if (btn) { btn.disabled = true; btn.textContent = 'Archiving & Rejecting...'; }
+
+      try {
+        const localItem = state.statementLines.find(x => x.id === itemId);
+        let archivedPath = null;
+        if (localItem && localItem.receipt_image && typeof window.archiveRejectedReceiptImage === 'function') {
+          const archRes = await window.archiveRejectedReceiptImage(localItem.receipt_image, localItem);
+          archivedPath = archRes?.archivedPath || null;
+        }
+
+        const { data, error } = await supabaseClient.rpc('act_review_statement_line', {
+          p_session_token: token,
+          p_line_id: itemId,
+          p_decision: 'rejected',
+          p_reason: reason,
+          p_archived_image_path: archivedPath
+        });
+        if (error || !data || data.ok !== true) {
+          throw new Error(error?.message || data?.error || 'Could not reject receipt.');
+        }
+
+        if (data.row) applyServerRowToLocalState(data.row);
+        if (typeof persistStateToIndexedDb === 'function') await persistStateToIndexedDb();
+        if (typeof broadcastReceiptsChange === 'function') broadcastReceiptsChange();
+        renderAll();
+        closeModal();
+        showSimpleToast('Receipt Rejected — Photo archived (24m) & cardholder re-prompted', true);
+      } catch (err) {
+        console.warn('[Receipts] Reject error:', err);
+        showSimpleToast(`Reject failed: ${err?.message || err}`, true);
+        if (btn) { btn.disabled = false; btn.textContent = 'Confirm Reject & Archive Photo'; }
+      }
+    }
+    window.rejectReceiptReview = rejectReceiptReview;
+
     function viewReceiptModal(itemId) {
       const item = state.statementLines.find(x => x.id === itemId);
       if (!item) return;
 
       const isReadOnly = isReceiptItemReadOnly(item);
+      const bankFieldsLocked = isReadOnly || (currentRole !== 'admin' && Boolean(item.is_statement_row));
       const disabledAttr = isReadOnly ? 'disabled' : '';
+      const bankDisabledAttr = bankFieldsLocked ? 'disabled' : '';
       const readOnlyInputCls = isReadOnly ? ' opacity-75 cursor-not-allowed' : '';
+      const bankReadOnlyInputCls = bankFieldsLocked ? ' opacity-75 cursor-not-allowed' : '';
 
       const maps = buildReceiptsLookupMaps();
       hydrateLinkedStatementFields(item);
@@ -1158,7 +1524,7 @@
       const equipPlaceholder = window.getCostCodeSubInputPlaceholder?.(item.cost_code_id) || 'Equipment Number';
 
       const openStatements = state.statementLines
-        .filter(s => s.id !== item.id && !s.receipt_image)
+        .filter(s => s.id !== item.id && !s.receipt_image && s.is_statement_row)
         .sort((a, b) => {
           const scoreLine = (s) => {
             let sc = 0;
@@ -1204,10 +1570,23 @@
       const safeIdAttr = escCoreHtml(item.id);
       const safeIdJs = escCoreJsArg(item.id);
       const safeItemImgAttr = buildSafeReceiptImgAttr(item.receipt_image);
+      const adminReviewHtml = buildAdminReviewPanelHtml(item, safeIdAttr, safeIdJs);
+
+      const rejectionBannerHtml = (!item.receipt_image && item.rejection_reason) ? `
+        <div class="p-3 rounded-xl bg-red-950/90 border border-red-500/75 text-red-100 text-xs space-y-1">
+          <div class="font-extrabold text-red-300 uppercase tracking-wider text-[10px]">
+            ⚠ Previous Receipt Rejected${item.rejected_by ? ` by ${escCoreHtml(item.rejected_by)}` : ''}
+          </div>
+          <div class="font-semibold leading-snug">"${escCoreHtml(item.rejection_reason)}"</div>
+          <div class="text-[11px] text-red-200/85">Please upload a replacement receipt photo. You can update Job Name &amp; Cost Code below.</div>
+        </div>
+      ` : '';
 
       document.getElementById('modalTitle').textContent = isReadOnly
         ? 'Receipt Details (Read-Only)'
-        : 'Receipt, Coding & Statement Assignment';
+        : (!item.receipt_image && currentRole !== 'admin'
+            ? 'Code Missing Statement Charge'
+            : 'Receipt, Coding & Statement Assignment');
       document.getElementById('modalBody').innerHTML = `
         <div class="space-y-3 min-w-0 overflow-x-hidden">
           ${safeItemImgAttr
@@ -1235,8 +1614,11 @@
                       </div>`
                  }
                </div>`
-            : `<div class="p-6 bg-slate-950 border border-slate-800 rounded-xl text-center text-slate-500">No receipt image attached to this statement transaction yet.</div>`
+            : `<div class="p-4 bg-slate-950 border border-slate-800 rounded-xl text-center text-slate-400 text-xs">No receipt image attached to this statement transaction yet.</div>`
           }
+
+          ${rejectionBannerHtml}
+          ${adminReviewHtml}
 
           <div id="modalReconcileBanner_${safeIdAttr}" class="${bannerCfg.bannerClass}">
             <span id="modalReconcileText_${safeIdAttr}" class="font-bold">${escCoreHtml(bannerCfg.text)}</span>
@@ -1249,25 +1631,25 @@
           <div class="bg-slate-950 rounded-xl p-3 border border-slate-800 space-y-2.5 text-xs">
             <div class="grid grid-cols-2 gap-2.5">
               <div>
-                <label class="text-slate-400 block mb-1">Vendor</label>
-                <input type="text" ${disabledAttr} value="${escCoreHtml(displayVendor || '')}" placeholder="Enter Vendor" onchange="updateItemField('${safeIdJs}', 'vendor', this.value)" class="w-full bg-slate-900 border ${displayVendor ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-bold${readOnlyInputCls}" />
+                <label class="text-slate-400 block mb-1">Vendor${bankFieldsLocked && !isReadOnly ? ' <span class="text-[10px] text-slate-500">(Statement)</span>' : ''}</label>
+                <input type="text" ${bankDisabledAttr} value="${escCoreHtml(displayVendor || '')}" placeholder="Enter Vendor" onchange="updateItemField('${safeIdJs}', 'vendor', this.value)" class="w-full bg-slate-900 border ${displayVendor ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-bold${bankReadOnlyInputCls}" />
               </div>
               <div>
                 <div class="flex items-center justify-between mb-1">
                   <label class="text-slate-400">Total ($)</label>
-                  <button type="button" ${disabledAttr} onclick="toggleItemRefundSign('${safeIdJs}')" class="text-[10px] font-bold px-1.5 py-0.5 rounded ${isRefund ? 'bg-sky-500/25 text-sky-300 border border-sky-400/50' : 'bg-slate-800 text-slate-400 border border-slate-700'}${readOnlyInputCls}">
+                  <button type="button" ${bankDisabledAttr} onclick="toggleItemRefundSign('${safeIdJs}')" class="text-[10px] font-bold px-1.5 py-0.5 rounded ${isRefund ? 'bg-sky-500/25 text-sky-300 border border-sky-400/50' : 'bg-slate-800 text-slate-400 border border-slate-700'}${bankReadOnlyInputCls}">
                     ${isRefund ? 'Refund (−)' : 'Charge (+)'}
                   </button>
                 </div>
-                <input type="number" step="0.01" ${disabledAttr} value="${displayAmount !== null && displayAmount !== undefined ? Number(displayAmount).toFixed(2) : ''}" placeholder="0.00" onchange="updateItemField('${safeIdJs}', 'amount', this.value)" class="w-full bg-slate-900 border ${displayAmount !== null && displayAmount !== undefined ? (isRefund ? 'border-sky-500 text-sky-300' : 'border-slate-700 text-emerald-400') : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold${readOnlyInputCls}" />
+                <input type="number" step="0.01" ${bankDisabledAttr} value="${displayAmount !== null && displayAmount !== undefined ? Number(displayAmount).toFixed(2) : ''}" placeholder="0.00" onchange="updateItemField('${safeIdJs}', 'amount', this.value)" class="w-full bg-slate-900 border ${displayAmount !== null && displayAmount !== undefined ? (isRefund ? 'border-sky-500 text-sky-300' : 'border-slate-700 text-emerald-400') : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold${bankReadOnlyInputCls}" />
               </div>
               <div>
                 <label class="text-slate-400 block mb-1">Transaction Date</label>
-                <input type="date" ${disabledAttr} value="${escCoreHtml(displayDate || '')}" onchange="updateItemField('${safeIdJs}', 'post_date', this.value)" class="w-full bg-slate-900 border ${displayDate ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono${readOnlyInputCls}" />
+                <input type="date" ${bankDisabledAttr} value="${escCoreHtml(displayDate || '')}" onchange="updateItemField('${safeIdJs}', 'post_date', this.value)" class="w-full bg-slate-900 border ${displayDate ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono${bankReadOnlyInputCls}" />
               </div>
               <div>
                 <label class="text-slate-400 block mb-1">Card Last 4 ${emp ? `(${escCoreHtml(emp.full_name)})` : ''}</label>
-                <input type="text" maxlength="4" ${disabledAttr} value="${escCoreHtml(displayLast4 || '')}" placeholder="1234" onchange="updateItemField('${safeIdJs}', 'last_four', this.value)" class="w-full bg-slate-900 border ${displayLast4 ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold${readOnlyInputCls}" />
+                <input type="text" maxlength="4" ${bankDisabledAttr} value="${escCoreHtml(displayLast4 || '')}" placeholder="1234" onchange="updateItemField('${safeIdJs}', 'last_four', this.value)" class="w-full bg-slate-900 border ${displayLast4 ? 'border-slate-700 text-white' : 'border-red-500 text-red-200'} rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold${bankReadOnlyInputCls}" />
               </div>
             </div>
 
@@ -1401,14 +1783,31 @@
       saveAndBroadcastStatementLine(item);
     }
 
+    function markItemManualOcrEdit(item, fieldKey) {
+      if (!item || !item.receipt_image) return;
+      if (!Array.isArray(item.manual_entry_fields)) item.manual_entry_fields = [];
+      if (fieldKey && !item.manual_entry_fields.includes(fieldKey)) {
+        item.manual_entry_fields.push(fieldKey);
+      }
+      if (currentRole === 'admin') {
+        // Admin-authored manual entries auto-approve unless the item is already pending crew review
+        if (item.admin_review_status !== 'pending') {
+          item.admin_review_status = 'approved';
+        }
+      } else {
+        item.admin_review_status = 'pending';
+      }
+    }
+
     function toggleItemRefundSign(itemId) {
       const item = state.statementLines.find(x => x.id === itemId);
-      if (!item || isReceiptItemReadOnly(item)) return;
+      if (!item || isReceiptItemReadOnly(item) || (currentRole !== 'admin' && item.is_statement_row)) return;
       const resolved = getResolvedDisplayFields(item);
       if (resolved.amount === null || resolved.amount === undefined) return;
       const flipped = -Number(resolved.amount);
       item.amount = flipped;
       if (item.receipt_image) item.ocr_amount = flipped;
+      markItemManualOcrEdit(item, 'amount');
       refreshItemStatus(item);
       viewReceiptModal(itemId);
       renderAll();
@@ -1417,7 +1816,7 @@
 
     function updateItemField(itemId, fieldKey, rawValue) {
       const item = state.statementLines.find(x => x.id === itemId);
-      if (!item || isReceiptItemReadOnly(item)) return;
+      if (!item || isReceiptItemReadOnly(item) || (currentRole !== 'admin' && item.is_statement_row)) return;
       const val = String(rawValue || '').trim();
 
       if (fieldKey === 'amount') {
@@ -1442,6 +1841,7 @@
         if (item.receipt_image) item.ocr_vendor = v;
       }
 
+      markItemManualOcrEdit(item, fieldKey);
       refreshItemStatus(item);
       viewReceiptModal(itemId);
       renderAll();
@@ -1563,7 +1963,14 @@
         last_four: sourceItem.ocr_last_four || sourceItem.last_four,
         job_id: sourceItem.job_id,
         cost_code_id: sourceItem.cost_code_id,
-        equipment_number: sourceItem.equipment_number || null
+        equipment_number: sourceItem.equipment_number || null,
+        admin_review_status: sourceItem.admin_review_status || 'none',
+        manual_entry_fields: Array.isArray(sourceItem.manual_entry_fields) ? [...sourceItem.manual_entry_fields] : [],
+        ocr_raw_snapshot: sourceItem.ocr_raw_snapshot || null,
+        admin_reviewed_by: sourceItem.admin_reviewed_by || null,
+        admin_reviewed_at: sourceItem.admin_reviewed_at || null,
+        admin_review_note: sourceItem.admin_review_note || null,
+        uploaded_by_employee_id: sourceItem.uploaded_by_employee_id || sourceItem.employee_id || null
       });
 
       const touched = [targetStmt];
@@ -1615,7 +2022,15 @@
         job_id: item.job_id,
         cost_code_id: item.cost_code_id,
         equipment_number: item.equipment_number || null,
-        receipt_image: item.receipt_image
+        receipt_image: item.receipt_image,
+        admin_review_status: item.admin_review_status || 'none',
+        manual_entry_fields: Array.isArray(item.manual_entry_fields) ? [...item.manual_entry_fields] : [],
+        ocr_raw_snapshot: item.ocr_raw_snapshot || null,
+        admin_reviewed_by: item.admin_reviewed_by || null,
+        admin_reviewed_at: item.admin_reviewed_at || null,
+        admin_review_note: item.admin_review_note || null,
+        uploaded_by_employee_id: item.uploaded_by_employee_id || item.employee_id || null,
+        employee_id: item.uploaded_by_employee_id || item.employee_id || null
       };
       refreshItemStatus(detachedReceipt);
       detachReceiptFromStatementRow(item);
@@ -1717,7 +2132,21 @@
         label: 'Unmatched Images',
         idle: 'text-left bg-slate-800 hover:bg-slate-700/80 border border-indigo-500/40 rounded-xl px-3 py-2.5 min-w-0 overflow-hidden flex flex-col justify-between gap-1.5 transition',
         active: 'text-left bg-slate-700/80 border-2 border-indigo-500 rounded-xl px-3 py-2.5 min-w-0 overflow-hidden flex flex-col justify-between gap-1.5 shadow-lg transition'
+      },
+      needs_review: {
+        label: 'Needs Admin Review',
+        idle: '',
+        active: ''
       }
+    };
+
+    window.jumpToReceiptsNeedsReview = function jumpToReceiptsNeedsReview(monthKey = null) {
+      if (typeof openAdminPage === 'function') openAdminPage('reconcile');
+      if (monthKey) reconcileFolderOpenState.set(monthKey, true);
+      adminFilter = 'needs_review';
+      reconcileFolderOpenState.forEach((_, k) => reconcileFolderOpenState.set(k, true));
+      updateAdminKpiFilterUi();
+      renderAdminView();
     };
 
     function updateAdminKpiFilterUi() {
@@ -1728,6 +2157,14 @@
         card.className = isActive ? cfg.active : cfg.idle;
         card.setAttribute('aria-pressed', isActive ? 'true' : 'false');
       });
+
+      const revBanner = document.getElementById('btnAdminNeedsReviewFilter');
+      if (revBanner) {
+        const isRevActive = adminFilter === 'needs_review';
+        revBanner.setAttribute('aria-pressed', isRevActive ? 'true' : 'false');
+        revBanner.classList.toggle('ring-2', isRevActive);
+        revBanner.classList.toggle('ring-amber-300', isRevActive);
+      }
 
       const chip = document.getElementById('adminActiveFilterChip');
       const activeCatLabel = (adminFilter !== 'all' && ADMIN_KPI_CARD_STYLES[adminFilter])
@@ -1840,7 +2277,7 @@
       add(line.cost_code_id);
       add(line.equipment_number);
 
-      // Notes, category, OCR raw text, filename, status
+      // Notes, category, OCR raw text, filename, status & Admin review metadata
       add(line.notes);
       add(line.crew_notes);
       add(line.admin_notes);
@@ -1850,6 +2287,21 @@
       add(line.raw_text);
       add(line.ocr_text);
       add(line.receipt_filename);
+      add(line.admin_review_status);
+      add(line.rejection_reason);
+      add(line.admin_review_note);
+      if (line.admin_review_status === 'pending') {
+        add('needs review');
+        add('manual');
+      }
+      if (Array.isArray(line.manual_entry_fields)) {
+        line.manual_entry_fields.forEach(code => {
+          add(code);
+          if (typeof window.formatReviewReasonLabel === 'function') {
+            add(window.formatReviewReasonLabel(code));
+          }
+        });
+      }
 
       return parts.join(' ').toLowerCase();
     }
@@ -2061,6 +2513,12 @@
             (sOcrLast4 && empCardLast4s.has(sOcrLast4))
           )
         );
+        const matchesUploader = Boolean(
+          emp && (
+            (s.uploaded_by_employee_id && String(s.uploaded_by_employee_id) === String(emp.id)) ||
+            (s.employee_id && String(s.employee_id) === String(emp.id))
+          )
+        );
         if (!s.receipt_image) {
           if (
             matchesAnyCard &&
@@ -2069,60 +2527,77 @@
             s.discrepancy_dismissed !== true
           ) {
             myMissing.push(s);
+          } else if (
+            !s.is_statement_row &&
+            s.admin_review_status === 'rejected' &&
+            (matchesAnyCard || matchesUploader)
+          ) {
+            myMissing.push(s);
           }
         } else if (hasAssignedCards) {
-          const matchesUploader = Boolean(
-            emp && !sLast4 && s.employee_id && String(s.employee_id) === String(emp.id)
-          );
           if (matchesAnyCard || matchesUploader) myUploaded.push(s);
-        } else if (emp && s.employee_id && String(s.employee_id) === String(emp.id)) {
+        } else if (matchesUploader) {
           myUploaded.push(s);
         }
       }
 
-      myMissing.sort((a, b) => String(b.post_date || '').localeCompare(String(a.post_date || '')));
+      myMissing.sort((a, b) => {
+        const aRej = Boolean(a.rejection_reason || a.admin_review_status === 'rejected') ? 1 : 0;
+        const bRej = Boolean(b.rejection_reason || b.admin_review_status === 'rejected') ? 1 : 0;
+        if (aRej !== bRej) return bRej - aRej;
+        return String(b.post_date || '').localeCompare(String(a.post_date || ''));
+      });
 
       const isAdminView = currentRole === 'admin';
       const alertEl = document.getElementById('crewMissingAlert');
       const textEl = document.getElementById('crewMissingText');
       if (alertEl) alertEl.classList.toggle('hidden', myMissing.length === 0);
       if (textEl) {
-        textEl.className = 'text-xs text-red-100 space-y-2 max-h-60 overflow-y-auto custom-scroll pr-1';
-        if (isAdminView) {
-          textEl.innerHTML = myMissing.map(m => `
-            <button type="button" onclick="openMissingReceiptUploadPrompt('${escCoreJsArg(m.id)}')"
-              class="w-full text-left flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-black/15 hover:bg-black/25 border border-red-500/40 transition">
-              <div class="min-w-0">
-                <div class="font-bold truncate">${escCoreHtml(m.vendor || 'Unknown')}</div>
-                <div class="text-[11px] opacity-90 font-mono">
-                  <strong>${formatSignedCurrency(m.amount || 0)}</strong>${Number(m.amount) < 0 ? ' (Refund)' : ''} • ${escCoreHtml(m.post_date || 'No Date')}
+        textEl.className = 'text-xs text-red-100 space-y-2 max-h-72 overflow-y-auto custom-scroll pr-1';
+        const hintHtml = !isAdminView && myMissing.length > 0
+          ? `<p class="text-[11px] text-red-200/90 leading-snug">Tap <strong>Code Job</strong> to assign a Job &amp; Cost Code right away, or use <strong>Take Picture</strong> / <strong>Choose Receipt</strong> below — photos match automatically.</p>`
+          : '';
+        textEl.innerHTML = hintHtml + myMissing.map(m => {
+          const mJob = resolveJobFast(m.job_id, maps.jobById);
+          const mCc = resolveCostCodeFast(m.cost_code_id, maps.ccById);
+          const isCoded = Boolean(mJob && mCc);
+          const isRej = Boolean(m.rejection_reason || m.admin_review_status === 'rejected');
+          const safeIdJs = escCoreJsArg(m.id);
+          return `
+            <div class="px-2.5 py-2 rounded-xl bg-black/20 border ${isRej ? 'border-red-400/80' : 'border-red-500/40'} space-y-1.5">
+              <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0 flex-1">
+                  <div class="font-bold truncate text-white">${escCoreHtml(m.vendor || m.ocr_vendor || 'Unknown')}</div>
+                  <div class="text-[11px] opacity-90 font-mono">
+                    <strong>${formatSignedCurrency(m.amount ?? m.ocr_amount ?? 0)}</strong>${Number(m.amount ?? m.ocr_amount ?? 0) < 0 ? ' (Refund)' : ''} • ${escCoreHtml(m.post_date || m.ocr_post_date || 'No Date')}
+                  </div>
+                </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <button type="button" onclick="viewReceiptModal('${safeIdJs}')"
+                    class="px-2 py-1 rounded-lg ${isCoded ? 'bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-500/40' : 'bg-amber-500 hover:bg-amber-400 text-slate-950'} font-bold text-[10px] shadow-sm transition">
+                    ${isCoded ? '✓ Edit Job' : '✎ Code Job'}
+                  </button>
+                  <button type="button" onclick="${isAdminView && m.is_statement_row ? `openMissingReceiptUploadPrompt('${safeIdJs}')` : 'focusCrewStandardUploader()'}"
+                    class="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[10px] shadow-sm transition">
+                    📷 Upload
+                  </button>
                 </div>
               </div>
-              <span class="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold text-[11px] shrink-0 shadow-sm">
-                📷 Upload
-              </span>
-            </button>
-          `).join('');
-        } else {
-          // Non-Admins view missing charges as read-only reminders and upload via the standard uploader so OCR auto-matches
-          const hintHtml = myMissing.length > 0
-            ? `<p class="text-[11px] text-red-200/90 leading-snug">Use <strong>Take Picture</strong> or <strong>Choose Receipt</strong> below — uploaded receipts match automatically.</p>`
-            : '';
-          textEl.innerHTML = hintHtml + myMissing.map(m => `
-            <div onclick="focusCrewStandardUploader()"
-              class="cursor-pointer flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-black/15 border border-red-500/40">
-              <div class="min-w-0">
-                <div class="font-bold truncate">${escCoreHtml(m.vendor || 'Unknown')}</div>
-                <div class="text-[11px] opacity-90 font-mono">
-                  ${escCoreHtml(m.post_date || 'No Date')}
+              ${isRej ? `
+                <div class="px-2 py-1.5 rounded-lg bg-red-950/90 border border-red-500/60 text-[10px] text-red-100 leading-snug">
+                  <strong class="text-red-300">Rejected${m.rejected_by ? ` by ${escCoreHtml(m.rejected_by)}` : ''}:</strong> "${escCoreHtml(m.rejection_reason || 'Please submit a clearer receipt photo.')}"
                 </div>
-              </div>
-              <div class="font-mono font-extrabold text-red-200 text-xs shrink-0">
-                ${formatSignedCurrency(m.amount || 0)}${Number(m.amount) < 0 ? ' (Refund)' : ''}
-              </div>
+              ` : ''}
+              ${isCoded ? `
+                <div class="text-[10px] text-emerald-300/95 font-semibold truncate">
+                  ✓ ${escCoreHtml(mJob.name)} • <span class="text-indigo-200">${escCoreHtml(formatReceiptCcLabel(mCc))}</span>${m.equipment_number ? ` • Equip: ${escCoreHtml(m.equipment_number)}` : ''}
+                </div>
+              ` : `
+                <div class="text-[10px] text-amber-200 font-semibold">⚠ Job Name &amp; Cost Code not yet entered</div>
+              `}
             </div>
-          `).join('');
-        }
+          `;
+        }).join('');
       }
 
       const crewJobEl = document.getElementById('crewJobSelect');
@@ -2247,6 +2722,8 @@
       const styles = RECEIPT_STAGE_STYLES[stage] || RECEIPT_STAGE_STYLES.missing;
       const amtStyle = isRefund ? 'text-sky-300' : styles.amount;
       const safeImgAttr = buildSafeReceiptImgAttr(line.receipt_image);
+      const revStatus = String(line.admin_review_status || 'none').toLowerCase();
+      const revReasons = Array.isArray(line.manual_entry_fields) ? line.manual_entry_fields : [];
 
       let stagePillHtml = '';
       if (stage === 'unlinked_ready') {
@@ -2257,10 +2734,31 @@
         stagePillHtml = `<span class="inline-block px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/40 text-indigo-200 font-bold text-[10px] leading-tight">Unmatched Img</span>`;
       } else if (stage === 'missing' && line.discrepancy_dismissed === true) {
         stagePillHtml = `<span class="inline-block px-1.5 py-0.5 rounded bg-slate-800 border border-slate-600 text-slate-300 font-bold text-[10px] leading-tight">Alerts Cleared</span>`;
+      } else if (stage === 'missing' && !line.receipt_image && job && cc) {
+        stagePillHtml = `<span class="inline-block px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-bold text-[10px] leading-tight">Coded (No Photo)</span>`;
       }
 
+      let reviewPillHtml = '';
+      if (revStatus === 'pending') {
+        const shortReasons = revReasons.slice(0, 2).map(code =>
+          typeof window.formatReviewReasonLabel === 'function' ? window.formatReviewReasonLabel(code) : code
+        ).join(' • ');
+        const suffix = revReasons.length > 2 ? ` +${revReasons.length - 2}` : '';
+        reviewPillHtml = `<span class="inline-block px-1.5 py-0.5 rounded bg-amber-500 text-slate-950 font-extrabold text-[10px] leading-tight">⚠ Needs Review${shortReasons ? `: ${escCoreHtml(shortReasons)}${suffix}` : ''}</span>`;
+      } else if (revStatus === 'rejected') {
+        reviewPillHtml = `<span class="inline-block px-1.5 py-0.5 rounded bg-red-600 text-white font-extrabold text-[10px] leading-tight">✕ Rejected (Awaiting Re-Upload)</span>`;
+      } else if (revStatus === 'approved') {
+        reviewPillHtml = `<span class="inline-block px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/50 text-emerald-200 font-bold text-[10px] leading-tight">✓ Reviewed</span>`;
+      } else if (!line.receipt_image && line.rejection_reason) {
+        reviewPillHtml = `<span class="inline-block px-1.5 py-0.5 rounded bg-red-950 border border-red-500/60 text-red-200 font-bold text-[10px] leading-tight">✕ Prev Photo Rejected</span>`;
+      }
+
+      const rowHighlightCls = revStatus === 'pending'
+        ? ' ring-1 ring-amber-400/70'
+        : (revStatus === 'rejected' ? ' ring-1 ring-red-500/70' : '');
+
       return `
-        <div onclick="viewReceiptModal('${escCoreJsArg(line.id)}')" class="cursor-pointer p-2.5 sm:p-3 rounded-xl ${styles.adminRow} flex items-center gap-3 text-xs transition active:scale-[0.99]">
+        <div onclick="viewReceiptModal('${escCoreJsArg(line.id)}')" class="cursor-pointer p-2.5 sm:p-3 rounded-xl ${styles.adminRow}${rowHighlightCls} flex items-center gap-3 text-xs transition active:scale-[0.99]">
           ${safeImgAttr
             ? `<img ${safeImgAttr} loading="lazy" decoding="async" class="w-12 h-12 rounded-lg object-cover border border-slate-700 shrink-0 bg-black" />`
             : `<div class="w-12 h-12 rounded-lg bg-slate-900 border border-red-500/40 flex items-center justify-center text-[10px] font-extrabold text-red-400 shrink-0">NONE</div>`
@@ -2287,6 +2785,7 @@
               ${isRefund ? refundBadgeHtml() : ''}
               ${line.equipment_number ? equipmentBadgeHtml(line.equipment_number) : ''}
               ${stagePillHtml}
+              ${reviewPillHtml}
             </div>
 
             <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
@@ -2314,6 +2813,7 @@
 
       const counts = { matched: 0, unlinked_ready: 0, linked_missing: 0, missing: 0, unmatched_image: 0 };
       const dollars = { matched: 0, unlinked_ready: 0, linked_missing: 0, missing: 0, unmatched_image: 0 };
+      let needsReviewCount = 0;
       const visibleEntries = [];
 
       for (const line of state.statementLines) {
@@ -2321,7 +2821,12 @@
         const stage = getReceiptVisualStage(line, true);
         counts[stage] = (counts[stage] || 0) + 1;
         dollars[stage] = (dollars[stage] || 0) + getDisplayAmountNum(line);
-        if (adminFilter === 'all' || adminFilter === stage) {
+        const needsRev = typeof window.itemNeedsAdminReview === 'function'
+          ? window.itemNeedsAdminReview(line)
+          : (line.admin_review_status === 'pending' || line.admin_review_status === 'rejected');
+        if (needsRev) needsReviewCount++;
+
+        if (adminFilter === 'all' || adminFilter === stage || (adminFilter === 'needs_review' && needsRev)) {
           visibleEntries.push({ line, stage });
         }
       }
@@ -2342,6 +2847,18 @@
       setTxt('kpiUnmatchedImgCount', counts.unmatched_image);
       setTxt('kpiUnmatchedImgDollars', formatCurrencyKpi(dollars.unmatched_image));
       setTxt('exportRecordCount', state.statementLines.length);
+
+      const revBanner = document.getElementById('btnAdminNeedsReviewFilter');
+      if (revBanner) {
+        revBanner.classList.toggle('hidden', needsReviewCount === 0 && adminFilter !== 'needs_review');
+        setTxt('adminNeedsReviewCountBadge', needsReviewCount);
+        setTxt(
+          'adminNeedsReviewTitle',
+          needsReviewCount === 1
+            ? '1 Entry Needs Admin Review Before Export'
+            : `${needsReviewCount} Entries Need Admin Review Before Export`
+        );
+      }
 
       updateAdminKpiFilterUi();
 

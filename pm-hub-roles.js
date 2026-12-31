@@ -816,7 +816,7 @@
                   </div>
                   <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                     <input type="text" list="pmRosterList" id="editJobPmName_${escPmHtml(j.id)}" value="${escPmHtml(pmDisplay)}" placeholder="PM Full Name" class="h-8 bg-slate-900 border border-slate-700 rounded-md px-2.5 text-white font-semibold" />
-                    <input type="email" id="editJobPmEmail_${escPmHtml(j.id)}" value="${escPmHtml(j.pm_email || '')}" placeholder="PM Email Address" class="h-8 bg-slate-900 border border-slate-700 rounded-md px-2.5 text-white font-mono text-[11px]" />
+                    <input type="text" inputmode="email" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" id="editJobPmEmail_${escPmHtml(j.id)}" value="${escPmHtml(j.pm_email || '')}" placeholder="PM Email Address" class="h-8 bg-slate-900 border border-slate-700 rounded-md px-2.5 text-white font-mono text-[11px]" />
                   </div>
                 </div>
               `;

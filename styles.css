@@ -1096,3 +1096,9 @@ input[type="week"]::-webkit-datetime-edit {
   height: 100vh;
   height: 100dvh;
 }
+
+/* Visual bullet masking for non-login PIN/reset inputs without type="password" so browsers never trigger Save Password prompts outside #loginScreen */
+.act-masked-secret {
+  -webkit-text-security: disc;
+  text-security: disc;
+}
