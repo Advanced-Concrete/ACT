@@ -2489,7 +2489,9 @@
       if (hasImg) return false;
 
       const stmtMonth = String(l.statement_month || '').trim();
-      if (stmtMonth && closedMonthsSet.has(stmtMonth)) return false;
+      const isClosedBatchLine = typeof window.isStatementLineInClosedBatch === 'function'
+        ? window.isStatementLineInClosedBatch(l)
+        : Boolean(stmtMonth && closedMonthsSet.has(stmtMonth));
 
       const lineCardId = String(l.card_id || '');
       const lineLast4 = String(l.last_four || l.ocr_last_four || '').trim();
@@ -2501,6 +2503,7 @@
       );
 
       if (l.is_statement_row) {
+        if (isClosedBatchLine) return false;
         if (l.reconciled_with_statement === true) return false;
         if (l.discrepancy_dismissed === true) return false;
         return matchesCard;
