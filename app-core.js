@@ -1513,15 +1513,29 @@
         job_id: s.job_id || null,
         cost_code_id: s.cost_code_id || null,
         equipment_number: s.equipment_number ? String(s.equipment_number).trim() : null,
-        receipt_image: s.receipt_image || null
+        receipt_image: s.receipt_image || null,
+        admin_review_status: s.admin_review_status || 'none',
+        manual_entry_fields: Array.isArray(s.manual_entry_fields) ? s.manual_entry_fields : [],
+        ocr_raw_snapshot: (s.ocr_raw_snapshot && typeof s.ocr_raw_snapshot === 'object' && !Array.isArray(s.ocr_raw_snapshot))
+          ? s.ocr_raw_snapshot
+          : null,
+        uploaded_by_employee_id: s.uploaded_by_employee_id || s.employee_id || null
       };
     }
 
     async function saveSingleStatementLine(item) {
       if (!item) return;
-      await persistStateToIndexedDb();
+      const isNoPhotoCodingEdit = Boolean(!item.receipt_image && item.is_statement_row);
 
-      if (!supabaseClient || !isOnline) return;
+      if (!supabaseClient || !isOnline) {
+        if (isNoPhotoCodingEdit && typeof window.queueOfflineStatementCoding === 'function') {
+          window.queueOfflineStatementCoding(item);
+        }
+        await persistStateToIndexedDb();
+        return;
+      }
+
+      await persistStateToIndexedDb();
 
       try {
         if (item.receipt_image && /^data:image\/(jpeg|jpg|png|webp);base64,/i.test(item.receipt_image)) {
@@ -1537,21 +1551,35 @@
           await persistStateToIndexedDb();
         }
         const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
-        if (!token) return;
+        if (!token) {
+          if (isNoPhotoCodingEdit && typeof window.queueOfflineStatementCoding === 'function') {
+            window.queueOfflineStatementCoding(item);
+            await persistStateToIndexedDb();
+          }
+          return;
+        }
         const { data: rpcRes, error: rpcErr } = await supabaseClient.rpc('act_upsert_statement_lines', {
           p_session_token: token,
           p_rows: [mapStatementLineForSupabase(item)]
         });
         if (rpcErr || (rpcRes && rpcRes.ok === false)) {
           console.warn('Single receipt sync warning:', rpcErr || rpcRes?.error);
+          if (isNoPhotoCodingEdit && typeof window.queueOfflineStatementCoding === 'function') {
+            window.queueOfflineStatementCoding(item);
+            await persistStateToIndexedDb();
+          }
           if (typeof showSimpleToast === 'function') {
-            showSimpleToast('Receipt change saved locally, but cloud sync failed. Check connection.', true);
+            showSimpleToast('Receipt change saved locally — will auto-sync when connection stabilizes.', true);
           }
         }
       } catch (err) {
         console.warn('Single receipt sync warning:', err);
+        if (isNoPhotoCodingEdit && typeof window.queueOfflineStatementCoding === 'function') {
+          window.queueOfflineStatementCoding(item);
+          await persistStateToIndexedDb();
+        }
         if (typeof showSimpleToast === 'function') {
-          showSimpleToast('Receipt change saved locally, but cloud sync timed out.', true);
+          showSimpleToast('Receipt change saved locally — will auto-sync when connection stabilizes.', true);
         }
       }
     }
@@ -1640,7 +1668,12 @@
           ...row,
           amount: row.amount !== null && row.amount !== undefined ? Number(row.amount) : null,
           ocr_amount: row.ocr_amount !== null && row.ocr_amount !== undefined ? Number(row.ocr_amount) : null,
-          equipment_number: row.equipment_number ? String(row.equipment_number).trim() : null
+          equipment_number: row.equipment_number ? String(row.equipment_number).trim() : null,
+          admin_review_status: row.admin_review_status || 'none',
+          manual_entry_fields: Array.isArray(row.manual_entry_fields) ? row.manual_entry_fields : [],
+          ocr_raw_snapshot: (row.ocr_raw_snapshot && typeof row.ocr_raw_snapshot === 'object' && !Array.isArray(row.ocr_raw_snapshot)) ? row.ocr_raw_snapshot : null,
+          rejected_receipt_history: Array.isArray(row.rejected_receipt_history) ? row.rejected_receipt_history : [],
+          employee_id: row.employee_id || row.uploaded_by_employee_id || null
         }));
 
         const byId = new Map((state.statementLines || []).map(l => [String(l.id), l]));
@@ -1777,7 +1810,12 @@
               ...row,
               amount: row.amount !== null && row.amount !== undefined ? Number(row.amount) : null,
               ocr_amount: row.ocr_amount !== null && row.ocr_amount !== undefined ? Number(row.ocr_amount) : null,
-              equipment_number: row.equipment_number ? String(row.equipment_number).trim() : null
+              equipment_number: row.equipment_number ? String(row.equipment_number).trim() : null,
+              admin_review_status: row.admin_review_status || 'none',
+              manual_entry_fields: Array.isArray(row.manual_entry_fields) ? row.manual_entry_fields : [],
+              ocr_raw_snapshot: (row.ocr_raw_snapshot && typeof row.ocr_raw_snapshot === 'object' && !Array.isArray(row.ocr_raw_snapshot)) ? row.ocr_raw_snapshot : null,
+              rejected_receipt_history: Array.isArray(row.rejected_receipt_history) ? row.rejected_receipt_history : [],
+              employee_id: row.employee_id || row.uploaded_by_employee_id || null
             }));
             const recentImgs = localState.statementLines
               .map(r => r.receipt_image)

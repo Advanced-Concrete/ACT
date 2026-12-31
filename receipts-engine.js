@@ -209,6 +209,150 @@
       return new RegExp(`(?:#|\\b)${clean4}\\b`).test(String(vendor));
     }
 
+    function isCardAssignedToAnyEmployee(last4, cardsList = state.cards) {
+      const clean4 = String(last4 || '').replace(/\D/g, '');
+      if (clean4.length !== 4 || !Array.isArray(cardsList)) return false;
+      return cardsList.some(c => {
+        if (!c || !c.assigned_employee_id) return false;
+        const c4 = String(c.last_four || '').replace(/\D/g, '');
+        return c4.length >= 4 && c4.slice(-4) === clean4;
+      });
+    }
+    window.isCardAssignedToAnyEmployee = isCardAssignedToAnyEmployee;
+
+    function computeReceiptReviewReasons(opts = {}) {
+      const {
+        ocrRaw = null,
+        finalFields = {},
+        manuallyEditedFields = [],
+        errorReason = null,
+        cardAutoFilled = false,
+        cardsList = (typeof state !== 'undefined' ? state.cards : []),
+        knownSet = null
+      } = opts || {};
+
+      const cardSet = knownSet || getKnownCardSet(cardsList);
+      const reasons = new Set();
+
+      if (errorReason) reasons.add('ocr_failed');
+
+      const rawVendor = ocrRaw?.vendor ? String(ocrRaw.vendor).trim().toUpperCase() : null;
+      const rawAmount = (ocrRaw && ocrRaw.amount !== null && ocrRaw.amount !== undefined && ocrRaw.amount !== '')
+        ? Number(ocrRaw.amount)
+        : null;
+      const rawDate = ocrRaw?.post_date ? (normalizeOcrDate(ocrRaw.post_date) || String(ocrRaw.post_date).trim()) : null;
+      const rawLast4Clean = ocrRaw?.last_four ? String(ocrRaw.last_four).replace(/\D/g, '').slice(-4) : null;
+      const rawLast4 = (rawLast4Clean && rawLast4Clean.length === 4) ? rawLast4Clean : null;
+
+      if (!rawVendor) reasons.add('ocr_missing_vendor');
+      if (rawAmount === null || isNaN(rawAmount)) reasons.add('ocr_missing_amount');
+      if (!rawDate) reasons.add('ocr_missing_date');
+
+      const finVendor = finalFields?.vendor ? String(finalFields.vendor).trim().toUpperCase() : null;
+      const finAmount = (finalFields && finalFields.amount !== null && finalFields.amount !== undefined && finalFields.amount !== '')
+        ? Number(finalFields.amount)
+        : null;
+      const finDate = finalFields?.post_date ? (normalizeOcrDate(finalFields.post_date) || String(finalFields.post_date).trim()) : null;
+      const finLast4Clean = finalFields?.last_four ? String(finalFields.last_four).replace(/\D/g, '').slice(-4) : null;
+      const finLast4 = (finLast4Clean && finLast4Clean.length === 4) ? finLast4Clean : null;
+
+      // cardAutoFilled (when OCR finds no card digits) does NOT trigger review;
+      // HOWEVER, if OCR extracts a 4-digit card number not assigned to any employee (and not a store #), trigger review.
+      if (
+        rawLast4 &&
+        !isStoreNumberFromVendor(rawLast4, rawVendor || finVendor, cardSet) &&
+        !isCardAssignedToAnyEmployee(rawLast4, cardsList)
+      ) {
+        reasons.add('unassigned_card');
+      }
+      if (
+        finLast4 &&
+        !cardAutoFilled &&
+        !isStoreNumberFromVendor(finLast4, finVendor || rawVendor, cardSet) &&
+        !isCardAssignedToAnyEmployee(finLast4, cardsList)
+      ) {
+        reasons.add('unassigned_card');
+      }
+
+      const edited = Array.isArray(manuallyEditedFields)
+        ? manuallyEditedFields
+        : (manuallyEditedFields instanceof Set ? Array.from(manuallyEditedFields) : []);
+      edited.forEach(f => {
+        if (f && ['vendor', 'amount', 'post_date', 'last_four'].includes(f)) {
+          reasons.add(f);
+        }
+      });
+
+      if (finVendor !== rawVendor && (finVendor || rawVendor)) reasons.add('vendor');
+      if (
+        (finAmount === null) !== (rawAmount === null) ||
+        (finAmount !== null && rawAmount !== null && Math.abs(finAmount - rawAmount) > 0.005)
+      ) {
+        reasons.add('amount');
+      }
+      if (finDate !== rawDate && (finDate || rawDate)) reasons.add('post_date');
+      if (!cardAutoFilled && finLast4 !== rawLast4 && (finLast4 || rawLast4)) {
+        reasons.add('last_four');
+      }
+
+      return Array.from(reasons);
+    }
+    window.computeReceiptReviewReasons = computeReceiptReviewReasons;
+
+    function formatReviewReasonLabel(code) {
+      const map = {
+        vendor: 'Vendor Edited',
+        amount: 'Amount Edited',
+        post_date: 'Date Edited',
+        last_four: 'Card # Edited',
+        ocr_failed: 'OCR Failed',
+        ocr_missing_vendor: 'OCR Missing Vendor',
+        ocr_missing_amount: 'OCR Missing Total',
+        ocr_missing_date: 'OCR Missing Date',
+        unassigned_card: 'Unassigned Card #'
+      };
+      return map[code] || String(code || 'Manual Entry');
+    }
+    window.formatReviewReasonLabel = formatReviewReasonLabel;
+
+    function itemNeedsAdminReview(item) {
+      if (!item) return false;
+      const st = String(item.admin_review_status || 'none').toLowerCase();
+      return st === 'pending' || st === 'rejected';
+    }
+    window.itemNeedsAdminReview = itemNeedsAdminReview;
+
+    function isMissingLineCoded(item) {
+      if (!item) return false;
+      const hasJob = Boolean(item.job_id && (!window.isCustomEntryId?.(item.job_id) || window.getCustomEntryText?.(item.job_id)));
+      const hasCc = Boolean(item.cost_code_id && (!window.isCustomEntryId?.(item.cost_code_id) || window.getCustomEntryText?.(item.cost_code_id)));
+      return hasJob && hasCc;
+    }
+    window.isMissingLineCoded = isMissingLineCoded;
+
+    function queueOfflineStatementCoding(line) {
+      if (!line || !line.id || typeof state === 'undefined') return;
+      if (!Array.isArray(state.offlineQueue)) state.offlineQueue = [];
+      const patch = {
+        id: `code_${line.id}`,
+        kind: 'coding_patch',
+        target_statement_id: line.id,
+        job_id: line.job_id || null,
+        cost_code_id: line.cost_code_id || null,
+        equipment_number: normalizeEquipmentNumber(line.equipment_number),
+        updated_at: new Date().toISOString()
+      };
+      const existingIdx = state.offlineQueue.findIndex(
+        q => q && q.kind === 'coding_patch' && q.target_statement_id === line.id
+      );
+      if (existingIdx >= 0) {
+        state.offlineQueue[existingIdx] = patch;
+      } else {
+        state.offlineQueue.push(patch);
+      }
+    }
+    window.queueOfflineStatementCoding = queueOfflineStatementCoding;
+
     function detachReceiptFromStatementRow(item) {
       if (!item) return;
       item.receipt_image = null;
@@ -220,6 +364,9 @@
       item.is_statement_row = true;
       item.statement_month = normalizeStatementMonth(item.statement_month);
       item.status = 'missing';
+      item.admin_review_status = 'none';
+      item.manual_entry_fields = [];
+      item.ocr_raw_snapshot = null;
     }
 
     function scrubBogusStatementCardNumbers(lines = state.statementLines, cardsList = state.cards) {
@@ -254,6 +401,8 @@
       item.equipment_number = normalizeEquipmentNumber(item.equipment_number);
       if (item.post_date) item.post_date = normalizeOcrDate(item.post_date) || item.post_date;
       if (item.ocr_post_date) item.ocr_post_date = normalizeOcrDate(item.ocr_post_date) || item.ocr_post_date;
+      if (!item.admin_review_status) item.admin_review_status = 'none';
+      if (!Array.isArray(item.manual_entry_fields)) item.manual_entry_fields = [];
 
       if (item.reconciled_with_statement) {
         const cardSet = knownSet || getKnownCardSet(cardsList);
@@ -295,6 +444,21 @@
       const knownSet = getKnownCardSet(loadedState.cards);
       loadedState.statementLines.forEach(row => hydrateLinkedStatementFields(row, loadedState.cards, knownSet));
       scrubBogusStatementCardNumbers(loadedState.statementLines, loadedState.cards);
+
+      // Re-apply any unsynced offline missing-receipt coding patches so remote pulls never clobber offline work
+      if (Array.isArray(loadedState.offlineQueue) && loadedState.offlineQueue.length > 0) {
+        const byId = new Map(loadedState.statementLines.map(r => [r.id, r]));
+        loadedState.offlineQueue.forEach(q => {
+          if (!q || q.kind !== 'coding_patch' || !q.target_statement_id) return;
+          const target = byId.get(q.target_statement_id);
+          if (!target) return;
+          if (q.job_id !== undefined) target.job_id = q.job_id || null;
+          if (q.cost_code_id !== undefined) target.cost_code_id = q.cost_code_id || null;
+          if (q.equipment_number !== undefined) target.equipment_number = normalizeEquipmentNumber(q.equipment_number);
+          refreshItemStatus(target, knownSet);
+        });
+      }
+
       initReceiptsRealtime();
     };
 
@@ -315,10 +479,29 @@
             item.id = `OFF_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`;
           }
         });
+        const knownSet = getKnownCardSet(state.cards);
         const touched = [];
         const itemResults = [];
         for (const item of pending) {
           if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) return;
+
+          // Offline no-photo coding patches apply ONLY Job / Cost Code / Equipment # onto existing statement rows
+          if (item && item.kind === 'coding_patch' && item.target_statement_id) {
+            const target = state.statementLines.find(s => s.id === item.target_statement_id);
+            if (target) {
+              target.job_id = item.job_id || null;
+              target.cost_code_id = item.cost_code_id || null;
+              target.equipment_number = normalizeEquipmentNumber(item.equipment_number);
+              refreshItemStatus(target, knownSet);
+              touched.push(target);
+              itemResults.push({ item, targetLine: target, targetId: target.id });
+            } else {
+              // Target line no longer exists; drop stale coding patch cleanly
+              itemResults.push({ item, targetLine: null, targetId: item.target_statement_id, dropIfMissing: true });
+            }
+            continue;
+          }
+
           // Run Gemini OCR on offline-queued receipts that were captured without a connection
           const needsOcr =
             Boolean(item.receipt_image) &&
@@ -332,19 +515,51 @@
               media = await loadExistingReceiptImageToMedia(item.receipt_image);
               if (media && media.ok) {
                 const ocr = await extractReceiptOcrStrict(media);
-                if (ocr && !ocr.errorReason) {
-                  if (ocr.vendor) item.vendor = ocr.vendor;
-                  if (ocr.amount !== null && ocr.amount !== undefined) item.amount = ocr.amount;
-                  if (ocr.post_date) item.post_date = ocr.post_date;
-                  if (ocr.last_four && !item.last_four) {
-                    item.last_four = ocr.last_four;
-                    const matchedCard = (state.cards || []).find(c => c.last_four === ocr.last_four);
-                    if (matchedCard && !item.card_id) item.card_id = matchedCard.id;
+                if (ocr) {
+                  const hadCardAutoFill = Boolean(item.cardAutoFilled);
+                  const ocrRaw = {
+                    vendor: ocr.vendor || null,
+                    amount: (ocr.amount !== null && ocr.amount !== undefined) ? ocr.amount : null,
+                    post_date: ocr.post_date || null,
+                    last_four: ocr.last_four || null,
+                    cardAutoFilled: hadCardAutoFill,
+                    errorReason: ocr.errorReason || null
+                  };
+                  if (!ocr.errorReason) {
+                    if (ocr.vendor) item.vendor = ocr.vendor;
+                    if (ocr.amount !== null && ocr.amount !== undefined) item.amount = ocr.amount;
+                    if (ocr.post_date) item.post_date = ocr.post_date;
+                    if (ocr.last_four && !item.last_four) {
+                      item.last_four = ocr.last_four;
+                      const matchedCard = (state.cards || []).find(c => c.last_four === ocr.last_four);
+                      if (matchedCard && !item.card_id) item.card_id = matchedCard.id;
+                    }
+                  }
+                  const reasons = computeReceiptReviewReasons({
+                    ocrRaw,
+                    finalFields: {
+                      vendor: item.vendor,
+                      amount: item.amount,
+                      post_date: item.post_date,
+                      last_four: item.last_four
+                    },
+                    manuallyEditedFields: item.manual_entry_fields || [],
+                    errorReason: ocr.errorReason || null,
+                    cardAutoFilled: Boolean(!ocr.last_four && item.last_four && hadCardAutoFill),
+                    cardsList: state.cards,
+                    knownSet
+                  });
+                  item.ocr_raw_snapshot = ocrRaw;
+                  item.manual_entry_fields = reasons;
+                  if (reasons.length > 0) {
+                    item.admin_review_status = currentRole === 'admin' ? 'approved' : 'pending';
                   }
                 }
               }
             } catch (ocrErr) {
               console.warn('[Receipts] Offline queue OCR skipped; saving photo anyway:', ocrErr);
+              item.manual_entry_fields = Array.from(new Set([...(item.manual_entry_fields || []), 'ocr_failed']));
+              item.admin_review_status = currentRole === 'admin' ? 'approved' : 'pending';
             } finally {
               if (media && media.sourceCanvas) releaseCanvas(media.sourceCanvas);
             }
@@ -366,7 +581,7 @@
               );
               if (legacyStandalone) {
                 if (item.receipt_image) legacyStandalone.receipt_image = item.receipt_image;
-                refreshItemStatus(legacyStandalone, getKnownCardSet(state.cards));
+                refreshItemStatus(legacyStandalone, knownSet);
                 res = legacyStandalone;
               }
             }
@@ -377,27 +592,35 @@
             );
             if (existingStandalone) {
               if (item.receipt_image) existingStandalone.receipt_image = item.receipt_image;
-              refreshItemStatus(existingStandalone, getKnownCardSet(state.cards));
+              refreshItemStatus(existingStandalone, knownSet);
               res = existingStandalone;
             }
           }
           if (!res) res = integrateUploadedReceipt(item);
           if (res) {
             if (!res.employee_id && item.employee_id) res.employee_id = item.employee_id;
+            if (!res.uploaded_by_employee_id && (item.uploaded_by_employee_id || item.employee_id)) {
+              res.uploaded_by_employee_id = item.uploaded_by_employee_id || item.employee_id;
+            }
             touched.push(res);
           }
           itemResults.push({ item, targetLine: res || null, targetId: res?.id || null });
         }
 
-        const syncResult = await persistBatchStatementLines(touched, []);
+        const syncResult = touched.length > 0 ? await persistBatchStatementLines(touched, []) : { ok: true, failedIds: [] };
         if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) return;
 
         const failedSet = new Set(syncResult?.failedIds || []);
         const batchFailedOverall = !syncResult || syncResult.ok === false;
         const remaining = [];
-        for (const { item, targetLine, targetId } of itemResults) {
+        for (const { item, targetLine, targetId, dropIfMissing } of itemResults) {
+          if (dropIfMissing) continue;
           const itemFailed = !targetId || failedSet.has(targetId) || (batchFailedOverall && failedSet.size === 0);
           if (itemFailed) {
+            if (item.kind === 'coding_patch') {
+              remaining.push(item);
+              continue;
+            }
             // Preserve uploaded Storage URL & matched statement ID so retries never duplicate files or rows
             if (targetLine && targetLine.receipt_image && !/^data:/i.test(targetLine.receipt_image)) {
               item.receipt_image = targetLine.receipt_image;
@@ -433,9 +656,9 @@
         const syncedCount = pending.length - remaining.length;
         if (showToast) {
           if (remaining.length > 0) {
-            showSimpleToast(`Synced ${syncedCount} receipt(s); ${remaining.length} failed and stayed queued`, true);
+            showSimpleToast(`Synced ${syncedCount} offline item(s); ${remaining.length} failed and stayed queued`, true);
           } else if (syncedCount > 0) {
-            showSimpleToast(`Synced ${syncedCount} Offline Receipt(s)`, false);
+            showSimpleToast(`Synced ${syncedCount} Offline Receipt / Coding Item(s)`, false);
           }
         }
       } finally {
@@ -556,10 +779,27 @@
           statement_month: normalizeStatementMonth(row.statement_month),
           equipment_number: normalizeEquipmentNumber(row.equipment_number),
           amount: row.amount !== null && row.amount !== undefined ? Number(row.amount) : null,
-          ocr_amount: row.ocr_amount !== null && row.ocr_amount !== undefined ? Number(row.ocr_amount) : null
+          ocr_amount: row.ocr_amount !== null && row.ocr_amount !== undefined ? Number(row.ocr_amount) : null,
+          admin_review_status: row.admin_review_status || 'none',
+          manual_entry_fields: Array.isArray(row.manual_entry_fields) ? row.manual_entry_fields : [],
+          ocr_raw_snapshot: (row.ocr_raw_snapshot && typeof row.ocr_raw_snapshot === 'object' && !Array.isArray(row.ocr_raw_snapshot)) ? row.ocr_raw_snapshot : null,
+          rejected_receipt_history: Array.isArray(row.rejected_receipt_history) ? row.rejected_receipt_history : [],
+          employee_id: row.employee_id || row.uploaded_by_employee_id || null
         }, state.cards, knownSet));
 
         scrubBogusStatementCardNumbers(nextLines, state.cards);
+        if (Array.isArray(state.offlineQueue) && state.offlineQueue.length > 0) {
+          const byId = new Map(nextLines.map(r => [r.id, r]));
+          state.offlineQueue.forEach(q => {
+            if (!q || q.kind !== 'coding_patch' || !q.target_statement_id) return;
+            const target = byId.get(q.target_statement_id);
+            if (!target) return;
+            if (q.job_id !== undefined) target.job_id = q.job_id || null;
+            if (q.cost_code_id !== undefined) target.cost_code_id = q.cost_code_id || null;
+            if (q.equipment_number !== undefined) target.equipment_number = normalizeEquipmentNumber(q.equipment_number);
+            refreshItemStatus(target, knownSet);
+          });
+        }
         state.statementLines = nextLines;
 
         if (typeof persistStateToIndexedDb === 'function') {
@@ -581,6 +821,9 @@
         }
         if (!isTyping && !hasStaged && typeof renderCrewView === 'function') {
           renderCrewView();
+        }
+        if (!isTyping && !hasStaged && typeof window.ACTMissingReceiptAlert?.checkOnOpen === 'function') {
+          window.ACTMissingReceiptAlert.checkOnOpen('live_sync');
         }
       } catch (err) {
         console.warn('[Receipts] Live pull skipped:', err?.message || err);
@@ -631,6 +874,38 @@
         console.warn('[Receipts] Storage orphan cleanup skipped:', err?.message || err);
       }
     }
+
+    // Moves a rejected receipt image into the Admin-only rejected/<YYYY-MM>/ folder inside the receipts bucket
+    // so receipts-cleanup automatically prunes it at the exact 24-month retention mark.
+    async function archiveRejectedReceiptImage(imageUrl, line = null) {
+      if (!imageUrl) return { ok: true, archivedPath: null };
+      const storagePath = extractReceiptStoragePath(imageUrl);
+      if (!storagePath) return { ok: false, archivedPath: imageUrl };
+      if (storagePath.startsWith('rejected/')) return { ok: true, archivedPath: storagePath };
+      if (!supabaseClient || !isOnline) return { ok: false, archivedPath: storagePath };
+
+      const monthFolder = (
+        (typeof normalizeStatementMonth === 'function' && normalizeStatementMonth(line?.statement_month)) ||
+        (typeof normalizeOcrDate === 'function' && (normalizeOcrDate(line?.post_date || line?.ocr_post_date) || '').slice(0, 7)) ||
+        new Date().toISOString().slice(0, 7)
+      ).replace(/[^0-9-]/g, '') || 'unassigned';
+      const safeLineId = String(line?.id || 'line').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || 'line';
+      const baseName = storagePath.split('/').pop().replace(/[^a-zA-Z0-9._-]/g, '_') || 'receipt.jpg';
+      const targetPath = `rejected/${monthFolder}/${safeLineId}_${Date.now()}_${baseName}`;
+
+      try {
+        const { error } = await supabaseClient.storage.from('receipts').move(storagePath, targetPath);
+        if (error) {
+          console.warn('[Receipts] Could not move rejected receipt to rejected/ folder:', error.message || error);
+          return { ok: false, archivedPath: storagePath };
+        }
+        return { ok: true, archivedPath: targetPath };
+      } catch (err) {
+        console.warn('[Receipts] Rejected receipt archive error:', err?.message || err);
+        return { ok: false, archivedPath: storagePath };
+      }
+    }
+    window.archiveRejectedReceiptImage = archiveRejectedReceiptImage;
 
     async function saveAndBroadcastStatementLine(item) {
       lastLocalReceiptWriteAt = Date.now();
@@ -1978,8 +2253,53 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       targetStmt.ocr_last_four = rawOcrLast4 || resolvedLast4;
       targetStmt.is_statement_row = true;
       targetStmt.reconciled_with_statement = true;
+
+      // Carry forward Admin review metadata & clear any prior rejection banner now that a replacement photo is attached
+      targetStmt.admin_review_status = receiptData.admin_review_status || 'none';
+      targetStmt.manual_entry_fields = Array.isArray(receiptData.manual_entry_fields) ? [...receiptData.manual_entry_fields] : [];
+      targetStmt.ocr_raw_snapshot = (receiptData.ocr_raw_snapshot && typeof receiptData.ocr_raw_snapshot === 'object')
+        ? { ...receiptData.ocr_raw_snapshot }
+        : null;
+      if (receiptData.admin_reviewed_by) targetStmt.admin_reviewed_by = receiptData.admin_reviewed_by;
+      if (receiptData.admin_reviewed_at) targetStmt.admin_reviewed_at = receiptData.admin_reviewed_at;
+      if (receiptData.admin_review_note !== undefined) targetStmt.admin_review_note = receiptData.admin_review_note;
+      if (receiptData.uploaded_by_employee_id || receiptData.employee_id) {
+        targetStmt.uploaded_by_employee_id = receiptData.uploaded_by_employee_id || receiptData.employee_id;
+      }
+      targetStmt.rejection_reason = null;
+      targetStmt.rejected_by = null;
+      targetStmt.rejected_at = null;
+
       refreshItemStatus(targetStmt, knownSet);
       return targetStmt;
+    }
+
+    function findMatchingRejectedStandaloneReceipt(payload) {
+      if (!payload || payload.amount === null || payload.amount === undefined) return null;
+      const pAmt = Number(payload.amount);
+      if (isNaN(pAmt)) return null;
+      const uploaderId = String(payload.uploaded_by_employee_id || payload.employee_id || '').trim();
+      const pCardId = String(payload.card_id || '').trim();
+      const pLast4 = String(payload.last_four || '').trim();
+
+      return (state.statementLines || []).find(s => {
+        if (!s || s.is_statement_row === true || s.receipt_image) return false;
+        if (s.admin_review_status !== 'rejected') return false;
+        const sUploader = String(s.uploaded_by_employee_id || s.employee_id || '').trim();
+        const sCardId = String(s.card_id || '').trim();
+        const sLast4 = String(s.last_four || s.ocr_last_four || '').trim();
+        const sameOwner = Boolean(
+          (uploaderId && sUploader && uploaderId === sUploader) ||
+          (pCardId && sCardId && pCardId === sCardId) ||
+          (pLast4 && sLast4 && pLast4 === sLast4)
+        );
+        if (!sameOwner) return false;
+        const sAmt = (s.amount !== null && s.amount !== undefined) ? Number(s.amount) : Number(s.ocr_amount);
+        if (isNaN(sAmt) || Math.abs(sAmt - pAmt) > 0.02) return false;
+        const vScore = vendorSimilarityScore(payload.vendor, s.vendor || s.ocr_vendor);
+        const dScore = dateProximityScore(payload.post_date, s.post_date || s.ocr_post_date);
+        return vScore >= 20 || dScore >= 10;
+      }) || null;
     }
 
     function integrateUploadedReceipt(payload) {
@@ -1989,6 +2309,34 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       }
       const match = findBestStatementMatch(payload);
       if (match) return applyReceiptOntoStatementLine(match, payload);
+
+      // If this photo replaces a previously rejected standalone receipt, resolve that rejected row in place
+      const rejectedMatch = findMatchingRejectedStandaloneReceipt(payload);
+      if (rejectedMatch) {
+        rejectedMatch.post_date = normalizeOcrDate(payload.post_date) || rejectedMatch.post_date || null;
+        rejectedMatch.card_id = payload.card_id || rejectedMatch.card_id || null;
+        rejectedMatch.last_four = payload.last_four || rejectedMatch.last_four || null;
+        rejectedMatch.vendor = payload.vendor || rejectedMatch.vendor || null;
+        rejectedMatch.amount = (payload.amount !== null && payload.amount !== undefined) ? payload.amount : rejectedMatch.amount;
+        rejectedMatch.ocr_vendor = payload.vendor || null;
+        rejectedMatch.ocr_amount = (payload.amount !== null && payload.amount !== undefined) ? payload.amount : null;
+        rejectedMatch.ocr_post_date = normalizeOcrDate(payload.post_date) || null;
+        rejectedMatch.ocr_last_four = payload.last_four || null;
+        rejectedMatch.job_id = payload.job_id || rejectedMatch.job_id || null;
+        rejectedMatch.cost_code_id = payload.cost_code_id || rejectedMatch.cost_code_id || null;
+        rejectedMatch.equipment_number = normalizeEquipmentNumber(payload.equipment_number) || normalizeEquipmentNumber(rejectedMatch.equipment_number);
+        rejectedMatch.receipt_image = payload.receipt_image;
+        rejectedMatch.admin_review_status = payload.admin_review_status || 'none';
+        rejectedMatch.manual_entry_fields = Array.isArray(payload.manual_entry_fields) ? [...payload.manual_entry_fields] : [];
+        rejectedMatch.ocr_raw_snapshot = (payload.ocr_raw_snapshot && typeof payload.ocr_raw_snapshot === 'object')
+          ? { ...payload.ocr_raw_snapshot }
+          : null;
+        rejectedMatch.rejection_reason = null;
+        rejectedMatch.rejected_by = null;
+        rejectedMatch.rejected_at = null;
+        refreshItemStatus(rejectedMatch);
+        return rejectedMatch;
+      }
 
       const newItem = {
         id: payload.id || ('stmt-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6)),
@@ -2007,7 +2355,14 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         job_id: payload.job_id || null,
         cost_code_id: payload.cost_code_id || null,
         equipment_number: normalizeEquipmentNumber(payload.equipment_number),
-        receipt_image: payload.receipt_image
+        receipt_image: payload.receipt_image,
+        admin_review_status: payload.admin_review_status || 'none',
+        manual_entry_fields: Array.isArray(payload.manual_entry_fields) ? [...payload.manual_entry_fields] : [],
+        ocr_raw_snapshot: (payload.ocr_raw_snapshot && typeof payload.ocr_raw_snapshot === 'object')
+          ? { ...payload.ocr_raw_snapshot }
+          : null,
+        uploaded_by_employee_id: payload.uploaded_by_employee_id || payload.employee_id || null,
+        employee_id: payload.employee_id || payload.uploaded_by_employee_id || null
       };
       refreshItemStatus(newItem);
       state.statementLines.unshift(newItem);
@@ -2016,7 +2371,9 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
     function reconcileAllExistingItems() {
       const knownSet = getKnownCardSet(state.cards);
-      const standaloneReceipts = state.statementLines.filter(s => s.receipt_image && !s.reconciled_with_statement && !s.is_statement_row);
+      const standaloneReceipts = state.statementLines.filter(
+        s => s.receipt_image && !s.reconciled_with_statement && !s.is_statement_row && s.admin_review_status !== 'rejected'
+      );
       const removedIds = new Set();
       const matchedItems = [];
 
@@ -2029,7 +2386,14 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           job_id: rcpt.job_id,
           cost_code_id: rcpt.cost_code_id,
           equipment_number: rcpt.equipment_number || null,
-          receipt_image: rcpt.receipt_image
+          receipt_image: rcpt.receipt_image,
+          admin_review_status: rcpt.admin_review_status || 'none',
+          manual_entry_fields: Array.isArray(rcpt.manual_entry_fields) ? [...rcpt.manual_entry_fields] : [],
+          ocr_raw_snapshot: rcpt.ocr_raw_snapshot || null,
+          admin_reviewed_by: rcpt.admin_reviewed_by || null,
+          admin_reviewed_at: rcpt.admin_reviewed_at || null,
+          admin_review_note: rcpt.admin_review_note || null,
+          uploaded_by_employee_id: rcpt.uploaded_by_employee_id || rcpt.employee_id || null
         };
         const matchRes = findBestStatementMatchDetailed(payload, rcpt.id);
         if (matchRes && matchRes.line && matchRes.line.id !== rcpt.id) {
@@ -2314,7 +2678,26 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           deletedIds.push(itemId);
         }
 
+        const knownSet = getKnownCardSet(state.cards);
         const card = ocr.last_four ? state.cards.find(c => c.last_four === ocr.last_four) : null;
+        const ocrRaw = {
+          vendor: ocr.vendor || null,
+          amount: (ocr.amount !== null && ocr.amount !== undefined) ? ocr.amount : null,
+          post_date: ocr.post_date || null,
+          last_four: ocr.last_four || null,
+          cardAutoFilled: false,
+          errorReason: ocr.errorReason || null
+        };
+        const reasons = computeReceiptReviewReasons({
+          ocrRaw,
+          finalFields: { vendor: ocr.vendor, amount: ocr.amount, post_date: ocr.post_date, last_four: ocr.last_four },
+          manuallyEditedFields: [],
+          errorReason: ocr.errorReason || null,
+          cardAutoFilled: false,
+          cardsList: state.cards,
+          knownSet
+        });
+        const reviewStatus = reasons.length > 0 ? (currentRole === 'admin' ? 'approved' : 'pending') : 'none';
         const updatedItem = integrateUploadedReceipt({
           id: 'rcpt-single-' + Date.now(),
           post_date: ocr.post_date,
@@ -2326,7 +2709,11 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           job_id: savedJob,
           cost_code_id: savedCc,
           equipment_number: savedEquip,
-          receipt_image: media.displayDataUrl
+          receipt_image: media.displayDataUrl,
+          ocr_raw_snapshot: ocrRaw,
+          manual_entry_fields: reasons,
+          admin_review_status: reviewStatus,
+          uploaded_by_employee_id: savedEmpId || activeCrewEmployeeId || window.currentLoggedInEmployee?.id || null
         });
         if (updatedItem) {
           if (!updatedItem.employee_id && savedEmpId) updatedItem.employee_id = savedEmpId;
@@ -2366,7 +2753,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const originalImg = item.receipt_image;
       const savedEquip = item.equipment_number || null;
       const savedStmtMonth = item.statement_month || null;
-      const savedEmpId = item.employee_id || null;
+      const savedEmpId = item.uploaded_by_employee_id || item.employee_id || null;
       const modalBody = document.getElementById('modalBody');
       if (modalBody) {
         modalBody.innerHTML = `<div class="p-6 text-center text-indigo-300 font-bold animate-pulse">Detecting multiple receipts via Gemini 4 Hydrogen, cropping, and scanning each individually...</div>`;
@@ -2406,8 +2793,27 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
           deletedIds.push(itemId);
         }
 
+        const knownSet = getKnownCardSet(state.cards);
         splitResults.forEach((part, idx) => {
           const card = part.ocr.last_four ? state.cards.find(c => c.last_four === part.ocr.last_four) : null;
+          const ocrRaw = {
+            vendor: part.ocr.vendor || null,
+            amount: (part.ocr.amount !== null && part.ocr.amount !== undefined) ? part.ocr.amount : null,
+            post_date: part.ocr.post_date || null,
+            last_four: part.ocr.last_four || null,
+            cardAutoFilled: false,
+            errorReason: part.ocr.errorReason || null
+          };
+          const reasons = computeReceiptReviewReasons({
+            ocrRaw,
+            finalFields: { vendor: part.ocr.vendor, amount: part.ocr.amount, post_date: part.ocr.post_date, last_four: part.ocr.last_four },
+            manuallyEditedFields: [],
+            errorReason: part.ocr.errorReason || null,
+            cardAutoFilled: false,
+            cardsList: state.cards,
+            knownSet
+          });
+          const reviewStatus = reasons.length > 0 ? (currentRole === 'admin' ? 'approved' : 'pending') : 'none';
           const created = integrateUploadedReceipt({
             id: `split-${Date.now()}-${idx}`,
             post_date: part.ocr.post_date,
@@ -2419,7 +2825,11 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             job_id: item.job_id,
             cost_code_id: item.cost_code_id,
             equipment_number: savedEquip,
-            receipt_image: part.displayDataUrl
+            receipt_image: part.displayDataUrl,
+            ocr_raw_snapshot: ocrRaw,
+            manual_entry_fields: reasons,
+            admin_review_status: reviewStatus,
+            uploaded_by_employee_id: savedEmpId || activeCrewEmployeeId || window.currentLoggedInEmployee?.id || null
           });
           if (created) {
             if (!created.employee_id && savedEmpId) created.employee_id = savedEmpId;

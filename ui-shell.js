@@ -2438,8 +2438,6 @@
     const myCards = cards.filter(
       (c) => c && String(c.assigned_employee_id || c.employee_id || '') === empId
     );
-    if (myCards.length === 0) return [];
-
     const myCardIds = new Set(myCards.map((c) => String(c.id || '')).filter(Boolean));
     const myLast4s = new Set(
       myCards.map((c) => String(c.last_four || c.last4 || '').trim()).filter(Boolean)
@@ -2449,22 +2447,49 @@
       (window._actStatementArchive?.closedMonths || []).map((m) => String(m || '').trim()).filter(Boolean)
     );
 
-    // Strictly excludes closed-month / dismissed discrepancies and reconciled rows
+    // Includes open unlinked bank statement charges AND rejected standalone receipts needing re-upload
     const missing = lines.filter((l) => {
-      if (!l || !l.is_statement_row) return false;
-      if (l.reconciled_with_statement === true) return false;
-      if (l.discrepancy_dismissed === true) return false;
-      const stmtMonth = String(l.statement_month || '').trim();
-      if (stmtMonth && closedMonthsSet.has(stmtMonth)) return false;
+      if (!l) return false;
       const hasImg = Boolean(l.receipt_image && String(l.receipt_image).trim().length > 0);
       if (hasImg) return false;
 
+      const stmtMonth = String(l.statement_month || '').trim();
+      if (stmtMonth && closedMonthsSet.has(stmtMonth)) return false;
+
       const lineCardId = String(l.card_id || '');
       const lineLast4 = String(l.last_four || l.ocr_last_four || '').trim();
-      return (lineCardId && myCardIds.has(lineCardId)) || (lineLast4 && myLast4s.has(lineLast4));
+      const matchesCard = Boolean(
+        (lineCardId && myCardIds.has(lineCardId)) || (lineLast4 && myLast4s.has(lineLast4))
+      );
+      const matchesUploader = Boolean(
+        String(l.uploaded_by_employee_id || l.employee_id || '') === empId
+      );
+
+      if (l.is_statement_row) {
+        if (l.reconciled_with_statement === true) return false;
+        if (l.discrepancy_dismissed === true) return false;
+        return matchesCard;
+      }
+
+      // Standalone receipt rejected by Admin
+      if (l.admin_review_status === 'rejected') {
+        return matchesCard || matchesUploader;
+      }
+      return false;
     });
 
     missing.sort((a, b) => {
+      const aRej = Boolean(a.rejection_reason || a.admin_review_status === 'rejected') ? 1 : 0;
+      const bRej = Boolean(b.rejection_reason || b.admin_review_status === 'rejected') ? 1 : 0;
+      if (aRej !== bRej) return bRej - aRej;
+      if (aRej && bRej) {
+        const ra = String(a.rejected_at || '');
+        const rb = String(b.rejected_at || '');
+        if (ra !== rb) return rb.localeCompare(ra);
+      }
+      const aCoded = typeof window.isMissingLineCoded === 'function' ? (window.isMissingLineCoded(a) ? 1 : 0) : 0;
+      const bCoded = typeof window.isMissingLineCoded === 'function' ? (window.isMissingLineCoded(b) ? 1 : 0) : 0;
+      if (aCoded !== bCoded) return aCoded - bCoded;
       const da = String(a.post_date || a.ocr_post_date || '');
       const db = String(b.post_date || b.ocr_post_date || '');
       return db.localeCompare(da);
@@ -2641,6 +2666,335 @@
     }
   }
 
+  const missingModalState = {
+    items: [],
+    drafts: new Map(),
+    saving: false
+  };
+
+  function buildMissingDraftFromItem(item) {
+    const isCustomJob = typeof window.isCustomEntryId === 'function' && window.isCustomEntryId(item.job_id);
+    const customJobText = isCustomJob && typeof window.getCustomEntryText === 'function'
+      ? window.getCustomEntryText(item.job_id)
+      : '';
+    const customCcText = typeof window.isCustomEntryId === 'function' && window.isCustomEntryId(item.cost_code_id)
+      ? (typeof window.getCustomEntryText === 'function' ? window.getCustomEntryText(item.cost_code_id) : '')
+      : '';
+    const coded = isMissingDraftCoded({
+      job_id: item.job_id || null,
+      cost_code_id: item.cost_code_id || null,
+      isNotListed: isCustomJob,
+      customJobText,
+      customCcText
+    });
+    return {
+      id: item.id,
+      job_id: item.job_id || null,
+      cost_code_id: item.cost_code_id || null,
+      equipment_number: item.equipment_number ? String(item.equipment_number).trim() : null,
+      isNotListed: isCustomJob,
+      customJobText,
+      customCcText,
+      expanded: !coded,
+      dirty: false
+    };
+  }
+
+  function isMissingDraftCoded(draft) {
+    if (!draft) return false;
+    if (draft.isNotListed) {
+      return Boolean(String(draft.customJobText || '').trim() && String(draft.customCcText || '').trim());
+    }
+    return Boolean(draft.job_id && draft.cost_code_id);
+  }
+
+  function getMissingModalCodingStats() {
+    const total = missingModalState.items.length;
+    let coded = 0;
+    let dirty = 0;
+    missingModalState.items.forEach((item) => {
+      const d = missingModalState.drafts.get(item.id);
+      if (isMissingDraftCoded(d)) coded++;
+      if (d && d.dirty) dirty++;
+    });
+    return { total, coded, uncoded: Math.max(0, total - coded), dirty };
+  }
+
+  function updateMissingModalFooterButtons() {
+    const stats = getMissingModalCodingStats();
+    const allCoded = stats.total > 0 && stats.uncoded === 0;
+    const ackBtn = document.getElementById('actMissingReceiptAckBtn');
+    const saveBtn = document.getElementById('actMissingReceiptSaveBtn');
+    const progressEl = document.getElementById('actMissingReceiptProgress');
+    const hintEl = document.getElementById('actMissingReceiptDismissHint');
+
+    if (progressEl) {
+      if (allCoded) {
+        progressEl.className = 'px-3 py-2 rounded-xl bg-emerald-950/60 border border-emerald-500/45 text-emerald-200 text-[11px] font-bold flex items-center justify-between gap-2';
+        progressEl.innerHTML = `<span>✓ All ${stats.total} charge${stats.total === 1 ? '' : 's'} coded with Job &amp; Cost Code</span><span class="font-mono">${stats.coded}/${stats.total}</span>`;
+      } else {
+        progressEl.className = 'px-3 py-2 rounded-xl bg-amber-950/55 border border-amber-500/45 text-amber-200 text-[11px] font-bold flex items-center justify-between gap-2';
+        progressEl.innerHTML = `<span>Enter Job Name &amp; Cost Code for ${stats.uncoded} remaining charge${stats.uncoded === 1 ? '' : 's'}</span><span class="font-mono">${stats.coded}/${stats.total}</span>`;
+      }
+    }
+
+    if (saveBtn) {
+      const showSave = stats.dirty > 0 && !allCoded;
+      saveBtn.classList.toggle('hidden', !showSave);
+      saveBtn.disabled = missingModalState.saving;
+      saveBtn.textContent = missingModalState.saving
+        ? 'Saving Progress...'
+        : `Save Coded Progress (${stats.dirty} updated)`;
+    }
+
+    if (ackBtn) {
+      ackBtn.disabled = !allCoded || missingModalState.saving;
+      if (missingModalState.saving) {
+        ackBtn.textContent = 'Saving Job & Cost Codes...';
+      } else if (stats.dirty > 0 && allCoded) {
+        ackBtn.textContent = 'Save Job & Cost Codes & Dismiss';
+      } else {
+        ackBtn.textContent = 'Acknowledge & Dismiss';
+      }
+      ackBtn.className = allCoded && !missingModalState.saving
+        ? 'w-full py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-white border border-emerald-500/60 font-bold text-xs transition cursor-pointer'
+        : 'w-full py-2.5 px-4 rounded-xl bg-slate-900/80 text-slate-500 border border-slate-800 font-bold text-xs opacity-60 cursor-not-allowed';
+    }
+
+    if (hintEl) {
+      hintEl.classList.toggle('hidden', allCoded);
+      if (!allCoded) {
+        hintEl.textContent = `Acknowledge & Dismiss unlocks once Job Name & Cost Code are entered for all ${stats.uncoded} remaining charge${stats.uncoded === 1 ? '' : 's'}.`;
+      }
+    }
+  }
+
+  async function saveMissingModalDraftsToState(showToastOnSave = false) {
+    if (missingModalState.saving) return { ok: false, savedCount: 0 };
+    const touched = [];
+
+    missingModalState.items.forEach((item) => {
+      const d = missingModalState.drafts.get(item.id);
+      if (!d || !d.dirty) return;
+      const liveItem = (typeof state !== 'undefined' && Array.isArray(state.statementLines))
+        ? state.statementLines.find((s) => s && s.id === item.id)
+        : item;
+      if (!liveItem) return;
+
+      if (d.isNotListed) {
+        const cleanJob = String(d.customJobText || '').trim();
+        const cleanCc = String(d.customCcText || '').trim();
+        liveItem.job_id = typeof window.makeCustomEntryId === 'function' ? window.makeCustomEntryId(cleanJob) : (cleanJob || null);
+        liveItem.cost_code_id = typeof window.makeCustomEntryId === 'function' ? window.makeCustomEntryId(cleanCc) : (cleanCc || null);
+        liveItem.equipment_number = null;
+      } else {
+        liveItem.job_id = d.job_id || null;
+        liveItem.cost_code_id = d.cost_code_id || null;
+        const needsSub = Boolean(window.costCodeRequiresSubInput?.(liveItem.cost_code_id));
+        liveItem.equipment_number = needsSub ? (String(d.equipment_number || '').trim() || null) : null;
+      }
+
+      if (typeof refreshItemStatus === 'function') refreshItemStatus(liveItem);
+      touched.push(liveItem);
+      d.dirty = false;
+    });
+
+    if (touched.length === 0) return { ok: true, savedCount: 0 };
+
+    missingModalState.saving = true;
+    updateMissingModalFooterButtons();
+    try {
+      const onlineNow = isAppOnline();
+      if (!onlineNow || typeof persistBatchStatementLines !== 'function') {
+        touched.forEach((line) => {
+          if (typeof window.queueOfflineStatementCoding === 'function') {
+            window.queueOfflineStatementCoding(line);
+          }
+        });
+        if (typeof persistStateToIndexedDb === 'function') {
+          await persistStateToIndexedDb();
+        } else if (typeof saveState === 'function') {
+          saveState();
+        }
+        if (typeof renderAll === 'function') renderAll();
+        if (showToastOnSave && typeof showSimpleToast === 'function') {
+          showSimpleToast(`Saved coding for ${touched.length} charge${touched.length === 1 ? '' : 's'} offline — will sync automatically`, false);
+        }
+        return { ok: true, offline: true, savedCount: touched.length };
+      }
+
+      const syncRes = await persistBatchStatementLines(touched, []);
+      if (!syncRes || !syncRes.ok) {
+        const failedSet = new Set(syncRes?.failedIds || []);
+        touched.forEach((line) => {
+          if (!failedSet.size || failedSet.has(line.id)) {
+            if (typeof window.queueOfflineStatementCoding === 'function') {
+              window.queueOfflineStatementCoding(line);
+            }
+          }
+        });
+        if (typeof persistStateToIndexedDb === 'function') {
+          await persistStateToIndexedDb();
+        }
+        if (typeof renderAll === 'function') renderAll();
+        if (showToastOnSave && typeof showSimpleToast === 'function') {
+          showSimpleToast(`Saved coding locally (${touched.length} charge${touched.length === 1 ? '' : 's'}) — queued to retry cloud sync`, false);
+        }
+        return { ok: true, offline: true, savedCount: touched.length };
+      }
+
+      if (typeof renderAll === 'function') renderAll();
+      if (showToastOnSave && typeof showSimpleToast === 'function') {
+        showSimpleToast(`Saved Job & Cost Code for ${touched.length} charge${touched.length === 1 ? '' : 's'}`, false);
+      }
+      return { ok: true, offline: false, savedCount: touched.length };
+    } finally {
+      missingModalState.saving = false;
+      updateMissingModalFooterButtons();
+    }
+  }
+
+  function renderMissingReceiptModalList() {
+    const listEl = document.getElementById('actMissingReceiptList');
+    if (!listEl) return;
+
+    const getJobLabel = (jobId) => {
+      if (!jobId) return '';
+      const j = typeof findJobAnywhere === 'function' ? findJobAnywhere(jobId) : null;
+      return j ? j.name : String(jobId);
+    };
+    const getCcLabel = (ccId) => {
+      if (!ccId) return '';
+      const c = typeof findCostCodeAnywhere === 'function' ? findCostCodeAnywhere(ccId) : null;
+      if (!c) return String(ccId);
+      if (c.isCustom) return c.name || '';
+      if (typeof window.formatCostCodeLabel === 'function') return window.formatCostCodeLabel(c);
+      return c.sage_cost_code ? `${c.sage_cost_code} — ${c.name || ''}` : (c.name || '');
+    };
+
+    listEl.innerHTML = missingModalState.items
+      .map((item) => {
+        const draft = missingModalState.drafts.get(item.id) || buildMissingDraftFromItem(item);
+        const vendor = item.vendor || item.ocr_vendor || 'Unknown Vendor';
+        const date = item.post_date || item.ocr_post_date || 'No Date';
+        const last4 = item.last_four || item.ocr_last_four || '----';
+        const amtNum = Number(item.amount ?? item.ocr_amount ?? 0);
+        const amt = formatMissingAmt(amtNum);
+        const isRefund = !isNaN(amtNum) && amtNum < 0;
+        const isRejected = Boolean(item.rejection_reason || item.admin_review_status === 'rejected');
+        const coded = isMissingDraftCoded(draft);
+        const safeId = esc(item.id);
+
+        const jobOptions = typeof window.buildReceiptJobOptionsHtml === 'function'
+          ? window.buildReceiptJobOptionsHtml(draft.isNotListed ? '' : (draft.job_id || ''), {
+              isNotListedSelected: draft.isNotListed,
+              emptyLabel: '-- Select Job Name (Required) --',
+              extraJob: (!draft.isNotListed && draft.job_id && typeof findJobAnywhere === 'function')
+                ? findJobAnywhere(draft.job_id)
+                : null
+            })
+          : `<option value="">-- Select Job Name (Required) --</option>`;
+
+        const jobCodes = (!draft.isNotListed && draft.job_id && typeof getCostCodesForJob === 'function')
+          ? getCostCodesForJob(draft.job_id)
+          : [];
+        const ccOptions = (!draft.isNotListed && draft.job_id)
+          ? (typeof window.buildGroupedCostCodeOptionsHtml === 'function'
+              ? window.buildGroupedCostCodeOptionsHtml(jobCodes, draft.cost_code_id || '', {
+                  emptyLabel: `-- Select Cost Code (${jobCodes.length} available) --`,
+                  includeHistoricalInactive: false
+                })
+              : `<option value="">-- Select Cost Code --</option>`)
+          : `<option value="">-- Select a Job Name First --</option>`;
+
+        const showEquipSubInput = !draft.isNotListed && (
+          Boolean(window.costCodeRequiresSubInput?.(draft.cost_code_id)) ||
+          Boolean(draft.equipment_number)
+        );
+        const equipPlaceholder = window.getCostCodeSubInputPlaceholder?.(draft.cost_code_id) || 'Equipment Number';
+
+        const summaryJob = draft.isNotListed ? draft.customJobText : getJobLabel(draft.job_id);
+        const summaryCc = draft.isNotListed ? draft.customCcText : getCcLabel(draft.cost_code_id);
+
+        const borderClass = isRejected
+          ? 'border-red-500/75 bg-red-950/25'
+          : (coded ? 'border-emerald-500/45 bg-slate-950' : 'border-red-500/40 bg-slate-950');
+
+        return `
+          <div class="p-3 rounded-xl border ${borderClass} space-y-2.5" data-missing-item-id="${safeId}">
+            <div class="flex items-start justify-between gap-2">
+              <div class="min-w-0 flex-1">
+                <div class="font-bold text-white truncate">${esc(vendor)}</div>
+                <div class="text-[11px] text-slate-400 font-mono mt-0.5">${esc(date)} • Card •••• ${esc(last4)}${isRefund ? ' • Refund' : ''}</div>
+              </div>
+              <div class="text-right shrink-0">
+                <div class="font-mono font-extrabold ${isRefund ? 'text-sky-300' : 'text-red-300'} text-xs">${esc(amt)}</div>
+                <span class="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold ${coded ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' : 'bg-amber-500/20 text-amber-200 border border-amber-500/40'}">
+                  ${coded ? '✓ Coded' : 'Job & Code Needed'}
+                </span>
+              </div>
+            </div>
+
+            ${isRejected ? `
+              <div class="p-2.5 rounded-lg bg-red-950/90 border border-red-500/70 text-red-100 text-[11px] space-y-0.5">
+                <div class="font-extrabold text-red-300 uppercase tracking-wider text-[10px]">
+                  ⚠ Previous Receipt Rejected${item.rejected_by ? ` by ${esc(item.rejected_by)}` : ''}
+                </div>
+                <div class="font-semibold leading-snug">"${esc(item.rejection_reason || 'Please submit a clearer photo of the receipt.')}"</div>
+                <div class="text-[10px] text-red-200/80">Please upload a replacement photo showing the full receipt.</div>
+              </div>
+            ` : ''}
+
+            ${coded && !draft.expanded ? `
+              <div class="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-emerald-950/40 border border-emerald-500/35 text-[11px]">
+                <div class="min-w-0 truncate text-emerald-200 font-semibold">
+                  ${esc(summaryJob)} <span class="text-slate-500">•</span> <span class="text-indigo-200">${esc(summaryCc)}</span>${draft.equipment_number ? ` <span class="text-sky-300 font-mono">• Equip: ${esc(draft.equipment_number)}</span>` : ''}
+                </div>
+                <button type="button" data-missing-action="toggle-edit" data-item-id="${safeId}"
+                  class="px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-[10px] shrink-0">
+                  Edit
+                </button>
+              </div>
+            ` : `
+              <div class="space-y-2 pt-1 border-t border-slate-800/80">
+                <div>
+                  <label class="block text-[11px] font-bold text-slate-300 mb-1">Job Name <span class="text-red-400">*</span></label>
+                  <select data-missing-field="job" data-item-id="${safeId}"
+                    class="w-full bg-slate-900 border ${draft.job_id || draft.isNotListed ? 'border-slate-700 text-white' : 'border-amber-500/70 text-amber-100'} rounded-lg px-2.5 py-2 text-xs font-semibold">
+                    ${jobOptions}
+                  </select>
+                  ${draft.isNotListed ? `
+                    <input type="text" data-missing-field="custom_job" data-item-id="${safeId}" value="${esc(draft.customJobText)}" placeholder="Enter Job Name..."
+                      class="mt-1.5 w-full bg-slate-900 border ${String(draft.customJobText || '').trim() ? 'border-emerald-500/60 text-white' : 'border-amber-500/70 text-amber-100'} rounded-lg px-2.5 py-2 text-xs font-semibold focus:outline-none focus:border-emerald-400" />
+                  ` : ''}
+                </div>
+
+                <div>
+                  <label class="block text-[11px] font-bold text-slate-300 mb-1">Cost Code <span class="text-red-400">*</span></label>
+                  ${draft.isNotListed ? `
+                    <input type="text" data-missing-field="custom_cc" data-item-id="${safeId}" value="${esc(draft.customCcText)}" placeholder="Enter Cost Code..."
+                      class="w-full bg-slate-900 border ${String(draft.customCcText || '').trim() ? 'border-emerald-500/60 text-white' : 'border-amber-500/70 text-amber-100'} rounded-lg px-2.5 py-2 text-xs font-semibold focus:outline-none focus:border-emerald-400" />
+                  ` : `
+                    <select data-missing-field="cost_code" data-item-id="${safeId}"
+                      class="w-full bg-slate-900 border ${draft.cost_code_id ? 'border-slate-700 text-white' : 'border-amber-500/70 text-amber-100'} rounded-lg px-2.5 py-2 text-xs font-semibold">
+                      ${ccOptions}
+                    </select>
+                  `}
+                  ${showEquipSubInput ? `
+                    <input type="text" data-missing-field="equipment" data-item-id="${safeId}" value="${esc(draft.equipment_number || '')}" placeholder="${esc(equipPlaceholder)}"
+                      class="mt-1.5 w-full bg-slate-900 border border-sky-500/50 rounded-lg px-2.5 py-2 text-xs text-white placeholder-slate-400 font-semibold focus:outline-none focus:border-sky-400" />
+                  ` : ''}
+                </div>
+              </div>
+            `}
+          </div>
+        `;
+      })
+      .join('');
+
+    updateMissingModalFooterButtons();
+  }
+
   function ensureMissingReceiptModal() {
     let modal = document.getElementById('actMissingReceiptModal');
     if (modal) return modal;
@@ -2653,11 +3007,11 @@
       'hidden fixed inset-0 z-[98] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-3';
 
     modal.innerHTML = `
-      <div class="w-full max-w-md rounded-2xl bg-slate-900 border-2 border-red-500/80 shadow-2xl overflow-hidden text-slate-100 flex flex-col max-h-[88dvh]">
+      <div class="w-full max-w-lg rounded-2xl bg-slate-900 border-2 border-red-500/80 shadow-2xl overflow-hidden text-slate-100 flex flex-col max-h-[90vh] max-h-[90dvh]">
         <div class="px-4 py-3.5 bg-red-950/85 border-b border-red-500/40 flex items-center justify-between gap-2 shrink-0">
           <div class="flex items-center gap-2.5 min-w-0">
             <span class="w-2.5 h-2.5 rounded-full bg-red-400 shrink-0"></span>
-            <h3 class="text-sm font-extrabold text-red-100 truncate">Missing Receipts Needed</h3>
+            <h3 class="text-sm font-extrabold text-red-100 truncate">Missing Receipts &amp; Job Coding</h3>
           </div>
           <span id="actMissingReceiptCountBadge"
             class="px-2 py-0.5 rounded-md bg-red-600 text-white text-[11px] font-extrabold font-mono shrink-0">0</span>
@@ -2665,29 +3019,129 @@
 
         <div class="p-4 space-y-3 overflow-y-auto custom-scroll min-h-0 flex-1 text-xs">
           <p id="actMissingReceiptLead" class="text-slate-200 leading-relaxed font-medium"></p>
-          <div id="actMissingReceiptList" class="space-y-2"></div>
+          <div id="actMissingReceiptProgress"></div>
+          <div id="actMissingReceiptList" class="space-y-2.5"></div>
         </div>
 
-        <div class="p-3.5 bg-slate-950/80 border-t border-slate-800 space-y-2 shrink-0">
+        <div class="p-3.5 bg-slate-950/85 border-t border-slate-800 space-y-2 shrink-0">
           <button id="actMissingReceiptGoBtn" type="button"
             class="w-full py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white font-extrabold text-xs shadow transition">
-            Upload Missing Receipts Now
+            📷 Upload Missing Receipts Now
           </button>
-          <button id="actMissingReceiptAckBtn" type="button"
-            class="w-full py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-bold text-xs transition">
+          <button id="actMissingReceiptSaveBtn" type="button"
+            class="hidden w-full py-2.5 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-extrabold text-xs shadow transition">
+            Save Coded Progress
+          </button>
+          <button id="actMissingReceiptAckBtn" type="button" disabled
+            class="w-full py-2.5 px-4 rounded-xl bg-slate-900/80 text-slate-500 border border-slate-800 font-bold text-xs opacity-60 cursor-not-allowed">
             Acknowledge &amp; Dismiss
           </button>
+          <p id="actMissingReceiptDismissHint" class="text-[10px] text-amber-300/90 text-center leading-snug"></p>
         </div>
       </div>
     `;
     document.body.appendChild(modal);
 
-    document.getElementById('actMissingReceiptAckBtn').addEventListener('click', () => {
+    const listEl = document.getElementById('actMissingReceiptList');
+    if (listEl) {
+      listEl.addEventListener('click', (e) => {
+        const btn = e.target?.closest?.('[data-missing-action="toggle-edit"]');
+        if (!btn) return;
+        const itemId = btn.getAttribute('data-item-id');
+        const draft = missingModalState.drafts.get(itemId);
+        if (!draft) return;
+        draft.expanded = true;
+        renderMissingReceiptModalList();
+      });
+
+      listEl.addEventListener('change', (e) => {
+        const el = e.target;
+        const field = el?.getAttribute?.('data-missing-field');
+        const itemId = el?.getAttribute?.('data-item-id');
+        if (!field || !itemId) return;
+        const draft = missingModalState.drafts.get(itemId);
+        if (!draft) return;
+
+        if (field === 'job') {
+          const val = el.value || '';
+          if (val === window.NOT_LISTED_JOB_ID) {
+            draft.isNotListed = true;
+            draft.job_id = null;
+            draft.cost_code_id = null;
+            draft.equipment_number = null;
+          } else {
+            draft.isNotListed = false;
+            draft.customJobText = '';
+            draft.customCcText = '';
+            draft.job_id = val || null;
+            const validCodes = (draft.job_id && typeof getCostCodesForJob === 'function')
+              ? getCostCodesForJob(draft.job_id)
+              : [];
+            if (draft.cost_code_id && !validCodes.some((c) => c.id === draft.cost_code_id)) {
+              draft.cost_code_id = null;
+              draft.equipment_number = null;
+            }
+          }
+          draft.dirty = true;
+          renderMissingReceiptModalList();
+        } else if (field === 'cost_code') {
+          draft.cost_code_id = el.value || null;
+          if (!window.costCodeRequiresSubInput?.(draft.cost_code_id)) {
+            draft.equipment_number = null;
+          }
+          draft.dirty = true;
+          renderMissingReceiptModalList();
+        }
+      });
+
+      listEl.addEventListener('input', (e) => {
+        const el = e.target;
+        const field = el?.getAttribute?.('data-missing-field');
+        const itemId = el?.getAttribute?.('data-item-id');
+        if (!field || !itemId) return;
+        const draft = missingModalState.drafts.get(itemId);
+        if (!draft) return;
+
+        if (field === 'custom_job') {
+          draft.customJobText = el.value || '';
+          draft.dirty = true;
+          el.className = `mt-1.5 w-full bg-slate-900 border ${draft.customJobText.trim() ? 'border-emerald-500/60 text-white' : 'border-amber-500/70 text-amber-100'} rounded-lg px-2.5 py-2 text-xs font-semibold focus:outline-none focus:border-emerald-400`;
+          updateMissingModalFooterButtons();
+        } else if (field === 'custom_cc') {
+          draft.customCcText = el.value || '';
+          draft.dirty = true;
+          el.className = `w-full bg-slate-900 border ${draft.customCcText.trim() ? 'border-emerald-500/60 text-white' : 'border-amber-500/70 text-amber-100'} rounded-lg px-2.5 py-2 text-xs font-semibold focus:outline-none focus:border-emerald-400`;
+          updateMissingModalFooterButtons();
+        } else if (field === 'equipment') {
+          draft.equipment_number = el.value || '';
+          draft.dirty = true;
+          updateMissingModalFooterButtons();
+        }
+      });
+    }
+
+    document.getElementById('actMissingReceiptSaveBtn').addEventListener('click', async () => {
+      await saveMissingModalDraftsToState(true);
+      renderMissingReceiptModalList();
+    });
+
+    document.getElementById('actMissingReceiptAckBtn').addEventListener('click', async () => {
+      const stats = getMissingModalCodingStats();
+      if (stats.uncoded > 0 || missingModalState.saving) return;
+      if (stats.dirty > 0) {
+        await saveMissingModalDraftsToState(true);
+      }
+      markMissingReceiptShownForCurrentHalfDay();
       modal.classList.add('hidden');
       setTimeout(showNextQueuedAlert, 120);
     });
 
-    document.getElementById('actMissingReceiptGoBtn').addEventListener('click', () => {
+    document.getElementById('actMissingReceiptGoBtn').addEventListener('click', async () => {
+      const stats = getMissingModalCodingStats();
+      if (stats.dirty > 0 && !missingModalState.saving) {
+        await saveMissingModalDraftsToState(false);
+      }
+      markMissingReceiptShownForCurrentHalfDay();
       modal.classList.add('hidden');
       missingAlertState.queue = [];
       window.ACTBlueprints?.close?.();
@@ -2707,6 +3161,7 @@
   }
 
   const MISSING_RECEIPT_WINDOW_KEY = 'act_missing_receipt_halfday_v1';
+  const MISSING_RECEIPT_LAST_SHOWN_AT_PREFIX = 'act_missing_receipt_shown_at_v1::';
 
   function getMissingReceiptHalfDaySlotKey() {
     const now = new Date();
@@ -2718,7 +3173,28 @@
     return `${empId}::${y}-${m}-${d}::${half}`;
   }
 
-  function shouldShowMissingReceiptForCurrentHalfDay() {
+  function getMissingReceiptLastShownAtMs() {
+    const empId = String(getActiveEmployeeId() || getEffectiveRole() || 'user');
+    try {
+      const raw = localStorage.getItem(MISSING_RECEIPT_LAST_SHOWN_AT_PREFIX + empId);
+      const parsed = raw ? Number(raw) : 0;
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    } catch (_) {}
+    return Number(missingAlertState.lastShownAtMs || 0);
+  }
+
+  function hasNewerRejectionThanLastShown(missingItems) {
+    if (!Array.isArray(missingItems) || missingItems.length === 0) return false;
+    const lastShownAt = getMissingReceiptLastShownAtMs();
+    return missingItems.some((item) => {
+      if (!item || !item.rejected_at) return false;
+      const rejMs = Date.parse(item.rejected_at);
+      return Number.isFinite(rejMs) && rejMs > lastShownAt;
+    });
+  }
+
+  function shouldShowMissingReceiptForCurrentHalfDay(missingItems = []) {
+    if (hasNewerRejectionThanLastShown(missingItems)) return true;
     const slotKey = getMissingReceiptHalfDaySlotKey();
     try {
       const lastSlot = localStorage.getItem(MISSING_RECEIPT_WINDOW_KEY);
@@ -2730,9 +3206,13 @@
 
   function markMissingReceiptShownForCurrentHalfDay() {
     const slotKey = getMissingReceiptHalfDaySlotKey();
+    const nowMs = Date.now();
+    const empId = String(getActiveEmployeeId() || getEffectiveRole() || 'user');
     missingAlertState.lastHalfDaySlot = slotKey;
+    missingAlertState.lastShownAtMs = nowMs;
     try {
       localStorage.setItem(MISSING_RECEIPT_WINDOW_KEY, slotKey);
+      localStorage.setItem(MISSING_RECEIPT_LAST_SHOWN_AT_PREFIX + empId, String(nowMs));
     } catch (_) {}
   }
 
@@ -2742,7 +3222,14 @@
     markMissingReceiptShownForCurrentHalfDay();
 
     const modal = ensureMissingReceiptModal();
+    missingModalState.items = missingItems.slice();
+    missingModalState.drafts = new Map();
+    missingItems.forEach((item) => {
+      missingModalState.drafts.set(item.id, buildMissingDraftFromItem(item));
+    });
+
     const count = missingItems.length;
+    const rejectedCount = missingItems.filter((i) => Boolean(i.rejection_reason || i.admin_review_status === 'rejected')).length;
     const totalAmt = missingItems.reduce((sum, item) => {
       const n = Number(item.amount ?? item.ocr_amount ?? 0);
       return sum + (isNaN(n) ? 0 : n);
@@ -2750,32 +3237,18 @@
 
     const badge = document.getElementById('actMissingReceiptCountBadge');
     const lead = document.getElementById('actMissingReceiptLead');
-    const listEl = document.getElementById('actMissingReceiptList');
 
-    if (badge) badge.textContent = `${count} Missing`;
+    if (badge) {
+      badge.textContent = rejectedCount > 0 ? `${count} Needed • ${rejectedCount} Rejected` : `${count} Missing`;
+    }
     if (lead) {
-      lead.innerHTML = `You have <strong class="text-red-300">${count} credit card charge${count === 1 ? '' : 's'}</strong> (${esc(formatMissingAmt(totalAmt))}) missing a receipt photo. Please upload your receipt${count === 1 ? '' : 's'} or acknowledge this reminder to continue.`;
-    }
-    if (listEl) {
-      listEl.innerHTML = missingItems
-        .map((item) => {
-          const vendor = item.vendor || item.ocr_vendor || 'Unknown Vendor';
-          const date = item.post_date || item.ocr_post_date || 'No Date';
-          const last4 = item.last_four || item.ocr_last_four || '----';
-          const amt = formatMissingAmt(item.amount ?? item.ocr_amount ?? 0);
-          return `
-            <div class="p-2.5 rounded-xl bg-slate-950 border border-red-500/35 flex items-center justify-between gap-2">
-              <div class="min-w-0 flex-1">
-                <div class="font-bold text-white truncate">${esc(vendor)}</div>
-                <div class="text-[11px] text-slate-400 font-mono mt-0.5">${esc(date)} • Card •••• ${esc(last4)}</div>
-              </div>
-              <div class="font-mono font-extrabold text-red-300 text-xs shrink-0">${esc(amt)}</div>
-            </div>
-          `;
-        })
-        .join('');
+      const rejNote = rejectedCount > 0
+        ? ` <strong class="text-red-300">(${rejectedCount} previously rejected by Admin — see reason below)</strong>.`
+        : '';
+      lead.innerHTML = `You have <strong class="text-red-300">${count} credit card charge${count === 1 ? '' : 's'}</strong> (${esc(formatMissingAmt(totalAmt))}) missing a receipt photo${rejNote} Please enter the <strong>Job Name</strong> and <strong>Cost Code</strong> for each purchase below to keep job records accurate — even if you upload the photo later.`;
     }
 
+    renderMissingReceiptModalList();
     modal.classList.remove('hidden');
     return true;
   }
@@ -3004,7 +3477,7 @@
     if (!isUserSignedIn() || isAnyMandatoryReceiptAlertOpen()) return;
 
     // Never interrupt an active receipt upload or camera return
-    if (reason === 'resume') {
+    if (reason === 'resume' || reason === 'live_sync') {
       const inspectionOpen = !document.getElementById('crewInspectionBox')?.classList.contains('hidden');
       const recentCameraReturn = Date.now() - missingAlertState.lastFilePickerAt < 120000;
       if (inspectionOpen || recentCameraReturn) return;
@@ -3039,13 +3512,18 @@
       const queue = [];
 
       const openMissing = getMissingReceiptsForCurrentUser();
-      if (openMissing.length > 0 && shouldShowMissingReceiptForCurrentHalfDay()) {
+      const shouldPromptMissing = reason === 'live_sync'
+        ? hasNewerRejectionThanLastShown(openMissing)
+        : shouldShowMissingReceiptForCurrentHalfDay(openMissing);
+      if (openMissing.length > 0 && shouldPromptMissing) {
         queue.push({ kind: 'open_missing', items: openMissing });
       }
 
-      const closeoutAlerts = await fetchPendingCloseoutAlertsForUser();
-      if (closeoutAlerts.length > 0) {
-        queue.push(...closeoutAlerts);
+      if (reason !== 'live_sync') {
+        const closeoutAlerts = await fetchPendingCloseoutAlertsForUser();
+        if (closeoutAlerts.length > 0) {
+          queue.push(...closeoutAlerts);
+        }
       }
 
       if (queue.length > 0) {

@@ -1340,5 +1340,205 @@ test('Tier 1 Hardening: error-logger appVersion tagging, System Health pill, bro
   assert(maint.includes('scripts/backup-storage.mjs'), 'maintenance.md must document off-Supabase Storage backup script');
 });
 
+test('Receipts Admin Review Triggers: cardAutoFilled allowed, unassigned card & manual/incomplete OCR flagged', () => {
+  const { normalizeOcrDate } = loadFunctions('app-core.js', ['isValidCalendarYmd', 'normalizeOcrDate']);
+  const cardsList = [
+    { id: 'CARD-1', last_four: '1234', assigned_employee_id: 'EMP-1' },
+    { id: 'CARD-UNASSIGNED', last_four: '8888', assigned_employee_id: null }
+  ];
+  const ctx = loadFunctions(
+    'receipts-engine.js',
+    ['getKnownCardSet', 'isKnownRosterCard', 'isStoreNumberFromVendor', 'isCardAssignedToAnyEmployee', 'computeReceiptReviewReasons'],
+    { normalizeOcrDate, state: { cards: cardsList }, window: {} }
+  );
+
+  // 1. Clean OCR with cardAutoFilled=true (no card on receipt, auto-filled with employee card) -> NO review needed
+  const cleanAutoCard = ctx.computeReceiptReviewReasons({
+    ocrRaw: { vendor: 'HOME DEPOT', amount: 42.5, post_date: '2026-12-20', last_four: null, cardAutoFilled: true, errorReason: null },
+    finalFields: { vendor: 'HOME DEPOT', amount: 42.5, post_date: '2026-12-20', last_four: '1234' },
+    manuallyEditedFields: [],
+    errorReason: null,
+    cardAutoFilled: true,
+    cardsList
+  });
+  assert.strictEqual(cleanAutoCard.length, 0, `cardAutoFilled must not trigger review, got: ${JSON.stringify(cleanAutoCard)}`);
+
+  // 2. OCR pulls a 4-digit card number NOT assigned to any employee -> MUST trigger review
+  const unassignedCard = ctx.computeReceiptReviewReasons({
+    ocrRaw: { vendor: 'LOWES', amount: 18.0, post_date: '2026-12-20', last_four: '9999', cardAutoFilled: false, errorReason: null },
+    finalFields: { vendor: 'LOWES', amount: 18.0, post_date: '2026-12-20', last_four: '9999' },
+    manuallyEditedFields: [],
+    errorReason: null,
+    cardAutoFilled: false,
+    cardsList
+  });
+  assert(unassignedCard.includes('unassigned_card'), `Unassigned OCR card must trigger review, got: ${JSON.stringify(unassignedCard)}`);
+
+  // 3. Card exists in cards table with assigned_employee_id = null -> still unassigned -> MUST trigger review
+  const unassignedRosterCard = ctx.computeReceiptReviewReasons({
+    ocrRaw: { vendor: 'LOWES', amount: 18.0, post_date: '2026-12-20', last_four: '8888', cardAutoFilled: false, errorReason: null },
+    finalFields: { vendor: 'LOWES', amount: 18.0, post_date: '2026-12-20', last_four: '8888' },
+    manuallyEditedFields: [],
+    errorReason: null,
+    cardAutoFilled: false,
+    cardsList
+  });
+  assert(unassignedRosterCard.includes('unassigned_card'), `Card with null assigned_employee_id must trigger review`);
+
+  // 4. Store number (#4421) from vendor name auto-filled with employee card -> NOT unassigned card
+  const storeNumAuto = ctx.computeReceiptReviewReasons({
+    ocrRaw: { vendor: 'HOME DEPOT #4421', amount: 25.0, post_date: '2026-12-20', last_four: '4421', cardAutoFilled: true, errorReason: null },
+    finalFields: { vendor: 'HOME DEPOT #4421', amount: 25.0, post_date: '2026-12-20', last_four: '1234' },
+    manuallyEditedFields: [],
+    errorReason: null,
+    cardAutoFilled: true,
+    cardsList
+  });
+  assert.strictEqual(storeNumAuto.length, 0, `Vendor store # auto-filled to employee card must not trigger review, got: ${JSON.stringify(storeNumAuto)}`);
+
+  // 5. Incomplete OCR + manual amount edit -> triggers both missing OCR and edited field
+  const manualEdit = ctx.computeReceiptReviewReasons({
+    ocrRaw: { vendor: null, amount: 10.0, post_date: '2026-12-20', last_four: '1234', cardAutoFilled: false, errorReason: null },
+    finalFields: { vendor: 'MENARDS', amount: 12.5, post_date: '2026-12-20', last_four: '1234' },
+    manuallyEditedFields: ['vendor', 'amount'],
+    errorReason: null,
+    cardAutoFilled: false,
+    cardsList
+  });
+  assert(manualEdit.includes('ocr_missing_vendor') && manualEdit.includes('vendor') && manualEdit.includes('amount'),
+    `Incomplete OCR + manual edit must record exact triggers, got: ${JSON.stringify(manualEdit)}`);
+});
+
+test('Receipts Missing-Line Coding, Offline Patch Dedupe, Review Carry-Forward & Rejected Auto-Rematch Exclusion', () => {
+  const { normalizeOcrDate } = loadFunctions('app-core.js', ['isValidCalendarYmd', 'normalizeOcrDate']);
+  const mockState = {
+    cards: [{ id: 'CARD-1', last_four: '1234', assigned_employee_id: 'EMP-1' }],
+    statementLines: [
+      {
+        id: 'STMT-1',
+        is_statement_row: true,
+        reconciled_with_statement: false,
+        receipt_image: null,
+        vendor: 'HOME DEPOT',
+        amount: 55.25,
+        post_date: '2026-12-20',
+        last_four: '1234',
+        card_id: 'CARD-1',
+        job_id: 'JOB-100',
+        cost_code_id: 'CC-200',
+        equipment_number: 'EQ-7',
+        rejection_reason: 'Blurry photo',
+        rejected_by: 'Admin',
+        rejected_at: '2026-12-21T12:00:00Z',
+        admin_review_status: 'none'
+      },
+      {
+        id: 'RCPT-REJ-1',
+        is_statement_row: false,
+        reconciled_with_statement: false,
+        receipt_image: 'https://example.supabase.co/storage/v1/object/public/receipts/old.jpg',
+        vendor: 'HOME DEPOT',
+        amount: 55.25,
+        post_date: '2026-12-20',
+        last_four: '1234',
+        admin_review_status: 'rejected'
+      }
+    ],
+    offlineQueue: []
+  };
+
+  const ctx = loadFunctions(
+    'receipts-engine.js',
+    [
+      'normalizeStatementMonth', 'normalizeEquipmentNumber',
+      'getKnownCardSet', 'isKnownRosterCard', 'isStoreNumberFromVendor',
+      'hydrateLinkedStatementFields', 'getResolvedDisplayFields', 'hasAllReceiptInfo',
+      'isItemFullyReconciled', 'refreshItemStatus', 'queueOfflineStatementCoding',
+      'vendorSimilarityScore', 'parseUtcIsoDateMs', 'dateProximityScore',
+      'normalizeStatementVendorKey', 'findBestStatementMatchDetailed',
+      'applyReceiptOntoStatementLine', 'reconcileAllExistingItems'
+    ],
+    {
+      normalizeOcrDate,
+      state: mockState,
+      VENDOR_MATCH_STOP_WORDS: new Set(['THE', 'AND', 'INC', 'LLC']),
+      window: {
+        isCustomEntryId: () => false,
+        getCustomEntryText: () => ''
+      }
+    }
+  );
+
+  // Offline coding patch deduplicates by target_statement_id
+  ctx.queueOfflineStatementCoding({ id: 'STMT-1', job_id: 'JOB-100', cost_code_id: 'CC-200', equipment_number: 'EQ-7' });
+  ctx.queueOfflineStatementCoding({ id: 'STMT-1', job_id: 'JOB-101', cost_code_id: 'CC-201', equipment_number: null });
+  assert.strictEqual(mockState.offlineQueue.length, 1, 'queueOfflineStatementCoding must deduplicate patches per statement line');
+  assert.strictEqual(mockState.offlineQueue[0].kind, 'coding_patch');
+  assert.strictEqual(mockState.offlineQueue[0].job_id, 'JOB-101');
+
+  // Rejected standalone receipt must NEVER auto-match onto open statement line
+  const reconRes = ctx.reconcileAllExistingItems();
+  assert.strictEqual(reconRes.matchedCount, 0, 'reconcileAllExistingItems must skip rejected standalone receipts');
+  assert.strictEqual(mockState.statementLines[0].receipt_image, null);
+
+  // Matching a new flagged receipt preserves pre-coded Job/Cost Code/Equip, carries review status, and clears old rejection banner
+  const matched = ctx.applyReceiptOntoStatementLine(mockState.statementLines[0], {
+    receipt_image: 'https://example.supabase.co/storage/v1/object/public/receipts/new.jpg',
+    vendor: 'HOME DEPOT',
+    amount: 55.25,
+    post_date: '2026-12-20',
+    last_four: '1234',
+    job_id: null,
+    cost_code_id: null,
+    equipment_number: null,
+    admin_review_status: 'pending',
+    manual_entry_fields: ['amount'],
+    ocr_raw_snapshot: { vendor: 'HOME DEPOT', amount: null, post_date: '2026-12-20', last_four: '1234' },
+    uploaded_by_employee_id: 'EMP-1'
+  });
+  assert.strictEqual(matched.job_id, 'JOB-100', 'Pre-coded job_id on missing statement line must be preserved when photo attaches');
+  assert.strictEqual(matched.cost_code_id, 'CC-200', 'Pre-coded cost_code_id must be preserved when photo attaches');
+  assert.strictEqual(matched.equipment_number, 'EQ-7', 'Pre-coded equipment_number must be preserved');
+  assert.strictEqual(matched.admin_review_status, 'pending', 'Pending review flag must carry forward onto matched statement row');
+  assert.strictEqual(matched.rejection_reason, null, 'Prior rejection_reason must clear once replacement receipt attaches');
+});
+
+test('Receipts Scoped Export Blocking, Mandatory Coding Dismiss Lock, 24m Rejection Archival & Admin Review UI', () => {
+  const expCtx = loadFunctions('receipts-export.js', ['getUnreviewedExportEntries'], { window: {} });
+  const batchClean = [
+    { line: { id: 'L1', admin_review_status: 'none' } },
+    { line: { id: 'L2', admin_review_status: 'approved' } }
+  ];
+  const batchFlagged = [
+    { line: { id: 'L3', admin_review_status: 'none' } },
+    { line: { id: 'L4', admin_review_status: 'pending' } },
+    { line: { id: 'L5', admin_review_status: 'rejected' } }
+  ];
+  assert.strictEqual(expCtx.getUnreviewedExportEntries(batchClean).length, 0, 'Clean/approved export batch must not be blocked');
+  assert.strictEqual(expCtx.getUnreviewedExportEntries(batchFlagged).length, 2, 'Batch containing pending/rejected lines must return exact offending lines');
+
+  const expSrc = readRoot('receipts-export.js');
+  assert(extractFunctionSource(expSrc, 'exportReconciledCsv').includes('getUnreviewedExportEntries'), 'exportReconciledCsv must enforce batch review gate');
+  assert(extractFunctionSource(expSrc, 'exportSearchableAuditPdf').includes('getUnreviewedExportEntries'), 'exportSearchableAuditPdf must enforce batch review gate');
+  assert(extractFunctionSource(expSrc, 'exportMonthlyAuditZip').includes('getUnreviewedExportEntries'), 'exportMonthlyAuditZip must enforce batch review gate');
+  assert(extractFunctionSource(expSrc, 'runMonthlyAuditZipExport').includes('getUnreviewedExportEntries'), 'runMonthlyAuditZipExport must enforce batch review gate');
+
+  const shellSrc = readRoot('ui-shell.js');
+  assert(shellSrc.includes('ackBtn.disabled = !allCoded'), 'Missing Receipts modal Acknowledge & Dismiss button must stay disabled until all listed charges are coded');
+  assert(shellSrc.includes('hasNewerRejectionThanLastShown'), 'Missing Receipts modal must re-open immediately when a newer Admin rejection arrives');
+  assert(shellSrc.includes('queueOfflineStatementCoding'), 'Missing Receipts modal must save coding offline when disconnected');
+
+  const engSrc = readRoot('receipts-engine.js');
+  assert(engSrc.includes('rejected/${monthFolder}/'), 'archiveRejectedReceiptImage must move rejected images into receipts/rejected/<YYYY-MM>/ for 24m TTL cleanup');
+
+  const uiSrc = readRoot('receipts-ui.js');
+  assert(uiSrc.includes("rpc('act_review_statement_line'"), 'receipts-ui.js must invoke act_review_statement_line RPC for Admin Approve/Reject');
+  assert(uiSrc.includes("const bankFieldsLocked = isReadOnly || (currentRole !== 'admin' && Boolean(item.is_statement_row))"), 'Non-admins coding missing statement rows must have bank fields locked read-only');
+  assert(uiSrc.includes('btnAdminNeedsReviewFilter'), 'Admin Reconciler must wire the Needs Review alert banner');
+
+  const html = readRoot('index.html');
+  assert(html.includes('id="btnAdminNeedsReviewFilter"'), 'index.html Admin Reconciler must define #btnAdminNeedsReviewFilter');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);

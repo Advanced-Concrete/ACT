@@ -400,10 +400,110 @@
       return '\uFEFF' + [headers.join(','), ...rows].join('\r\n');
     }
 
+    function getUnreviewedExportEntries(entries) {
+      if (!Array.isArray(entries) || entries.length === 0) return [];
+      return entries.filter(e => {
+        const line = e?.line || e;
+        if (!line) return false;
+        if (typeof window.itemNeedsAdminReview === 'function') {
+          return window.itemNeedsAdminReview(line);
+        }
+        const st = String(line.admin_review_status || 'none').toLowerCase();
+        return st === 'pending' || st === 'rejected';
+      });
+    }
+    window.getUnreviewedExportEntries = getUnreviewedExportEntries;
+
+    function showExportBlockedByReviewModal(blockedEntries, exportLabel, periodKey = null) {
+      const count = blockedEntries.length;
+      const modal = document.getElementById('appModal');
+      const titleEl = document.getElementById('modalTitle');
+      const bodyEl = document.getElementById('modalBody');
+      if (!modal || !titleEl || !bodyEl) {
+        showSimpleToast(
+          `${exportLabel} blocked: ${count} line${count === 1 ? '' : 's'} in this batch require Admin review/approval first.`,
+          true
+        );
+        return;
+      }
+
+      const listHtml = blockedEntries.slice(0, 25).map(e => {
+        const line = e.line || e;
+        const fields = e.fields || (typeof getResolvedDisplayFields === 'function' ? getResolvedDisplayFields(line) : {
+          vendor: line.vendor || line.ocr_vendor,
+          amount: line.amount ?? line.ocr_amount,
+          date: line.post_date || line.ocr_post_date,
+          last4: line.last_four || line.ocr_last_four
+        });
+        const reasons = Array.isArray(line.manual_entry_fields) ? line.manual_entry_fields : [];
+        const reasonStr = reasons.length > 0
+          ? reasons.map(r => (typeof window.formatReviewReasonLabel === 'function' ? window.formatReviewReasonLabel(r) : r)).join(' • ')
+          : (line.admin_review_status === 'rejected' ? 'Rejected — Awaiting Re-Upload' : 'Manual / Incomplete OCR');
+        const amtStr = (fields.amount !== null && fields.amount !== undefined && typeof formatSignedCurrency === 'function')
+          ? formatSignedCurrency(fields.amount)
+          : '$0.00';
+        const safeIdJs = escCoreJsArg(line.id);
+        return `
+          <button type="button" onclick="closeModal(); viewReceiptModal('${safeIdJs}');"
+            class="w-full text-left p-2.5 rounded-xl bg-slate-950 hover:bg-slate-900 border border-amber-500/45 flex items-center justify-between gap-2 transition">
+            <div class="min-w-0 flex-1">
+              <div class="font-bold text-white truncate">${escCoreHtml(fields.vendor || 'Unknown Vendor')}</div>
+              <div class="text-[10px] text-slate-400 font-mono">
+                ${escCoreHtml(fields.date || 'No Date')}${fields.last4 ? ` • •••• ${escCoreHtml(fields.last4)}` : ''}${e.emp ? ` — ${escCoreHtml(e.emp.full_name)}` : ''}
+              </div>
+              <div class="text-[10px] text-amber-300 font-bold truncate mt-0.5">${escCoreHtml(reasonStr)}</div>
+            </div>
+            <div class="text-right shrink-0">
+              <div class="font-mono font-extrabold text-amber-300 text-xs">${escCoreHtml(amtStr)}</div>
+              <span class="text-[10px] text-sky-300 font-bold">Inspect →</span>
+            </div>
+          </button>
+        `;
+      }).join('');
+
+      const overflowHtml = count > 25
+        ? `<div class="text-[11px] text-slate-400 text-center">…and ${count - 25} more flagged line${count - 25 === 1 ? '' : 's'}.</div>`
+        : '';
+      const safePeriodJs = periodKey && periodKey !== 'ALL' ? `'${escCoreJsArg(periodKey)}'` : 'null';
+
+      titleEl.textContent = `Export Blocked — Admin Review Required`;
+      bodyEl.innerHTML = `
+        <div class="space-y-3 text-xs">
+          <div class="p-3 rounded-xl bg-amber-950/75 border border-amber-500/60 text-amber-100 leading-relaxed">
+            <strong>${escCoreHtml(exportLabel)}</strong> cannot proceed because
+            <strong class="text-amber-300">${count} statement line${count === 1 ? '' : 's'}</strong> in this selected batch still require individual Admin approval or rejection.
+            <div class="text-[11px] text-amber-200/85 mt-1">Tap any line below to inspect and Approve or Reject it, or jump to the full Needs Review queue.</div>
+          </div>
+
+          <div class="space-y-1.5 max-h-64 overflow-y-auto custom-scroll pr-1">
+            ${listHtml}
+            ${overflowHtml}
+          </div>
+
+          <div class="flex gap-2 pt-1">
+            <button type="button" onclick="closeModal()"
+              class="flex-1 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-bold text-xs">
+              Close
+            </button>
+            <button type="button" onclick="closeModal(); window.jumpToReceiptsNeedsReview && window.jumpToReceiptsNeedsReview(${safePeriodJs});"
+              class="flex-1 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs shadow">
+              Review Flagged (${count})
+            </button>
+          </div>
+        </div>
+      `;
+      modal.classList.remove('hidden');
+    }
+
     function exportReconciledCsv() {
       const entries = getFilteredExportEntries(selectedExportPeriod, selectedExportScope);
       if (!entries.length) {
         showSimpleToast('No Records Match Selected Statement Month', true);
+        return;
+      }
+      const blocked = getUnreviewedExportEntries(entries);
+      if (blocked.length > 0) {
+        showExportBlockedByReviewModal(blocked, 'Sage CSV Export', selectedExportPeriod);
         return;
       }
       const csvText = buildSageCsvText(entries);
@@ -886,6 +986,11 @@
         showSimpleToast('No Records Match Selected Statement Month', true);
         return;
       }
+      const blocked = getUnreviewedExportEntries(entries);
+      if (blocked.length > 0) {
+        showExportBlockedByReviewModal(blocked, 'Searchable Audit PDF', selectedExportPeriod);
+        return;
+      }
 
       exportJobInFlight = true;
       setExportProgressUi('Loading PDF engine...', true);
@@ -992,6 +1097,11 @@
       const entries = getFilteredExportEntries(period, scope);
       if (!entries.length) {
         showSimpleToast('No Records Match Selected Statement Month', true);
+        return;
+      }
+      const blocked = getUnreviewedExportEntries(entries);
+      if (blocked.length > 0) {
+        showExportBlockedByReviewModal(blocked, 'Monthly Audit ZIP Binder', period);
         return;
       }
 
@@ -1149,6 +1259,11 @@
         showSimpleToast('No Records Match Selected Statement Month', true);
         return;
       }
+      const blocked = getUnreviewedExportEntries(entries);
+      if (blocked.length > 0) {
+        showExportBlockedByReviewModal(blocked, 'Monthly Audit ZIP Binder', period);
+        return;
+      }
 
       const isLowRamMobile =
         (typeof navigator !== 'undefined' && Number(navigator.deviceMemory) > 0 && Number(navigator.deviceMemory) <= 3) ||
@@ -1260,6 +1375,10 @@
 
       const entries = getFilteredExportEntries(selectedExportPeriod, selectedExportScope);
       const totals = computeAuditTotals(entries);
+      const blockedEntries = getUnreviewedExportEntries(entries);
+      const safePeriodJs = selectedExportPeriod && selectedExportPeriod !== 'ALL'
+        ? `'${escCoreJsArg(selectedExportPeriod)}'`
+        : 'null';
 
       const topCountEl = document.getElementById('exportRecordCount');
       if (topCountEl) topCountEl.textContent = entries.length;
@@ -1308,6 +1427,19 @@
             <div class="text-xs sm:text-sm font-mono font-bold text-emerald-400">${formatCurrencyKpi(totals.netTotal)}</div>
           </div>
         </div>
+
+        ${blockedEntries.length > 0 ? `
+          <div class="p-3 rounded-xl bg-amber-950/75 border border-amber-500/70 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div class="min-w-0 flex-1 text-amber-100 leading-snug">
+              <strong class="text-amber-300">⚠ Export Blocked for This Batch:</strong>
+              ${blockedEntries.length} line${blockedEntries.length === 1 ? '' : 's'} require Admin review/approval before exporting.
+            </div>
+            <button type="button" onclick="window.jumpToReceiptsNeedsReview && window.jumpToReceiptsNeedsReview(${safePeriodJs})"
+              class="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-[11px] shrink-0 shadow transition">
+              Review Now (${blockedEntries.length})
+            </button>
+          </div>
+        ` : ''}
 
         <div id="receiptsAuditExportProgress" class="hidden p-2.5 rounded-xl bg-indigo-950/70 border border-indigo-500/40 text-indigo-200 text-xs font-semibold text-center animate-pulse"></div>
 
