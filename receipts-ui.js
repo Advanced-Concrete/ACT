@@ -99,7 +99,12 @@
     function buildReceiptsLookupMaps() {
       const cardByLast4 = new Map();
       (state.cards || []).forEach(c => {
-        if (c && c.last_four) cardByLast4.set(c.last_four, c);
+        if (!c || !c.last_four) return;
+        const clean4 = String(c.last_four).replace(/\D/g, '').slice(-4) || String(c.last_four).trim();
+        const existing = cardByLast4.get(clean4);
+        if (!existing || (!existing.assigned_employee_id && c.assigned_employee_id)) {
+          cardByLast4.set(clean4, c);
+        }
       });
 
       const empById = new Map();
@@ -446,7 +451,11 @@
 
     function showDuplicateReceiptWarningModal(duplicateMatch) {
       const { item, fields } = duplicateMatch;
-      const card = fields.last4 ? state.cards.find(c => c.last_four === fields.last4) : null;
+      const card = fields.last4
+        ? (typeof window.findPreferredCardByLast4 === 'function'
+            ? window.findPreferredCardByLast4(fields.last4, activeCrewEmployeeId || null)
+            : state.cards.find(c => c.last_four === fields.last4))
+        : null;
       const emp = card ? state.employees.find(e => e.id === card.assigned_employee_id) : null;
       const job = findJobAnywhere(item.job_id);
       const safeImgAttr = buildSafeReceiptImgAttr(item.receipt_image);
@@ -667,7 +676,9 @@
           cardAutoFilled = true;
           ocrRaw.cardAutoFilled = true;
         } else if (lastFour && activeEmpCard?.last_four && lastFour !== activeEmpCard.last_four && isKnownRosterCard(lastFour, knownSet)) {
-          const otherCard = state.cards.find(c => c.last_four === lastFour);
+          const otherCard = typeof window.findPreferredCardByLast4 === 'function'
+            ? window.findPreferredCardByLast4(lastFour)
+            : state.cards.find(c => c.last_four === lastFour);
           const otherEmp = otherCard ? state.employees.find(e => e.id === otherCard.assigned_employee_id) : null;
           if (otherEmp) {
             cardMismatchWarning = `Scanned card •••• ${lastFour} belongs to ${otherEmp.full_name}`;
@@ -905,7 +916,11 @@
 
         for (let i = 0; i < stagedReceiptsList.length; i++) {
           const r = stagedReceiptsList[i];
-          const matchedCard = r.last_four ? state.cards.find(c => c.last_four === r.last_four) : null;
+          const matchedCard = r.last_four
+            ? (typeof window.findPreferredCardByLast4 === 'function'
+                ? window.findPreferredCardByLast4(r.last_four, uploaderEmpId)
+                : state.cards.find(c => c.last_four === r.last_four))
+            : null;
           const isDirectTarget = Boolean(targetStmt && i === targetReceiptIdx);
           const reviewReasons = typeof window.computeReceiptReviewReasons === 'function'
             ? window.computeReceiptReviewReasons({
@@ -1146,16 +1161,42 @@
       const isOwnedByCurrentUser = currentEmpId ? itemMatchesEmployeeCards(item, currentEmpId) : false;
       if (!isOwnedByCurrentUser) return true;
       if (item.reconciled_with_statement === true) return true;
-      const closedMonths = window._actStatementArchive?.closedMonths;
-      if (Array.isArray(closedMonths) && closedMonths.length > 0) {
-        const sm = typeof normalizeStatementMonth === 'function'
-          ? normalizeStatementMonth(item.statement_month)
-          : (item.statement_month || null);
-        if (sm && closedMonths.includes(sm)) return true;
+      if (typeof window.isStatementLineInClosedBatch === 'function') {
+        if (window.isStatementLineInClosedBatch(item)) return true;
+      } else {
+        const closedMonths = window._actStatementArchive?.closedMonths;
+        if (Array.isArray(closedMonths) && closedMonths.length > 0) {
+          const sm = typeof normalizeStatementMonth === 'function'
+            ? normalizeStatementMonth(item.statement_month)
+            : (item.statement_month || null);
+          if (sm && closedMonths.includes(sm)) return true;
+        }
       }
       return false;
     }
     window.isReceiptItemReadOnly = isReceiptItemReadOnly;
+
+    function isReceiptCodingReadOnly(item) {
+      if (!item) return true;
+      if (currentRole === 'admin') return false;
+      const currentEmpId = activeCrewEmployeeId || window.currentLoggedInEmployee?.id || null;
+      const isOwnedByCurrentUser = currentEmpId ? itemMatchesEmployeeCards(item, currentEmpId) : false;
+      if (!isOwnedByCurrentUser) return true;
+      // Cardholders can always assign/edit Job Name, Cost Code & Equipment # on their own
+      // statement lines (even without an image upload or after statement matching), unless
+      // the line belongs to a historical closed-out batch and is already dismissed or coded.
+      const inClosedBatch = typeof window.isStatementLineInClosedBatch === 'function'
+        ? window.isStatementLineInClosedBatch(item)
+        : false;
+      if (inClosedBatch) {
+        const coded = typeof window.isMissingLineCoded === 'function'
+          ? window.isMissingLineCoded(item)
+          : Boolean(item.job_id && item.cost_code_id);
+        if (item.discrepancy_dismissed === true || coded) return true;
+      }
+      return false;
+    }
+    window.isReceiptCodingReadOnly = isReceiptCodingReadOnly;
 
     function buildAdminReviewPanelHtml(item, safeIdAttr, safeIdJs) {
       if (currentRole !== 'admin' || !item) return '';
@@ -1470,10 +1511,11 @@
       if (!item) return;
 
       const isReadOnly = isReceiptItemReadOnly(item);
+      const isCodingReadOnly = isReceiptCodingReadOnly(item);
       const bankFieldsLocked = isReadOnly || (currentRole !== 'admin' && Boolean(item.is_statement_row));
-      const disabledAttr = isReadOnly ? 'disabled' : '';
+      const disabledAttr = isCodingReadOnly ? 'disabled' : '';
       const bankDisabledAttr = bankFieldsLocked ? 'disabled' : '';
-      const readOnlyInputCls = isReadOnly ? ' opacity-75 cursor-not-allowed' : '';
+      const readOnlyInputCls = isCodingReadOnly ? ' opacity-75 cursor-not-allowed' : '';
       const bankReadOnlyInputCls = bankFieldsLocked ? ' opacity-75 cursor-not-allowed' : '';
 
       const maps = buildReceiptsLookupMaps();
@@ -1582,11 +1624,13 @@
         </div>
       ` : '';
 
-      document.getElementById('modalTitle').textContent = isReadOnly
+      document.getElementById('modalTitle').textContent = (isReadOnly && isCodingReadOnly)
         ? 'Receipt Details (Read-Only)'
         : (!item.receipt_image && currentRole !== 'admin'
             ? 'Code Missing Statement Charge'
-            : 'Receipt, Coding & Statement Assignment');
+            : (isReadOnly && !isCodingReadOnly
+                ? 'Receipt Details & Job Coding'
+                : 'Receipt, Coding & Statement Assignment'));
       document.getElementById('modalBody').innerHTML = `
         <div class="space-y-3 min-w-0 overflow-x-hidden">
           ${safeItemImgAttr
@@ -1624,7 +1668,11 @@
             <span id="modalReconcileText_${safeIdAttr}" class="font-bold">${escCoreHtml(bannerCfg.text)}</span>
             ${currentRole === 'admin'
               ? `<span class="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-black/30 shrink-0">${item.reconciled_with_statement ? 'Linked to Statement' : 'Unlinked'}</span>`
-              : (isReadOnly ? `<span class="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-black/30 shrink-0">Read-Only</span>` : '')
+              : (isReadOnly && isCodingReadOnly
+                  ? `<span class="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-black/30 shrink-0">Read-Only</span>`
+                  : (isReadOnly && !isCodingReadOnly
+                      ? `<span class="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-200 border border-emerald-400/40 shrink-0">Coding Editable</span>`
+                      : ''))
             }
           </div>
 
@@ -1829,7 +1877,11 @@
         const clean4 = d.length === 4 ? d : null;
         item.last_four = clean4;
         if (item.receipt_image) item.ocr_last_four = clean4;
-        const card = clean4 ? state.cards.find(c => c.last_four === clean4) : null;
+        const card = clean4
+          ? (typeof window.findPreferredCardByLast4 === 'function'
+              ? window.findPreferredCardByLast4(clean4, activeCrewEmployeeId || window.currentLoggedInEmployee?.id || null)
+              : state.cards.find(c => c.last_four === clean4))
+          : null;
         item.card_id = card ? card.id : null;
       } else if (fieldKey === 'post_date') {
         const norm = normalizeOcrDate(val) || val || null;
@@ -1850,7 +1902,7 @@
 
     function updateItemCoding(itemId, key, val) {
       const item = state.statementLines.find(x => x.id === itemId);
-      if (!item || isReceiptItemReadOnly(item)) return;
+      if (!item || isReceiptCodingReadOnly(item)) return;
 
       if (key === 'job_id' && val === window.NOT_LISTED_JOB_ID) {
         modalNotListedItems.add(itemId);
@@ -1897,7 +1949,7 @@
 
     function updateItemEquipmentNumber(itemId, inputEl, isCommit = true) {
       const item = state.statementLines.find(x => x.id === itemId);
-      if (!item || isReceiptItemReadOnly(item)) return;
+      if (!item || isReceiptCodingReadOnly(item)) return;
       const clean = String(inputEl?.value || '').trim();
       item.equipment_number = clean || null;
 
@@ -1912,7 +1964,7 @@
 
     function updateModalCustomCoding(itemId, key, inputEl, isCommit = true) {
       const item = state.statementLines.find(x => x.id === itemId);
-      if (!item || isReceiptItemReadOnly(item)) return;
+      if (!item || isReceiptCodingReadOnly(item)) return;
       modalNotListedItems.add(itemId);
       const clean = String(inputEl?.value || '').trim();
       item[key] = window.makeCustomEntryId(clean);

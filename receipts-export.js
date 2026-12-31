@@ -1052,6 +1052,7 @@
         if (!data || data.ok !== true) return { ok: false, error: data?.error || 'Closeout denied.' };
 
         // Mirror closed month into local archive metadata immediately so missing-receipt prompts clear right away
+        const nowIso = new Date().toISOString();
         if (window._actStatementArchive) {
           const prevClosed = Array.isArray(window._actStatementArchive.closedMonths)
             ? window._actStatementArchive.closedMonths
@@ -1059,10 +1060,13 @@
           if (!prevClosed.includes(statementMonth)) {
             window._actStatementArchive.closedMonths = [...prevClosed, statementMonth].sort((a, b) => b.localeCompare(a));
           }
+          if (!window._actStatementArchive.closedMonthExportedAt || typeof window._actStatementArchive.closedMonthExportedAt !== 'object') {
+            window._actStatementArchive.closedMonthExportedAt = {};
+          }
+          window._actStatementArchive.closedMonthExportedAt[statementMonth] = nowIso;
         }
 
         // Mirror cleared state onto local statementLines immediately so UI & crew alerts clear right away
-        const nowIso = new Date().toISOString();
         (state.statementLines || []).forEach(l => {
           if (
             getExportStatementMonthBucket(l) === statementMonth &&

@@ -2234,7 +2234,10 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
       targetStmt.last_four = resolvedLast4;
       if (resolvedLast4) {
-        const matchedCard = state.cards.find(c => c.last_four === resolvedLast4);
+        const prefEmpId = receiptData.uploaded_by_employee_id || receiptData.employee_id || activeCrewEmployeeId || null;
+        const matchedCard = typeof window.findPreferredCardByLast4 === 'function'
+          ? window.findPreferredCardByLast4(resolvedLast4, prefEmpId)
+          : state.cards.find(c => c.last_four === resolvedLast4);
         if (matchedCard) targetStmt.card_id = matchedCard.id;
       }
 
@@ -2584,7 +2587,11 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
         scannedRecords.forEach(({ photo, splitResults }, rIdx) => {
           splitResults.forEach((part, pIdx) => {
-            const card = part.ocr.last_four ? state.cards.find(c => c.last_four === part.ocr.last_four) : null;
+            const card = part.ocr.last_four
+              ? (typeof window.findPreferredCardByLast4 === 'function'
+                  ? window.findPreferredCardByLast4(part.ocr.last_four, photo.employee_id || null)
+                  : state.cards.find(c => c.last_four === part.ocr.last_four))
+              : null;
             const merged = integrateUploadedReceipt({
               id: `rescan-${Date.now()}-${rIdx}-${pIdx}`,
               post_date: part.ocr.post_date,
@@ -2679,7 +2686,11 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         }
 
         const knownSet = getKnownCardSet(state.cards);
-        const card = ocr.last_four ? state.cards.find(c => c.last_four === ocr.last_four) : null;
+        const card = ocr.last_four
+          ? (typeof window.findPreferredCardByLast4 === 'function'
+              ? window.findPreferredCardByLast4(ocr.last_four, savedEmpId || activeCrewEmployeeId || null)
+              : state.cards.find(c => c.last_four === ocr.last_four))
+          : null;
         const ocrRaw = {
           vendor: ocr.vendor || null,
           amount: (ocr.amount !== null && ocr.amount !== undefined) ? ocr.amount : null,
@@ -2795,7 +2806,11 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
         const knownSet = getKnownCardSet(state.cards);
         splitResults.forEach((part, idx) => {
-          const card = part.ocr.last_four ? state.cards.find(c => c.last_four === part.ocr.last_four) : null;
+          const card = part.ocr.last_four
+            ? (typeof window.findPreferredCardByLast4 === 'function'
+                ? window.findPreferredCardByLast4(part.ocr.last_four, savedEmpId || activeCrewEmployeeId || null)
+                : state.cards.find(c => c.last_four === part.ocr.last_four))
+            : null;
           const ocrRaw = {
             vendor: part.ocr.vendor || null,
             amount: (part.ocr.amount !== null && part.ocr.amount !== undefined) ? part.ocr.amount : null,
@@ -3217,7 +3232,9 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
               // Backfill missing card # on loaded rows (never mutate/upsert partial archived projections)
               if (!dupSlot.isArchivedOnly && !dupSlot.line.last_four && cardKey) {
                 dupSlot.line.last_four = cardKey;
-                const matchedCard = state.cards.find(c => c.last_four === cardKey);
+                const matchedCard = typeof window.findPreferredCardByLast4 === 'function'
+                  ? window.findPreferredCardByLast4(cardKey)
+                  : state.cards.find(c => c.last_four === cardKey);
                 if (matchedCard) dupSlot.line.card_id = matchedCard.id;
                 if (dupSlot.line.reconciled_with_statement) dupSlot.line.ocr_last_four = cardKey;
                 refreshItemStatus(dupSlot.line, knownSet);
@@ -3229,7 +3246,11 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
             if (finalAmt !== null && finalAmt < 0) refundCount++;
 
-            const card = r.last4 ? state.cards.find(c => c.last_four === r.last4) : null;
+            const card = r.last4
+              ? (typeof window.findPreferredCardByLast4 === 'function'
+                  ? window.findPreferredCardByLast4(r.last4)
+                  : state.cards.find(c => c.last_four === r.last4))
+              : null;
             const rowObj = {
               id: `stmt-${Date.now()}-${added}-${r.rowIndex}`,
               post_date: r.txnDate,
@@ -3244,7 +3265,8 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
               job_id: null,
               cost_code_id: null,
               equipment_number: null,
-              receipt_image: null
+              receipt_image: null,
+              created_at: new Date().toISOString()
             };
             state.statementLines.push(rowObj);
             newlyAdded.push(rowObj);
@@ -3367,7 +3389,11 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             }
           }
 
-          const card = item.ocr.last_four ? state.cards.find(c => c.last_four === item.ocr.last_four) : null;
+          const card = item.ocr.last_four
+            ? (typeof window.findPreferredCardByLast4 === 'function'
+                ? window.findPreferredCardByLast4(item.ocr.last_four)
+                : state.cards.find(c => c.last_four === item.ocr.last_four))
+            : null;
           const integrated = integrateUploadedReceipt({
             id: `batch-${Date.now()}-${idx}`,
             post_date: item.ocr.post_date,

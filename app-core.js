@@ -937,6 +937,7 @@
       }
       if (window._actStatementArchive) {
         window._actStatementArchive.closedMonths = [];
+        window._actStatementArchive.closedMonthExportedAt = {};
         window._actStatementArchive.archivedMonths = [];
         if (window._actStatementArchive.loadedMonths && typeof window._actStatementArchive.loadedMonths.clear === 'function') {
           window._actStatementArchive.loadedMonths.clear();
@@ -1535,7 +1536,7 @@
 
     async function saveSingleStatementLine(item) {
       if (!item) return;
-      const isNoPhotoCodingEdit = Boolean(!item.receipt_image && item.is_statement_row);
+      const isNoPhotoCodingEdit = Boolean(item.is_statement_row);
 
       if (!supabaseClient || !isOnline) {
         if (isNoPhotoCodingEdit && typeof window.queueOfflineStatementCoding === 'function') {
@@ -1636,10 +1637,54 @@
     const KEEP_RECENT_CLOSED_MONTHS = 2;
     window._actStatementArchive = {
       closedMonths: [],
+      closedMonthExportedAt: {},
       archivedMonths: [],
       loadedMonths: new Set(),
       loadingMonths: new Set()
     };
+
+    function isStatementLineInClosedBatch(item) {
+      if (!item) return false;
+      const arch = window._actStatementArchive;
+      const closedMonths = arch?.closedMonths;
+      if (!Array.isArray(closedMonths) || closedMonths.length === 0) return false;
+      const sm = typeof normalizeStatementMonth === 'function'
+        ? normalizeStatementMonth(item.statement_month)
+        : String(item.statement_month || '').trim();
+      if (!sm || !closedMonths.includes(sm)) return false;
+      if (item.discrepancy_dismissed === true) return true;
+      const exportedAt = arch?.closedMonthExportedAt?.[sm];
+      if (exportedAt && item.created_at) {
+        const expMs = Date.parse(exportedAt);
+        const createdMs = Date.parse(item.created_at);
+        if (!isNaN(expMs) && !isNaN(createdMs) && createdMs > expMs) {
+          return false;
+        }
+      }
+      return true;
+    }
+    window.isStatementLineInClosedBatch = isStatementLineInClosedBatch;
+
+    function findPreferredCardByLast4(last4, preferredEmpId = null, cardsList = null) {
+      const clean4 = String(last4 || '').replace(/\D/g, '').slice(-4);
+      if (clean4.length !== 4) return null;
+      const pool = Array.isArray(cardsList)
+        ? cardsList
+        : (typeof state !== 'undefined' && Array.isArray(state.cards) ? state.cards : []);
+      const matches = pool.filter(c => {
+        if (!c) return false;
+        const c4 = String(c.last_four || '').replace(/\D/g, '').slice(-4);
+        return c4 === clean4;
+      });
+      if (matches.length === 0) return null;
+      if (preferredEmpId) {
+        const mine = matches.find(c => String(c.assigned_employee_id || '') === String(preferredEmpId));
+        if (mine) return mine;
+      }
+      const assigned = matches.find(c => Boolean(c.assigned_employee_id));
+      return assigned || matches[0];
+    }
+    window.findPreferredCardByLast4 = findPreferredCardByLast4;
 
     window.getUnloadedArchivedMonths = function getUnloadedArchivedMonths() {
       const arch = window._actStatementArchive;
@@ -1767,7 +1812,7 @@
             }),
             supabaseClient
               .from('receipt_month_closeouts')
-              .select('statement_month')
+              .select('statement_month, exported_at')
               .order('statement_month', { ascending: false }),
             supabaseClient.from('sync_status').select('id, last_run_at, ok, message').eq('id', 'sage').maybeSingle()
           ]);
@@ -1776,15 +1821,23 @@
             return ensurePreloadedRoster(getDefaultRosterState());
           }
 
+          const closedMonthExportedAt = {};
           const closedMonths = (!closeoutRes.error && Array.isArray(closeoutRes.data))
             ? Array.from(new Set(
                 closeoutRes.data
-                  .map(r => String(r.statement_month || '').trim())
+                  .map(r => {
+                    const sm = String(r.statement_month || '').trim();
+                    if (/^\d{4}-\d{2}$/.test(sm) && r.exported_at) {
+                      closedMonthExportedAt[sm] = r.exported_at;
+                    }
+                    return sm;
+                  })
                   .filter(m => /^\d{4}-\d{2}$/.test(m))
               )).sort((a, b) => b.localeCompare(a))
             : [];
 
           window._actStatementArchive.closedMonths = closedMonths;
+          window._actStatementArchive.closedMonthExportedAt = closedMonthExportedAt;
           window._actStatementArchive.archivedMonths = closedMonths.slice(KEEP_RECENT_CLOSED_MONTHS);
 
           const stmtFilter = window.buildActiveStatementLinesFilter();

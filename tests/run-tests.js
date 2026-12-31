@@ -1565,5 +1565,118 @@ test('Browser Password Manager isolation: only #loginScreen uses type="password"
   assert(css.includes('.act-masked-secret') && css.includes('-webkit-text-security: disc'), 'styles.css must define .act-masked-secret visual bullet masking');
 });
 
+test('Cardholder Job & Cost Code access: non-admins can code own statement lines with or without photo, even on re-imported closed months', () => {
+  const coreSrc = readRoot('app-core.js');
+  const uiSrc = readRoot('receipts-ui.js');
+  const shellSrc = readRoot('ui-shell.js');
+  const engSrc = readRoot('receipts-engine.js');
+
+  assert(coreSrc.includes('closedMonthExportedAt'), 'app-core.js must track receipt_month_closeouts exported_at timestamps');
+  assert(coreSrc.includes('window.isStatementLineInClosedBatch'), 'app-core.js must expose isStatementLineInClosedBatch');
+  assert(coreSrc.includes('window.findPreferredCardByLast4'), 'app-core.js must expose findPreferredCardByLast4');
+  assert(shellSrc.includes('isStatementLineInClosedBatch'), 'ui-shell.js missing-receipt popup must use isStatementLineInClosedBatch');
+  assert(uiSrc.includes('function isReceiptCodingReadOnly('), 'receipts-ui.js must separate isReceiptCodingReadOnly from isReceiptItemReadOnly');
+  assert(extractFunctionSource(uiSrc, 'updateItemCoding').includes('isReceiptCodingReadOnly(item)'), 'updateItemCoding must check isReceiptCodingReadOnly');
+  assert(extractFunctionSource(uiSrc, 'updateItemEquipmentNumber').includes('isReceiptCodingReadOnly(item)'), 'updateItemEquipmentNumber must check isReceiptCodingReadOnly');
+  assert(extractFunctionSource(uiSrc, 'updateModalCustomCoding').includes('isReceiptCodingReadOnly(item)'), 'updateModalCustomCoding must check isReceiptCodingReadOnly');
+  assert(extractFunctionSource(uiSrc, 'viewReceiptModal').includes('const disabledAttr = isCodingReadOnly ? \'disabled\' : \'\';'), 'viewReceiptModal must gate Job/Cost Code inputs on isCodingReadOnly');
+  assert(engSrc.includes('created_at: new Date().toISOString()'), 'CSV statement import must stamp created_at on new statement lines');
+
+  // Execute live behavior checks in an isolated sandbox
+  const sandbox = {
+    window: {
+      _actStatementArchive: {
+        closedMonths: ['2026-11'],
+        closedMonthExportedAt: { '2026-11': '2026-12-17T18:41:52.451Z' }
+      },
+      isMissingLineCoded: (item) => Boolean(item && item.job_id && item.cost_code_id)
+    },
+    state: {
+      cards: [
+        { id: 'card-preset-4', last_four: '1527', assigned_employee_id: null },
+        { id: 'card-1796840662307', last_four: '1527', assigned_employee_id: 'emp_phillip' },
+        { id: 'card-preset-16', last_four: '8602', assigned_employee_id: null },
+        { id: 'card-mp', last_four: '8602', assigned_employee_id: 'emp_michael' },
+        { id: 'card-gg', last_four: '8602', assigned_employee_id: 'emp_grant' },
+        { id: 'card-preset-1', last_four: '8255', assigned_employee_id: 'emp_jake' }
+      ]
+    },
+    currentRole: 'supervisor',
+    activeCrewEmployeeId: 'emp_phillip',
+    normalizeStatementMonth: (s) => (s ? String(s).trim().slice(0, 7) : null)
+  };
+  vm.createContext(sandbox);
+
+  const isClosedSrc = extractFunctionSource(coreSrc, 'isStatementLineInClosedBatch');
+  const prefCardSrc = extractFunctionSource(coreSrc, 'findPreferredCardByLast4');
+  const getCardsSrc = extractFunctionSource(uiSrc, 'getEmployeeAssignedCards');
+  const matchesCardsSrc = extractFunctionSource(uiSrc, 'itemMatchesEmployeeCards');
+  const roSrc = extractFunctionSource(uiSrc, 'isReceiptItemReadOnly');
+  const codingRoSrc = extractFunctionSource(uiSrc, 'isReceiptCodingReadOnly');
+
+  vm.runInContext(`
+    ${isClosedSrc}
+    window.isStatementLineInClosedBatch = isStatementLineInClosedBatch;
+    ${prefCardSrc}
+    window.findPreferredCardByLast4 = findPreferredCardByLast4;
+    ${getCardsSrc}
+    ${matchesCardsSrc}
+    ${roSrc}
+    ${codingRoSrc}
+  `, sandbox);
+
+  // 1. Assigned card wins over unassigned card-preset-* duplicate, and shared card picks caller's row
+  assert.strictEqual(sandbox.window.findPreferredCardByLast4('1527').id, 'card-1796840662307');
+  assert.strictEqual(sandbox.window.findPreferredCardByLast4('8602', 'emp_grant').id, 'card-gg');
+
+  // 2. Re-imported 2026-11 missing statement line (no image) is OPEN and codeable by Phillip (supervisor)
+  const reimportedMissing = {
+    id: 'stmt-1',
+    last_four: '1527',
+    card_id: 'card-1796840662307',
+    statement_month: '2026-11',
+    is_statement_row: true,
+    reconciled_with_statement: false,
+    discrepancy_dismissed: false,
+    receipt_image: null,
+    job_id: null,
+    cost_code_id: null,
+    created_at: '2026-12-31T18:47:52.000Z'
+  };
+  assert.strictEqual(sandbox.window.isStatementLineInClosedBatch(reimportedMissing), false, 'Re-imported line after closeout export must not be treated as closed batch');
+  assert.strictEqual(sandbox.isReceiptCodingReadOnly(reimportedMissing), false, 'Non-admin cardholder must be able to code own missing statement line without photo');
+  assert.strictEqual(sandbox.isReceiptItemReadOnly(reimportedMissing), false, 'Re-imported open missing statement line must not be marked fully read-only');
+
+  // 3. Reconciled statement line (with photo) remains coding-editable for cardholder while locking OCR/delete actions
+  const reconciledOwned = {
+    ...reimportedMissing,
+    id: 'stmt-2',
+    reconciled_with_statement: true,
+    receipt_image: 'receipts/stmt-2.jpg'
+  };
+  assert.strictEqual(sandbox.isReceiptCodingReadOnly(reconciledOwned), false, 'Cardholder must still be able to assign/edit Job & Cost Code on own reconciled statement line');
+  assert.strictEqual(sandbox.isReceiptItemReadOnly(reconciledOwned), true, 'Reconciled receipt photo/OCR/delete must remain locked for non-admins');
+
+  // 4. Historical closed & dismissed 2026-11 line stays locked for non-admins
+  const historicalClosed = {
+    ...reimportedMissing,
+    id: 'stmt-old',
+    discrepancy_dismissed: true,
+    created_at: '2026-12-01T10:00:00.000Z'
+  };
+  assert.strictEqual(sandbox.window.isStatementLineInClosedBatch(historicalClosed), true, 'Historical pre-closeout line must remain closed');
+  assert.strictEqual(sandbox.isReceiptCodingReadOnly(historicalClosed), true, 'Historical closed & dismissed line must stay read-only for non-admins');
+
+  // 5. Another employee's card line stays strictly read-only for non-admins
+  const jakesLine = {
+    ...reimportedMissing,
+    id: 'stmt-jake',
+    last_four: '8255',
+    card_id: 'card-preset-1'
+  };
+  assert.strictEqual(sandbox.isReceiptCodingReadOnly(jakesLine), true, 'Non-admin must never edit another employee card line');
+  assert.strictEqual(sandbox.isReceiptItemReadOnly(jakesLine), true, 'Non-admin must never edit another employee card line');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);
