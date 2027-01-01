@@ -1850,5 +1850,17 @@ test('Receipt Upload Reliability (v2026.12.31-3): numeric overflow guard, cross-
   assert(engSrc.includes('item.user_edited_fields') && engSrc.includes("window.isReceiptsOfflineFlushActive ="), 'flushOfflineReceiptsQueue must use user_edited_fields on online OCR and expose isReceiptsOfflineFlushActive');
 });
 
+test('Completed Field Form PDFs open inside in-app PDF.js viewer (zero window.open popups or duplicate tab triggers)', () => {
+  const formsSrc = readRoot('pdf-forms.js');
+  const docsSrc = readRoot('documents.js');
+
+  assert(!formsSrc.includes('window.open('), 'pdf-forms.js must never call window.open(...) for completed PDFs (noopener returns null and triggers duplicate popups)');
+  assert(formsSrc.includes('ACTDocuments.openExternalPdf'), 'openPrivateFormPdf must render completed PDFs inside the in-app ACTDocuments viewer');
+  assert(formsSrc.includes("supabaseClient.storage.from('forms').download(storagePath)"), 'openPrivateFormPdf should download private completed PDFs directly from forms storage bucket');
+  assert(docsSrc.includes('async function openExternalPdf('), 'documents.js must implement openExternalPdf for in-app viewing');
+  assert(docsSrc.includes('openExternalPdf,') || docsSrc.includes('openExternalPdf\n'), 'window.ACTDocuments must export openExternalPdf');
+  assert(docsSrc.includes('closeViewerModal()'), 'documents.js must close the in-app viewer cleanly on logout and Escape');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);

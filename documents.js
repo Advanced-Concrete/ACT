@@ -647,6 +647,11 @@
     document.body.appendChild(modal);
 
     document.getElementById('actDocsViewerCloseBtn').onclick = closeViewerModal;
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !modal.classList.contains('hidden')) {
+        closeViewerModal();
+      }
+    });
   }
 
   function ensureUploadModal() {
@@ -1198,6 +1203,358 @@
     }
   }
 
+  async function renderPdfBufferIntoViewer({ buf, serial, subPrefix, fileSize, body, subEl }) {
+    const isSmallMobile = (window.innerWidth || 0) < 768 || (navigator.maxTouchPoints > 1 && /iPhone|iPad|Android|MacIntel/i.test(navigator.userAgent || ''));
+    const pdf = await window.pdfjsLib.getDocument({
+      data: buf,
+      isEvalSupported: false,
+      canvasMaxAreaInBytes: isSmallMobile ? 16 * 1024 * 1024 : 64 * 1024 * 1024
+    }).promise;
+    if (serial !== docState.viewerRenderSerial) {
+      try { await pdf.destroy?.(); } catch {}
+      return;
+    }
+    activePdfDoc = pdf;
+
+    const totalPages = pdf.numPages || 1;
+    const sizeLabel = Number(fileSize) > 0 ? ` • ${formatBytes(fileSize)}` : '';
+    subEl.textContent = `${subPrefix} • ${totalPages} page${totalPages === 1 ? '' : 's'}${sizeLabel}`;
+    body.innerHTML = '';
+
+    const computeAvailWidth = () =>
+      Math.max(240, Math.min((body.clientWidth || window.innerWidth || 360) - 24, 920));
+    let currentAvailWidth = computeAvailWidth();
+    const dpr = Math.min(window.devicePixelRatio || 1, isSmallMobile ? 1.5 : 2);
+    const MAX_ACTIVE_CANVASES = isSmallMobile ? 4 : 6;
+    const MAX_CONCURRENT_RENDERS = isSmallMobile ? 1 : 2;
+
+    // Read page 1 dimensions for realistic placeholder sizing
+    let estCssW = Math.floor(currentAvailWidth);
+    let estCssH = Math.floor(currentAvailWidth * 1.294);
+    try {
+      const p1 = await pdf.getPage(1);
+      if (serial !== docState.viewerRenderSerial) {
+        try { p1.cleanup?.(); } catch {}
+        return;
+      }
+      const vp1 = p1.getViewport({ scale: 1 });
+      const sc1 = Math.max(0.5, currentAvailWidth / (vp1.width || 612));
+      estCssW = Math.floor(vp1.width * sc1);
+      estCssH = Math.floor(vp1.height * sc1);
+      try { p1.cleanup?.(); } catch {}
+    } catch {}
+
+    const renderedQueue = [];
+    const pageSlots = new Map();
+    const intersectingPages = new Set();
+    const pendingRenderQueue = [];
+    const pendingRenderSet = new Set();
+    let activeRenderCount = 0;
+
+    const evictOldCanvases = (keepPageNum) => {
+      let guard = renderedQueue.length + 2;
+      while (renderedQueue.length > MAX_ACTIVE_CANVASES && guard-- > 0) {
+        const victimIdx = renderedQueue.findIndex(
+          (pNum) => pNum !== keepPageNum && !intersectingPages.has(pNum) && !pageSlots.get(pNum)?.rendering
+        );
+        if (victimIdx < 0) break;
+        const [oldestNum] = renderedQueue.splice(victimIdx, 1);
+        const slot = pageSlots.get(oldestNum);
+        if (slot && slot.canvas && !slot.rendering) {
+          slot.canvas.width = 0;
+          slot.canvas.height = 0;
+          slot.rendered = false;
+        }
+      }
+    };
+
+    const renderSlotPageNow = async (pageNum) => {
+      const slot = pageSlots.get(pageNum);
+      if (!slot || slot.rendered || slot.rendering || serial !== docState.viewerRenderSerial || activePdfDoc !== pdf) return;
+      slot.rendering = true;
+      let page = null;
+      let renderTask = null;
+      try {
+        page = await pdf.getPage(pageNum);
+        if (serial !== docState.viewerRenderSerial || activePdfDoc !== pdf) return;
+        const unscaled = page.getViewport({ scale: 1 });
+        const cssScale = Math.max(0.5, currentAvailWidth / (unscaled.width || 612));
+        const renderVp = page.getViewport({ scale: cssScale * dpr });
+        const cssW = Math.floor(unscaled.width * cssScale);
+        const cssH = Math.floor(unscaled.height * cssScale);
+        slot.frame.style.width = `${cssW}px`;
+        slot.frame.style.height = `${cssH}px`;
+        slot.canvas.width = Math.max(1, Math.floor(renderVp.width));
+        slot.canvas.height = Math.max(1, Math.floor(renderVp.height));
+        slot.canvas.style.width = `${cssW}px`;
+        slot.canvas.style.height = `${cssH}px`;
+        const ctx = slot.canvas.getContext('2d', { alpha: false });
+        if (!ctx) return;
+        renderTask = page.render({ canvasContext: ctx, viewport: renderVp });
+        activePdfRenderTasks.add(renderTask);
+        await renderTask.promise;
+        if (serial !== docState.viewerRenderSerial) {
+          slot.canvas.width = 0;
+          slot.canvas.height = 0;
+          return;
+        }
+        slot.rendered = true;
+        const existingIdx = renderedQueue.indexOf(pageNum);
+        if (existingIdx >= 0) renderedQueue.splice(existingIdx, 1);
+        renderedQueue.push(pageNum);
+        evictOldCanvases(pageNum);
+      } catch (renderErr) {
+        if (renderErr?.name !== 'RenderingCancelledException') {
+          console.warn(`[Docs] Page ${pageNum} render warning:`, renderErr);
+        }
+      } finally {
+        if (renderTask) activePdfRenderTasks.delete(renderTask);
+        slot.rendering = false;
+        try { page?.cleanup?.(); } catch {}
+      }
+    };
+
+    const drainRenderQueue = () => {
+      while (activeRenderCount < MAX_CONCURRENT_RENDERS && pendingRenderQueue.length > 0) {
+        if (serial !== docState.viewerRenderSerial || activePdfDoc !== pdf) {
+          pendingRenderQueue.length = 0;
+          pendingRenderSet.clear();
+          return;
+        }
+        // Prefer currently intersecting pages first
+        let nextIdx = pendingRenderQueue.findIndex((p) => intersectingPages.has(p));
+        if (nextIdx < 0) nextIdx = 0;
+        const [pNum] = pendingRenderQueue.splice(nextIdx, 1);
+        pendingRenderSet.delete(pNum);
+        const slot = pageSlots.get(pNum);
+        if (!slot || slot.rendered || slot.rendering) continue;
+        activeRenderCount += 1;
+        renderSlotPageNow(pNum).finally(() => {
+          activeRenderCount = Math.max(0, activeRenderCount - 1);
+          drainRenderQueue();
+        });
+      }
+    };
+
+    const enqueueSlotRender = (pageNum) => {
+      const slot = pageSlots.get(pageNum);
+      if (!slot || slot.rendered || slot.rendering || pendingRenderSet.has(pageNum)) return;
+      pendingRenderSet.add(pageNum);
+      pendingRenderQueue.push(pageNum);
+      drainRenderQueue();
+    };
+
+    const queueVisibleSlotsByRect = () => {
+      if (serial !== docState.viewerRenderSerial || activePdfDoc !== pdf) return;
+      const bodyRect = body.getBoundingClientRect();
+      const pad = 600;
+      pageSlots.forEach((slot, pNum) => {
+        const r = slot.wrap.getBoundingClientRect();
+        const isVis = r.bottom >= bodyRect.top - pad && r.top <= bodyRect.bottom + pad;
+        if (isVis) {
+          intersectingPages.add(pNum);
+          if (!slot.rendered && !slot.rendering) enqueueSlotRender(pNum);
+        } else {
+          intersectingPages.delete(pNum);
+        }
+      });
+    };
+
+    for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+      const wrap = document.createElement('div');
+      wrap.className = 'w-full flex flex-col items-center gap-1';
+      wrap.dataset.docPageNum = String(pageNum);
+
+      const frame = document.createElement('div');
+      frame.style.width = `${estCssW}px`;
+      frame.style.height = `${estCssH}px`;
+      frame.className = 'max-w-full rounded shadow-xl bg-white/95 relative overflow-hidden flex items-center justify-center';
+
+      const canvas = document.createElement('canvas');
+      canvas.className = 'max-w-full block bg-white';
+      frame.appendChild(canvas);
+      wrap.appendChild(frame);
+
+      if (totalPages > 1) {
+        const cap = document.createElement('div');
+        cap.className = 'text-[10px] font-mono text-slate-500';
+        cap.textContent = `Page ${pageNum} of ${totalPages}`;
+        wrap.appendChild(cap);
+      }
+      body.appendChild(wrap);
+      pageSlots.set(pageNum, { wrap, frame, canvas, rendered: false, rendering: false });
+    }
+
+    if (typeof IntersectionObserver === 'function') {
+      activePdfObserver = new IntersectionObserver(
+        (entries) => {
+          if (serial !== docState.viewerRenderSerial) return;
+          entries.forEach((entry) => {
+            const pNum = Number(entry.target.dataset.docPageNum);
+            if (!pNum) return;
+            if (entry.isIntersecting) {
+              intersectingPages.add(pNum);
+              enqueueSlotRender(pNum);
+            } else {
+              intersectingPages.delete(pNum);
+            }
+          });
+        },
+        { root: body, rootMargin: '600px 0px', threshold: 0.01 }
+      );
+      pageSlots.forEach((slot) => activePdfObserver.observe(slot.wrap));
+
+      let scrollSafetyTimer = null;
+      const onViewerScroll = () => {
+        if (scrollSafetyTimer) clearTimeout(scrollSafetyTimer);
+        scrollSafetyTimer = setTimeout(queueVisibleSlotsByRect, 180);
+      };
+      body.addEventListener('scroll', onViewerScroll, { passive: true });
+
+      let resizeTimer = null;
+      const onViewerResize = () => {
+        if (serial !== docState.viewerRenderSerial || activePdfDoc !== pdf) return;
+        if (resizeTimer) clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => {
+          if (serial !== docState.viewerRenderSerial || activePdfDoc !== pdf) return;
+          const nextW = computeAvailWidth();
+          if (Math.abs(nextW - currentAvailWidth) <= 24) return;
+          currentAvailWidth = nextW;
+          renderedQueue.length = 0;
+          pendingRenderQueue.length = 0;
+          pendingRenderSet.clear();
+          pageSlots.forEach((slot) => {
+            if (!slot.rendering) {
+              slot.rendered = false;
+              slot.canvas.width = 0;
+              slot.canvas.height = 0;
+            }
+          });
+          queueVisibleSlotsByRect();
+        }, 220);
+      };
+      window.addEventListener('resize', onViewerResize);
+      window.addEventListener('orientationchange', onViewerResize);
+
+      activeViewerCleanupFns.push(() => {
+        if (scrollSafetyTimer) clearTimeout(scrollSafetyTimer);
+        if (resizeTimer) clearTimeout(resizeTimer);
+        body.removeEventListener('scroll', onViewerScroll);
+        window.removeEventListener('resize', onViewerResize);
+        window.removeEventListener('orientationchange', onViewerResize);
+      });
+
+      // Render initial visible pages immediately
+      intersectingPages.add(1);
+      enqueueSlotRender(1);
+      if (totalPages >= 2) {
+        intersectingPages.add(2);
+        enqueueSlotRender(2);
+      }
+    } else {
+      // Legacy fallback without IntersectionObserver: cap to first 12 pages
+      const capPages = Math.min(totalPages, 12);
+      for (let pageNum = 1; pageNum <= capPages; pageNum++) {
+        await renderSlotPageNow(pageNum);
+      }
+    }
+  }
+
+  function triggerBlobDownload(blob, fileName) {
+    const cleanName = sanitizeFileName(fileName || 'completed_form.pdf');
+    const finalName = /\.pdf$/i.test(cleanName) ? cleanName : `${cleanName}.pdf`;
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objUrl;
+    a.download = finalName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => { try { URL.revokeObjectURL(objUrl); } catch {} }, 15000);
+  }
+
+  async function openExternalPdf({ title, subtitle, fileName, loadBlob } = {}) {
+    if (typeof loadBlob !== 'function') {
+      toast('Could not load PDF.', true);
+      return;
+    }
+    ensureViewerModal();
+    const modal = document.getElementById('actDocsViewerModal');
+    const titleEl = document.getElementById('actDocsViewerTitle');
+    const subEl = document.getElementById('actDocsViewerSub');
+    const body = document.getElementById('actDocsViewerBody');
+    const dlBtn = document.getElementById('actDocsViewerDownloadBtn');
+
+    releaseViewerPdfResources();
+    revokeActiveObjectUrls();
+    const serial = ++docState.viewerRenderSerial;
+
+    const cleanTitle = title || 'Completed Form PDF';
+    const subPrefix = subtitle || 'Completed Field Form';
+    const safeFileName = fileName || `${sanitizeFileName(cleanTitle)}.pdf`;
+    let cachedBlob = null;
+
+    titleEl.textContent = cleanTitle;
+    subEl.textContent = `${subPrefix} • Loading…`;
+    dlBtn.onclick = async () => {
+      try {
+        const b = cachedBlob || (await loadBlob());
+        if (b) triggerBlobDownload(b, safeFileName);
+      } catch (dlErr) {
+        toast(`Download failed: ${dlErr?.message || 'Unable to download PDF.'}`, true);
+      }
+    };
+    body.innerHTML = `<div class="py-16 text-sm text-slate-400">Loading PDF inside ACT…</div>`;
+    modal.classList.remove('hidden');
+
+    try {
+      const blob = await loadBlob();
+      if (serial !== docState.viewerRenderSerial) return;
+      if (!blob) throw new Error('PDF file could not be retrieved.');
+      cachedBlob = blob;
+
+      if (!window.pdfjsLib) {
+        throw new Error('In-app PDF renderer is still loading. Tap Download to save a copy.');
+      }
+
+      const buf = await blob.arrayBuffer();
+      if (serial !== docState.viewerRenderSerial) return;
+
+      await renderPdfBufferIntoViewer({
+        buf,
+        serial,
+        subPrefix,
+        fileSize: blob.size || buf.byteLength || 0,
+        body,
+        subEl
+      });
+    } catch (err) {
+      if (serial !== docState.viewerRenderSerial) return;
+      subEl.textContent = subPrefix;
+      body.innerHTML = `
+        <div class="max-w-md w-full mt-8 rounded-xl bg-rose-500/15 border border-rose-400/40 p-5 text-center space-y-3">
+          <div class="text-xs text-rose-200">${esc(err?.message || 'Could not display PDF.')}</div>
+          <div class="flex items-center justify-center gap-2">
+            <button id="actDocsRetryExternalBtn" type="button"
+              class="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-600 font-bold text-xs">
+              Retry
+            </button>
+            ${cachedBlob ? `
+              <button id="actDocsFallbackDlBtn" type="button"
+                class="px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-extrabold text-xs">
+                Download Copy
+              </button>
+            ` : ''}
+          </div>
+        </div>
+      `;
+      const retryBtn = document.getElementById('actDocsRetryExternalBtn');
+      if (retryBtn) retryBtn.onclick = () => openExternalPdf({ title, subtitle, fileName, loadBlob });
+      const dlFallback = document.getElementById('actDocsFallbackDlBtn');
+      if (dlFallback && cachedBlob) dlFallback.onclick = () => triggerBlobDownload(cachedBlob, safeFileName);
+    }
+  }
+
   async function openDocumentViewer(doc) {
     if (!isAppOnline()) {
       toast('Connect to the internet to open this document.', true);
@@ -1247,259 +1604,14 @@
         const buf = await blob.arrayBuffer();
         if (serial !== docState.viewerRenderSerial) return;
 
-        const isSmallMobile = (window.innerWidth || 0) < 768 || (navigator.maxTouchPoints > 1 && /iPhone|iPad|Android|MacIntel/i.test(navigator.userAgent || ''));
-        const pdf = await window.pdfjsLib.getDocument({
-          data: buf,
-          isEvalSupported: false,
-          canvasMaxAreaInBytes: isSmallMobile ? 16 * 1024 * 1024 : 64 * 1024 * 1024
-        }).promise;
-        if (serial !== docState.viewerRenderSerial) {
-          try { await pdf.destroy?.(); } catch {}
-          return;
-        }
-        activePdfDoc = pdf;
-
-        const totalPages = pdf.numPages || 1;
-        subEl.textContent = `${subPrefix} • ${totalPages} page${totalPages === 1 ? '' : 's'} • ${formatBytes(doc.file_size)}`;
-        body.innerHTML = '';
-
-        const computeAvailWidth = () =>
-          Math.max(240, Math.min((body.clientWidth || window.innerWidth || 360) - 24, 920));
-        let currentAvailWidth = computeAvailWidth();
-        const dpr = Math.min(window.devicePixelRatio || 1, isSmallMobile ? 1.5 : 2);
-        const MAX_ACTIVE_CANVASES = isSmallMobile ? 4 : 6;
-        const MAX_CONCURRENT_RENDERS = isSmallMobile ? 1 : 2;
-
-        // Read page 1 dimensions for realistic placeholder sizing
-        let estCssW = Math.floor(currentAvailWidth);
-        let estCssH = Math.floor(currentAvailWidth * 1.294);
-        try {
-          const p1 = await pdf.getPage(1);
-          if (serial !== docState.viewerRenderSerial) {
-            try { p1.cleanup?.(); } catch {}
-            return;
-          }
-          const vp1 = p1.getViewport({ scale: 1 });
-          const sc1 = Math.max(0.5, currentAvailWidth / (vp1.width || 612));
-          estCssW = Math.floor(vp1.width * sc1);
-          estCssH = Math.floor(vp1.height * sc1);
-          try { p1.cleanup?.(); } catch {}
-        } catch {}
-
-        const renderedQueue = [];
-        const pageSlots = new Map();
-        const intersectingPages = new Set();
-        const pendingRenderQueue = [];
-        const pendingRenderSet = new Set();
-        let activeRenderCount = 0;
-
-        const evictOldCanvases = (keepPageNum) => {
-          let guard = renderedQueue.length + 2;
-          while (renderedQueue.length > MAX_ACTIVE_CANVASES && guard-- > 0) {
-            const victimIdx = renderedQueue.findIndex(
-              (pNum) => pNum !== keepPageNum && !intersectingPages.has(pNum) && !pageSlots.get(pNum)?.rendering
-            );
-            if (victimIdx < 0) break;
-            const [oldestNum] = renderedQueue.splice(victimIdx, 1);
-            const slot = pageSlots.get(oldestNum);
-            if (slot && slot.canvas && !slot.rendering) {
-              slot.canvas.width = 0;
-              slot.canvas.height = 0;
-              slot.rendered = false;
-            }
-          }
-        };
-
-        const renderSlotPageNow = async (pageNum) => {
-          const slot = pageSlots.get(pageNum);
-          if (!slot || slot.rendered || slot.rendering || serial !== docState.viewerRenderSerial || activePdfDoc !== pdf) return;
-          slot.rendering = true;
-          let page = null;
-          let renderTask = null;
-          try {
-            page = await pdf.getPage(pageNum);
-            if (serial !== docState.viewerRenderSerial || activePdfDoc !== pdf) return;
-            const unscaled = page.getViewport({ scale: 1 });
-            const cssScale = Math.max(0.5, currentAvailWidth / (unscaled.width || 612));
-            const renderVp = page.getViewport({ scale: cssScale * dpr });
-            const cssW = Math.floor(unscaled.width * cssScale);
-            const cssH = Math.floor(unscaled.height * cssScale);
-            slot.frame.style.width = `${cssW}px`;
-            slot.frame.style.height = `${cssH}px`;
-            slot.canvas.width = Math.max(1, Math.floor(renderVp.width));
-            slot.canvas.height = Math.max(1, Math.floor(renderVp.height));
-            slot.canvas.style.width = `${cssW}px`;
-            slot.canvas.style.height = `${cssH}px`;
-            const ctx = slot.canvas.getContext('2d', { alpha: false });
-            if (!ctx) return;
-            renderTask = page.render({ canvasContext: ctx, viewport: renderVp });
-            activePdfRenderTasks.add(renderTask);
-            await renderTask.promise;
-            if (serial !== docState.viewerRenderSerial) {
-              slot.canvas.width = 0;
-              slot.canvas.height = 0;
-              return;
-            }
-            slot.rendered = true;
-            const existingIdx = renderedQueue.indexOf(pageNum);
-            if (existingIdx >= 0) renderedQueue.splice(existingIdx, 1);
-            renderedQueue.push(pageNum);
-            evictOldCanvases(pageNum);
-          } catch (renderErr) {
-            if (renderErr?.name !== 'RenderingCancelledException') {
-              console.warn(`[Docs] Page ${pageNum} render warning:`, renderErr);
-            }
-          } finally {
-            if (renderTask) activePdfRenderTasks.delete(renderTask);
-            slot.rendering = false;
-            try { page?.cleanup?.(); } catch {}
-          }
-        };
-
-        const drainRenderQueue = () => {
-          while (activeRenderCount < MAX_CONCURRENT_RENDERS && pendingRenderQueue.length > 0) {
-            if (serial !== docState.viewerRenderSerial || activePdfDoc !== pdf) {
-              pendingRenderQueue.length = 0;
-              pendingRenderSet.clear();
-              return;
-            }
-            // Prefer currently intersecting pages first
-            let nextIdx = pendingRenderQueue.findIndex((p) => intersectingPages.has(p));
-            if (nextIdx < 0) nextIdx = 0;
-            const [pNum] = pendingRenderQueue.splice(nextIdx, 1);
-            pendingRenderSet.delete(pNum);
-            const slot = pageSlots.get(pNum);
-            if (!slot || slot.rendered || slot.rendering) continue;
-            activeRenderCount += 1;
-            renderSlotPageNow(pNum).finally(() => {
-              activeRenderCount = Math.max(0, activeRenderCount - 1);
-              drainRenderQueue();
-            });
-          }
-        };
-
-        const enqueueSlotRender = (pageNum) => {
-          const slot = pageSlots.get(pageNum);
-          if (!slot || slot.rendered || slot.rendering || pendingRenderSet.has(pageNum)) return;
-          pendingRenderSet.add(pageNum);
-          pendingRenderQueue.push(pageNum);
-          drainRenderQueue();
-        };
-
-        const queueVisibleSlotsByRect = () => {
-          if (serial !== docState.viewerRenderSerial || activePdfDoc !== pdf) return;
-          const bodyRect = body.getBoundingClientRect();
-          const pad = 600;
-          pageSlots.forEach((slot, pNum) => {
-            const r = slot.wrap.getBoundingClientRect();
-            const isVis = r.bottom >= bodyRect.top - pad && r.top <= bodyRect.bottom + pad;
-            if (isVis) {
-              intersectingPages.add(pNum);
-              if (!slot.rendered && !slot.rendering) enqueueSlotRender(pNum);
-            } else {
-              intersectingPages.delete(pNum);
-            }
-          });
-        };
-
-        for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
-          const wrap = document.createElement('div');
-          wrap.className = 'w-full flex flex-col items-center gap-1';
-          wrap.dataset.docPageNum = String(pageNum);
-
-          const frame = document.createElement('div');
-          frame.style.width = `${estCssW}px`;
-          frame.style.height = `${estCssH}px`;
-          frame.className = 'max-w-full rounded shadow-xl bg-white/95 relative overflow-hidden flex items-center justify-center';
-
-          const canvas = document.createElement('canvas');
-          canvas.className = 'max-w-full block bg-white';
-          frame.appendChild(canvas);
-          wrap.appendChild(frame);
-
-          if (totalPages > 1) {
-            const cap = document.createElement('div');
-            cap.className = 'text-[10px] font-mono text-slate-500';
-            cap.textContent = `Page ${pageNum} of ${totalPages}`;
-            wrap.appendChild(cap);
-          }
-          body.appendChild(wrap);
-          pageSlots.set(pageNum, { wrap, frame, canvas, rendered: false, rendering: false });
-        }
-
-        if (typeof IntersectionObserver === 'function') {
-          activePdfObserver = new IntersectionObserver(
-            (entries) => {
-              if (serial !== docState.viewerRenderSerial) return;
-              entries.forEach((entry) => {
-                const pNum = Number(entry.target.dataset.docPageNum);
-                if (!pNum) return;
-                if (entry.isIntersecting) {
-                  intersectingPages.add(pNum);
-                  enqueueSlotRender(pNum);
-                } else {
-                  intersectingPages.delete(pNum);
-                }
-              });
-            },
-            { root: body, rootMargin: '600px 0px', threshold: 0.01 }
-          );
-          pageSlots.forEach((slot) => activePdfObserver.observe(slot.wrap));
-
-          let scrollSafetyTimer = null;
-          const onViewerScroll = () => {
-            if (scrollSafetyTimer) clearTimeout(scrollSafetyTimer);
-            scrollSafetyTimer = setTimeout(queueVisibleSlotsByRect, 180);
-          };
-          body.addEventListener('scroll', onViewerScroll, { passive: true });
-
-          let resizeTimer = null;
-          const onViewerResize = () => {
-            if (serial !== docState.viewerRenderSerial || activePdfDoc !== pdf) return;
-            if (resizeTimer) clearTimeout(resizeTimer);
-            resizeTimer = setTimeout(() => {
-              if (serial !== docState.viewerRenderSerial || activePdfDoc !== pdf) return;
-              const nextW = computeAvailWidth();
-              if (Math.abs(nextW - currentAvailWidth) <= 24) return;
-              currentAvailWidth = nextW;
-              renderedQueue.length = 0;
-              pendingRenderQueue.length = 0;
-              pendingRenderSet.clear();
-              pageSlots.forEach((slot) => {
-                if (!slot.rendering) {
-                  slot.rendered = false;
-                  slot.canvas.width = 0;
-                  slot.canvas.height = 0;
-                }
-              });
-              queueVisibleSlotsByRect();
-            }, 220);
-          };
-          window.addEventListener('resize', onViewerResize);
-          window.addEventListener('orientationchange', onViewerResize);
-
-          activeViewerCleanupFns.push(() => {
-            if (scrollSafetyTimer) clearTimeout(scrollSafetyTimer);
-            if (resizeTimer) clearTimeout(resizeTimer);
-            body.removeEventListener('scroll', onViewerScroll);
-            window.removeEventListener('resize', onViewerResize);
-            window.removeEventListener('orientationchange', onViewerResize);
-          });
-
-          // Render initial visible pages immediately
-          intersectingPages.add(1);
-          enqueueSlotRender(1);
-          if (totalPages >= 2) {
-            intersectingPages.add(2);
-            enqueueSlotRender(2);
-          }
-        } else {
-          // Legacy fallback without IntersectionObserver: cap to first 12 pages
-          const capPages = Math.min(totalPages, 12);
-          for (let pageNum = 1; pageNum <= capPages; pageNum++) {
-            await renderSlotPageNow(pageNum);
-          }
-        }
+        await renderPdfBufferIntoViewer({
+          buf,
+          serial,
+          subPrefix,
+          fileSize: doc.file_size || blob.size || 0,
+          body,
+          subEl
+        });
         return;
       }
 
@@ -1850,7 +1962,9 @@
     close: closeDocumentsView,
     refresh: () => loadDocuments(true),
     findEmployeeCreditCardPolicy,
-    openEmployeeCreditCardPolicy
+    openEmployeeCreditCardPolicy,
+    openExternalPdf,
+    closeViewer: closeViewerModal
   };
 
   function boot() {
@@ -1866,6 +1980,7 @@
 
   window.addEventListener('act:logout', () => {
     try {
+      closeViewerModal();
       closeDocumentsView();
       docState.docs = [];
       docState.editingDocId = null;

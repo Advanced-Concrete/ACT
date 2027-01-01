@@ -2905,28 +2905,89 @@ window.addEventListener('DOMContentLoaded', () => {
   setTimeout(loadEmailWebhookFromSupabase, 700);
 });
 
-window.openPrivateFormPdf = async function openPrivateFormPdf(event, rawUrl) {
+window.openPrivateFormPdf = async function openPrivateFormPdf(event, rawUrl, meta = null) {
   if (event && typeof event.preventDefault === 'function') event.preventDefault();
+  if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
   if (!rawUrl) return;
-  try {
+
+  if (typeof isOnline !== 'undefined' && !isOnline) {
+    if (typeof showSimpleToast === 'function') {
+      showSimpleToast('Connect to the internet to view this completed PDF.', true);
+    }
+    return;
+  }
+
+  const matchedSub = (Array.isArray(formSubmissions) ? formSubmissions : []).find(
+    (s) => s && (
+      (meta?.submissionId && s.id === meta.submissionId) ||
+      (s.filled_pdf_url && s.filled_pdf_url === rawUrl)
+    )
+  ) || null;
+
+  const title = meta?.title || matchedSub?.template_title || 'Completed Form PDF';
+  const subParts = [];
+  if (meta?.subtitle) {
+    subParts.push(meta.subtitle);
+  } else if (matchedSub) {
+    if (matchedSub.submitted_by) subParts.push(matchedSub.submitted_by);
+    if (matchedSub.created_at) {
+      const dt = new Date(matchedSub.created_at);
+      if (!isNaN(dt.getTime())) subParts.push(dt.toLocaleDateString());
+    }
+    if (matchedSub.job_name) subParts.push(matchedSub.job_name);
+  }
+  const subtitle = subParts.join(' • ') || 'Completed Field Form';
+  const rawBaseName = String(title || 'completed_form')
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_|_$/g, '')
+    .slice(0, 100) || 'completed_form';
+  const fileName = meta?.fileName || `${rawBaseName}.pdf`;
+
+  const loadBlob = async () => {
+    const storagePath = extractFormsStoragePath(rawUrl);
+    if (storagePath && typeof supabaseClient !== 'undefined' && supabaseClient?.storage) {
+      try {
+        const { data, error } = await supabaseClient.storage.from('forms').download(storagePath);
+        if (!error && data) return data;
+      } catch (dlErr) {
+        console.warn('[Forms] Direct private storage download fallback:', dlErr?.message || dlErr);
+      }
+    }
+
     const resolved = typeof window.actResolvePrivateStorageUrl === 'function'
       ? await window.actResolvePrivateStorageUrl(rawUrl)
       : rawUrl;
     if (!/^https?:\/\//i.test(String(resolved || ''))) {
       throw new Error('Blocked unsafe PDF URL');
     }
-    const opened = window.open(resolved, '_blank', 'noopener,noreferrer');
-    if (!opened) {
-      const a = document.createElement('a');
-      a.href = resolved;
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+    const resp = typeof window.fetchWithTimeout === 'function'
+      ? await window.fetchWithTimeout(resolved, {}, 30000)
+      : await fetch(resolved);
+    if (!resp.ok) throw new Error(`Could not download PDF (HTTP ${resp.status}).`);
+    return await resp.blob();
+  };
+
+  try {
+    if (window.ACTDocuments && typeof window.ACTDocuments.openExternalPdf === 'function') {
+      await window.ACTDocuments.openExternalPdf({ title, subtitle, fileName, loadBlob });
+      return;
     }
+
+    // Defensive fallback if documents.js viewer is unavailable: single same-origin blob download (never window.open popup)
+    const blob = await loadBlob();
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objUrl;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => { try { URL.revokeObjectURL(objUrl); } catch (_) {} }, 15000);
   } catch (e) {
-    if (typeof showSimpleToast === 'function') showSimpleToast('Could not open PDF', true);
+    if (typeof showSimpleToast === 'function') {
+      showSimpleToast(`Could not open PDF: ${e?.message || 'Unexpected error'}`, true);
+    }
   }
 };
 
