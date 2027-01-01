@@ -3534,6 +3534,14 @@
           Array.isArray(state?.cards) &&
           state.cards.some((c) => c && String(c.assigned_employee_id || c.employee_id || '') === activeEmpId));
 
+      const raceAlertNet = (promise, ms = 3500, fallback = null) => {
+        let t = null;
+        return Promise.race([
+          promise,
+          new Promise((resolve) => { t = setTimeout(() => resolve(fallback), ms); })
+        ]).finally(() => { if (t) clearTimeout(t); });
+      };
+
       if (
         reason === 'resume' &&
         needsReceiptsResumeSync &&
@@ -3542,7 +3550,7 @@
         Date.now() - missingAlertState.lastRemoteRefreshAt > 120000
       ) {
         missingAlertState.lastRemoteRefreshAt = Date.now();
-        await window.pullFromSupabase(false).catch(() => {});
+        await raceAlertNet(window.pullFromSupabase(false).catch(() => {}), 3500, null);
       }
 
       if (!isUserSignedIn() || isAnyMandatoryReceiptAlertOpen()) return;
@@ -3558,8 +3566,12 @@
       }
 
       if (reason !== 'live_sync') {
-        const closeoutAlerts = await fetchPendingCloseoutAlertsForUser();
-        if (closeoutAlerts.length > 0) {
+        const closeoutAlerts = await raceAlertNet(
+          fetchPendingCloseoutAlertsForUser().catch(() => []),
+          3500,
+          []
+        );
+        if (Array.isArray(closeoutAlerts) && closeoutAlerts.length > 0) {
           queue.push(...closeoutAlerts);
         }
       }

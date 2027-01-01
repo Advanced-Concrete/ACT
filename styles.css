@@ -719,8 +719,10 @@ html.act-light .bp-callout-color-choice.bg-slate-900 {
   color: #ffffff !important;
 }
 
-html.act-light .bp-callout-color-choice.bg-slate-900 {
+html.act-light .bp-callout-color-choice.bg-slate-900,
+html.act-light button.bg-slate-900.text-white {
   background-color: #0f172a !important;
+  color: #ffffff !important;
 }
 
 html.act-light .bg-sky-500.text-slate-950,
@@ -742,16 +744,19 @@ html.act-light #viewCompanyCalendar .bg-sky-500.rounded-full {
 html.act-light #bpCanvasViewport { background-color: #cbd5e1 !important; }
 html.act-light #actDocsViewerModal { background-color: #e2e8f0 !important; }
 
-/* Keep blueprint measurement labels dark & legible over white PDF paper */
+/* Keep blueprint measurement labels dark & legible over white PDF paper while preserving per-color hue */
 html.act-light .bp-m-label.bg-slate-900\/90 {
   background-color: #0f172a !important;
-  color: #6ee7b7 !important;
 }
+html.act-light .bp-m-label.bg-slate-900\/90.text-sky-300 { color: #7dd3fc !important; }
+html.act-light .bp-m-label.bg-slate-900\/90.text-emerald-300 { color: #6ee7b7 !important; }
+html.act-light .bp-m-label.bg-slate-900\/90.text-rose-300 { color: #fda4af !important; }
+html.act-light .bp-m-label.bg-slate-900\/90.text-amber-300 { color: #fcd34d !important; }
 
 /* =========================================================================
    6. PHONE LANDSCAPE CHROME & MEASURE BAR COMPACTION (max-height: 540px)
    ========================================================================= */
-@media (orientation: landscape) and (max-height: 540px) {
+@media (orientation: landscape) and (max-height: 540px) and (min-width: 568px) {
   body > header,
   body > header.act-tb-enhanced {
     min-height: 44px !important;
@@ -815,7 +820,7 @@ html.act-light .bp-m-label.bg-slate-900\/90 {
   }
   #bpMeasureDock:not(.is-collapsed) .bp-mdock-tools-right { order: 3; flex-shrink: 0; gap: 4px !important; }
   #bpMeasureDock:not(.is-collapsed) .bp-mdock-header-actions { order: 4; flex-shrink: 0; gap: 4px !important; }
-  #bpMeasureDock:not(.is-collapsed) button {
+  #bpMeasureDock:not(.is-collapsed) button:not(.bp-m-color-btn) {
     padding-top: 5px !important;
     padding-bottom: 5px !important;
     padding-left: 8px !important;
@@ -1102,3 +1107,77 @@ input[type="week"]::-webkit-datetime-edit {
   -webkit-text-security: disc;
   text-security: disc;
 }
+
+/* =========================================================================
+   SAFE-AREA INSETS (iOS Notch / Dynamic Island / Landscape Home Indicator)
+   & MOBILE DRAG TOUCH-ACTION GUARD
+   ========================================================================= */
+:root {
+  --safe-top: env(safe-area-inset-top, 0px);
+}
+
+body > header {
+  padding-top: max(0.625rem, var(--safe-top));
+  padding-left: max(0.75rem, var(--safe-left));
+  padding-right: max(0.75rem, var(--safe-right));
+}
+
+#viewCompanyCalendar,
+#viewBlueprints,
+#actDocsViewerModal {
+  padding-left: var(--safe-left);
+  padding-right: var(--safe-right);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+#appModal {
+  padding-top: max(0.75rem, var(--safe-top));
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
+  padding-left: max(0.75rem, var(--safe-left));
+  padding-right: max(0.75rem, var(--safe-right));
+}
+
+#tkModalCard {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Prevent scroll-hijacking when dragging field form builder pins on mobile touchscreens */
+#pdfOverlayPinsContainer > * {
+  touch-action: none;
+}
+
+/* =========================================================================
+   PRINT MEDIA UNCLIPPING (Clean paper/PDF printouts from desktop & mobile)
+   ========================================================================= */
+@media print {
+  html,
+  body,
+  main,
+  section,
+  .overflow-y-auto,
+  .overflow-x-auto,
+  .overflow-hidden,
+  .custom-scroll {
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    padding: 0 !important;
+  }
+
+  body > header,
+  #actSwUpdatePill,
+  #actToast,
+  #actAccountPopover,
+  #loginScreen,
+  #appModal,
+  .bp-fs-chrome,
+  button {
+    display: none !important;
+  }
+}
+

@@ -56,21 +56,38 @@
     }
   }
 
+  const MAX_POUR_TALLY = 100;
+
   function persistState() {
     try {
       window.localStorage.setItem(
         STORAGE_KEY,
         JSON.stringify({
           tape: cState.tape.slice(0, MAX_TAPE),
-          pourTally: cState.pourTally,
+          pourTally: cState.pourTally.slice(0, MAX_POUR_TALLY),
           memory: cState.memory,
           fracDenom: cState.fracDenom,
           ocInches: cState.ocInches,
           weightLbsPerCy: cState.weightLbsPerCy,
-          weightMigratedToBaseRock: true
+          weightMigratedToBaseRock: true,
+          concreteSub: cState.concreteSub,
+          slabForm: cState.slabForm,
+          pierForm: cState.pierForm,
+          stairForm: cState.stairForm,
+          rebarForm: cState.rebarForm,
+          hiltiForm: cState.hiltiForm
         })
       );
     } catch {}
+  }
+
+  let _persistDebounceTimer = null;
+  function schedulePersistState() {
+    clearTimeout(_persistDebounceTimer);
+    _persistDebounceTimer = setTimeout(() => {
+      _persistDebounceTimer = null;
+      persistState();
+    }, 250);
   }
 
   const saved = loadSaved();
@@ -99,6 +116,21 @@
       lastUnitKey: null
     };
   }
+
+  const DEFAULT_SLAB_FORM = { label: '', lenFt: '', lenIn: '', widFt: '', widIn: '', thick: '', qty: '1' };
+  const DEFAULT_PIER_FORM = { label: '', diam: '', depthFt: '', depthIn: '', qty: '4' };
+  const DEFAULT_STAIR_FORM = { mode: 'sloped', label: '', steps: '', widFt: '', widIn: '', riser: '', tread: '', throat: '8', landFt: '', landIn: '' };
+  const DEFAULT_REBAR_FORM = { lenFt: '', lenIn: '', widFt: '', widIn: '', oc: '16', bar: '#4', mats: '1', lap: '24', thick: '' };
+  const DEFAULT_HILTI_FORM = {
+    dispenser: 'hde-a22', // 'hde-a22' | 'hde-22' | 'hdm-500'
+    anchorType: 'rebar',  // 'rebar' | 'rod' | 'custom'
+    sizeKey: '#4',
+    barDia: '0.500',
+    holeDia: '0.625',
+    embedIn: '',
+    holes: '',
+    overfillPct: 20
+  };
 
   const cState = {
     isOpen: false,
@@ -135,26 +167,17 @@
       ocCycle: 0
     },
 
-    memory: saved.memory && typeof saved.memory.value === 'number' ? saved.memory : null,
-    tape: Array.isArray(saved.tape) ? saved.tape : [],
-    pourTally: Array.isArray(saved.pourTally) ? saved.pourTally : [],
+    memory: saved.memory && typeof saved.memory.value === 'number' && Number.isFinite(saved.memory.value) ? saved.memory : null,
+    tape: Array.isArray(saved.tape) ? saved.tape.slice(0, MAX_TAPE) : [],
+    pourTally: Array.isArray(saved.pourTally) ? saved.pourTally.slice(0, MAX_POUR_TALLY) : [],
 
-    // Concrete tab form state (paired ft / in inputs for fast 10-key mobile entry)
-    concreteSub: 'slab', // 'slab' | 'pier' | 'stairs' | 'rebar'
-    slabForm: { label: '', lenFt: '', lenIn: '', widFt: '', widIn: '', thick: '', qty: '1' },
-    pierForm: { label: '', diam: '', depthFt: '', depthIn: '', qty: '4' },
-    stairForm: { mode: 'sloped', label: '', steps: '', widFt: '', widIn: '', riser: '', tread: '', throat: '8', landFt: '', landIn: '' },
-    rebarForm: { lenFt: '', lenIn: '', widFt: '', widIn: '', oc: '16', bar: '#4', mats: '1', lap: '24', thick: '' },
-    hiltiForm: {
-      dispenser: 'hde-a22', // 'hde-a22' | 'hde-22' | 'hdm-500'
-      anchorType: 'rebar',  // 'rebar' | 'rod' | 'custom'
-      sizeKey: '#4',
-      barDia: '0.500',
-      holeDia: '0.625',
-      embedIn: '',
-      holes: '',
-      overfillPct: 20
-    },
+    // Concrete tab form state (paired ft / in inputs for fast 10-key mobile entry; restored across reloads)
+    concreteSub: ['slab', 'pier', 'stairs', 'rebar'].includes(saved.concreteSub) ? saved.concreteSub : 'slab',
+    slabForm: { ...DEFAULT_SLAB_FORM, ...(saved.slabForm && typeof saved.slabForm === 'object' ? saved.slabForm : {}) },
+    pierForm: { ...DEFAULT_PIER_FORM, ...(saved.pierForm && typeof saved.pierForm === 'object' ? saved.pierForm : {}) },
+    stairForm: { ...DEFAULT_STAIR_FORM, ...(saved.stairForm && typeof saved.stairForm === 'object' ? saved.stairForm : {}) },
+    rebarForm: { ...DEFAULT_REBAR_FORM, ...(saved.rebarForm && typeof saved.rebarForm === 'object' ? saved.rebarForm : {}) },
+    hiltiForm: { ...DEFAULT_HILTI_FORM, ...(saved.hiltiForm && typeof saved.hiltiForm === 'object' ? saved.hiltiForm : {}) },
 
     otherObserver: null
   };
@@ -309,16 +332,23 @@
       const parts = [];
       if (en.hasYds) parts.push(`${fmtNum(en.ydsVal, 3)} yd`);
       if (en.hasFeet) parts.push(`${fmtNum(en.feetVal, 3)}'`);
-      if (en.hasInch) parts.push(`${fmtNum(en.inchVal, 3)}`);
+      if (en.hasInch) parts.push(`${fmtNum(en.inchVal, 3)}${en.hasFrac ? '' : '"'}`);
       if (en.hasFrac) {
         const den = en.buf || (en.fracDen ? String(en.fracDen) : '_');
         parts.push(`${en.fracNum}/${den}"`);
       } else if (en.buf) {
-        parts.push(en.hasFeet && !en.hasInch ? `${en.buf}"` : en.buf);
-      } else if (en.hasInch) {
-        parts[parts.length - 1] += '"';
+        if (en.hasInch) {
+          parts.push(`(${en.buf}/_)`);
+        } else {
+          parts.push(en.hasFeet ? `${en.buf}"` : en.buf);
+        }
       }
-      return sign + parts.join(en.hasFeet && !en.hasYds ? '-' : ' ').replace('- ', ' ');
+      if (en.hasFeet && !en.hasYds) {
+        const head = parts[0];
+        const rest = parts.slice(1).join(' ');
+        return sign + (rest ? `${head}-${rest}` : head);
+      }
+      return sign + parts.join(' ');
     }
 
     return `${sign}${en.buf || '0'}`;
@@ -653,8 +683,8 @@
         renderCalcBody();
         return;
       }
-      cState.accumulator = res.q;
-      cState.current = res.q;
+      cState.accumulator = { ...res.q };
+      cState.current = { ...res.q };
     } else {
       cState.accumulator = { ...val };
     }
@@ -697,7 +727,7 @@
       return;
     }
 
-    cState.current = res.q;
+    cState.current = { ...res.q };
     cState.exprLine = `${expr} =`;
     cState.isNewEntry = true;
     pushTape(expr, res.q);
@@ -709,7 +739,7 @@
     cState.convMode = false;
 
     const b = commitEntryToCurrent();
-    if (b.dim !== 0) {
+    if (b.dim !== 0 || !Number.isFinite(b.value)) {
       cState.errorMsg = 'Enter a percentage number first';
       renderCalcBody();
       return;
@@ -737,6 +767,11 @@
         resQ = { value: a.value / pct, dim: a.dim, unitHint: a.unitHint };
         expr = `${formatQuantity(a)} ÷ ${fmtNum(b.value, 2)}%`;
       }
+      if (!Number.isFinite(resQ.value)) {
+        cState.errorMsg = 'Result overflow';
+        renderCalcBody();
+        return;
+      }
       cState.current = resQ;
       cState.accumulator = null;
       cState.pendingOp = null;
@@ -744,6 +779,11 @@
       cState.isNewEntry = true;
       pushTape(expr, resQ);
     } else {
+      if (!Number.isFinite(pct)) {
+        cState.errorMsg = 'Result overflow';
+        renderCalcBody();
+        return;
+      }
       cState.current = { value: pct, dim: 0, unitHint: 'scalar' };
       cState.isNewEntry = true;
     }
@@ -756,7 +796,7 @@
     if (cState.entry.active) {
       cState.entry.negative = !cState.entry.negative;
     } else {
-      cState.current.value = -cState.current.value;
+      cState.current = { ...cState.current, value: -cState.current.value };
     }
     renderCalcBody();
   }
@@ -775,22 +815,31 @@
     if (en.buf.length > 0) {
       en.buf = en.buf.slice(0, -1);
     } else if (en.hasFrac) {
-      en.hasFrac = false;
-      en.buf = String(en.fracNum);
-      en.fracNum = 0;
-      en.fracDen = 0;
+      if (en.fracDen > 0) {
+        en.buf = String(en.fracDen).slice(0, -1);
+        en.fracDen = 0;
+      } else {
+        en.hasFrac = false;
+        en.buf = String(en.fracNum);
+        en.fracNum = 0;
+        en.fracDen = 0;
+        if (!en.hasFeet && !en.hasInch && !en.hasYds) en.dim = 0;
+      }
     } else if (en.hasInch) {
       en.hasInch = false;
       en.buf = String(en.inchVal);
       en.inchVal = 0;
+      if (!en.hasFeet && !en.hasYds && !en.hasFrac) en.dim = 0;
     } else if (en.hasFeet) {
       en.hasFeet = false;
       en.buf = String(en.feetVal);
       en.feetVal = 0;
+      if (!en.hasInch && !en.hasYds && !en.hasFrac) en.dim = 0;
     } else if (en.hasYds) {
       en.hasYds = false;
       en.buf = String(en.ydsVal);
       en.ydsVal = 0;
+      if (!en.hasFeet && !en.hasInch && !en.hasFrac) en.dim = 0;
     } else {
       cState.entry = blankEntry();
     }
@@ -876,6 +925,11 @@
   function handleConvShortcut(ch) {
     cState.convMode = false;
     const q = commitEntryToCurrent();
+    if (!q || !Number.isFinite(q.value)) {
+      cState.errorMsg = 'Invalid numeric value';
+      renderCalcBody();
+      return;
+    }
 
     if (ch === '7') {
       convertDisplayUnit('m');
@@ -890,13 +944,23 @@
       if (q.value < 0) {
         cState.errorMsg = 'Cannot take √ of negative number';
       } else if (q.dim === 2) {
-        cState.current = { value: Math.sqrt(q.value), dim: 1, unitHint: 'ft-in' };
-        cState.exprLine = `√(${formatQuantity(q)}) =`;
-        pushTape(`√(${formatQuantity(q)})`, cState.current);
+        const root = Math.sqrt(q.value);
+        if (!Number.isFinite(root)) {
+          cState.errorMsg = 'Result overflow';
+        } else {
+          cState.current = { value: root, dim: 1, unitHint: 'ft-in' };
+          cState.exprLine = `√(${formatQuantity(q)}) =`;
+          pushTape(`√(${formatQuantity(q)})`, cState.current);
+        }
       } else if (q.dim === 0) {
-        cState.current = { value: Math.sqrt(q.value), dim: 0, unitHint: 'scalar' };
-        cState.exprLine = `√(${formatQuantity(q)}) =`;
-        pushTape(`√(${formatQuantity(q)})`, cState.current);
+        const root = Math.sqrt(q.value);
+        if (!Number.isFinite(root)) {
+          cState.errorMsg = 'Result overflow';
+        } else {
+          cState.current = { value: root, dim: 0, unitHint: 'scalar' };
+          cState.exprLine = `√(${formatQuantity(q)}) =`;
+          pushTape(`√(${formatQuantity(q)})`, cState.current);
+        }
       } else {
         cState.errorMsg = '√ works on numbers or SQ FT areas';
       }
@@ -912,9 +976,13 @@
         const lbsPerCy = cState.weightLbsPerCy;
         const matLabel = getWeightMaterialLabel(lbsPerCy);
         const tons = (cy * lbsPerCy) / 2000;
-        cState.exprLine = `${fmtFixed(cy, 2)} CY • ${matLabel} (${fmtNum(lbsPerCy, 0)} lb/CY) =`;
-        cState.current = { value: tons, dim: 0, unitHint: 'tons' };
-        pushTape(`${matLabel}: ${fmtFixed(cy, 2)} CY (${fmtNum(lbsPerCy, 0)} lb/CY)`, cState.current);
+        if (!Number.isFinite(tons)) {
+          cState.errorMsg = 'Result overflow';
+        } else {
+          cState.exprLine = `${fmtFixed(cy, 2)} CY • ${matLabel} (${fmtNum(lbsPerCy, 0)} lb/CY) =`;
+          cState.current = { value: tons, dim: 0, unitHint: 'tons' };
+          pushTape(`${matLabel}: ${fmtFixed(cy, 2)} CY (${fmtNum(lbsPerCy, 0)} lb/CY)`, cState.current);
+        }
       }
       cState.isNewEntry = false;
       renderCalcBody();
@@ -1309,13 +1377,25 @@
     const isSub = cState.convMode;
     cState.convMode = false;
     const q = commitEntryToCurrent();
+    if (!q || !Number.isFinite(q.value)) {
+      cState.errorMsg = 'Invalid numeric value';
+      renderCalcBody();
+      return;
+    }
 
+    const delta = isSub ? -q.value : q.value;
     if (!cState.memory) {
-      cState.memory = { value: isSub ? -q.value : q.value, dim: q.dim, unitHint: q.unitHint };
+      cState.memory = { value: delta, dim: q.dim, unitHint: q.unitHint };
     } else if (cState.memory.dim === q.dim) {
-      cState.memory.value += isSub ? -q.value : q.value;
+      const nextVal = cState.memory.value + delta;
+      if (!Number.isFinite(nextVal)) {
+        cState.errorMsg = 'Memory overflow';
+        renderCalcBody();
+        return;
+      }
+      cState.memory = { ...cState.memory, value: nextVal };
     } else {
-      cState.memory = { value: isSub ? -q.value : q.value, dim: q.dim, unitHint: q.unitHint };
+      cState.memory = { value: delta, dim: q.dim, unitHint: q.unitHint };
     }
 
     cState.exprLine = `${isSub ? 'M−' : 'M+'}: ${formatQuantity(cState.memory)}`;
@@ -1359,6 +1439,9 @@
       netCy: cy,
       orderCy: cy
     });
+    if (cState.pourTally.length > MAX_POUR_TALLY) {
+      cState.pourTally.length = MAX_POUR_TALLY;
+    }
     persistState();
   }
 
@@ -1629,7 +1712,7 @@
       }
 
       /* Clean 2-Column Split-Screen Layout on Phone Landscape */
-      @media (orientation: landscape) and (max-height: 540px) {
+      @media (orientation: landscape) and (max-height: 540px) and (min-width: 568px) {
         #actCalcTabsBar {
           padding-top: 4px !important;
           padding-bottom: 4px !important;
@@ -2539,6 +2622,7 @@
     wrap.querySelectorAll('[data-conc-sub]').forEach((btn) => {
       btn.onclick = () => {
         cState.concreteSub = btn.getAttribute('data-conc-sub');
+        schedulePersistState();
         renderConcreteTab(wrap);
       };
     });
@@ -2548,6 +2632,7 @@
       if (!el) return;
       el.oninput = (e) => {
         obj[key] = e.target.value;
+        schedulePersistState();
         if (onUpdate) onUpdate();
       };
     };
@@ -2568,6 +2653,7 @@
           cState.slabForm.thick = val;
           const inp = document.getElementById('ccSlabThick');
           if (inp) inp.value = val;
+          schedulePersistState();
           updateSlabResults();
         };
       });
@@ -2580,8 +2666,8 @@
         if (netCy <= 0) return toast('Enter valid dimensions first', true);
         const autoLbl = `${formatDimPairLabel(sf.lenFt, sf.lenIn)}×${formatDimPairLabel(sf.widFt, sf.widIn)}×${sf.thick || '0'}"${qty > 1 ? ` (×${qty})` : ''}`;
         const lbl = sf.label.trim() || autoLbl;
-        addPourItemToTally(lbl, netCy);
         cState.slabForm.label = '';
+        addPourItemToTally(lbl, netCy);
         toast('Added to Pour Tally', false);
         renderCalcBody();
       };
@@ -2599,6 +2685,7 @@
           cState.pierForm.diam = val;
           const inp = document.getElementById('ccPierDiam');
           if (inp) inp.value = val;
+          schedulePersistState();
           updatePierResults();
         };
       });
@@ -2610,8 +2697,8 @@
         const netCy = (Math.PI * radFt * radFt * depthFt * qty) / 27;
         if (netCy <= 0) return toast('Enter valid pier dimensions first', true);
         const lbl = pf.label.trim() || `${qty}× Ø${pf.diam || '0'}" × ${formatDimPairLabel(pf.depthFt, pf.depthIn)} Piers`;
-        addPourItemToTally(lbl, netCy);
         cState.pierForm.label = '';
+        addPourItemToTally(lbl, netCy);
         toast('Added piers to Pour Tally', false);
         renderCalcBody();
       };
@@ -2632,6 +2719,7 @@
           const nextMode = b.getAttribute('data-stair-mode');
           if (nextMode !== 'sloped' && nextMode !== 'solid') return;
           cState.stairForm.mode = nextMode;
+          schedulePersistState();
           renderConcreteTab(wrap);
         };
       });
@@ -2645,8 +2733,8 @@
         const landTag = landFt > 0 ? ` + ${formatDimPairLabel(st.landFt, st.landIn)} Ldg` : '';
         const autoLbl = `${st.steps}-Step Stairs (${widLbl} W, ${modeTag}${landTag})`;
         const lbl = st.label.trim() || autoLbl;
-        addPourItemToTally(lbl, netCy);
         cState.stairForm.label = '';
+        addPourItemToTally(lbl, netCy);
         toast('Added stairs to Pour Tally', false);
         renderCalcBody();
       };
@@ -2661,9 +2749,9 @@
       bindLive('ccRbThick', cState.rebarForm, 'thick', updateRebarResults);
 
       const barSel = document.getElementById('ccRbBar');
-      if (barSel) barSel.onchange = (e) => { cState.rebarForm.bar = e.target.value; updateRebarResults(); };
+      if (barSel) barSel.onchange = (e) => { cState.rebarForm.bar = e.target.value; schedulePersistState(); updateRebarResults(); };
       const matSel = document.getElementById('ccRbMats');
-      if (matSel) matSel.onchange = (e) => { cState.rebarForm.mats = e.target.value; updateRebarResults(); };
+      if (matSel) matSel.onchange = (e) => { cState.rebarForm.mats = e.target.value; schedulePersistState(); updateRebarResults(); };
     }
 
     const copyBtn = document.getElementById('ccCopyTallyBtn');
@@ -2879,35 +2967,39 @@
     `;
   }
 
+  function formatHiltiDialText(dispenser, res) {
+    let headline = 'Enter embedment depth to calculate dial setting';
+    let sub = '';
+    if (res && res.valid) {
+      if (dispenser === 'hdm-500') {
+        headline = `Fill to ${fmtNum(res.fillDepthIn, 1)}" depth (2/3 of hole)`;
+        sub = `Approx. ${fmtNum(res.manualStrokes, 1)} full manual trigger strokes per hole`;
+      } else if (dispenser === 'hde-22') {
+        const clickTxt = res.smallClicks ? ' + 1 small click' : ' + 0 small clicks';
+        const pullPrefix = res.pulls > 1 ? `${res.pulls} pulls at ` : 'Set dial to ';
+        const dispensedMl = res.wholeNum * 5 + res.smallClicks * 2.5;
+        headline = `${pullPrefix}${res.nuronMlBase} mL${clickTxt}`;
+        sub = `${fmtNum(dispensedMl, 1)} mL (${fmtNum(dispensedMl / 29.5735, 2)} fl oz) dispensed/pull · req ${fmtNum(res.mlPerPull, 1)} mL`;
+      } else {
+        const clickTxt = res.smallClicks ? ' + 1 small click' : ' + 0 small clicks';
+        const pullPrefix = res.pulls > 1 ? `${res.pulls} pulls at ` : 'Turn dial to ';
+        const dispensedMl = res.wholeNum * 5 + res.smallClicks * 2.5;
+        headline = `${pullPrefix}${res.wholeNum}${clickTxt}`;
+        sub = `Setting ${res.wholeNum}${res.smallClicks ? '.5' : ''} (${fmtNum(dispensedMl, 1)} mL / ${fmtNum(dispensedMl / 29.5735, 2)} fl oz dispensed · req ${fmtNum(res.mlPerPull, 1)} mL)`;
+      }
+    } else if (res && res.holeError) {
+      headline = 'Hole diameter must be larger than bar/rod diameter';
+    }
+    return { headline, sub };
+  }
+
   function renderHiltiTab(wrap) {
     const f = cState.hiltiForm;
     const res = computeHiltiEpoxy(f);
     if (f.anchorType !== 'rod') f.anchorType = 'rebar';
     const presets = f.anchorType === 'rod' ? HILTI_ROD_PRESETS : HILTI_REBAR_PRESETS;
     const activeDispenser = HILTI_DISPENSERS.find((d) => d.id === f.dispenser) || HILTI_DISPENSERS[0];
-
-    let dialHeadline = 'Enter embedment depth to calculate dial setting';
-    let dialSub = '';
-    if (res.valid) {
-      if (f.dispenser === 'hdm-500') {
-        dialHeadline = `Fill to ${fmtNum(res.fillDepthIn, 1)}" depth (2/3 of hole)`;
-        dialSub = `Approx. ${fmtNum(res.manualStrokes, 1)} full manual trigger strokes per hole`;
-      } else if (f.dispenser === 'hde-22') {
-        const clickTxt = res.smallClicks ? ' + 1 small click' : ' + 0 small clicks';
-        const pullPrefix = res.pulls > 1 ? `${res.pulls} pulls at ` : 'Set dial to ';
-        const dispensedMl = res.wholeNum * 5 + res.smallClicks * 2.5;
-        dialHeadline = `${pullPrefix}${res.nuronMlBase} mL${clickTxt}`;
-        dialSub = `${fmtNum(dispensedMl, 1)} mL (${fmtNum(dispensedMl / 29.5735, 2)} fl oz) dispensed/pull · req ${fmtNum(res.mlPerPull, 1)} mL`;
-      } else {
-        const clickTxt = res.smallClicks ? ' + 1 small click' : ' + 0 small clicks';
-        const pullPrefix = res.pulls > 1 ? `${res.pulls} pulls at ` : 'Turn dial to ';
-        const dispensedMl = res.wholeNum * 5 + res.smallClicks * 2.5;
-        dialHeadline = `${pullPrefix}${res.wholeNum}${clickTxt}`;
-        dialSub = `Setting ${res.wholeNum}${res.smallClicks ? '.5' : ''} (${fmtNum(dispensedMl, 1)} mL / ${fmtNum(dispensedMl / 29.5735, 2)} fl oz dispensed · req ${fmtNum(res.mlPerPull, 1)} mL)`;
-      }
-    } else if (res.holeError) {
-      dialHeadline = 'Hole diameter must be larger than bar/rod diameter';
-    }
+    const { headline: dialHeadline, sub: dialSub } = formatHiltiDialText(f.dispenser, res);
 
     wrap.innerHTML = `
       <div class="flex-1 min-h-0 overflow-y-auto custom-scroll p-2.5">
@@ -2972,15 +3064,15 @@
               <label class="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
                 Embedment Depth (in)
               </label>
-              <input id="hiltiEmbedInput" type="number" inputmode="decimal" step="any" min="0"
-                value="${esc(f.embedIn)}" placeholder="e.g. 6"
+              <input id="hiltiEmbedInput" type="text" inputmode="decimal" autocomplete="off"
+                value="${esc(f.embedIn)}" placeholder="e.g. 6 or 6-1/2"
                 class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-mono font-bold text-white focus:outline-none focus:border-red-500" />
             </div>
             <div>
               <label class="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
                 Number of Holes
               </label>
-              <input id="hiltiHolesInput" type="number" inputmode="numeric" step="1" min="0"
+              <input id="hiltiHolesInput" type="text" inputmode="numeric" autocomplete="off"
                 value="${esc(f.holes)}" placeholder="e.g. 50"
                 class="w-full h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-mono font-bold text-white focus:outline-none focus:border-red-500" />
             </div>
@@ -3081,26 +3173,7 @@
       if (totVol) totVol.textContent = r.valid && r.qty > 0 ? `${fmtNum(r.totalOz, 1)} fl oz (${fmtNum(r.totalMl, 0)} mL)` : '—';
       if (svgWrap) svgWrap.innerHTML = buildHiltiDialSvg(f.dispenser, r);
 
-      let hTxt = 'Enter embedment depth to calculate dial setting';
-      let sTxt = '';
-      if (r.valid) {
-        if (f.dispenser === 'hdm-500') {
-          hTxt = `Fill to ${fmtNum(r.fillDepthIn, 1)}" depth (2/3 of hole)`;
-          sTxt = `Approx. ${fmtNum(r.manualStrokes, 1)} full manual trigger strokes per hole`;
-        } else if (f.dispenser === 'hde-22') {
-          const clickTxt = r.smallClicks ? ' + 1 small click' : ' + 0 small clicks';
-          const pullPrefix = r.pulls > 1 ? `${r.pulls} pulls at ` : 'Set dial to ';
-          hTxt = `${pullPrefix}${r.nuronMlBase} mL${clickTxt}`;
-          sTxt = `${fmtNum(r.mlPerPull, 1)} mL (${fmtNum(r.mlPerPull / 29.5735, 2)} fl oz) per pull`;
-        } else {
-          const clickTxt = r.smallClicks ? ' + 1 small click' : ' + 0 small clicks';
-          const pullPrefix = r.pulls > 1 ? `${r.pulls} pulls at ` : 'Turn dial to ';
-          hTxt = `${pullPrefix}${r.wholeNum}${clickTxt}`;
-          sTxt = `Setting ${r.wholeNum}${r.smallClicks ? '.5' : ''} (~${fmtNum(r.mlPerPull, 1)} mL / ${fmtNum(r.mlPerPull / 29.5735, 2)} fl oz per pull)`;
-        }
-      } else if (r.holeError) {
-        hTxt = 'Hole diameter must be larger than bar/rod diameter';
-      }
+      const { headline: hTxt, sub: sTxt } = formatHiltiDialText(f.dispenser, r);
       if (headEl) {
         headEl.textContent = hTxt;
         headEl.className = `text-sm font-extrabold ${r.valid ? 'text-white' : 'text-slate-400'}`;
@@ -3111,6 +3184,7 @@
     wrap.querySelectorAll('[data-hilti-gun]').forEach((btn) => {
       btn.onclick = () => {
         f.dispenser = btn.getAttribute('data-hilti-gun');
+        schedulePersistState();
         renderHiltiTab(wrap);
       };
     });
@@ -3130,6 +3204,7 @@
           f.barDia = String(p.bar);
           f.holeDia = String(p.hole);
         }
+        schedulePersistState();
         renderHiltiTab(wrap);
       };
     });
@@ -3137,6 +3212,7 @@
     wrap.querySelectorAll('[data-hilti-overfill]').forEach((btn) => {
       btn.onclick = () => {
         f.overfillPct = Number(btn.getAttribute('data-hilti-overfill')) || 0;
+        schedulePersistState();
         renderHiltiTab(wrap);
       };
     });
@@ -3150,6 +3226,7 @@
           f.sizeKey = found.key;
           f.barDia = String(found.bar);
           f.holeDia = String(found.hole);
+          schedulePersistState();
           refreshHiltiOutputs();
         }
       };
@@ -3160,6 +3237,7 @@
       if (!el) return;
       el.oninput = () => {
         f[key] = el.value;
+        schedulePersistState();
         refreshHiltiOutputs();
       };
     };

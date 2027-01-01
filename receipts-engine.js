@@ -366,13 +366,42 @@
     function queueOfflineStatementCoding(line) {
       if (!line || !line.id || typeof state === 'undefined') return;
       if (!Array.isArray(state.offlineQueue)) state.offlineQueue = [];
+      const activeEmpId = typeof activeCrewEmployeeId !== 'undefined' && activeCrewEmployeeId
+        ? String(activeCrewEmployeeId)
+        : (window.currentLoggedInEmployee?.id ? String(window.currentLoggedInEmployee.id) : null);
+      const activeRole = typeof currentRole !== 'undefined' && currentRole ? String(currentRole).toLowerCase() : 'crew';
       const patch = {
         id: `code_${line.id}`,
         kind: 'coding_patch',
         target_statement_id: line.id,
+        owner_employee_id: activeEmpId || line.uploaded_by_employee_id || line.employee_id || null,
+        owner_role: activeRole,
+        is_statement_row: Boolean(line.is_statement_row),
+        reconciled_with_statement: Boolean(line.reconciled_with_statement),
+        status: line.status || 'missing',
         job_id: line.job_id || null,
         cost_code_id: line.cost_code_id || null,
         equipment_number: normalizeEquipmentNumber(line.equipment_number),
+        vendor: line.vendor !== undefined ? (line.vendor || null) : undefined,
+        amount: line.amount !== undefined ? line.amount : undefined,
+        post_date: line.post_date !== undefined ? (line.post_date || null) : undefined,
+        last_four: line.last_four !== undefined ? (line.last_four || null) : undefined,
+        card_id: line.card_id !== undefined ? (line.card_id || null) : undefined,
+        statement_month: line.statement_month !== undefined ? normalizeStatementMonth(line.statement_month) : undefined,
+        ocr_vendor: line.ocr_vendor !== undefined ? (line.ocr_vendor || null) : undefined,
+        ocr_amount: line.ocr_amount !== undefined ? line.ocr_amount : undefined,
+        ocr_post_date: line.ocr_post_date !== undefined ? (line.ocr_post_date || null) : undefined,
+        ocr_last_four: line.ocr_last_four !== undefined ? (line.ocr_last_four || null) : undefined,
+        receipt_image: line.receipt_image || null,
+        admin_review_status: line.admin_review_status || 'none',
+        manual_entry_fields: Array.isArray(line.manual_entry_fields) ? [...line.manual_entry_fields] : [],
+        ocr_raw_snapshot: (line.ocr_raw_snapshot && typeof line.ocr_raw_snapshot === 'object' && !Array.isArray(line.ocr_raw_snapshot))
+          ? line.ocr_raw_snapshot
+          : null,
+        admin_reviewed_by: line.admin_reviewed_by || null,
+        admin_reviewed_at: line.admin_reviewed_at || null,
+        admin_review_note: line.admin_review_note || null,
+        uploaded_by_employee_id: line.uploaded_by_employee_id || line.employee_id || null,
         updated_at: new Date().toISOString()
       };
       const existingIdx = state.offlineQueue.findIndex(
@@ -385,6 +414,117 @@
       }
     }
     window.queueOfflineStatementCoding = queueOfflineStatementCoding;
+
+    window.clearQueuedStatementCoding = function clearQueuedStatementCoding(lineId) {
+      if (!lineId || typeof state === 'undefined' || !Array.isArray(state.offlineQueue)) return;
+      const before = state.offlineQueue.length;
+      state.offlineQueue = state.offlineQueue.filter(
+        q => !(q && q.kind === 'coding_patch' && String(q.target_statement_id) === String(lineId))
+      );
+      if (state.offlineQueue.length !== before && window.ACTReceiptsOfflineDB?.removeItem) {
+        window.ACTReceiptsOfflineDB.removeItem(`code_${lineId}`).catch(() => {});
+      }
+    };
+
+    function applyCodingPatchOntoLine(target, q, knownSet, cardsList = state?.cards) {
+      if (!target || !q) return target;
+      const isAdminPatch = String(q.owner_role || '').toLowerCase() === 'admin';
+      const allowCoreFieldEdit = isAdminPatch || !target.is_statement_row;
+      if (q.job_id !== undefined) target.job_id = q.job_id || null;
+      if (q.cost_code_id !== undefined) target.cost_code_id = q.cost_code_id || null;
+      if (q.equipment_number !== undefined) target.equipment_number = normalizeEquipmentNumber(q.equipment_number);
+      if (allowCoreFieldEdit) {
+        if (q.vendor !== undefined) target.vendor = q.vendor || null;
+        if (q.amount !== undefined) target.amount = q.amount;
+        if (q.post_date !== undefined) target.post_date = q.post_date || null;
+        if (q.last_four !== undefined) target.last_four = q.last_four || null;
+        if (q.card_id !== undefined) target.card_id = q.card_id || null;
+        if (q.statement_month !== undefined) target.statement_month = normalizeStatementMonth(q.statement_month);
+      }
+      if (isAdminPatch || !target.reconciled_with_statement) {
+        if (q.ocr_vendor !== undefined) target.ocr_vendor = q.ocr_vendor || null;
+        if (q.ocr_amount !== undefined) target.ocr_amount = q.ocr_amount;
+        if (q.ocr_post_date !== undefined) target.ocr_post_date = q.ocr_post_date || null;
+        if (q.ocr_last_four !== undefined) target.ocr_last_four = q.ocr_last_four || null;
+        if (q.receipt_image && !target.receipt_image) target.receipt_image = q.receipt_image;
+      }
+      if (Array.isArray(q.manual_entry_fields) && q.manual_entry_fields.length > 0) {
+        target.manual_entry_fields = Array.from(new Set([...(target.manual_entry_fields || []), ...q.manual_entry_fields]));
+      }
+      if (q.ocr_raw_snapshot && !target.ocr_raw_snapshot) {
+        target.ocr_raw_snapshot = q.ocr_raw_snapshot;
+      }
+      if (q.admin_review_status === 'pending' || (isAdminPatch && q.admin_review_status)) {
+        target.admin_review_status = q.admin_review_status;
+      }
+      hydrateLinkedStatementFields(target, cardsList, knownSet);
+      refreshItemStatus(target, knownSet);
+      return target;
+    }
+
+    function applyQueuedCodingPatchesToLines(lines, cardsList, queueList) {
+      if (!Array.isArray(lines) || !Array.isArray(queueList) || queueList.length === 0) return lines;
+      const activeEmpId = typeof activeCrewEmployeeId !== 'undefined' && activeCrewEmployeeId
+        ? String(activeCrewEmployeeId)
+        : (window.currentLoggedInEmployee?.id ? String(window.currentLoggedInEmployee.id) : '');
+      const knownSet = getKnownCardSet(cardsList);
+      const deletedSet = new Set();
+      queueList.forEach(q => {
+        if (q && q.kind === 'delete_lines' && Array.isArray(q.delete_ids)) {
+          if (!q.owner_employee_id || !activeEmpId || String(q.owner_employee_id) === activeEmpId) {
+            q.delete_ids.forEach(id => { if (id) deletedSet.add(String(id)); });
+          }
+        }
+      });
+      if (deletedSet.size > 0) {
+        for (let i = lines.length - 1; i >= 0; i--) {
+          if (lines[i] && deletedSet.has(String(lines[i].id))) lines.splice(i, 1);
+        }
+      }
+      const byId = new Map(lines.map(r => [r.id, r]));
+      queueList.forEach(q => {
+        if (!q || q.kind !== 'coding_patch' || !q.target_statement_id) return;
+        if (q.owner_employee_id && activeEmpId && String(q.owner_employee_id) !== activeEmpId && currentRole !== 'admin') {
+          return;
+        }
+        let target = byId.get(q.target_statement_id);
+        if (!target && q.is_statement_row === false && q.receipt_image) {
+          target = hydrateLinkedStatementFields({
+            id: q.target_statement_id,
+            is_statement_row: false,
+            reconciled_with_statement: Boolean(q.reconciled_with_statement),
+            status: q.status || 'missing',
+            post_date: q.post_date || null,
+            statement_month: normalizeStatementMonth(q.statement_month),
+            card_id: q.card_id || null,
+            last_four: q.last_four || null,
+            vendor: q.vendor || null,
+            amount: q.amount !== undefined ? q.amount : null,
+            ocr_vendor: q.ocr_vendor || null,
+            ocr_amount: q.ocr_amount !== undefined ? q.ocr_amount : null,
+            ocr_post_date: q.ocr_post_date || null,
+            ocr_last_four: q.ocr_last_four || null,
+            job_id: q.job_id || null,
+            cost_code_id: q.cost_code_id || null,
+            equipment_number: normalizeEquipmentNumber(q.equipment_number),
+            receipt_image: q.receipt_image || null,
+            admin_review_status: q.admin_review_status || 'none',
+            manual_entry_fields: Array.isArray(q.manual_entry_fields) ? [...q.manual_entry_fields] : [],
+            ocr_raw_snapshot: q.ocr_raw_snapshot || null,
+            uploaded_by_employee_id: q.uploaded_by_employee_id || q.owner_employee_id || null,
+            employee_id: q.uploaded_by_employee_id || q.owner_employee_id || null
+          }, cardsList, knownSet);
+          refreshItemStatus(target, knownSet);
+          lines.unshift(target);
+          byId.set(target.id, target);
+          return;
+        }
+        if (!target) return;
+        applyCodingPatchOntoLine(target, q, knownSet, cardsList);
+      });
+      return lines;
+    }
+    window.applyQueuedCodingPatchesToLines = applyQueuedCodingPatchesToLines;
 
     function detachReceiptFromStatementRow(item) {
       if (!item) return;
@@ -400,6 +540,9 @@
       item.admin_review_status = 'none';
       item.manual_entry_fields = [];
       item.ocr_raw_snapshot = null;
+      item.admin_reviewed_by = null;
+      item.admin_reviewed_at = null;
+      item.admin_review_note = null;
     }
 
     function scrubBogusStatementCardNumbers(lines = state.statementLines, cardsList = state.cards) {
@@ -482,266 +625,365 @@
       loadedState.statementLines.forEach(row => hydrateLinkedStatementFields(row, loadedState.cards, knownSet));
       scrubBogusStatementCardNumbers(loadedState.statementLines, loadedState.cards);
 
-      // Re-apply any unsynced offline missing-receipt coding patches so remote pulls never clobber offline work
+      // Re-apply any unsynced offline line patches & pending deletes so remote pulls never clobber offline work
       if (Array.isArray(loadedState.offlineQueue) && loadedState.offlineQueue.length > 0) {
-        const byId = new Map(loadedState.statementLines.map(r => [r.id, r]));
-        loadedState.offlineQueue.forEach(q => {
-          if (!q || q.kind !== 'coding_patch' || !q.target_statement_id) return;
-          const target = byId.get(q.target_statement_id);
-          if (!target) return;
-          if (q.job_id !== undefined) target.job_id = q.job_id || null;
-          if (q.cost_code_id !== undefined) target.cost_code_id = q.cost_code_id || null;
-          if (q.equipment_number !== undefined) target.equipment_number = normalizeEquipmentNumber(q.equipment_number);
-          refreshItemStatus(target, knownSet);
-        });
+        applyQueuedCodingPatchesToLines(loadedState.statementLines, loadedState.cards, loadedState.offlineQueue);
       }
 
       initReceiptsRealtime();
     };
+
+    function queueItemBelongsToActiveSession(q, activeEmpId) {
+      if (!q) return false;
+      const ownerId = String(q.owner_employee_id || q.uploaded_by_employee_id || q.employee_id || '').trim();
+      if (ownerId) {
+        return Boolean(activeEmpId && ownerId === String(activeEmpId));
+      }
+      // Legacy untagged items: claim only if card_id matches active user's card or active user is admin with no employee tag
+      if (activeEmpId && q.card_id && Array.isArray(state?.cards)) {
+        return state.cards.some(c => c && c.id === q.card_id && String(c.assigned_employee_id) === String(activeEmpId));
+      }
+      return currentRole === 'admin';
+    }
+
+    function isTransientOcrFailureMessage(msg) {
+      if (!msg) return false;
+      return /timed out|timeout|weak signal|network|failed to fetch|load failed|abort|429|quota|rate|exhausted|500|502|503|504|overloaded|internet connection/i.test(String(msg));
+    }
+
+    async function withCrossTabReceiptsLock(fn) {
+      if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
+        let ran = false;
+        await navigator.locks.request('act_receipts_offline_flush_v1', { ifAvailable: true }, async (lock) => {
+          if (!lock) return;
+          ran = true;
+          await fn();
+        });
+        return ran;
+      }
+      await fn();
+      return true;
+    }
 
     let receiptsFlushInFlight = false;
     window.flushOfflineReceiptsQueue = async function flushOfflineReceiptsQueue(showToast = false, opts = {}) {
       if (receiptsFlushInFlight || !isOnline || !Array.isArray(state.offlineQueue) || state.offlineQueue.length === 0) return;
       const activeToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
       if (!activeToken) return;
-      const flushEpoch = Number(window._actAuthEpoch) || 0;
-      const includeErrored = opts && typeof opts.includeErrored === 'boolean' ? opts.includeErrored : Boolean(showToast);
 
-      const allQueued = state.offlineQueue.slice();
-      const pending = includeErrored
-        ? allQueued
-        : allQueued.filter(q => q && !q.permanent_error);
-      if (pending.length === 0) return;
-      const skippedPermanent = includeErrored
-        ? []
-        : allQueued.filter(q => q && q.permanent_error);
+      await withCrossTabReceiptsLock(async () => {
+        if (receiptsFlushInFlight || !isOnline || !Array.isArray(state.offlineQueue) || state.offlineQueue.length === 0) return;
+        const flushEpoch = Number(window._actAuthEpoch) || 0;
+        const activeEmpId = typeof activeCrewEmployeeId !== 'undefined' && activeCrewEmployeeId
+          ? String(activeCrewEmployeeId)
+          : (window.currentLoggedInEmployee?.id ? String(window.currentLoggedInEmployee.id) : '');
+        const includeErrored = opts && typeof opts.includeErrored === 'boolean' ? opts.includeErrored : Boolean(showToast);
 
-      receiptsFlushInFlight = true;
-      const prevBulkInFlight = bulkOperationInFlight;
-      bulkOperationInFlight = true;
-      if (typeof renderAll === 'function') renderAll();
-      try {
-        pending.forEach((item, idx) => {
-          if (item && !item.id) {
-            item.id = `OFF_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`;
+        const allQueued = state.offlineQueue.slice();
+        const otherUsersItems = [];
+        const myQueued = [];
+        for (const q of allQueued) {
+          if (!q) continue;
+          if (queueItemBelongsToActiveSession(q, activeEmpId)) {
+            myQueued.push(q);
+          } else {
+            otherUsersItems.push(q);
           }
-        });
-        const knownSet = getKnownCardSet(state.cards);
-        const touched = [];
-        const itemResults = [];
-        for (const item of pending) {
-          if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) return;
-
-          // Offline no-photo coding patches apply ONLY Job / Cost Code / Equipment # onto existing statement rows
-          if (item && item.kind === 'coding_patch' && item.target_statement_id) {
-            const target = state.statementLines.find(s => s.id === item.target_statement_id);
-            if (target) {
-              target.job_id = item.job_id || null;
-              target.cost_code_id = item.cost_code_id || null;
-              target.equipment_number = normalizeEquipmentNumber(item.equipment_number);
-              refreshItemStatus(target, knownSet);
-              touched.push(target);
-              itemResults.push({ item, targetLine: target, targetId: target.id, wasInsertedLocally: false });
-            } else {
-              // Target line no longer exists; drop stale coding patch cleanly
-              itemResults.push({ item, targetLine: null, targetId: item.target_statement_id, dropIfMissing: true });
-            }
-            continue;
-          }
-
-          // Run Gemini OCR on offline-queued receipts that were captured without a connection
-          const needsOcr =
-            Boolean(item.receipt_image) &&
-            !item.vendor &&
-            (item.amount === null || item.amount === undefined || item.amount === '') &&
-            !item.post_date;
-
-          if (needsOcr) {
-            let media = null;
-            try {
-              media = await loadExistingReceiptImageToMedia(item.receipt_image);
-              if (media && media.ok) {
-                const ocr = await extractReceiptOcrStrict(media);
-                if (ocr) {
-                  const hadCardAutoFill = Boolean(item.cardAutoFilled);
-                  const ocrRaw = {
-                    vendor: ocr.vendor || null,
-                    amount: (ocr.amount !== null && ocr.amount !== undefined) ? ocr.amount : null,
-                    post_date: ocr.post_date || null,
-                    last_four: ocr.last_four || null,
-                    cardAutoFilled: hadCardAutoFill,
-                    errorReason: ocr.errorReason || null
-                  };
-                  if (!ocr.errorReason) {
-                    if (ocr.vendor) item.vendor = ocr.vendor;
-                    if (ocr.amount !== null && ocr.amount !== undefined) item.amount = ocr.amount;
-                    if (ocr.post_date) item.post_date = ocr.post_date;
-                    if (ocr.last_four && !item.last_four) {
-                      item.last_four = ocr.last_four;
-                      const matchedCard = typeof window.findPreferredCardByLast4 === 'function'
-                        ? window.findPreferredCardByLast4(ocr.last_four, item.uploaded_by_employee_id || item.employee_id || null)
-                        : (state.cards || []).find(c => c.last_four === ocr.last_four);
-                      if (matchedCard && !item.card_id) item.card_id = matchedCard.id;
-                    }
-                  }
-                  const userEdits = Array.isArray(item.user_edited_fields) ? item.user_edited_fields : [];
-                  const reasons = computeReceiptReviewReasons({
-                    ocrRaw,
-                    finalFields: {
-                      vendor: item.vendor,
-                      amount: item.amount,
-                      post_date: item.post_date,
-                      last_four: item.last_four
-                    },
-                    manuallyEditedFields: userEdits,
-                    errorReason: ocr.errorReason || null,
-                    cardAutoFilled: Boolean(!ocr.last_four && item.last_four && hadCardAutoFill),
-                    uploaderEmployeeId: currentRole === 'admin' ? null : (item.uploaded_by_employee_id || item.employee_id || null),
-                    cardsList: state.cards,
-                    knownSet
-                  });
-                  item.ocr_raw_snapshot = ocrRaw;
-                  item.manual_entry_fields = reasons;
-                  item.admin_review_status = reasons.length > 0
-                    ? (currentRole === 'admin' ? 'approved' : 'pending')
-                    : 'none';
-                  if (currentRole !== 'admin' && reasons.includes('card_mismatch')) {
-                    item.card_id = null;
-                  }
-                }
-              }
-            } catch (ocrErr) {
-              console.warn('[Receipts] Offline queue OCR skipped; saving photo anyway:', ocrErr);
-              item.manual_entry_fields = Array.from(new Set([...(item.manual_entry_fields || []), 'ocr_failed']));
-              item.admin_review_status = currentRole === 'admin' ? 'approved' : 'pending';
-            } finally {
-              if (media && media.sourceCanvas) releaseCanvas(media.sourceCanvas);
-            }
-          }
-
-          if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) return;
-
-          let res = null;
-          let wasInsertedLocally = false;
-          if (item.target_statement_id) {
-            const target = state.statementLines.find(
-              s => s.id === item.target_statement_id && s.is_statement_row === true && (!s.receipt_image || s.receipt_image === item.receipt_image)
-            );
-            if (target) {
-              res = applyReceiptOntoStatementLine(target, item);
-            } else {
-              // Guard against legacy queued items whose target_statement_id pointed to a standalone receipt
-              const legacyStandalone = state.statementLines.find(
-                s => s.id === item.target_statement_id && s.is_statement_row !== true
-              );
-              if (legacyStandalone) {
-                if (item.receipt_image) legacyStandalone.receipt_image = item.receipt_image;
-                refreshItemStatus(legacyStandalone, knownSet);
-                res = legacyStandalone;
-              }
-            }
-          }
-          if (!res && item.local_receipt_id) {
-            const existingStandalone = state.statementLines.find(
-              s => s.id === item.local_receipt_id && s.is_statement_row !== true
-            );
-            if (existingStandalone) {
-              if (item.receipt_image) existingStandalone.receipt_image = item.receipt_image;
-              refreshItemStatus(existingStandalone, knownSet);
-              res = existingStandalone;
-            }
-          }
-          if (!res) {
-            const countBefore = state.statementLines.length;
-            res = integrateUploadedReceipt(item);
-            wasInsertedLocally = Boolean(res && state.statementLines.length > countBefore && res.is_statement_row !== true);
-          }
-          if (res) {
-            if (!res.employee_id && item.employee_id) res.employee_id = item.employee_id;
-            if (!res.uploaded_by_employee_id && (item.uploaded_by_employee_id || item.employee_id)) {
-              res.uploaded_by_employee_id = item.uploaded_by_employee_id || item.employee_id;
-            }
-            touched.push(res);
-          }
-          itemResults.push({ item, targetLine: res || null, targetId: res?.id || null, wasInsertedLocally });
         }
 
-        const syncResult = touched.length > 0 ? await persistBatchStatementLines(touched, []) : { ok: true, failedIds: [], errors: {} };
-        if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) return;
+        const pending = includeErrored
+          ? myQueued
+          : myQueued.filter(q => q && !q.permanent_error);
+        if (pending.length === 0) return;
+        const skippedPermanent = includeErrored
+          ? []
+          : myQueued.filter(q => q && q.permanent_error);
 
-        const failedSet = new Set(syncResult?.failedIds || []);
-        const batchFailedOverall = !syncResult || syncResult.ok === false;
-        const remaining = [];
-        const unsyncedStandaloneIdsToRemove = new Set();
+        receiptsFlushInFlight = true;
+        const prevBulkInFlight = bulkOperationInFlight;
+        bulkOperationInFlight = true;
+        if (typeof renderAll === 'function') renderAll();
+        try {
+          pending.forEach((item, idx) => {
+            if (item && !item.id) {
+              item.id = `OFF_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`;
+            }
+            if (item && !item.owner_employee_id && activeEmpId) {
+              item.owner_employee_id = activeEmpId;
+            }
+          });
+          const knownSet = getKnownCardSet(state.cards);
+          const touched = [];
+          const deleteIdsToFlush = [];
+          const deleteQueueItems = [];
+          const deferredTransientItems = [];
+          const itemResults = [];
+          let ocrTimedOutThisPass = false;
 
-        for (const { item, targetLine, targetId, dropIfMissing, wasInsertedLocally } of itemResults) {
-          if (dropIfMissing) continue;
-          const itemFailed = !targetId || failedSet.has(targetId) || (batchFailedOverall && failedSet.size === 0);
-          if (itemFailed) {
-            const errMsg = (targetId && syncResult?.errors?.[targetId]) || syncResult?.firstError || 'Cloud sync failed — tap Retry when connected.';
-            item.last_error = errMsg;
-            item.last_attempt_at = new Date().toISOString();
-            item.permanent_error = /permission denied|unauthorized device|invalid or expired session/i.test(errMsg);
-            if (item.kind === 'coding_patch') {
-              remaining.push(item);
+          for (const item of pending) {
+            if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) return;
+
+            if (item && item.kind === 'delete_lines' && Array.isArray(item.delete_ids)) {
+              item.delete_ids.forEach(id => { if (id) deleteIdsToFlush.push(String(id)); });
+              deleteQueueItems.push(item);
               continue;
             }
-            // Preserve uploaded Storage URL & matched statement ID so retries never duplicate files or rows
-            if (targetLine && targetLine.receipt_image && !/^data:/i.test(targetLine.receipt_image)) {
-              item.receipt_image = targetLine.receipt_image;
-            }
-            if (targetLine && targetLine.id) {
-              if (targetLine.is_statement_row === true) {
-                if (!item.target_statement_id) item.target_statement_id = targetLine.id;
+
+            // Offline line patches apply edits onto statement rows OR standalone uploaded receipts
+            if (item && item.kind === 'coding_patch' && item.target_statement_id) {
+              let target = state.statementLines.find(s => s.id === item.target_statement_id);
+              if (!target && item.is_statement_row === false && item.receipt_image) {
+                applyQueuedCodingPatchesToLines(state.statementLines, state.cards, [item]);
+                target = state.statementLines.find(s => s.id === item.target_statement_id) || null;
+              }
+              if (target) {
+                applyCodingPatchOntoLine(target, item, knownSet, state.cards);
+                touched.push(target);
+                itemResults.push({ item, targetLine: target, targetId: target.id, wasInsertedLocally: false });
               } else {
-                delete item.target_statement_id;
-                item.local_receipt_id = targetLine.id;
-                if (wasInsertedLocally) unsyncedStandaloneIdsToRemove.add(targetLine.id);
+                itemResults.push({ item, targetLine: null, targetId: item.target_statement_id, dropIfMissing: true });
+              }
+              continue;
+            }
+
+            const itemOwnerRole = String(item.owner_role || '').toLowerCase();
+            const itemOwnerIsAdmin = itemOwnerRole
+              ? (itemOwnerRole === 'admin' && currentRole === 'admin')
+              : (currentRole === 'admin' && (!item.uploaded_by_employee_id || String(item.uploaded_by_employee_id) === activeEmpId));
+
+            // Run Gemini OCR on offline-queued receipts that were captured without a connection
+            const needsOcr =
+              Boolean(item.receipt_image) &&
+              !item.vendor &&
+              (item.amount === null || item.amount === undefined || item.amount === '') &&
+              !item.post_date;
+
+            if (needsOcr) {
+              if (ocrTimedOutThisPass && !showToast) {
+                deferredTransientItems.push(item);
+                continue;
+              }
+              let media = null;
+              let deferDueToTransientOcr = false;
+              try {
+                media = await loadExistingReceiptImageToMedia(item.receipt_image);
+                if (media && media.ok) {
+                  const ocr = await extractReceiptOcrStrict(media, { maxRetries: showToast ? 1 : 0, timeoutMs: 18000 });
+                  if (ocr) {
+                    const prevAttempts = Number(item.ocr_attempts) || 0;
+                    if (ocr.errorReason && isTransientOcrFailureMessage(ocr.errorReason) && !showToast && prevAttempts < 3) {
+                      item.ocr_attempts = prevAttempts + 1;
+                      item.last_error = `Waiting for stronger signal to scan receipt (${ocr.errorReason})`;
+                      item.last_attempt_at = new Date().toISOString();
+                      if (/timed out|timeout|weak signal/i.test(ocr.errorReason)) {
+                        ocrTimedOutThisPass = true;
+                      }
+                      deferDueToTransientOcr = true;
+                    } else {
+                      const hadCardAutoFill = Boolean(item.cardAutoFilled);
+                      const ocrRaw = {
+                        vendor: ocr.vendor || null,
+                        amount: (ocr.amount !== null && ocr.amount !== undefined) ? ocr.amount : null,
+                        post_date: ocr.post_date || null,
+                        last_four: ocr.last_four || null,
+                        cardAutoFilled: hadCardAutoFill,
+                        errorReason: ocr.errorReason || null
+                      };
+                      if (!ocr.errorReason) {
+                        if (ocr.vendor) item.vendor = ocr.vendor;
+                        if (ocr.amount !== null && ocr.amount !== undefined) item.amount = ocr.amount;
+                        if (ocr.post_date) item.post_date = ocr.post_date;
+                        if (ocr.last_four && !item.last_four) {
+                          item.last_four = ocr.last_four;
+                          const matchedCard = typeof window.findPreferredCardByLast4 === 'function'
+                            ? window.findPreferredCardByLast4(ocr.last_four, item.uploaded_by_employee_id || item.employee_id || null)
+                            : (state.cards || []).find(c => c.last_four === ocr.last_four);
+                          if (matchedCard && !item.card_id) item.card_id = matchedCard.id;
+                        }
+                      }
+                      const userEdits = Array.isArray(item.user_edited_fields) ? item.user_edited_fields : [];
+                      const reasons = computeReceiptReviewReasons({
+                        ocrRaw,
+                        finalFields: {
+                          vendor: item.vendor,
+                          amount: item.amount,
+                          post_date: item.post_date,
+                          last_four: item.last_four
+                        },
+                        manuallyEditedFields: userEdits,
+                        errorReason: ocr.errorReason || null,
+                        cardAutoFilled: Boolean(!ocr.last_four && item.last_four && hadCardAutoFill),
+                        uploaderEmployeeId: itemOwnerIsAdmin ? null : (item.uploaded_by_employee_id || item.employee_id || item.owner_employee_id || null),
+                        cardsList: state.cards,
+                        knownSet
+                      });
+                      item.ocr_raw_snapshot = ocrRaw;
+                      item.manual_entry_fields = reasons;
+                      item.admin_review_status = reasons.length > 0
+                        ? (itemOwnerIsAdmin ? 'approved' : 'pending')
+                        : 'none';
+                      if (!itemOwnerIsAdmin && reasons.includes('card_mismatch')) {
+                        item.card_id = null;
+                      }
+                    }
+                  }
+                }
+              } catch (ocrErr) {
+                const prevAttempts = Number(item.ocr_attempts) || 0;
+                const errMsg = ocrErr?.message || String(ocrErr || '');
+                if (isTransientOcrFailureMessage(errMsg) && !showToast && prevAttempts < 3) {
+                  item.ocr_attempts = prevAttempts + 1;
+                  item.last_error = `Waiting for stronger signal to scan receipt (${errMsg})`;
+                  item.last_attempt_at = new Date().toISOString();
+                  ocrTimedOutThisPass = true;
+                  deferDueToTransientOcr = true;
+                } else {
+                  console.warn('[Receipts] Offline queue OCR skipped; saving photo anyway:', ocrErr);
+                  item.manual_entry_fields = Array.from(new Set([...(item.manual_entry_fields || []), 'ocr_failed']));
+                  item.admin_review_status = itemOwnerIsAdmin ? 'approved' : 'pending';
+                }
+              } finally {
+                if (media && media.sourceCanvas) releaseCanvas(media.sourceCanvas);
+              }
+              if (deferDueToTransientOcr) {
+                deferredTransientItems.push(item);
+                continue;
               }
             }
-            remaining.push(item);
+
+            if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) return;
+
+            let res = null;
+            let wasInsertedLocally = false;
+            if (item.target_statement_id) {
+              const target = state.statementLines.find(
+                s => s.id === item.target_statement_id && s.is_statement_row === true && (!s.receipt_image || s.receipt_image === item.receipt_image)
+              );
+              if (target) {
+                res = applyReceiptOntoStatementLine(target, item);
+              } else {
+                const legacyStandalone = state.statementLines.find(
+                  s => s.id === item.target_statement_id && s.is_statement_row !== true
+                );
+                if (legacyStandalone) {
+                  if (item.receipt_image) legacyStandalone.receipt_image = item.receipt_image;
+                  refreshItemStatus(legacyStandalone, knownSet);
+                  res = legacyStandalone;
+                }
+              }
+            }
+            if (!res && item.local_receipt_id) {
+              const existingStandalone = state.statementLines.find(
+                s => s.id === item.local_receipt_id && s.is_statement_row !== true
+              );
+              if (existingStandalone) {
+                if (item.receipt_image) existingStandalone.receipt_image = item.receipt_image;
+                refreshItemStatus(existingStandalone, knownSet);
+                res = existingStandalone;
+              }
+            }
+            if (!res) {
+              const countBefore = state.statementLines.length;
+              res = integrateUploadedReceipt(item);
+              wasInsertedLocally = Boolean(res && state.statementLines.length > countBefore && res.is_statement_row !== true);
+            }
+            if (res) {
+              if (!res.employee_id && (item.employee_id || item.owner_employee_id)) {
+                res.employee_id = item.employee_id || item.owner_employee_id;
+              }
+              if (!res.uploaded_by_employee_id && (item.uploaded_by_employee_id || item.employee_id || item.owner_employee_id)) {
+                res.uploaded_by_employee_id = item.uploaded_by_employee_id || item.employee_id || item.owner_employee_id;
+              }
+              touched.push(res);
+            }
+            itemResults.push({ item, targetLine: res || null, targetId: res?.id || null, wasInsertedLocally });
           }
-        }
 
-        // Keep unsynced standalone uploads solely in offlineQueue (shown in My Uploaded Receipts as Waiting/Retry) to avoid ghost duplicates
-        if (unsyncedStandaloneIdsToRemove.size > 0) {
-          state.statementLines = state.statementLines.filter(s => !unsyncedStandaloneIdsToRemove.has(s.id));
-        }
+          const syncResult = (touched.length > 0 || deleteIdsToFlush.length > 0)
+            ? await persistBatchStatementLines(touched, deleteIdsToFlush, null, { skipRequeueDeletes: true })
+            : { ok: true, failedIds: [], errors: {}, deleteFailed: false };
+          if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) return;
 
-        const pendingSet = new Set(pending);
-        const processedIds = new Set(pending.map(p => p?.id).filter(Boolean));
-        const skippedSet = new Set(skippedPermanent);
-        const newlyAddedDuringSync = state.offlineQueue.filter(
-          q => !pendingSet.has(q) && !skippedSet.has(q) && !(q && q.id && processedIds.has(q.id))
-        );
-        state.offlineQueue = [...newlyAddedDuringSync, ...remaining, ...skippedPermanent];
-
-        if (typeof persistStateToIndexedDb === 'function') {
-          await persistStateToIndexedDb();
-        } else {
-          try {
-            const db = await openDatabase();
-            db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
-          } catch (e) {}
-        }
-
-        const syncedCount = pending.length - remaining.length;
-        if (showToast) {
-          if (remaining.length > 0) {
-            const firstErr = remaining.find(r => r.last_error)?.last_error || '';
-            showSimpleToast(
-              `Synced ${syncedCount}; ${remaining.length} still waiting to upload${firstErr ? ` (${firstErr})` : ''}`,
-              true
-            );
-          } else if (syncedCount > 0) {
-            showSimpleToast(`Uploaded ${syncedCount} Queued Receipt / Coding Item(s)`, false);
+          const failedSet = new Set(syncResult?.failedIds || []);
+          const batchFailedOverall = !syncResult || (syncResult.ok === false && !syncResult.deleteFailed);
+          const remaining = [...deferredTransientItems];
+          if (syncResult?.deleteFailed && deleteQueueItems.length > 0) {
+            deleteQueueItems.forEach(dq => {
+              dq.last_error = syncResult?.firstError || 'Delete sync failed — will retry online.';
+              dq.last_attempt_at = new Date().toISOString();
+              remaining.push(dq);
+            });
           }
+          const unsyncedStandaloneIdsToRemove = new Set();
+
+          for (const { item, targetLine, targetId, dropIfMissing, wasInsertedLocally } of itemResults) {
+            if (dropIfMissing) continue;
+            const itemFailed = !targetId || failedSet.has(targetId) || (batchFailedOverall && failedSet.size === 0);
+            if (itemFailed) {
+              const errMsg = (targetId && syncResult?.errors?.[targetId]) || syncResult?.firstError || 'Cloud sync failed — tap Retry when connected.';
+              item.last_error = errMsg;
+              item.last_attempt_at = new Date().toISOString();
+              item.permanent_error = /permission denied|unauthorized device|invalid or expired session/i.test(errMsg);
+              if (item.kind === 'coding_patch') {
+                remaining.push(item);
+                continue;
+              }
+              if (targetLine && targetLine.receipt_image && !/^data:/i.test(targetLine.receipt_image)) {
+                item.receipt_image = targetLine.receipt_image;
+              }
+              if (targetLine && targetLine.id) {
+                if (targetLine.is_statement_row === true) {
+                  if (!item.target_statement_id) item.target_statement_id = targetLine.id;
+                } else {
+                  delete item.target_statement_id;
+                  item.local_receipt_id = targetLine.id;
+                  if (wasInsertedLocally) unsyncedStandaloneIdsToRemove.add(targetLine.id);
+                }
+              }
+              remaining.push(item);
+            }
+          }
+
+          if (unsyncedStandaloneIdsToRemove.size > 0) {
+            state.statementLines = state.statementLines.filter(s => !unsyncedStandaloneIdsToRemove.has(s.id));
+          }
+
+          const pendingSet = new Set(pending);
+          const processedIds = new Set(pending.map(p => p?.id).filter(Boolean));
+          const skippedSet = new Set(skippedPermanent);
+          const otherSet = new Set(otherUsersItems);
+          const newlyAddedDuringSync = state.offlineQueue.filter(
+            q => !pendingSet.has(q) && !skippedSet.has(q) && !otherSet.has(q) && !(q && q.id && processedIds.has(q.id))
+          );
+          state.offlineQueue = [...newlyAddedDuringSync, ...remaining, ...skippedPermanent, ...otherUsersItems];
+
+          if (typeof persistStateToIndexedDb === 'function') {
+            await persistStateToIndexedDb();
+          } else {
+            try {
+              const db = await openDatabase();
+              db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'main');
+            } catch (e) {}
+          }
+
+          const syncedCount = pending.length - remaining.length;
+          if (showToast) {
+            if (remaining.length > 0) {
+              const firstErr = remaining.find(r => r.last_error)?.last_error || '';
+              showSimpleToast(
+                `Synced ${syncedCount}; ${remaining.length} still waiting to upload${firstErr ? ` (${firstErr})` : ''}`,
+                true
+              );
+            } else if (syncedCount > 0) {
+              showSimpleToast(`Uploaded ${syncedCount} Queued Receipt / Coding Item(s)`, false);
+            }
+          }
+        } finally {
+          bulkOperationInFlight = prevBulkInFlight;
+          receiptsFlushInFlight = false;
+          if (typeof renderAll === 'function') renderAll();
         }
-      } finally {
-        bulkOperationInFlight = prevBulkInFlight;
-        receiptsFlushInFlight = false;
-        if (typeof renderAll === 'function') renderAll();
-      }
+      });
     };
     window.isReceiptsOfflineFlushActive = () => Boolean(receiptsFlushInFlight);
 
@@ -815,6 +1057,12 @@
         });
       } catch (e) {}
     }
+    window.broadcastReceiptsChange = broadcastReceiptsChange;
+
+    window.bumpActiveReceiptWriteCount = function bumpActiveReceiptWriteCount(delta = 0) {
+      activeReceiptWriteCount = Math.max(0, activeReceiptWriteCount + (Number(delta) || 0));
+      lastLocalReceiptWriteAt = Date.now();
+    };
 
     function scheduleReceiptsLivePull(delayMs = 500) {
       if (isReceiptUploadOrInspectionActive()) return;
@@ -870,16 +1118,7 @@
 
         scrubBogusStatementCardNumbers(nextLines, state.cards);
         if (Array.isArray(state.offlineQueue) && state.offlineQueue.length > 0) {
-          const byId = new Map(nextLines.map(r => [r.id, r]));
-          state.offlineQueue.forEach(q => {
-            if (!q || q.kind !== 'coding_patch' || !q.target_statement_id) return;
-            const target = byId.get(q.target_statement_id);
-            if (!target) return;
-            if (q.job_id !== undefined) target.job_id = q.job_id || null;
-            if (q.cost_code_id !== undefined) target.cost_code_id = q.cost_code_id || null;
-            if (q.equipment_number !== undefined) target.equipment_number = normalizeEquipmentNumber(q.equipment_number);
-            refreshItemStatus(target, knownSet);
-          });
+          applyQueuedCodingPatchesToLines(nextLines, state.cards, state.offlineQueue);
         }
         state.statementLines = nextLines;
 
@@ -998,7 +1237,6 @@
     async function saveAndBroadcastStatementLine(item) {
       lastLocalReceiptWriteAt = Date.now();
       await saveSingleStatementLine(item);
-      broadcastReceiptsChange();
     }
 
     async function runWorkerPool(items, concurrency, workerFn) {
@@ -1017,13 +1255,14 @@
       return results;
     }
 
-    async function persistBatchStatementLines(touchedItems = [], deletedIds = [], onStatus = null) {
+    async function persistBatchStatementLines(touchedItems = [], deletedIds = [], onStatus = null, opts = {}) {
       activeReceiptWriteCount++;
       lastLocalReceiptWriteAt = Date.now();
       const failedIds = new Set();
       const itemErrors = {};
       let firstError = '';
       let deleteFailed = false;
+      const failedDeleteIds = [];
       let succeededUpserts = 0;
 
       const recordItemError = (id, msg) => {
@@ -1095,14 +1334,14 @@
 
         if (!supabaseClient || !isOnline) {
           uniqueTouched.forEach(item => { if (item?.id) recordItemError(item.id, 'Device is offline.'); });
-          return { ok: false, failedIds: Array.from(failedIds), errors: itemErrors, firstError: firstError || 'Device is offline.' };
+          return { ok: false, failedIds: Array.from(failedIds), errors: itemErrors, firstError: firstError || 'Device is offline.', deleteFailed: cleanDeleted.length > 0 };
         }
 
         const sessionToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
         if (!sessionToken) {
           console.warn('Skipping statement_lines cloud sync: no active session token.');
           uniqueTouched.forEach(item => { if (item?.id) recordItemError(item.id, 'Session expired — please sign in again.'); });
-          return { ok: false, failedIds: Array.from(failedIds), errors: itemErrors, firstError: firstError || 'Session expired — please sign in again.' };
+          return { ok: false, failedIds: Array.from(failedIds), errors: itemErrors, firstError: firstError || 'Session expired — please sign in again.', deleteFailed: cleanDeleted.length > 0 };
         }
 
         // 3. Upsert touched statement_lines FIRST (skipping any row whose photo is still raw base64)
@@ -1167,14 +1406,31 @@
               });
               if (delErr || (delRes && delRes.ok === false)) {
                 deleteFailed = true;
+                failedDeleteIds.push(...slice);
                 const errMsg = delErr?.message || delRes?.error || 'Delete rejected.';
                 if (!firstError) firstError = errMsg;
                 console.warn('Batch statement_lines delete warning:', errMsg);
               }
             } catch (e) {
               deleteFailed = true;
+              failedDeleteIds.push(...slice);
               if (!firstError) firstError = e?.message || 'Delete network error.';
               console.warn('Batch statement_lines delete warning:', e);
+            }
+          }
+          if (failedDeleteIds.length > 0 && !opts.skipRequeueDeletes && currentRole === 'admin') {
+            if (!Array.isArray(state.offlineQueue)) state.offlineQueue = [];
+            state.offlineQueue.push({
+              id: `del_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              kind: 'delete_lines',
+              delete_ids: Array.from(new Set(failedDeleteIds)),
+              owner_employee_id: activeCrewEmployeeId || null,
+              owner_role: currentRole,
+              last_error: firstError || 'Delete sync failed — queued for retry.',
+              queued_at: new Date().toISOString()
+            });
+            if (typeof persistStateToIndexedDb === 'function') {
+              await persistStateToIndexedDb();
             }
           }
         } else if (cleanDeleted.length > 0 && failedIds.size > 0) {
@@ -1188,7 +1444,8 @@
           ok: failedIds.size === 0 && !deleteFailed,
           failedIds: Array.from(failedIds),
           errors: itemErrors,
-          firstError
+          firstError,
+          deleteFailed
         };
       } finally {
         activeReceiptWriteCount = Math.max(0, activeReceiptWriteCount - 1);
@@ -1291,10 +1548,71 @@
       }
     }
 
+    async function peekImagePixelDimensions(blob) {
+      try {
+        if (!blob || typeof blob.slice !== 'function') return null;
+        const head = new Uint8Array(await blob.slice(0, 65536).arrayBuffer());
+        // PNG IHDR: bytes 16..23 hold big-endian width & height
+        if (
+          head.length >= 24 &&
+          head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4E && head[3] === 0x47
+        ) {
+          const dv = new DataView(head.buffer, head.byteOffset, head.byteLength);
+          const w = dv.getUint32(16, false);
+          const h = dv.getUint32(20, false);
+          if (w > 0 && h > 0) return { width: w, height: h };
+        }
+        // JPEG SOF0..SOF15 markers (excluding DHT 0xC4, JPG 0xC8, DAC 0xCC)
+        if (head.length >= 4 && head[0] === 0xFF && head[1] === 0xD8) {
+          let offset = 2;
+          while (offset + 9 < head.length) {
+            if (head[offset] !== 0xFF) {
+              offset++;
+              continue;
+            }
+            let marker = head[offset + 1];
+            while (marker === 0xFF && offset + 2 < head.length) {
+              offset++;
+              marker = head[offset + 1];
+            }
+            if (marker === 0xD9 || marker === 0xDA) break;
+            if (marker === 0x00 || marker === 0x01 || (marker >= 0xD0 && marker <= 0xD8)) {
+              offset += 2;
+              continue;
+            }
+            if (offset + 4 >= head.length) break;
+            const segLen = (head[offset + 2] << 8) | head[offset + 3];
+            if (segLen < 2) break;
+            const isSof =
+              marker >= 0xC0 &&
+              marker <= 0xCF &&
+              marker !== 0xC4 &&
+              marker !== 0xC8 &&
+              marker !== 0xCC;
+            if (isSof && offset + 8 < head.length) {
+              const h = (head[offset + 5] << 8) | head[offset + 6];
+              const w = (head[offset + 7] << 8) | head[offset + 8];
+              if (w > 0 && h > 0) return { width: w, height: h };
+            }
+            offset += 2 + segLen;
+          }
+        }
+      } catch (_) {}
+      return null;
+    }
+
     async function decodeBlobToCanvas(blob, maxDim = 2400) {
       if (typeof createImageBitmap === 'function') {
         const lowMem = isLowMemMobileDevice();
-        const isLargePhoto = (blob?.size || 0) > (lowMem ? 900 * 1024 : 2 * 1024 * 1024);
+        const dims = await peekImagePixelDimensions(blob);
+        const pixelArea = dims ? (dims.width * dims.height) : 0;
+        const maxSide = dims ? Math.max(dims.width, dims.height) : 0;
+        const isHighMegapixel = dims
+          ? (pixelArea > (lowMem ? 3200000 : 6000000) || maxSide > maxDim)
+          : false;
+        const isLargePhoto =
+          isHighMegapixel ||
+          (blob?.size || 0) > (lowMem ? 900 * 1024 : 2 * 1024 * 1024);
         const attemptDecodeBitmap = async (opts) => {
           const bmp = opts ? await createImageBitmap(blob, opts) : await createImageBitmap(blob);
           try {
@@ -1311,8 +1629,11 @@
           if (isLargePhoto) {
             // Pass only resizeWidth (omit resizeHeight) so Android Chrome preserves
             // EXIF aspect ratio/orientation without stretching while slashing RAM usage.
+            const targetResizeW = dims && dims.height > dims.width
+              ? Math.max(1, Math.round((dims.width / dims.height) * Math.min(maxDim, lowMem ? 1600 : maxDim)))
+              : Math.min(maxDim, lowMem ? 1600 : maxDim);
             return await attemptDecodeBitmap({
-              resizeWidth: Math.min(maxDim, lowMem ? 1600 : maxDim),
+              resizeWidth: Math.min(maxDim, Math.max(400, targetResizeW)),
               resizeQuality: 'high'
             });
           }
@@ -1527,13 +1848,14 @@
           throw new Error('Device ran out of canvas memory encoding PDF for OCR.');
         }
 
-        const resultStitched = stitched;
-        stitched = null; // Ownership transferred to caller
+        // Release full-size stitched canvas immediately (saves 48–64 MB RAM; PDFs are never cropped by receipt splitter)
+        releaseCanvas(stitched);
+        stitched = null;
         return {
           ok: true,
           isMultiPagePdf: isMulti,
           pageCount: totalPages,
-          sourceCanvas: resultStitched,
+          sourceCanvas: null,
           displayDataUrl,
           ocrBase64: ocrDataUrl.split(',')[1],
           mimeType: 'image/jpeg'
@@ -1740,22 +2062,35 @@
       return d.length === 4 ? d : (d.length > 4 ? d.slice(-4) : null);
     }
 
-    async function callGeminiHydrogenWithRetry(payload, maxRetries = 3) {
+    async function callGeminiHydrogenWithRetry(payload, maxRetriesOrOpts = 3) {
+      const opts = typeof maxRetriesOrOpts === 'object' && maxRetriesOrOpts !== null
+        ? maxRetriesOrOpts
+        : { maxRetries: Number.isFinite(maxRetriesOrOpts) ? maxRetriesOrOpts : 3 };
+      const fg = Boolean(opts.foregroundInteractive);
+      const maxRetries = Number.isFinite(opts.maxRetries)
+        ? opts.maxRetries
+        : (fg ? 1 : 3);
       let lastRes = null;
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
-        const res = await callGeminiWithFallback(payload, { strictHydrogen: true });
+        const res = await callGeminiWithFallback(payload, {
+          strictHydrogen: true,
+          foregroundInteractive: fg,
+          timeoutMs: opts.timeoutMs
+        });
         if (res.ok) return res;
         lastRes = res;
+        // Never retry after a full HTTP timeout on an interactive foreground upload — hand off immediately to offline queue
+        if (fg && res.timedOut) break;
         const msg = String(res.errorReason || '');
         const isTransient = /429|quota|rate|exhausted|503|502|500|overloaded|timed out|timeout|network|failed to fetch|load failed|abort/i.test(msg);
         if (!isTransient || attempt === maxRetries) break;
-        const waitMs = Math.round((1100 * Math.pow(2, attempt)) + Math.random() * 450);
+        const waitMs = Math.round(((fg ? 650 : 1100) * Math.pow(2, attempt)) + Math.random() * 350);
         await new Promise(r => setTimeout(r, waitMs));
       }
-      return lastRes || { ok: false, errorReason: 'Gemini 4 Hydrogen request failed.' };
+      return lastRes || { ok: false, timedOut: false, errorReason: 'Gemini 4 Hydrogen request failed.' };
     }
 
-    async function extractReceiptOcrStrict(processedMedia) {
+    async function extractReceiptOcrStrict(processedMedia, opts = {}) {
       const multiPageNote = processedMedia.isMultiPagePdf
         ? 'NOTE: This image is a vertically stitched multi-page PDF invoice. Read the vendor from the header on Page 1 and the final GRAND TOTAL / AMOUNT PAID / CREDIT TOTAL from the last page.'
         : '';
@@ -1793,10 +2128,10 @@ CRITICAL RULES:
             responseMimeType: 'application/json',
             thinkingConfig: { thinkingBudget: 0 }
           }
-        });
+        }, opts);
 
         if (!apiResult.ok) {
-          return { vendor: null, amount: null, post_date: null, last_four: null, errorReason: apiResult.errorReason };
+          return { vendor: null, amount: null, post_date: null, last_four: null, timedOut: Boolean(apiResult.timedOut), errorReason: apiResult.errorReason };
         }
 
         const rawText = (apiResult.data?.candidates?.[0]?.content?.parts || []).filter(p => !p.thought && p.text).map(p => p.text).join('\n');
@@ -1940,7 +2275,7 @@ RULES:
       return finalOutputs;
     }
 
-    async function detectAndScanReceiptsFast(processedMedia) {
+    async function detectAndScanReceiptsFast(processedMedia, opts = {}) {
       const prompt = `Examine this image for physical paper receipts or invoices.
 If multiple separate receipts are laid out side-by-side or in a grid, return an entry for EACH separate receipt ordered left-to-right, top-to-bottom. If there is only 1 receipt, return 1 entry.
 For each receipt, provide its tight 2D bounding box [ymin, xmin, ymax, xmax] scaled 0 to 1000 AND read the visible text on that receipt:
@@ -1973,9 +2308,9 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             responseMimeType: 'application/json',
             thinkingConfig: { thinkingBudget: 0 }
           }
-        });
+        }, opts);
 
-        if (!res.ok) return { ok: false, receipts: null, errorReason: res.errorReason };
+        if (!res.ok) return { ok: false, timedOut: Boolean(res.timedOut), receipts: null, errorReason: res.errorReason };
         const rawText = (res.data?.candidates?.[0]?.content?.parts || []).filter(p => !p.thought && p.text).map(p => p.text).join('\n');
         const cleaned = rawText.replace(/```json|```/gi, '').trim();
         const parsed = JSON.parse(cleaned.match(/\{[\s\S]*\}/)?.[0] || cleaned);
@@ -1988,19 +2323,19 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       }
     }
 
-    async function splitAndScanReceipts(processedMedia) {
+    async function splitAndScanReceipts(processedMedia, opts = {}) {
       if (processedMedia.isMultiPagePdf) {
-        const pdfOcr = await extractReceiptOcrStrict(processedMedia);
+        const pdfOcr = await extractReceiptOcrStrict(processedMedia, opts);
         return [{ index: 1, totalSplit: 1, displayDataUrl: processedMedia.displayDataUrl, ocr: pdfOcr }];
       }
 
-      const detRes = await detectAndScanReceiptsFast(processedMedia);
+      const detRes = await detectAndScanReceiptsFast(processedMedia, opts);
       if (!detRes.ok) {
         return [{
           index: 1,
           totalSplit: 1,
           displayDataUrl: processedMedia.displayDataUrl,
-          ocr: { vendor: null, amount: null, post_date: null, last_four: null, errorReason: detRes.errorReason }
+          ocr: { vendor: null, amount: null, post_date: null, last_four: null, timedOut: Boolean(detRes.timedOut), errorReason: detRes.errorReason }
         }];
       }
 
@@ -2015,7 +2350,10 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         );
 
         if (validBoxes.length > 1) {
-          return Promise.all(validBoxes.map(async (item, idx) => {
+          const splitOutputs = new Array(validBoxes.length);
+          const cropJobs = validBoxes.map((item, idx) => ({ item, idx }));
+          const maxCropConcurrency = isLowMemMobileDevice() ? 1 : 2;
+          await runWorkerPool(cropJobs, maxCropConcurrency, async ({ item, idx }) => {
             let cropCan = null;
             let dispCan = null;
             let ocrCan = null;
@@ -2047,8 +2385,8 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             };
 
             if (!initialOcr.vendor || initialOcr.amount === null || !initialOcr.post_date) {
-              const refined = await extractReceiptOcrStrict({ displayDataUrl, ocrBase64, mimeType: 'image/jpeg' });
-              return {
+              const refined = await extractReceiptOcrStrict({ displayDataUrl, ocrBase64, mimeType: 'image/jpeg' }, opts);
+              splitOutputs[idx] = {
                 index: idx + 1,
                 totalSplit: validBoxes.length,
                 displayDataUrl,
@@ -2060,10 +2398,12 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
                   errorReason: refined.errorReason
                 }
               };
+              return;
             }
 
-            return { index: idx + 1, totalSplit: validBoxes.length, displayDataUrl, ocr: initialOcr };
-          }));
+            splitOutputs[idx] = { index: idx + 1, totalSplit: validBoxes.length, displayDataUrl, ocr: initialOcr };
+          });
+          return splitOutputs.filter(Boolean);
         }
       }
 
@@ -2578,6 +2918,10 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
     }
 
     async function reconcileOpenReceiptsNow() {
+      if (!isOnline || !supabaseClient) {
+        showSimpleToast('Internet connection required to re-match open receipts.', true);
+        return;
+      }
       const btn = document.getElementById('btnRematchOpenReceipts');
       if (btn) {
         btn.disabled = true;
@@ -2585,12 +2929,25 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       }
       bulkOperationInFlight = true;
 
+      const snapshotLines = state.statementLines.map(x => ({
+        ...x,
+        manual_entry_fields: Array.isArray(x.manual_entry_fields) ? [...x.manual_entry_fields] : [],
+        rejected_receipt_history: Array.isArray(x.rejected_receipt_history) ? [...x.rejected_receipt_history] : []
+      }));
+
       try {
         const scrubbed = scrubBogusStatementCardNumbers(state.statementLines, state.cards);
         const { matchedCount, matchedItems, removedIds } = reconcileAllExistingItems();
 
         renderAll();
-        await persistBatchStatementLines([...scrubbed, ...matchedItems], removedIds);
+        const syncRes = await persistBatchStatementLines([...scrubbed, ...matchedItems], removedIds);
+        if (!syncRes || !syncRes.ok) {
+          state.statementLines = snapshotLines;
+          await persistStateToIndexedDb();
+          renderAll();
+          showSimpleToast('Cloud sync failed — Re-Match reverted safely. Try again when signal stabilizes.', true);
+          return;
+        }
 
         if (matchedCount > 0 || scrubbed.length > 0) {
           const parts = [];
@@ -3102,6 +3459,11 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
       const inputEl = event.target;
       const files = Array.from(inputEl?.files || []);
       if (!files.length) return;
+      if (!isOnline || !supabaseClient) {
+        try { inputEl.value = ''; } catch (e) {}
+        showSimpleToast('Internet connection required to import bank statement CSVs.', true);
+        return;
+      }
 
       const assignedStatementMonth = getSelectedStatementUploadMonth();
       if (!assignedStatementMonth) {
@@ -3110,6 +3472,11 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         return;
       }
 
+      const snapshotLines = state.statementLines.map(x => ({
+        ...x,
+        manual_entry_fields: Array.isArray(x.manual_entry_fields) ? [...x.manual_entry_fields] : [],
+        rejected_receipt_history: Array.isArray(x.rejected_receipt_history) ? [...x.rejected_receipt_history] : []
+      }));
       bulkOperationInFlight = true;
       let added = 0;
       let skippedDuplicates = 0;
@@ -3421,7 +3788,14 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
 
         const scrubbed = scrubBogusStatementCardNumbers(state.statementLines, state.cards);
         const { matchedItems, removedIds } = reconcileAllExistingItems();
-        await persistBatchStatementLines([...newlyAdded, ...backfilledLines, ...scrubbed, ...matchedItems], removedIds);
+        const syncRes = await persistBatchStatementLines([...newlyAdded, ...backfilledLines, ...scrubbed, ...matchedItems], removedIds);
+        if (!syncRes || !syncRes.ok) {
+          state.statementLines = snapshotLines;
+          await persistStateToIndexedDb();
+          renderAll();
+          showSimpleToast(`Cloud sync failed (${syncRes?.firstError || 'network error'}) — statement import reverted safely. Retry when online.`, true);
+          return;
+        }
         openAdminPage('reconcile');
 
         const monthLabel = formatStatementMonthLabel(assignedStatementMonth);
@@ -3432,6 +3806,8 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         if (skippedPayments > 0) summaryParts.push(`Skipped ${skippedPayments} Payment${skippedPayments === 1 ? '' : 's'}`);
         showSimpleToast(summaryParts.join(' • '), added === 0 && backfilledCards === 0);
       } catch (err) {
+        state.statementLines = snapshotLines;
+        await persistStateToIndexedDb().catch(() => {});
         console.warn('[Receipts] Statement CSV import error:', err);
         showSimpleToast(`Statement import failed: ${err?.message || 'Invalid CSV file'}`, true);
       } finally {
@@ -3525,6 +3901,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
         });
 
         const touched = [];
+        const batchOriginals = new Map();
         collectedParts.forEach((item, idx) => {
           if (item.ocr.amount !== null && item.ocr.post_date && item.ocr.last_four) {
             const dup = findPotentialDuplicateReceipt(item.ocr);
@@ -3539,7 +3916,7 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
                 ? window.findPreferredCardByLast4(item.ocr.last_four)
                 : state.cards.find(c => c.last_four === item.ocr.last_four))
             : null;
-          const integrated = integrateUploadedReceipt({
+          const payload = {
             id: `batch-${Date.now()}-${idx}`,
             post_date: item.ocr.post_date,
             card_id: card ? card.id : null,
@@ -3549,26 +3926,81 @@ Rules: Never use store numbers, zip codes, or invoice numbers as last_four. Read
             job_id: null,
             cost_code_id: null,
             equipment_number: null,
-            receipt_image: item.displayDataUrl
-          });
-          if (integrated) touched.push(integrated);
+            receipt_image: item.displayDataUrl,
+            uploaded_by_employee_id: activeCrewEmployeeId || null
+          };
+          const integrated = integrateUploadedReceipt(payload);
+          if (integrated) {
+            touched.push(integrated);
+            batchOriginals.set(integrated.id, { integrated, payload, ocr: item.ocr });
+          }
         });
 
-        await persistBatchStatementLines(touched, [], msg => {
+        const syncRes = await persistBatchStatementLines(touched, [], msg => {
           if (statusEl) statusEl.textContent = msg;
         });
 
-        const addedCount = collectedParts.length - duplicatesSkipped;
+        const failedSet = new Set(Array.isArray(syncRes?.failedIds) ? syncRes.failedIds : []);
+        let queuedForRetry = 0;
+        if (failedSet.size > 0) {
+          if (!Array.isArray(state.offlineQueue)) state.offlineQueue = [];
+          for (const failId of failedSet) {
+            const rec = batchOriginals.get(failId);
+            if (!rec) continue;
+            const item = rec.integrated;
+            if (item && !item.is_statement_row) {
+              state.statementLines = state.statementLines.filter(s => s.id !== failId);
+            }
+            const errMsg = syncRes?.errors?.[failId] || syncRes?.firstError || 'Queued for retry after weak signal.';
+            state.offlineQueue.push({
+              id: `OFF_BATCH_${Date.now()}_${queuedForRetry}_${Math.random().toString(36).slice(2, 6)}`,
+              post_date: rec.payload.post_date || null,
+              card_id: rec.payload.card_id || null,
+              last_four: rec.payload.last_four || null,
+              vendor: rec.payload.vendor || null,
+              amount: rec.payload.amount ?? null,
+              job_id: rec.payload.job_id || null,
+              cost_code_id: rec.payload.cost_code_id || null,
+              equipment_number: rec.payload.equipment_number || null,
+              receipt_image: rec.payload.receipt_image,
+              uploaded_by_employee_id: activeCrewEmployeeId || null,
+              owner_employee_id: activeCrewEmployeeId || null,
+              owner_role: currentRole || 'admin',
+              ocr_done: Boolean(rec.ocr && !rec.ocr.errorReason),
+              ocr_raw_snapshot: rec.ocr ? {
+                vendor: rec.ocr.vendor || null,
+                amount: rec.ocr.amount ?? null,
+                post_date: rec.ocr.post_date || null,
+                last_four: rec.ocr.last_four || null,
+                cardAutoFilled: false,
+                errorReason: rec.ocr.errorReason || null
+              } : null,
+              last_error: /timed out|timeout|network|offline|failed to fetch|load failed/i.test(errMsg) ? null : errMsg,
+              queued_at: new Date().toISOString()
+            });
+            queuedForRetry++;
+          }
+          await persistStateToIndexedDb();
+        }
+
+        const totalAdded = collectedParts.length - duplicatesSkipped;
+        const syncedCount = Math.max(0, totalAdded - queuedForRetry);
         const notes = [];
+        if (queuedForRetry > 0) notes.push(`${queuedForRetry} queued offline for auto-retry`);
         if (duplicatesSkipped > 0) notes.push(`${duplicatesSkipped} duplicate(s) skipped`);
         if (filesFailed > 0) notes.push(`${filesFailed} unreadable skipped`);
         const suffix = notes.length > 0 ? ` (${notes.join(', ')})` : '';
 
         if (statusEl) {
-          statusEl.textContent = `Completed: Scanned ${filesProcessed} file(s) into ${addedCount} receipt(s).${suffix}`;
+          statusEl.textContent = `Completed: Synced ${syncedCount} of ${totalAdded} receipt(s) from ${filesProcessed} file(s).${suffix}`;
         }
         openAdminPage('reconcile');
-        showSimpleToast(`Scanned ${addedCount} Receipt(s)${suffix}`, filesFailed > 0);
+        showSimpleToast(
+          queuedForRetry > 0
+            ? `Synced ${syncedCount}, Queued ${queuedForRetry} Offline${duplicatesSkipped ? ` • ${duplicatesSkipped} dup` : ''}`
+            : `Scanned ${syncedCount} Receipt(s)${suffix}`,
+          filesFailed > 0 || queuedForRetry > 0
+        );
       } catch (err) {
         console.warn('[Receipts] Batch import error:', err);
         if (statusEl) statusEl.textContent = `Batch import failed: ${err?.message || 'Unexpected error'}`;

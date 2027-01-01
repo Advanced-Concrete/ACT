@@ -344,34 +344,55 @@
       } catch {}
       return cap;
     },
-    async _evictLruToFit(incomingBytes, keepDocId) {
+    _markEvictedInState(docId) {
+      if (!docId) return;
+      try {
+        if (bpState?.offlineSets) bpState.offlineSets.delete(docId);
+        const pf = bpState?.projectFiles?.get?.(docId);
+        if (pf) pf.isOffline = false;
+      } catch {}
+    },
+    async _evictLruToFit(incomingBytes, keepDocId, protectedDocIds = null) {
       const budget = await this._getByteBudget();
       const docs = await this.getAllDocuments();
-      const others = docs
-        .filter((d) => d && d.docId && d.docId !== keepDocId)
+      const protectSet = new Set();
+      if (keepDocId) protectSet.add(keepDocId);
+      if (bpState?.activeDoc?.docId) protectSet.add(bpState.activeDoc.docId);
+      if (protectedDocIds) {
+        for (const id of protectedDocIds) {
+          if (id) protectSet.add(id);
+        }
+      }
+      const totalAll = docs.reduce((sum, d) => sum + (d?.docId === keepDocId ? 0 : (Number(d?.sizeBytes) || 0)), 0);
+      const candidates = docs
+        .filter((d) => d && d.docId && !protectSet.has(d.docId))
         .sort((a, b) => {
           const ta = Date.parse(a.lastAccessedAt || a.savedAt || 0) || 0;
           const tb = Date.parse(b.lastAccessedAt || b.savedAt || 0) || 0;
           return ta - tb;
         });
-      let total = others.reduce((sum, d) => sum + (Number(d.sizeBytes) || 0), 0);
+      let total = totalAll;
       const evicted = [];
-      for (const victim of others) {
+      for (const victim of candidates) {
         if (total + incomingBytes <= budget) break;
         await this.removeDocument(victim.docId);
+        this._markEvictedInState(victim.docId);
         total = Math.max(0, total - (Number(victim.sizeBytes) || 0));
         evicted.push(victim.docId);
       }
-      return evicted;
+      return { evicted, fitsBudget: total + incomingBytes <= budget, budget, usedAfter: total };
     },
-    async saveDocument(meta, arrayBuffer) {
+    async saveDocument(meta, arrayBuffer, { protectedDocIds = null, skipIfOverBudget = false } = {}) {
       const incomingBytes = (arrayBuffer && arrayBuffer.byteLength) || Number(meta?.sizeBytes) || 0;
       const stampedMeta = {
         ...meta,
         sizeBytes: incomingBytes || Number(meta?.sizeBytes) || 0,
         lastAccessedAt: new Date().toISOString()
       };
-      await this._evictLruToFit(incomingBytes, stampedMeta.docId);
+      const evictInfo = await this._evictLruToFit(incomingBytes, stampedMeta.docId, protectedDocIds);
+      if (skipIfOverBudget && !evictInfo.fitsBudget) {
+        return { saved: false, skippedBudget: true, evicted: evictInfo.evicted, budget: evictInfo.budget };
+      }
 
       const writeOnce = async () => {
         const db = await this.open();
@@ -392,17 +413,27 @@
           err &&
           (err.name === 'QuotaExceededError' || /quota|storage full|space/i.test(String(err.message || '')));
         if (!isQuota) throw err;
-        // Evict oldest cached blueprint(s) on QuotaExceededError and retry once
+        // Evict oldest unprotected cached blueprint(s) on QuotaExceededError and retry once
+        const protectSet = new Set([stampedMeta.docId]);
+        if (bpState?.activeDoc?.docId) protectSet.add(bpState.activeDoc.docId);
+        if (protectedDocIds) {
+          for (const id of protectedDocIds) {
+            if (id) protectSet.add(id);
+          }
+        }
         const docs = await this.getAllDocuments();
         const victims = docs
-          .filter((d) => d && d.docId && d.docId !== stampedMeta.docId)
+          .filter((d) => d && d.docId && !protectSet.has(d.docId))
           .sort((a, b) => (Date.parse(a.lastAccessedAt || a.savedAt || 0) || 0) - (Date.parse(b.lastAccessedAt || b.savedAt || 0) || 0));
         if (victims.length === 0) throw err;
         for (const v of victims.slice(0, Math.max(1, Math.ceil(victims.length / 2)))) {
           await this.removeDocument(v.docId);
+          this._markEvictedInState(v.docId);
+          evictInfo.evicted.push(v.docId);
         }
         await writeOnce();
       }
+      return { saved: true, evicted: evictInfo.evicted, fitsBudget: evictInfo.fitsBudget, budget: evictInfo.budget };
     },
     async removeDocument(docId) {
       try {
@@ -1081,9 +1112,82 @@
       return (data || []).map((r) => this.fromDbRow(r));
     },
 
+    _QUEUE_KEY: 'bp_callout_queue_v1',
+    _flushInFlight: false,
+    _readQueue() {
+      try {
+        const raw = localStorage.getItem(this._QUEUE_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    },
+    _writeQueue(list) {
+      try {
+        if (!Array.isArray(list) || list.length === 0) localStorage.removeItem(this._QUEUE_KEY);
+        else localStorage.setItem(this._QUEUE_KEY, JSON.stringify(list.slice(-150)));
+      } catch {}
+    },
+    _enqueueOp(op) {
+      const q = this._readQueue().filter((x) => !(x && x.id === op.id));
+      q.push({ ...op, queuedAt: Date.now() });
+      this._writeQueue(q);
+    },
+    async flushPendingQueue() {
+      if (this._flushInFlight) return 0;
+      const sb = getSupabase();
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      if (!sb || !isAppOnline() || !token) return 0;
+      const queue = this._readQueue();
+      if (!queue.length) return 0;
+      this._flushInFlight = true;
+      let synced = 0;
+      const remaining = [];
+      try {
+        for (let i = 0; i < queue.length; i++) {
+          const op = queue[i];
+          if (!op || !op.id) continue;
+          try {
+            if (op.type === 'upsert' && op.row) {
+              const { data, error } = await sb.rpc('act_upsert_blueprint_callout_links', {
+                p_session_token: token,
+                p_rows: [op.row]
+              });
+              if (error || (data && data.ok === false)) {
+                const code = String(error?.code || data?.code || '');
+                if (!/^(22|23|42)/.test(code)) remaining.push(op);
+              } else {
+                synced += 1;
+              }
+            } else if (op.type === 'delete') {
+              const { data, error } = await sb.rpc('act_delete_blueprint_callout_link', {
+                p_session_token: token,
+                p_id: op.id
+              });
+              if (error || (data && data.ok === false)) {
+                const code = String(error?.code || data?.code || '');
+                if (!/^(22|23|42)/.test(code)) remaining.push(op);
+              } else {
+                synced += 1;
+              }
+            }
+          } catch {
+            remaining.push(...queue.slice(i));
+            break;
+          }
+        }
+        this._writeQueue(remaining);
+      } finally {
+        this._flushInFlight = false;
+      }
+      return synced;
+    },
+
     async fetchLinksForDoc(sourceDocId) {
       const sb = getSupabase();
       if (!sb || !isAppOnline()) return null;
+      await this.flushPendingQueue().catch(() => {});
       const { data, error } = typeof window.fetchAllSupabaseRows === 'function'
         ? await window.fetchAllSupabaseRows(LINKS_TABLE, {
             filter: (q) => q.eq('source_doc_id', sourceDocId),
@@ -1091,20 +1195,44 @@
           })
         : await sb.from(LINKS_TABLE).select('*').eq('source_doc_id', sourceDocId);
       if (error) throw error;
-      return (data || []).map((r) => this.fromDbRow(r));
+      const pending = this._readQueue();
+      const map = new Map((data || []).map((r) => {
+        const mapped = this.fromDbRow(r);
+        return [mapped.id, mapped];
+      }));
+      pending.forEach((op) => {
+        if (op.type === 'delete') map.delete(op.id);
+        else if (op.type === 'upsert' && op.row && op.row.source_doc_id === sourceDocId) {
+          map.set(op.id, this.fromDbRow(op.row));
+        }
+      });
+      return Array.from(map.values());
     },
 
     async upsertLink(link) {
       const sb = getSupabase();
-      if (!sb || !isAppOnline()) return false;
+      const row = this.toDbRow(link);
       const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
-      const { data, error } = await sb.rpc('act_upsert_blueprint_callout_links', {
-        p_session_token: token,
-        p_rows: [this.toDbRow(link)]
-      });
-      if (error) throw error;
-      if (data && data.ok === false) throw new Error(data.error || 'Failed to save callout link');
-      return true;
+      if (!sb || !isAppOnline() || !token) {
+        this._enqueueOp({ type: 'upsert', id: row.id, row });
+        return false;
+      }
+      try {
+        const { data, error } = await sb.rpc('act_upsert_blueprint_callout_links', {
+          p_session_token: token,
+          p_rows: [row]
+        });
+        if (error) throw error;
+        if (data && data.ok === false) throw new Error(data.error || 'Failed to save callout link');
+        this._writeQueue(this._readQueue().filter((x) => x.id !== row.id));
+        return true;
+      } catch (err) {
+        const isPermDenied = /permission|denied|unauthorized|admin|supervisor/i.test(String(err?.message || ''));
+        if (!isPermDenied) {
+          this._enqueueOp({ type: 'upsert', id: row.id, row });
+        }
+        throw err;
+      }
     },
 
     async upsertManyLinks(links) {
@@ -1126,15 +1254,27 @@
 
     async deleteLink(linkId) {
       const sb = getSupabase();
-      if (!sb || !isAppOnline()) return false;
       const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
-      const { data, error } = await sb.rpc('act_delete_blueprint_callout_link', {
-        p_session_token: token,
-        p_id: linkId
-      });
-      if (error) throw error;
-      if (data && data.ok === false) throw new Error(data.error || 'Failed to delete callout link');
-      return true;
+      if (!sb || !isAppOnline() || !token) {
+        this._enqueueOp({ type: 'delete', id: String(linkId) });
+        return false;
+      }
+      try {
+        const { data, error } = await sb.rpc('act_delete_blueprint_callout_link', {
+          p_session_token: token,
+          p_id: linkId
+        });
+        if (error) throw error;
+        if (data && data.ok === false) throw new Error(data.error || 'Failed to delete callout link');
+        this._writeQueue(this._readQueue().filter((x) => x.id !== String(linkId)));
+        return true;
+      } catch (err) {
+        const isPermDenied = /permission|denied|unauthorized|admin|supervisor/i.test(String(err?.message || ''));
+        if (!isPermDenied) {
+          this._enqueueOp({ type: 'delete', id: String(linkId) });
+        }
+        throw err;
+      }
     },
 
     async deleteAutoScannedForPage(sourceDocId, sourcePage) {
@@ -1281,8 +1421,8 @@
     return synthesized;
   }
 
-  async function saveDocAndOverlaysOffline(docMeta, includeLinkedTargets = true, { silent = false, retainInRam = true } = {}) {
-    if (!docMeta) return;
+  async function saveDocAndOverlaysOffline(docMeta, includeLinkedTargets = true, { silent = false, retainInRam = true, protectedDocIds = null, skipIfOverBudget = false } = {}) {
+    if (!docMeta) return { saved: false };
     requestPersistentDeviceStorage();
 
     let buf = null;
@@ -1309,7 +1449,11 @@
     docMeta.savedAt = new Date().toISOString();
     if (!docMeta.size && buf.byteLength) docMeta.size = buf.byteLength;
 
-    await ProDrawOfflineDB.saveDocument(docMeta, buf);
+    const saveRes = await ProDrawOfflineDB.saveDocument(docMeta, buf, { protectedDocIds, skipIfOverBudget });
+    if (saveRes && saveRes.saved === false) {
+      docMeta.isOffline = false;
+      return saveRes;
+    }
     await ProDrawOfflineDB.saveOverlays(docMeta.docId, docLinks);
     bpState.offlineSets.set(docMeta.docId, docMeta);
     bpState.projectFiles.set(docMeta.docId, docMeta);
@@ -1326,7 +1470,7 @@
         try {
           const targetMeta = ensureDocMetaRegistered(targetId, linkRef);
           if (targetMeta) {
-            await saveDocAndOverlaysOffline(targetMeta, false, { silent: true, retainInRam: false });
+            await saveDocAndOverlaysOffline(targetMeta, false, { silent: true, retainInRam: false, protectedDocIds });
             linkedSaved += 1;
           }
         } catch {}
@@ -1339,6 +1483,7 @@
         : ` & ${docLinks.length} overlay(s) saved offline`;
       notify(`"${docMeta.name}"${suffix}`, 'success');
     }
+    return saveRes || { saved: true };
   }
 
   async function removeDocAndOverlaysOffline(docId, { silent = false } = {}) {
@@ -1557,7 +1702,9 @@
     const toDownload = allPdfs.filter((m) => !bpState.offlineSets.has(m.docId));
     const alreadyOfflineCount = allPdfs.length - toDownload.length;
     const downloadBytes = toDownload.reduce((s, m) => s + (Number(m.size) || 0), 0);
-    const largeWarning = downloadBytes > 150 * 1024 * 1024;
+    const deviceBudget = await ProDrawOfflineDB._getByteBudget();
+    const exceedsBudget = downloadBytes > deviceBudget;
+    const largeWarning = !exceedsBudget && downloadBytes > 150 * 1024 * 1024;
 
     if (allPdfs.length === 0) {
       token.done = true;
@@ -1593,11 +1740,15 @@
             alreadyOfflineCount > 0 ? ` • <strong>${alreadyOfflineCount}</strong> already saved on this device` : ''
           }.
         </div>
-        <div>Saved strictly to this device with folder structure &amp; callout links preserved for offline browsing.</div>
+        <div>Saved strictly to this device (cache budget: <strong>${escapeHtml(formatBytes(deviceBudget))}</strong>) with folder structure &amp; callout links preserved for offline browsing.</div>
       </div>
 
       ${
-        largeWarning
+        exceedsBudget
+          ? `<div class="p-2.5 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-[11px] font-semibold">
+              Folder size (${escapeHtml(formatBytes(downloadBytes))}) exceeds this device's offline blueprint cache budget (${escapeHtml(formatBytes(deviceBudget))}). Download will save as many sheets as fit without evicting earlier sheets in this folder — consider downloading individual subfolders instead.
+            </div>`
+          : largeWarning
           ? `<div class="p-2.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-[11px] font-semibold">
               Large download (${escapeHtml(formatBytes(downloadBytes))}) — Wi-Fi recommended.
             </div>`
@@ -1655,7 +1806,9 @@
       let completed = 0;
       let downloadedBytes = 0;
       let failedCount = 0;
+      let budgetStopped = false;
       let activeName = toDownload[0]?.name || '';
+      const batchProtectedIds = new Set(allPdfs.map((m) => m.docId).filter(Boolean));
 
       const renderProgress = () => {
         const pct = toDownload.length > 0 ? Math.round((completed / toDownload.length) * 100) : 100;
@@ -1690,15 +1843,27 @@
       let cursor = 0;
       const workerCount = Math.min(2, toDownload.length);
       const workers = Array.from({ length: workerCount }, async () => {
-        while (cursor < toDownload.length && !token.cancelled) {
+        while (cursor < toDownload.length && !token.cancelled && !budgetStopped) {
           const meta = toDownload[cursor++];
           activeName = meta.name;
           renderProgress();
           try {
-            await saveDocAndOverlaysOffline(meta, false, { silent: true, retainInRam: false });
+            const res = await saveDocAndOverlaysOffline(meta, false, {
+              silent: true,
+              retainInRam: false,
+              protectedDocIds: batchProtectedIds,
+              skipIfOverBudget: true
+            });
+            if (res && res.skippedBudget) {
+              budgetStopped = true;
+              failedCount += 1;
+              break;
+            }
             downloadedBytes += Number(meta.size) || 0;
           } catch (err) {
             failedCount += 1;
+            const isQuota = err && (err.name === 'QuotaExceededError' || /quota|storage full|space/i.test(String(err.message || '')));
+            if (isQuota) budgetStopped = true;
             console.warn(`Failed offline download for ${meta.name}:`, err);
           }
           completed += 1;
@@ -1715,7 +1880,9 @@
       updateViewerHeaderBar();
 
       const savedOk = completed - failedCount;
-      if (token.cancelled) {
+      if (budgetStopped) {
+        notify(`Offline blueprint cache limit (${formatBytes(deviceBudget)}) reached — saved ${savedOk} PDF(s) without overwriting earlier sheets.`, 'warning');
+      } else if (token.cancelled) {
         notify(`Download cancelled — ${savedOk} PDF(s) saved offline.`, 'info');
       } else if (failedCount > 0) {
         notify(`Saved ${savedOk} PDF(s) offline (${failedCount} failed — tap folder again to retry).`, 'warning');
@@ -2470,53 +2637,56 @@ STRICT RULES:
       const siblingIndex = buildSiblingSheetIndex(docMeta, siblingDocs);
       const proxy = await getOrLoadPdfProxy(docMeta.docId);
       const page = await proxy.getPage(pageNum);
-      if (isStaleNavigation()) return;
-      const scanMode = getBlueprintScanMode();
-
       let vectorDetections = [];
       let ocrDetections = [];
       let ocrModelUsed = '';
       let scanMethod = 'vector_text';
       let failedTiles = [];
+      try {
+        if (isStaleNavigation()) return;
+        const scanMode = getBlueprintScanMode();
 
-      if (scanMode !== 'vision_only') {
-        setBusy('Scanning PDF vector text for callouts...');
-        const vectorResult = await scanPageVectorText(page, siblingIndex);
-        vectorDetections = vectorResult.detections || [];
-      }
+        if (scanMode !== 'vision_only') {
+          setBusy('Scanning PDF vector text for callouts...');
+          const vectorResult = await scanPageVectorText(page, siblingIndex);
+          vectorDetections = vectorResult.detections || [];
+        }
 
-      if (isStaleNavigation()) return;
+        if (isStaleNavigation()) return;
 
-      const shouldRunVision =
-        scanMode === 'combined' ||
-        scanMode === 'vision_only' ||
-        isManualRescan ||
-        vectorDetections.length === 0;
+        const shouldRunVision =
+          scanMode === 'combined' ||
+          scanMode === 'vision_only' ||
+          isManualRescan ||
+          vectorDetections.length === 0;
 
-      if (shouldRunVision) {
-        setBusy('Running Gemini Vision callout scan (tile 0/4)...');
-        const ocrResult = await scanPageGeminiVisionTiled(
-          page,
-          siblingIndex,
-          (done, total, activeModel, note) => {
-            const tag = activeModel ? ` [${activeModel}]` : '';
-            const noteSuffix = note ? ` — ${note}` : '';
-            setBusy(`Gemini Vision callout scan${tag} (tile ${done}/${total}${noteSuffix})...`);
-          },
-          isStaleNavigation
-        );
-        if (ocrResult.aborted) return;
-        failedTiles = Array.isArray(ocrResult.failedTiles) ? ocrResult.failedTiles : [];
-        if (ocrResult.ok) {
-          ocrDetections = ocrResult.detections || [];
-          ocrModelUsed = ocrResult.modelUsed || 'gemini-vision';
-          scanMethod = vectorDetections.length > 0 ? `vector+${ocrModelUsed}` : ocrModelUsed;
-        } else {
-          scanMethod = vectorDetections.length > 0 ? 'vector_only_ocr_error' : 'failed_ocr';
-          if (isManualRescan) {
-            notify(ocrResult.reason || 'Gemini Vision scan unavailable.', 'warning');
+        if (shouldRunVision) {
+          setBusy('Running Gemini Vision callout scan (tile 0/4)...');
+          const ocrResult = await scanPageGeminiVisionTiled(
+            page,
+            siblingIndex,
+            (done, total, activeModel, note) => {
+              const tag = activeModel ? ` [${activeModel}]` : '';
+              const noteSuffix = note ? ` — ${note}` : '';
+              setBusy(`Gemini Vision callout scan${tag} (tile ${done}/${total}${noteSuffix})...`);
+            },
+            isStaleNavigation
+          );
+          if (ocrResult.aborted) return;
+          failedTiles = Array.isArray(ocrResult.failedTiles) ? ocrResult.failedTiles : [];
+          if (ocrResult.ok) {
+            ocrDetections = ocrResult.detections || [];
+            ocrModelUsed = ocrResult.modelUsed || 'gemini-vision';
+            scanMethod = vectorDetections.length > 0 ? `vector+${ocrModelUsed}` : ocrModelUsed;
+          } else {
+            scanMethod = vectorDetections.length > 0 ? 'vector_only_ocr_error' : 'failed_ocr';
+            if (isManualRescan) {
+              notify(ocrResult.reason || 'Gemini Vision scan unavailable.', 'warning');
+            }
           }
         }
+      } finally {
+        try { page?.cleanup?.(); } catch {}
       }
 
       const combinedDetections = [...vectorDetections, ...ocrDetections];
@@ -2540,25 +2710,52 @@ STRICT RULES:
         );
       }
 
-      const nowTs = Date.now();
-      const newLinkObjects = finalDetections.map((d, idx) => ({
-        id: `auto_${nowTs}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
-        sourceDocId: docMeta.docId,
-        sourcePath: docMeta.dropboxPath || '',
-        sourcePage: pageNum,
-        targetDocId: d.targetDoc.docId,
-        targetPath: d.targetDoc.dropboxPath || '',
-        targetDocName: d.targetDoc.name,
-        targetPage: 1,
-        label: d.label,
-        detailTitle: d.detailTitle || '',
-        color: 'blue',
-        x: d.x,
-        y: d.y,
-        w: d.w,
-        h: d.h,
-        isAutoScanned: true
-      }));
+      const deterministicAutoId = (d) => {
+        const keyStr = [
+          String(docMeta.docId || ''),
+          String(Number(pageNum) || 1),
+          String(d.targetDoc?.docId || ''),
+          String(d.label || '').trim().toUpperCase(),
+          String(Math.round((Number(d.x) || 0) * 100)),
+          String(Math.round((Number(d.y) || 0) * 100))
+        ].join('|');
+        let h1 = 0x811c9dc5;
+        let h2 = 0x9e3779b1;
+        for (let i = 0; i < keyStr.length; i++) {
+          h1 = Math.imul(h1 ^ keyStr.charCodeAt(i), 0x01000193) >>> 0;
+          h2 = Math.imul(h2 ^ keyStr.charCodeAt(i), 0x85ebca6b) >>> 0;
+        }
+        return `auto_${h1.toString(36)}${h2.toString(36)}`;
+      };
+
+      const usedAutoIds = new Set();
+      const newLinkObjects = finalDetections.map((d) => {
+        let baseId = deterministicAutoId(d);
+        let id = baseId;
+        let bump = 1;
+        while (usedAutoIds.has(id)) {
+          id = `${baseId}_${bump++}`;
+        }
+        usedAutoIds.add(id);
+        return {
+          id,
+          sourceDocId: docMeta.docId,
+          sourcePath: docMeta.dropboxPath || '',
+          sourcePage: pageNum,
+          targetDocId: d.targetDoc.docId,
+          targetPath: d.targetDoc.dropboxPath || '',
+          targetDocName: d.targetDoc.name,
+          targetPage: 1,
+          label: d.label,
+          detailTitle: d.detailTitle || '',
+          color: 'blue',
+          x: d.x,
+          y: d.y,
+          w: d.w,
+          h: d.h,
+          isAutoScanned: true
+        };
+      });
 
       if (newLinkObjects.length > 0) {
         bpState.calloutLinks.push(...newLinkObjects);
@@ -2724,6 +2921,24 @@ STRICT RULES:
       const buf = await DropboxProxy.downloadFile(docMeta.dropboxPath);
       touchLruMap(bpState.memoryBlobs, docMeta.docId, buf);
       evictPdfMemoryCaches(docMeta.docId);
+      // Opportunistically cache viewed sheets (<25 MB) offline if within cache budget without evicting pinned sheets
+      if (buf && buf.byteLength > 0 && buf.byteLength <= 25 * 1024 * 1024 && !bpState.offlineSets.has(docMeta.docId)) {
+        const autoMeta = {
+          ...docMeta,
+          size: docMeta.size || buf.byteLength,
+          isOffline: true,
+          savedAt: new Date().toISOString()
+        };
+        ProDrawOfflineDB.saveDocument(autoMeta, buf, { skipIfOverBudget: true })
+          .then((res) => {
+            if (res && res.saved) {
+              bpState.offlineSets.set(autoMeta.docId, autoMeta);
+              const existing = bpState.projectFiles.get(autoMeta.docId);
+              if (existing) existing.isOffline = true;
+            }
+          })
+          .catch(() => {});
+      }
       return buf;
     }
     throw new Error(`Unable to load PDF binary for "${docMeta.name}".`);
@@ -2900,64 +3115,68 @@ STRICT RULES:
     if (serial !== bpState.renderSerial) return;
 
     const page = await proxy.getPage(bpState.activePage);
-    if (serial !== bpState.renderSerial) return;
-
-    const unscaled = page.getViewport({ scale: 1 });
-    bpState.stageW = unscaled.width;
-    bpState.stageH = unscaled.height;
-    bpState.pageUserUnit = Number(page.userUnit) || 1;
-
-    stage.style.width = `${bpState.stageW}px`;
-    stage.style.height = `${bpState.stageH}px`;
-
-    if (shouldFit) fitViewport('page');
-    else applyStageTransform();
-
-    const mobile = isMobileBlueprintViewport();
-    const iosPhone = isIosMobileDevice() && mobile;
-    const dpr = Math.min(window.devicePixelRatio || 1, iosPhone ? 1.35 : (mobile ? 1.5 : 2));
-    const maxSide = iosPhone ? 1600 : (mobile ? 2048 : 3072);
-    const maxPixels = iosPhone ? 2600000 : (mobile ? 4200000 : 9500000);
-    const sideCapScale = maxSide / Math.max(1, Math.max(bpState.stageW, bpState.stageH));
-    const pixelCapScale = Math.sqrt(maxPixels / Math.max(1, bpState.stageW * bpState.stageH));
-    const targetScale = Math.min(
-      dpr * bpState.qualityMultiplier * (mobile ? 1.25 : 1.5),
-      sideCapScale,
-      pixelCapScale
-    );
-    const vp = page.getViewport({ scale: Math.max(0.05, targetScale) });
-
-    if (serial !== bpState.renderSerial) return;
-    if (bpState.activeBaseRenderTask) {
-      const prevTask2 = bpState.activeBaseRenderTask;
-      bpState.activeBaseRenderTask = null;
-      try { prevTask2.cancel(); } catch {}
-      try { await prevTask2.promise; } catch {}
-      if (serial !== bpState.renderSerial) return;
-    }
-
-    baseCanvas.width = Math.max(1, Math.floor(vp.width));
-    baseCanvas.height = Math.max(1, Math.floor(vp.height));
-    baseCanvas.style.width = `${bpState.stageW}px`;
-    baseCanvas.style.height = `${bpState.stageH}px`;
-
-    const ctx = baseCanvas.getContext('2d', { alpha: false });
-    if (!ctx) {
-      notify('Device ran out of graphics memory rendering this sheet.', 'error');
-      return;
-    }
-    const renderTask = page.render({ canvasContext: ctx, viewport: vp });
-    bpState.activeBaseRenderTask = renderTask;
-
+    let renderTask = null;
     try {
-      await renderTask.promise;
-    } catch (err) {
-      if (err?.name !== 'RenderingCancelledException') throw err;
-      return;
+      if (serial !== bpState.renderSerial) return;
+
+      const unscaled = page.getViewport({ scale: 1 });
+      bpState.stageW = unscaled.width;
+      bpState.stageH = unscaled.height;
+      bpState.pageUserUnit = Number(page.userUnit) || 1;
+
+      stage.style.width = `${bpState.stageW}px`;
+      stage.style.height = `${bpState.stageH}px`;
+
+      if (shouldFit) fitViewport('page');
+      else applyStageTransform();
+
+      const mobile = isMobileBlueprintViewport();
+      const iosPhone = isIosMobileDevice() && mobile;
+      const dpr = Math.min(window.devicePixelRatio || 1, iosPhone ? 1.35 : (mobile ? 1.5 : 2));
+      const maxSide = iosPhone ? 1600 : (mobile ? 2048 : 3072);
+      const maxPixels = iosPhone ? 2600000 : (mobile ? 4200000 : 9500000);
+      const sideCapScale = maxSide / Math.max(1, Math.max(bpState.stageW, bpState.stageH));
+      const pixelCapScale = Math.sqrt(maxPixels / Math.max(1, bpState.stageW * bpState.stageH));
+      const targetScale = Math.min(
+        dpr * bpState.qualityMultiplier * (mobile ? 1.25 : 1.5),
+        sideCapScale,
+        pixelCapScale
+      );
+      const vp = page.getViewport({ scale: Math.max(0.05, targetScale) });
+
+      if (serial !== bpState.renderSerial) return;
+      if (bpState.activeBaseRenderTask) {
+        const prevTask2 = bpState.activeBaseRenderTask;
+        bpState.activeBaseRenderTask = null;
+        try { prevTask2.cancel(); } catch {}
+        try { await prevTask2.promise; } catch {}
+        if (serial !== bpState.renderSerial) return;
+      }
+
+      baseCanvas.width = Math.max(1, Math.floor(vp.width));
+      baseCanvas.height = Math.max(1, Math.floor(vp.height));
+      baseCanvas.style.width = `${bpState.stageW}px`;
+      baseCanvas.style.height = `${bpState.stageH}px`;
+
+      const ctx = baseCanvas.getContext('2d', { alpha: false });
+      if (!ctx) {
+        notify('Device ran out of graphics memory rendering this sheet.', 'error');
+        return;
+      }
+      renderTask = page.render({ canvasContext: ctx, viewport: vp });
+      bpState.activeBaseRenderTask = renderTask;
+
+      try {
+        await renderTask.promise;
+      } catch (err) {
+        if (err?.name !== 'RenderingCancelledException') throw err;
+        return;
+      }
     } finally {
-      if (bpState.activeBaseRenderTask === renderTask) {
+      if (renderTask && bpState.activeBaseRenderTask === renderTask) {
         bpState.activeBaseRenderTask = null;
       }
+      try { page?.cleanup?.(); } catch {}
     }
 
     if (serial !== bpState.renderSerial) return;
@@ -2995,54 +3214,53 @@ STRICT RULES:
     const serial = ++bpState.detailRenderSerial;
     const proxy = await getOrLoadPdfProxy(bpState.activeDoc.docId);
     const page = await proxy.getPage(bpState.activePage);
-    if (serial !== bpState.detailRenderSerial) return;
-
-    const vw = viewport.clientWidth;
-    const vh = viewport.clientHeight;
-    const mobile = isMobileBlueprintViewport();
-    const margin = mobile ? 0.15 : 0.2;
-
-    const leftStage = Math.max(0, (-bpState.panX / bpState.zoom) - (vw / bpState.zoom) * margin);
-    const topStage = Math.max(0, (-bpState.panY / bpState.zoom) - (vh / bpState.zoom) * margin);
-    const rightStage = Math.min(bpState.stageW, ((-bpState.panX + vw) / bpState.zoom) + (vw / bpState.zoom) * margin);
-    const bottomStage = Math.min(bpState.stageH, ((-bpState.panY + vh) / bpState.zoom) + (vh / bpState.zoom) * margin);
-
-    const cropW = rightStage - leftStage;
-    const cropH = bottomStage - topStage;
-    if (cropW <= 10 || cropH <= 10) return;
-
-    const iosPhone = isIosMobileDevice() && mobile;
-    const dpr = Math.min(window.devicePixelRatio || 1, iosPhone ? 1.5 : (mobile ? 1.75 : 2));
-    const maxSide = iosPhone ? 1800 : (mobile ? 2400 : 3600);
-    const maxPixels = iosPhone ? 3000000 : (mobile ? 5000000 : 12000000);
-    const effScale = Math.min(
-      bpState.zoom * dpr * bpState.qualityMultiplier,
-      maxSide / Math.max(cropW, cropH),
-      Math.sqrt(maxPixels / Math.max(1, cropW * cropH))
-    );
-    const outW = Math.floor(cropW * effScale);
-    const outH = Math.floor(cropH * effScale);
-    if (outW <= 0 || outH <= 0) return;
-
-    const offscreen = document.createElement('canvas');
-    offscreen.width = outW;
-    offscreen.height = outH;
-    const offCtx = offscreen.getContext('2d', { alpha: false });
-    if (!offCtx) {
-      releaseBpCanvas(offscreen);
-      return;
-    }
-
-    const vp = page.getViewport({
-      scale: effScale,
-      offsetX: -leftStage * effScale,
-      offsetY: -topStage * effScale
-    });
-
-    const task = page.render({ canvasContext: offCtx, viewport: vp });
-    bpState.activeDetailRenderTask = task;
-
+    let offscreen = null;
+    let task = null;
     try {
+      if (serial !== bpState.detailRenderSerial) return;
+
+      const vw = viewport.clientWidth;
+      const vh = viewport.clientHeight;
+      const mobile = isMobileBlueprintViewport();
+      const margin = mobile ? 0.15 : 0.2;
+
+      const leftStage = Math.max(0, (-bpState.panX / bpState.zoom) - (vw / bpState.zoom) * margin);
+      const topStage = Math.max(0, (-bpState.panY / bpState.zoom) - (vh / bpState.zoom) * margin);
+      const rightStage = Math.min(bpState.stageW, ((-bpState.panX + vw) / bpState.zoom) + (vw / bpState.zoom) * margin);
+      const bottomStage = Math.min(bpState.stageH, ((-bpState.panY + vh) / bpState.zoom) + (vh / bpState.zoom) * margin);
+
+      const cropW = rightStage - leftStage;
+      const cropH = bottomStage - topStage;
+      if (cropW <= 10 || cropH <= 10) return;
+
+      const iosPhone = isIosMobileDevice() && mobile;
+      const dpr = Math.min(window.devicePixelRatio || 1, iosPhone ? 1.5 : (mobile ? 1.75 : 2));
+      const maxSide = iosPhone ? 1800 : (mobile ? 2400 : 3600);
+      const maxPixels = iosPhone ? 3000000 : (mobile ? 5000000 : 12000000);
+      const effScale = Math.min(
+        bpState.zoom * dpr * bpState.qualityMultiplier,
+        maxSide / Math.max(cropW, cropH),
+        Math.sqrt(maxPixels / Math.max(1, cropW * cropH))
+      );
+      const outW = Math.floor(cropW * effScale);
+      const outH = Math.floor(cropH * effScale);
+      if (outW <= 0 || outH <= 0) return;
+
+      offscreen = document.createElement('canvas');
+      offscreen.width = outW;
+      offscreen.height = outH;
+      const offCtx = offscreen.getContext('2d', { alpha: false });
+      if (!offCtx) return;
+
+      const vp = page.getViewport({
+        scale: effScale,
+        offsetX: -leftStage * effScale,
+        offsetY: -topStage * effScale
+      });
+
+      task = page.render({ canvasContext: offCtx, viewport: vp });
+      bpState.activeDetailRenderTask = task;
+
       await task.promise;
       if (serial !== bpState.detailRenderSerial) return;
 
@@ -3062,10 +3280,11 @@ STRICT RULES:
     } catch {
       return;
     } finally {
-      if (bpState.activeDetailRenderTask === task) {
+      if (task && bpState.activeDetailRenderTask === task) {
         bpState.activeDetailRenderTask = null;
       }
-      releaseBpCanvas(offscreen);
+      if (offscreen) releaseBpCanvas(offscreen);
+      try { page?.cleanup?.(); } catch {}
     }
   }
 
@@ -4479,7 +4698,12 @@ STRICT RULES:
 
       let targetPage = bpState.activePage;
       let pageObj = await proxy.getPage(targetPage);
-      let matches = await findTextMatchesOnPage(pageObj, query);
+      let matches = [];
+      try {
+        matches = await findTextMatchesOnPage(pageObj, query);
+      } finally {
+        try { pageObj?.cleanup?.(); } catch {}
+      }
       if (serial !== bpState.viewerSearch.searchSerial) return;
 
       if (matches.length === 0 && allowCrossPage && (proxy.numPages || 1) > 1) {
@@ -4491,9 +4715,7 @@ STRICT RULES:
           try {
             candidateMatches = await findTextMatchesOnPage(candidatePage, query);
           } finally {
-            if (candidateMatches.length === 0) {
-              try { candidatePage.cleanup?.(); } catch {}
-            }
+            try { candidatePage?.cleanup?.(); } catch {}
           }
           if (serial !== bpState.viewerSearch.searchSerial) return;
           if (candidateMatches.length > 0) {
@@ -5810,6 +6032,12 @@ STRICT RULES:
     const detailCanvas = document.getElementById('bpPdfDetailCanvas');
     if (baseCanvas) releaseBpCanvas(baseCanvas);
     if (detailCanvas) releaseBpCanvas(detailCanvas);
+    // Free 48-160 MB of decoded PDF buffers and PDF.js worker caches while user is outside Blueprints
+    bpState.memoryBlobs.clear();
+    for (const proxy of bpState.pdfProxies.values()) {
+      try { proxy?.destroy?.(); } catch {}
+    }
+    bpState.pdfProxies.clear();
   }
 
   function openAdminDropboxSetupPage() {
@@ -6485,6 +6713,7 @@ STRICT RULES:
 
   window.addEventListener('act:login', () => {
     DropboxProxy.refreshStatus().catch(() => {});
+    CalloutRepo.flushPendingQueue().catch(() => {});
   });
 
   window.addEventListener('act:logout', () => {
@@ -6494,6 +6723,7 @@ STRICT RULES:
   window.addEventListener('online', () => {
     updateConnectionBadges();
     DropboxProxy.refreshStatus().catch(() => {});
+    CalloutRepo.flushPendingQueue().catch(() => {});
   });
   window.addEventListener('offline', () => {
     updateConnectionBadges();

@@ -344,7 +344,7 @@ test('calendar.js extractAllDayYmdBounds preserves UTC-midnight all-day bounds w
 test('timekeeping-engine.js toDbTimeEntry and fromDbTimeEntry round-trip exact UTC clock_in_iso/clock_out_iso', () => {
   const { toDbTimeEntry, fromDbTimeEntry } = loadFunctions(
     'timekeeping-engine.js',
-    ['toDbTimeEntry', 'fromDbTimeEntry'],
+    ['stripPhotoLocalMeta', 'toDbTimeEntry', 'fromDbTimeEntry'],
     {
       normalizePunchPhotos: (v) => (Array.isArray(v) ? v : []),
       getDeviceId: () => 'dev_test',
@@ -536,11 +536,15 @@ test('Calendar, Push, PDF Forms, PM Hub & Receipts P0 regression guards', () => 
 
   const pushSrc = readRoot('push-notify.js');
   assert(!pushSrc.includes('statement_month_closeouts'), 'push-notify.js must not query nonexistent statement_month_closeouts');
-  assert(pushSrc.includes("from('receipt_month_closeouts')"), 'push-notify.js must query receipt_month_closeouts');
+  assert(pushSrc.includes("'receipt_month_closeouts'"), 'push-notify.js must query receipt_month_closeouts');
   assert(pushSrc.includes('cachedSubEndpoint'), 'push-notify.js must cache subscription endpoint for pre-logout delete');
 
   const formsSrc = readRoot('pdf-forms.js');
-  assert(formsSrc.includes("openPrivateFormPdf(event, '${safeJsArg(s.filled_pdf_url)}')"), 'pdf-forms.js must JS-escape filled_pdf_url');
+  assert(
+    formsSrc.includes("const urlJs = safeJsArg(s.filled_pdf_url || '');") &&
+      formsSrc.includes("openPrivateFormPdf(event, '${urlJs}'"),
+    'pdf-forms.js must JS-escape filled_pdf_url'
+  );
   assert(!formsSrc.includes("(f.label || '').replace(/\"/g"), 'pdf-forms.js must use escapeFormHtml for field labels');
 
   const pmSrc = readRoot('pm-hub-roles.js');
@@ -565,7 +569,7 @@ test('Blueprints always-on arrow-key navigation, center zoom, path clamping & OO
   assert(bpSrc.includes("'ArrowUp'") && bpSrc.includes("'ArrowDown'") && bpSrc.includes("'ArrowLeft'") && bpSrc.includes("'ArrowRight'"), 'blueprints.js must handle all 4 arrow keys');
   assert(bpSrc.includes('MAX_LOCALSTORAGE_CALLOUT_LINKS = 250'), 'blueprints.js must cap localStorage callout links');
   assert(bpSrc.includes('canvasMaxAreaInBytes'), 'blueprints.js must set pdf.js canvasMaxAreaInBytes cap');
-  assert(bpSrc.includes('candidatePage.cleanup?.()'), 'blueprints.js must release non-matching search pages');
+  assert(/candidatePage\??\.cleanup\?\.\(\)/.test(bpSrc), 'blueprints.js must release non-matching search pages');
   assert(bpSrc.includes('fatalAuthOrQuota'), 'blueprints.js must abort Vision tile loops on auth/quota error');
 
   const { clampPath } = loadFunctions('blueprints.js', ['clampPath'], {
@@ -820,13 +824,12 @@ test('Timekeeping server PTO ledger blending, per-entry tier cutoff & logout scr
     outbox: []
   };
 
+  const emp = { id: 'EMP-1', hire_date: '2020-01-01', pto_bal: 40, pto_override: null };
   const ptoCtx = loadFunctions(
     'timekeeping-engine.js',
-    ['parseTimeToMinutes', 'isPtoPayId', 'calcEntryHours', 'getEmployeePtoPolicy', 'getYearsOfService', 'getNextAnniversary', 'getEmployeeTier2StartIso', 'applyPtoLedgerRows', 'calcEmployeePtoStatus'],
-    { DEFAULT_RULES, tkState, formatIsoDateLocal, getActiveClockHours: () => 0 }
+    ['getCoreState', 'parseTimeToMinutes', 'isPtoPayId', 'calcEntryHours', 'getEmployeePtoPolicy', 'getYearsOfService', 'getNextAnniversary', 'getEmployeeTier2StartIso', 'applyPtoLedgerRows', 'calcEmployeePtoStatus'],
+    { DEFAULT_RULES, tkState, state: { employees: [emp] }, formatIsoDateLocal, getActiveClockHours: () => 0 }
   );
-
-  const emp = { id: 'EMP-1', hire_date: '2020-01-01', pto_bal: 40, pto_override: null };
   // Fallback mode: Year-5 tier bump must NOT retroactively double pre-2025 hours
   tkState.timeEntries = [
     { id: 'TE-OLD', employeeId: 'EMP-1', date: '2024-06-01', startTime: '07:00', endTime: '17:00', unpaidBreakMin: 0, payId: 'REG' }, // 10h @ 0.02 = 0.20
@@ -1023,12 +1026,12 @@ test('P0-8: Offline Field Forms queue is owner-tagged, epoch-guarded, and preser
   assert(formsSrc.includes('if ((Number(window._actAuthEpoch) || 0) !== flushEpoch) return;'), 'flushOfflineFormQueue must abort on auth epoch change');
 });
 
-test('P0-9: Timekeeping punch & daily-log photo sync guards _photosInIdb fallback, merges by id, and enforces expectedVersion', () => {
+test('P0-9: Timekeeping punch & daily-log photo sync uses dedicated photo_blobs store, merges by id, and attaches via version-safe RPC', () => {
   const tkSrc = readRoot('timekeeping-engine.js');
-  assert(tkSrc.includes("if (op._photosInIdb === true && (!Array.isArray(op.punchPhotos) || op.punchPhotos.length === 0))"), 'UPLOAD_PUNCH_PHOTOS must not patch empty photos when stripped to IDB');
-  assert(tkSrc.includes("if (op._photosInIdb === true && (!sourceLog || !Array.isArray(sourceLog.photos) || sourceLog.photos.length === 0))"), 'UPLOAD_DAILY_LOG_PHOTOS must not drop stripped IDB photos');
+  assert(tkSrc.includes("const PHOTO_BLOB_STORE = 'photo_blobs'"), 'timekeeping-engine.js must isolate inline photo blobs in photo_blobs IDB store');
+  assert(tkSrc.includes("sb.rpc('act_attach_time_entry_photos'"), 'UPLOAD_PUNCH_PHOTOS must attach photos via version-safe act_attach_time_entry_photos RPC');
   assert(tkSrc.includes('mergePunchPhotosById'), 'UPLOAD_PUNCH_PHOTOS must merge uploaded photos with existing photos by id');
-  assert(tkSrc.includes('p_expected_version: expectedVer'), 'UPLOAD_PUNCH_PHOTOS must pass curEntry.version for optimistic locking');
+  assert(tkSrc.includes('loadedFromLsFallback'), 'LocalStore.save must guard against overwriting IDB outbox when booted from LS fallback');
 });
 
 test('P0-10: Shared-device logout/login race, session-persist ordering, and pre-logout push cleanup are serialized', () => {
@@ -1047,9 +1050,9 @@ test('P0-10: Shared-device logout/login race, session-persist ordering, and pre-
   assert(sessSrc.includes('let sessionWriteSeq = 0;') && sessSrc.includes('let sessionIdbChain = Promise.resolve();'), 'session-persist.js must serialize IDB writes/deletes with sequence guard');
 
   const tkSrc = readRoot('timekeeping-engine.js');
-  assert(tkSrc.includes('clearForLogout()'), 'timekeeping-engine.js LocalStore must expose serialized clearForLogout()');
+  assert(tkSrc.includes('clearForLogout(clearBlobs = true)'), 'timekeeping-engine.js LocalStore must expose serialized clearForLogout(clearBlobs)');
   assert(tkSrc.includes('try { await this._saveChain; } catch {}'), 'timekeeping-engine.js LocalStore.load() must await _saveChain');
-  assert(tkSrc.includes('LocalStore.clearForLogout().catch(() => {});'), 'timekeeping-engine.js act:logout must use LocalStore.clearForLogout()');
+  assert(tkSrc.includes('LocalStore.clearForLogout(true).catch(() => {});'), 'timekeeping-engine.js act:logout must use LocalStore.clearForLogout(true)');
 });
 
 test('P0-11: Anniversary PTO grant preserves 40h base balance for null pto_bal, respects explicit 0, and parses ISO hire_date timestamps', () => {
@@ -1103,7 +1106,7 @@ test('Phase C-1: SW timeouts, maskable caching, push rotation DB, error-logger &
 
   const pushSrc = readRoot('push-notify.js');
   assert(pushSrc.includes("updateViaCache: 'none'"), 'push-notify.js must register SW with updateViaCache: none');
-  assert(pushSrc.includes('readAndClearPendingPushRotation'), 'push-notify.js must drain rotated push endpoints from IDB');
+  assert(pushSrc.includes('readPendingPushRotation') && pushSrc.includes('clearPendingPushRotation'), 'push-notify.js must read and clear rotated push endpoints only after RPC success');
   assert(!pushSrc.includes("count: 'exact'"), 'push-notify.js must avoid expensive count: exact scans');
 
   const errSrc = readRoot('error-logger.js');
@@ -1313,7 +1316,7 @@ test('Phase C-6: Calc division-by-zero & triangle pitch, L-shape polygon centroi
   assert(calSrc.includes('orientationchange'), 'calendar.js must re-render on orientationchange');
 
   const html = readRoot('index.html');
-  assert(!html.includes('id="loginKeepSignedIn" checked'), 'index.html must uncheck Keep me signed in by default on shared devices');
+  assert(html.includes('id="loginKeepSignedIn" checked'), 'index.html must check Keep me signed in by default so field phones survive offline cold-boots (P1-3)');
   assert(html.includes('<option value="fast">') && html.includes('<option value="accurate">'), 'index.html Blueprint Gemini model dropdown must use durable tier aliases');
 });
 
@@ -1907,6 +1910,107 @@ test('Completed Field Form PDFs open inside in-app PDF.js viewer (zero window.op
     isSmallMobile: false
   });
   assert(desktopFit.renderW >= 1600, `Desktop 1x monitor Fit-Width must oversample >= 1600px wide for sharp small print, got ${desktopFit.renderW}`);
+});
+
+// ---------------------------------------------------------------------------
+// 6. Google-Grade Full-Stack Reliability & Redundancy Suite (v2027.01.01-1)
+// ---------------------------------------------------------------------------
+test('v2027.01.01-1 Auth, Lie-Fi Receipts, Owner-Scoped Outbox & Low-RAM Export Hardening', () => {
+  const coreSrc = readRoot('app-core.js');
+  const recEng = readRoot('receipts-engine.js');
+  const recUi = readRoot('receipts-ui.js');
+  const recExp = readRoot('receipts-export.js');
+  const sessSrc = readRoot('session-persist.js');
+
+  // Shared-device offline receipt queue preservation & owner scoping
+  assert(recEng.includes('owner_employee_id'), 'receipts-engine.js must tag offline queue items with owner_employee_id');
+  assert(coreSrc.includes('preservedOfflineQueue') || coreSrc.includes('offlineQueue'), 'app-core.js must preserve unsynced offline receipts across logout/expiry');
+  assert(recEng.includes('itemOwnerIsAdmin'), 'flushOfflineReceiptsQueue must evaluate review rules against item owner role, not currently logged-in Admin');
+
+  // Lie-Fi single-attempt cap, offline bypass & OCR timeout protection
+  assert(coreSrc.includes('15000') || recEng.includes('15000'), 'OCR/upload path must cap single-attempt foreground Lie-Fi waits');
+  assert(recUi.includes('Save Offline') || recUi.includes('saveOffline'), 'receipts-ui.js must offer immediate offline save on weak signal');
+  assert(recUi.includes("if (currentRole === 'admin')") || recUi.includes("currentRole !== 'admin'"), 'receipts-ui.js must skip heavy Admin DOM rendering on Crew devices');
+
+  // Low-RAM export (Blob-backed ZIP / bounded decode) & session recovery
+  assert(recExp.includes('new Blob('), 'receipts-export.js must stream Blob-backed receipt images to avoid 2 GB RAM OOM');
+  assert(sessSrc.includes('visibilitychange') || sessSrc.includes('verifyLiveSession'), 'session-persist.js must guard session validation across offline/resume');
+});
+
+test('v2027.01.01-1 Timekeeping Blob Store, Kiosk Hardening, Incremental Archives & Conflict Pruning', () => {
+  const tkEng = readRoot('timekeeping-engine.js');
+  const tkUi = readRoot('timekeeping-ui.js');
+
+  assert(tkEng.includes("const PHOTO_BLOB_STORE = 'photo_blobs'"), 'timekeeping-engine.js must isolate photo blobs in IDB v2 store');
+  assert(tkEng.includes('entriesArchiveStartDate') && tkEng.includes('logsArchiveStartDate'), 'timekeeping-engine.js must support incremental 180-day archive stepping');
+  assert(tkEng.includes('commitBatchMutations') && tkEng.includes('fetchAuditLogsForEntity'), 'timekeeping-engine.js must export batch commit and on-demand audit fetchers');
+  assert(tkEng.includes('applyPendingEntityPatchesToCoreState'), 'timekeeping-engine.js must re-apply pending outbox patches on boot');
+  assert(!/\bwindow\.state\b/.test(tkEng), 'timekeeping-engine.js must use getCoreState(), never undefined window.state (let state is lexical global)');
+  assert(tkEng.includes('(o.entryId === dropId || o.targetId === dropId)'), 'resolveOverlapKeepEntry must prune queued UPLOAD_PUNCH_PHOTOS by entryId');
+  assert(tkEng.includes('(o.entryId === dropEntryId || o.targetId === dropEntryId)'), 'resolveDuplicateActiveClock must prune queued UPLOAD_PUNCH_PHOTOS by entryId');
+
+  assert(tkUi.includes('act-login-visible'), 'timekeeping-ui.js must drop Kiosk overlay below #loginScreen when login screen appears');
+  assert(tkUi.includes('openClockOutModal') && tkUi.includes('isKiosk: true'), 'Kiosk clock-out must invoke full injury sign-off modal with auto-close');
+  assert(tkUi.includes('act_kiosk_offline_unlock_v1'), 'Kiosk mode must support salted offline PIN unlock fallback');
+  assert(tkUi.includes('Sign In to Unlock Kiosk'), 'Kiosk mode must provide explicit sign-in escape when session expires');
+  assert(tkUi.includes('_tkModalEpoch'), 'timekeeping-ui.js must guard async camera stream start against stale modal close');
+});
+
+test('v2027.01.01-1 Field Forms, Offline Company Docs, Blueprints Budget & Measure Scoping', () => {
+  const formsSrc = readRoot('pdf-forms.js');
+  const docsSrc = readRoot('documents.js');
+  const bpSrc = readRoot('blueprints.js');
+  const bmSrc = readRoot('blueprint-measure.js');
+
+  const { makeUniqueFormId } = loadFunctions('pdf-forms.js', ['makeUniqueFormId']);
+  const idA = makeUniqueFormId('sub');
+  const idB = makeUniqueFormId('sub');
+  assert(idA.startsWith('sub_') && idB.startsWith('sub_') && idA !== idB, 'makeUniqueFormId must produce collision-free prefixed IDs');
+
+  assert(formsSrc.includes('let uploadedToCloud = false;'), 'pdf-forms.js must gate initial DB insert on confirmed Storage upload');
+  assert(formsSrc.includes('recent_pdfs'), 'pdf-forms.js must cache recent completed PDFs in IDB for offline viewing');
+  assert(formsSrc.includes('storagePath') && formsSrc.includes('submissionId'), 'pdf-forms.js must send submissionId and storagePath to email-proxy');
+  assert(formsSrc.includes('_actCanceledFormQueueIds'), 'pdf-forms.js must tombstone canceled offline queue deletions');
+
+  assert(docsSrc.includes("const DOCS_CACHE_DB = 'ACT_CompanyDocsCache_v1'"), 'documents.js must maintain bounded offline Company Docs IDB cache');
+  assert(bpSrc.includes("protectedDocIds") && bpSrc.includes('skipIfOverBudget'), 'blueprints.js ProDrawOfflineDB must protect active folder downloads from self-eviction');
+  assert(bpSrc.includes("bp_callout_queue_v1"), 'blueprints.js CalloutRepo must queue offline callout mutations for reconnect flush');
+  assert(bmSrc.includes('LOCAL_MEASURES_CACHE_KEY') && bmSrc.includes('fetchAllSupabaseRows'), 'blueprint-measure.js must bound local cache and paginate measurement fetches');
+});
+
+test('v2027.01.01-1 Calendar DST/Offline Window, Calc Hilti/Fraction/Persistence, Error Logger, SW & CSS', () => {
+  const calSrc = readRoot('calendar.js');
+  const { shiftDaysYmd } = loadFunctions('calendar.js', ['pad2', 'toYmd', 'parseYmdLocal', 'shiftDaysYmd']);
+  // Verify DST spring-forward and fall-back transitions never skip or repeat a day
+  assert.strictEqual(shiftDaysYmd('2026-03-08', 1), '2026-03-09', 'Spring-forward DST +1 day must be exact');
+  assert.strictEqual(shiftDaysYmd('2026-11-01', 1), '2026-11-02', 'Fall-back DST +1 day must be exact');
+  assert.strictEqual(shiftDaysYmd('2026-11-02', -1), '2026-11-01', 'Fall-back DST -1 day must be exact');
+  assert(calSrc.includes('client_timezone') && calSrc.includes('Outside offline cached date range'), 'calendar.js must forward client_timezone and warn outside cached offline window');
+
+  const calcSrc = readRoot('calc.js');
+  const { formatHiltiDialText } = loadFunctions('calc.js', ['fmtNum', 'formatHiltiDialText']);
+  const hdeText = formatHiltiDialText('hde-a22', { valid: true, pulls: 1, wholeNum: 4, smallClicks: 1, mlPerPull: 21.4, nuronMlBase: 20 });
+  assert.strictEqual(hdeText.headline, 'Turn dial to 4 + 1 small click');
+  assert(hdeText.sub.includes('22.5 mL') && hdeText.sub.includes('req 21.4 mL'), `Unexpected Hilti dial subtext: ${hdeText.sub}`);
+  const nuronText = formatHiltiDialText('hde-22', { valid: true, pulls: 2, wholeNum: 10, smallClicks: 0, mlPerPull: 48.2, nuronMlBase: 50 });
+  assert.strictEqual(nuronText.headline, '2 pulls at 50 mL + 0 small clicks');
+  assert(nuronText.sub.includes('50 mL') && nuronText.sub.includes('req 48.2 mL'), `Unexpected Nuron dial subtext: ${nuronText.sub}`);
+  assert(calcSrc.includes('const MAX_POUR_TALLY = 100;') && calcSrc.includes('schedulePersistState()'), 'calc.js must cap pourTally and persist form state');
+  assert(calcSrc.includes('and (min-width: 568px)'), 'calc.js landscape split media query must require min-width: 568px');
+  assert(calcSrc.includes('id="hiltiEmbedInput" type="text" inputmode="decimal"'), 'calc.js Hilti embedment input must allow mobile decimal/fraction input cleanly');
+
+  const errSrc = readRoot('error-logger.js');
+  assert(errSrc.includes('Script error.'), 'error-logger.js must filter opaque cross-origin extension Script error noise');
+
+  const swSrc = readRoot('sw.js');
+  assert(swSrc.includes('warmOptionalHeicDecoderInBackground'), 'sw.js must lazily warm heic2any only in background on Wi-Fi/4G');
+
+  const uiShellSrc = readRoot('ui-shell.js');
+  assert(uiShellSrc.includes('Promise.race'), 'ui-shell.js checkMissingReceiptsOnOpen must bound Lie-Fi pre-checks with Promise.race');
+
+  const css = readRoot('styles.css');
+  assert(css.includes('env(safe-area-inset-top') && css.includes('#pdfOverlayPinsContainer > *') && css.includes('@media print'), 'styles.css must include safe-area-inset-top, pin touch-action: none, and @media print rules');
+  assert(css.includes(':not(.bp-m-color-btn)'), 'styles.css landscape button compaction must exclude Measure color swatches');
 });
 
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);

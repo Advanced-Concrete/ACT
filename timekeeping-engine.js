@@ -16,7 +16,9 @@
   'use strict';
 
   const IDB_NAME = 'ACT_Timekeeping_DB_v1';
-  const IDB_VERSION = 1;
+  const IDB_VERSION = 2;
+  const PHOTO_BLOB_STORE = 'photo_blobs';
+  const MAX_DAILY_LOG_PHOTOS = 10;
   const LS_CACHE_KEY = 'act_timekeeping_cache_v1';
   const RULES_SETTINGS_ID = 'timekeeping_rules';
   const DAILY_LOG_PHOTO_BUCKET = 'daily-log-photos';
@@ -278,27 +280,36 @@
   function normalizeDailyLogPhotos(photos) {
     if (!Array.isArray(photos)) return [];
     return photos
-      .filter((p) => p && typeof p.url === 'string' && isSafeTkPhotoUrl(p.url))
+      .filter((p) => p && ((typeof p.url === 'string' && isSafeTkPhotoUrl(p.url)) || p._blobId))
+      .slice(0, MAX_DAILY_LOG_PHOTOS)
       .map((p) => ({
-        id: p.id || makeId('PH'),
-        url: p.url.trim(),
+        id: p.id || p._blobId || makeId('PH'),
+        url: typeof p.url === 'string' ? p.url.trim() : '',
         storagePath: p.storagePath || p.storage_path || '',
         caption: String(p.caption || '').trim(),
-        takenAt: p.takenAt || p.taken_at || new Date().toISOString()
+        takenAt: p.takenAt || p.taken_at || new Date().toISOString(),
+        ...(p._blobId ? { _blobId: String(p._blobId) } : {})
       }));
   }
 
   function normalizePunchPhotos(photos) {
     if (!Array.isArray(photos)) return [];
     return photos
-      .filter((p) => p && typeof p.url === 'string' && isSafeTkPhotoUrl(p.url))
+      .filter((p) => p && ((typeof p.url === 'string' && isSafeTkPhotoUrl(p.url)) || p._blobId))
       .map((p) => ({
-        id: p.id || makeId('PP'),
+        id: p.id || p._blobId || makeId('PP'),
         kind: p.kind === 'end_break' ? 'end_break' : 'clock_in',
-        url: p.url.trim(),
+        url: typeof p.url === 'string' ? p.url.trim() : '',
         storagePath: p.storagePath || p.storage_path || '',
-        takenAt: p.takenAt || p.taken_at || new Date().toISOString()
+        takenAt: p.takenAt || p.taken_at || new Date().toISOString(),
+        ...(p._blobId ? { _blobId: String(p._blobId) } : {})
       }));
+  }
+
+  function stripPhotoLocalMeta(p) {
+    if (!p || typeof p !== 'object') return p;
+    const { _blobId, ...rest } = p;
+    return rest;
   }
 
   function dataUrlToBlob(dataUrl) {
@@ -318,6 +329,40 @@
       console.warn('[Timekeeping] dataUrlToBlob failed:', e);
       return null;
     }
+  }
+
+  async function peekTkImageDimensions(blob) {
+    try {
+      if (!blob || typeof blob.slice !== 'function') return null;
+      const head = new Uint8Array(await blob.slice(0, 65536).arrayBuffer());
+      if (head.length >= 24 && head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4E && head[3] === 0x47) {
+        const dv = new DataView(head.buffer, head.byteOffset, head.byteLength);
+        const w = dv.getUint32(16, false);
+        const h = dv.getUint32(20, false);
+        if (w > 0 && h > 0) return { width: w, height: h };
+      }
+      if (head.length >= 4 && head[0] === 0xFF && head[1] === 0xD8) {
+        let offset = 2;
+        while (offset + 9 < head.length) {
+          if (head[offset] !== 0xFF) { offset++; continue; }
+          let marker = head[offset + 1];
+          while (marker === 0xFF && offset + 2 < head.length) { offset++; marker = head[offset + 1]; }
+          if (marker === 0xD9 || marker === 0xDA) break;
+          if (marker === 0x00 || marker === 0x01 || (marker >= 0xD0 && marker <= 0xD8)) { offset += 2; continue; }
+          if (offset + 4 >= head.length) break;
+          const segLen = (head[offset + 2] << 8) | head[offset + 3];
+          if (segLen < 2) break;
+          const isSof = marker >= 0xC0 && marker <= 0xCF && marker !== 0xC4 && marker !== 0xC8 && marker !== 0xCC;
+          if (isSof && offset + 8 < head.length) {
+            const h = (head[offset + 5] << 8) | head[offset + 6];
+            const w = (head[offset + 7] << 8) | head[offset + 8];
+            if (w > 0 && h > 0) return { width: w, height: h };
+          }
+          offset += 2 + segLen;
+        }
+      }
+    } catch (_) {}
+    return null;
   }
 
   async function compressPhotoFile(file, maxDim = 1600, quality = 0.8) {
@@ -350,11 +395,24 @@
     if (typeof window.createImageBitmap === 'function') {
       let bmp = null;
       try {
+        // Peek natural dimensions so we only pass resizeWidth on oversized images (avoids upscaling and EXIF stretch)
+        const dims = await peekTkImageDimensions(workingBlob);
+        const shouldPreResize = Boolean(
+          (dims && Math.max(dims.width, dims.height) > maxDim) ||
+          (!dims && (workingBlob.size || 0) > 1200 * 1024)
+        );
         try {
-          bmp = await window.createImageBitmap(workingBlob, {
-            resizeWidth: maxDim,
-            resizeQuality: 'high'
-          });
+          if (shouldPreResize) {
+            const targetW = dims && dims.height > dims.width
+              ? Math.max(320, Math.round((dims.width / dims.height) * maxDim))
+              : maxDim;
+            bmp = await window.createImageBitmap(workingBlob, {
+              resizeWidth: Math.min(maxDim, targetW),
+              resizeQuality: 'high'
+            });
+          } else {
+            bmp = await window.createImageBitmap(workingBlob);
+          }
         } catch {
           bmp = await window.createImageBitmap(workingBlob);
         }
@@ -493,27 +551,50 @@
     };
   }
 
+  function withStorageTimeout(promise, ms = 25000, label = 'Photo upload timed out') {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error(`${label} (${Math.round(ms / 1000)}s)`));
+      }, ms);
+      Promise.resolve(promise).then(
+        (val) => { if (!settled) { settled = true; clearTimeout(timer); resolve(val); } },
+        (err) => { if (!settled) { settled = true; clearTimeout(timer); reject(err); } }
+      );
+    });
+  }
+
   async function uploadDailyLogPhotosToStorage(sb, log) {
-    const photos = normalizeDailyLogPhotos(log.photos);
+    const photos = normalizeDailyLogPhotos(log?.photos);
     if (photos.length === 0) return [];
 
     const uploaded = [];
     for (const ph of photos) {
-      if (ph.url.startsWith('data:image/')) {
-        const blob = dataUrlToBlob(ph.url);
+      let resolvedUrl = ph.url || '';
+      if (!resolvedUrl && ph._blobId) {
+        resolvedUrl = (await LocalStore.getPhotoBlob(ph._blobId)) || '';
+      }
+      if (resolvedUrl.startsWith('data:image/')) {
+        const blob = dataUrlToBlob(resolvedUrl);
         if (!blob) continue;
         const safeLogId = String(log.id || 'log').replace(/[^a-zA-Z0-9_-]/g, '');
         const safePhId = String(ph.id || makeId('PH')).replace(/[^a-zA-Z0-9_-]/g, '');
         const storagePath = `logs/${safeLogId}/${safePhId}.jpg`;
 
         try {
-          const { error } = await sb.storage
-            .from(DAILY_LOG_PHOTO_BUCKET)
-            .upload(storagePath, blob, {
-              contentType: 'image/jpeg',
-              cacheControl: '31536000',
-              upsert: true
-            });
+          const { error } = await withStorageTimeout(
+            sb.storage
+              .from(DAILY_LOG_PHOTO_BUCKET)
+              .upload(storagePath, blob, {
+                contentType: 'image/jpeg',
+                cacheControl: '31536000',
+                upsert: true
+              }),
+            25000,
+            'Daily log photo upload timed out'
+          );
 
           if (error) throw error;
 
@@ -525,6 +606,7 @@
             throw new Error('Could not resolve uploaded photo URL.');
           }
 
+          await LocalStore.deletePhotoBlob(ph._blobId || ph.id).catch(() => {});
           uploaded.push({
             id: ph.id,
             url: pub.publicUrl,
@@ -534,10 +616,13 @@
           });
         } catch (phErr) {
           console.warn('[Timekeeping] Daily log photo deferred:', ph.id, phErr?.message || phErr);
-          uploaded.push(ph);
+          uploaded.push(ph._blobId ? { ...ph, url: resolvedUrl } : ph);
         }
+      } else if (resolvedUrl) {
+        uploaded.push(stripPhotoLocalMeta({ ...ph, url: resolvedUrl }));
       } else {
-        uploaded.push(ph);
+        // Blob permanently evicted from IndexedDB; skip dead stub so log metadata sync never deadlocks
+        console.warn('[Timekeeping] Missing evicted daily log photo blob skipped:', ph.id);
       }
     }
     return uploaded;
@@ -549,40 +634,56 @@
 
     const uploaded = [];
     for (const ph of photos) {
-      if (ph.url.startsWith('data:image/')) {
-        const blob = dataUrlToBlob(ph.url);
+      let resolvedUrl = ph.url || '';
+      if (!resolvedUrl && ph._blobId) {
+        resolvedUrl = (await LocalStore.getPhotoBlob(ph._blobId)) || '';
+      }
+      if (resolvedUrl.startsWith('data:image/')) {
+        const blob = dataUrlToBlob(resolvedUrl);
         if (!blob) continue;
         const safeEntryId = String(entryId || 'punch').replace(/[^a-zA-Z0-9_-]/g, '');
         const safePhId = String(ph.id || makeId('PP')).replace(/[^a-zA-Z0-9_-]/g, '');
         const storagePath = `punches/${safeEntryId}/${safePhId}.jpg`;
 
-        const { error } = await sb.storage
-          .from(PUNCH_PHOTO_BUCKET)
-          .upload(storagePath, blob, {
-            contentType: 'image/jpeg',
-            cacheControl: '31536000',
-            upsert: true
+        try {
+          const { error } = await withStorageTimeout(
+            sb.storage
+              .from(PUNCH_PHOTO_BUCKET)
+              .upload(storagePath, blob, {
+                contentType: 'image/jpeg',
+                cacheControl: '31536000',
+                upsert: true
+              }),
+            25000,
+            'Punch photo upload timed out'
+          );
+
+          if (error) throw error;
+
+          const { data: pub } = sb.storage
+            .from(PUNCH_PHOTO_BUCKET)
+            .getPublicUrl(storagePath);
+
+          if (!pub?.publicUrl) {
+            throw new Error('Could not resolve uploaded punch photo URL.');
+          }
+
+          await LocalStore.deletePhotoBlob(ph._blobId || ph.id).catch(() => {});
+          uploaded.push({
+            id: ph.id,
+            kind: ph.kind,
+            url: pub.publicUrl,
+            storagePath,
+            takenAt: ph.takenAt || new Date().toISOString()
           });
-
-        if (error) throw error;
-
-        const { data: pub } = sb.storage
-          .from(PUNCH_PHOTO_BUCKET)
-          .getPublicUrl(storagePath);
-
-        if (!pub?.publicUrl) {
-          throw new Error('Could not resolve uploaded punch photo URL.');
+        } catch (phErr) {
+          console.warn('[Timekeeping] Punch photo upload deferred:', ph.id, phErr?.message || phErr);
+          uploaded.push(ph._blobId ? { ...ph, url: resolvedUrl } : ph);
         }
-
-        uploaded.push({
-          id: ph.id,
-          kind: ph.kind,
-          url: pub.publicUrl,
-          storagePath,
-          takenAt: ph.takenAt || new Date().toISOString()
-        });
+      } else if (resolvedUrl) {
+        uploaded.push(stripPhotoLocalMeta({ ...ph, url: resolvedUrl }));
       } else {
-        uploaded.push(ph);
+        console.warn('[Timekeeping] Missing evicted punch photo blob skipped:', ph.id);
       }
     }
     return uploaded;
@@ -608,17 +709,20 @@
         op.clock.punchPhotos = replaceInList(op.clock.punchPhotos);
       } else if (op.type === 'UPSERT_TIME_ENTRY' && op.entry?.id === entryId) {
         op.entry.punchPhotos = replaceInList(op.entry.punchPhotos);
+      } else if (op.type === 'UPLOAD_PUNCH_PHOTOS' && op.entryId === entryId) {
+        op.punchPhotos = replaceInList(op.punchPhotos);
       }
     });
   }
 
   // =========================================================================
-  // 2. INDEXEDDB LOCAL CACHE & OFFLINE OUTBOX
+  // 2. INDEXEDDB LOCAL CACHE (v2 WITH DEDICATED photo_blobs) & OFFLINE OUTBOX
   // =========================================================================
   const LocalStore = {
     db: null,
     _openingPromise: null,
     _quotaWarned: false,
+    loadedFromLsFallback: false,
     async open() {
       if (this.db) return this.db;
       if (this._openingPromise) return this._openingPromise;
@@ -643,6 +747,9 @@
             const db = e.target.result;
             if (!db.objectStoreNames.contains('kv')) {
               db.createObjectStore('kv', { keyPath: 'key' });
+            }
+            if (!db.objectStoreNames.contains(PHOTO_BLOB_STORE)) {
+              db.createObjectStore(PHOTO_BLOB_STORE, { keyPath: 'id' });
             }
           };
           req.onblocked = () => {
@@ -681,6 +788,101 @@
       this._openingPromise = null;
     },
 
+    async getPhotoBlob(id) {
+      if (!id) return null;
+      const db = await this.open();
+      if (!db || !db.objectStoreNames.contains(PHOTO_BLOB_STORE)) return null;
+      try {
+        return await new Promise((resolve) => {
+          const tx = db.transaction(PHOTO_BLOB_STORE, 'readonly');
+          const req = tx.objectStore(PHOTO_BLOB_STORE).get(String(id));
+          req.onsuccess = () => resolve(req.result?.dataUrl || null);
+          req.onerror = () => resolve(null);
+          tx.onabort = () => resolve(null);
+        });
+      } catch {
+        return null;
+      }
+    },
+
+    async deletePhotoBlob(id) {
+      if (!id) return;
+      const db = await this.open();
+      if (!db || !db.objectStoreNames.contains(PHOTO_BLOB_STORE)) return;
+      try {
+        await new Promise((resolve) => {
+          const tx = db.transaction(PHOTO_BLOB_STORE, 'readwrite');
+          tx.objectStore(PHOTO_BLOB_STORE).delete(String(id));
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
+        });
+      } catch {}
+    },
+
+    async _hydrateBlobPhotos(snapshot) {
+      if (!snapshot || typeof snapshot !== 'object') return snapshot;
+      const db = await this.open();
+      if (!db || !db.objectStoreNames.contains(PHOTO_BLOB_STORE)) return snapshot;
+      const neededIds = new Set();
+      const collectList = (arr) => {
+        if (!Array.isArray(arr)) return;
+        arr.forEach((p) => {
+          if (p && !p.url && p._blobId) neededIds.add(String(p._blobId));
+        });
+      };
+      Object.values(snapshot.activeClocks || {}).forEach((ac) => collectList(ac?.punchPhotos));
+      Object.values(snapshot.activeClocksByEntry || {}).forEach((ac) => collectList(ac?.punchPhotos));
+      (snapshot.timeEntries || []).slice(0, 60).forEach((te) => collectList(te?.punchPhotos));
+      (snapshot.dailyLogs || []).slice(0, 40).forEach((dl) => collectList(dl?.photos));
+      (snapshot.outbox || []).forEach((op) => {
+        collectList(op?.punchPhotos);
+        collectList(op?.clock?.punchPhotos);
+        collectList(op?.entry?.punchPhotos);
+        collectList(op?.log?.photos);
+      });
+      if (neededIds.size === 0) return snapshot;
+
+      const loadedMap = new Map();
+      await new Promise((resolve) => {
+        try {
+          const tx = db.transaction(PHOTO_BLOB_STORE, 'readonly');
+          const store = tx.objectStore(PHOTO_BLOB_STORE);
+          neededIds.forEach((id) => {
+            const req = store.get(id);
+            req.onsuccess = () => {
+              if (req.result?.dataUrl) loadedMap.set(id, req.result.dataUrl);
+            };
+          });
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
+        } catch {
+          resolve();
+        }
+      });
+
+      const applyList = (arr) => {
+        if (!Array.isArray(arr)) return;
+        arr.forEach((p) => {
+          if (p && !p.url && p._blobId && loadedMap.has(String(p._blobId))) {
+            p.url = loadedMap.get(String(p._blobId));
+          }
+        });
+      };
+      Object.values(snapshot.activeClocks || {}).forEach((ac) => applyList(ac?.punchPhotos));
+      Object.values(snapshot.activeClocksByEntry || {}).forEach((ac) => applyList(ac?.punchPhotos));
+      (snapshot.timeEntries || []).slice(0, 60).forEach((te) => applyList(te?.punchPhotos));
+      (snapshot.dailyLogs || []).slice(0, 40).forEach((dl) => applyList(dl?.photos));
+      (snapshot.outbox || []).forEach((op) => {
+        applyList(op?.punchPhotos);
+        applyList(op?.clock?.punchPhotos);
+        applyList(op?.entry?.punchPhotos);
+        applyList(op?.log?.photos);
+      });
+      return snapshot;
+    },
+
     async load() {
       try { await this._saveChain; } catch {}
       const db = await this.open();
@@ -694,32 +896,46 @@
             tx.onabort = () => resolve(null);
             tx.onerror = () => resolve(null);
           });
-          if (val) return val;
+          if (val) {
+            this.loadedFromLsFallback = false;
+            return await this._hydrateBlobPhotos(val);
+          }
         } catch {}
       }
       try {
         const raw = window.localStorage.getItem(LS_CACHE_KEY);
-        return raw ? JSON.parse(raw) : null;
-      } catch {
-        return null;
-      }
+        if (raw) {
+          this.loadedFromLsFallback = !db;
+          const parsed = JSON.parse(raw);
+          return db ? await this._hydrateBlobPhotos(parsed) : parsed;
+        }
+      } catch {}
+      return null;
     },
 
-    clearForLogout() {
+    clearForLogout(clearBlobs = true) {
       try { window.localStorage.removeItem(LS_CACHE_KEY); } catch {}
       const run = async () => {
         const db = await this.open();
         if (db) {
           try {
+            const stores = ['kv'];
+            if (clearBlobs && db.objectStoreNames.contains(PHOTO_BLOB_STORE)) {
+              stores.push(PHOTO_BLOB_STORE);
+            }
             await new Promise((resolve) => {
-              const tx = db.transaction('kv', 'readwrite');
+              const tx = db.transaction(stores, 'readwrite');
               tx.objectStore('kv').clear();
+              if (clearBlobs && db.objectStoreNames.contains(PHOTO_BLOB_STORE)) {
+                tx.objectStore(PHOTO_BLOB_STORE).clear();
+              }
               tx.oncomplete = () => resolve();
               tx.onerror = () => resolve();
               tx.onabort = () => resolve();
             });
           } catch {}
         }
+        this.loadedFromLsFallback = false;
         this.close();
       };
       this._saveChain = this._saveChain.then(run, run);
@@ -728,65 +944,117 @@
 
     _saveChain: Promise.resolve(),
 
-    _stripInlinePhotosForLs(snapshot) {
-      const stripPhotos = (arr) =>
+    _extractInlinePhotos(snapshot) {
+      const blobs = new Map();
+      const dehydrateList = (arr) =>
         Array.isArray(arr)
-          ? arr.map((p) =>
-              p && typeof p === 'object' && typeof p.url === 'string' && p.url.startsWith('data:')
-                ? { ...p, url: '' }
-                : p
-            )
+          ? arr.map((p) => {
+              if (p && typeof p === 'object' && typeof p.url === 'string' && p.url.startsWith('data:')) {
+                const bid = String(p._blobId || p.id || makeId('PHB'));
+                blobs.set(bid, p.url);
+                return { ...p, url: '', _blobId: bid };
+              }
+              return p;
+            })
           : arr;
-      return {
+
+      const compact = {
         ...snapshot,
         activeClocks: Object.fromEntries(
           Object.entries(snapshot.activeClocks || {}).map(([k, v]) => [
             k,
-            v ? { ...v, punchPhotos: stripPhotos(v.punchPhotos) } : v
+            v ? { ...v, punchPhotos: dehydrateList(v.punchPhotos) } : v
           ])
         ),
         activeClocksByEntry: Object.fromEntries(
           Object.entries(snapshot.activeClocksByEntry || {}).map(([k, v]) => [
             k,
-            v ? { ...v, punchPhotos: stripPhotos(v.punchPhotos) } : v
+            v ? { ...v, punchPhotos: dehydrateList(v.punchPhotos) } : v
           ])
         ),
-        timeEntries: (snapshot.timeEntries || []).slice(0, 250).map((te) => ({
+        timeEntries: (snapshot.timeEntries || []).map((te) => ({
           ...te,
-          punchPhotos: stripPhotos(te.punchPhotos)
+          punchPhotos: dehydrateList(te.punchPhotos)
         })),
-        dailyLogs: (snapshot.dailyLogs || []).slice(0, 120).map((dl) => ({
+        dailyLogs: (snapshot.dailyLogs || []).map((dl) => ({
           ...dl,
-          photos: stripPhotos(dl.photos)
+          photos: dehydrateList(dl.photos)
         })),
         outbox: (snapshot.outbox || []).map((op) => {
-          if (op.type === 'UPLOAD_PUNCH_PHOTOS' || op.type === 'UPLOAD_DAILY_LOG_PHOTOS') {
-            return { ...op, punchPhotos: undefined, photos: undefined, _photosInIdb: true };
+          if (!op || typeof op !== 'object') return op;
+          if (op.type === 'UPLOAD_PUNCH_PHOTOS') {
+            return { ...op, punchPhotos: dehydrateList(op.punchPhotos), _photosInIdb: false };
+          }
+          if (op.type === 'UPLOAD_DAILY_LOG_PHOTOS') {
+            return {
+              ...op,
+              log: op.log ? { ...op.log, photos: dehydrateList(op.log.photos) } : op.log,
+              _photosInIdb: false
+            };
           }
           if (op.type === 'UPSERT_DAILY_LOG' && op.log) {
-            return { ...op, log: { ...op.log, photos: stripPhotos(op.log.photos) } };
+            return { ...op, log: { ...op.log, photos: dehydrateList(op.log.photos) } };
           }
           if (op.type === 'UPSERT_TIME_ENTRY' && op.entry) {
-            return { ...op, entry: { ...op.entry, punchPhotos: stripPhotos(op.entry.punchPhotos) } };
+            return { ...op, entry: { ...op.entry, punchPhotos: dehydrateList(op.entry.punchPhotos) } };
           }
           if (op.type === 'UPSERT_ACTIVE_CLOCK' && op.clock) {
-            return { ...op, clock: { ...op.clock, punchPhotos: stripPhotos(op.clock.punchPhotos) } };
+            return { ...op, clock: { ...op.clock, punchPhotos: dehydrateList(op.clock.punchPhotos) } };
           }
           return op;
         })
       };
+
+      return { compact, blobs };
+    },
+
+    _stripInlinePhotosForLs(compactSnapshot) {
+      return {
+        ...compactSnapshot,
+        timeEntries: (compactSnapshot.timeEntries || []).slice(0, 250),
+        dailyLogs: (compactSnapshot.dailyLogs || []).slice(0, 120)
+      };
     },
 
     save(snapshot) {
-      const clean = JSON.parse(JSON.stringify(snapshot));
+      // Extract inline data:image/ URLs into dedicated photo_blobs store without expensive JSON deep cloning
+      const { compact, blobs } = this._extractInlinePhotos(snapshot);
       const run = async () => {
         const db = await this.open();
         let idbQuotaErr = false;
         if (db) {
           try {
+            // Never overwrite IDB snapshot with degraded localStorage fallback state if IDB timed out at boot
+            if (this.loadedFromLsFallback) {
+              const existingSnap = await new Promise((resolve) => {
+                const tx = db.transaction('kv', 'readonly');
+                const req = tx.objectStore('kv').get('snapshot');
+                req.onsuccess = () => resolve(req.result?.value || null);
+                req.onerror = () => resolve(null);
+                tx.onabort = () => resolve(null);
+              });
+              if (existingSnap && Array.isArray(existingSnap.outbox) && existingSnap.outbox.length > 0) {
+                const curIds = new Set((compact.outbox || []).map((o) => o?.opId).filter(Boolean));
+                const preserved = existingSnap.outbox.filter((o) => o && o.opId && !curIds.has(o.opId));
+                if (preserved.length > 0) {
+                  compact.outbox = [...preserved, ...(compact.outbox || [])];
+                }
+              }
+              this.loadedFromLsFallback = false;
+            }
+
+            const hasBlobStore = db.objectStoreNames.contains(PHOTO_BLOB_STORE);
+            const storeNames = hasBlobStore && blobs.size > 0 ? ['kv', PHOTO_BLOB_STORE] : ['kv'];
             await new Promise((resolve) => {
-              const tx = db.transaction('kv', 'readwrite');
-              tx.objectStore('kv').put({ key: 'snapshot', value: clean, updatedAt: Date.now() });
+              const tx = db.transaction(storeNames, 'readwrite');
+              tx.objectStore('kv').put({ key: 'snapshot', value: compact, updatedAt: Date.now() });
+              if (hasBlobStore && blobs.size > 0) {
+                const bStore = tx.objectStore(PHOTO_BLOB_STORE);
+                const nowTs = Date.now();
+                blobs.forEach((dataUrl, id) => {
+                  bStore.put({ id, dataUrl, savedAt: nowTs });
+                });
+              }
               tx.oncomplete = () => resolve();
               tx.onerror = (ev) => {
                 const err = ev?.target?.error || tx.error;
@@ -804,7 +1072,7 @@
           }
         }
         try {
-          const light = this._stripInlinePhotosForLs(clean);
+          const light = this._stripInlinePhotosForLs(compact);
           window.localStorage.setItem(LS_CACHE_KEY, JSON.stringify(light));
         } catch (err) {
           if (err && (err.name === 'QuotaExceededError' || err.code === 22)) idbQuotaErr = true;
@@ -853,6 +1121,8 @@
     kioskLocked: false,
     loadedOlderEntries: false,
     loadedOlderDailyLogs: false,
+    entriesArchiveStartDate: null,
+    logsArchiveStartDate: null,
     bootWindowDays: DEFAULT_BOOT_WINDOW_DAYS,
     rules: JSON.parse(JSON.stringify(DEFAULT_RULES)),
     workClassifications: JSON.parse(JSON.stringify(DEFAULT_WORK_CLASSES)),
@@ -866,6 +1136,7 @@
     outbox: []               // queued offline mutations for active signed-in user
   };
   let _otherUserOutbox = []; // sidelined offline ops belonging to another user on a shared device
+  let _pendingForceFlush = false;
 
   function rebuildActiveClocksView() {
     const byEmp = {};
@@ -995,7 +1266,8 @@
   }
 
   // Strict per-entity FIFO key derivation so dependent ops (e.g., clock-in -> clock-out -> edit -> delete)
-  // never execute out of order if an earlier op for the same entity is backed off or failed
+  // never execute out of order if an earlier op for the same entity is backed off or failed.
+  // Only ACTIVE_CLOCK ops key on clock_emp:<id> so an unrelated past timecard edit never blocks live punches.
   function getOutboxEntityKeys(op) {
     if (!op || !op.type) return [];
     const keys = [];
@@ -1007,11 +1279,9 @@
       if (op.employeeId) keys.push(`clock_emp:${op.employeeId}`);
     } else if (op.type === 'UPSERT_TIME_ENTRY') {
       if (op.entry?.id) keys.push(`punch:${op.entry.id}`);
-      if (op.entry?.employeeId) keys.push(`clock_emp:${op.entry.employeeId}`);
     } else if (op.type === 'DELETE_TIME_ENTRY') {
       if (op.entryId) keys.push(`punch:${op.entryId}`);
     } else if (op.type === 'UPLOAD_PUNCH_PHOTOS') {
-      // Wait on this entry's punch record, but NEVER block future punches for clock_emp:<id> if photo upload retries
       if (op.entryId) keys.push(`punch:${op.entryId}`);
     } else if (op.type === 'UPSERT_DAILY_LOG') {
       if (op.log?.id) keys.push(`log:${op.log.id}`);
@@ -1412,7 +1682,7 @@
     let ptoHours = 0;
 
     tkState.timeEntries.forEach((te) => {
-      if (te.employeeId !== empId || te.date !== isoDateStr) return;
+      if (te.employeeId !== empId || te.date !== isoDateStr || te.conflictOfId) return;
       if (excludeEntryId && te.id === excludeEntryId) return;
       const hrs = calcEntryHours(te);
       if (isPtoPayId(te.payId)) ptoHours += hrs;
@@ -1438,7 +1708,7 @@
     let ptoHours = 0;
 
     tkState.timeEntries.forEach((te) => {
-      if (te.employeeId !== empId) return;
+      if (te.employeeId !== empId || te.conflictOfId) return;
       if (excludeEntryId && te.id === excludeEntryId) return;
       if (te.date < bounds.startDate || te.date > bounds.endDate) return;
       const hrs = calcEntryHours(te);
@@ -1588,9 +1858,13 @@
     if (!Array.isArray(rows)) return false;
     const nextLedger = {};
     const stamp = computedAt || new Date().toISOString();
+    const core = getCoreState();
+    const coreEmps = Array.isArray(core.employees) ? core.employees : [];
+    const empById = new Map(coreEmps.map((e) => [String(e.id), e]));
     rows.forEach((row) => {
       if (!row || !row.employee_id) return;
-      nextLedger[String(row.employee_id)] = {
+      const eid = String(row.employee_id);
+      nextLedger[eid] = {
         workedHours: Number(row.worked_hours) || 0,
         tier1WorkedHours: Number(row.tier1_worked_hours) || 0,
         tier2WorkedHours: Number(row.tier2_worked_hours) || 0,
@@ -1599,6 +1873,15 @@
         entryCount: Number(row.entry_count) || 0,
         computedAt: stamp
       };
+      const emp = empById.get(eid);
+      if (emp) {
+        if (row.pto_bal !== undefined && row.pto_bal !== null && Number.isFinite(Number(row.pto_bal))) {
+          emp.pto_bal = Number(row.pto_bal);
+        }
+        if (row.last_anniversary_grant_year !== undefined && row.last_anniversary_grant_year !== null) {
+          emp.last_anniversary_grant_year = Number(row.last_anniversary_grant_year);
+        }
+      }
     });
     tkState.ptoLedgerByEmp = nextLedger;
     return true;
@@ -1702,7 +1985,11 @@
   }
 
   async function applyAnniversaryPtoGrants(refDate = new Date()) {
-    // Only run company-wide anniversary grants when an authenticated Admin session is active
+    // Anniversary grants are now executed atomically on the server via act_grant_due_anniversary_pto()
+    // (daily cron + inside act_get_pto_ledger). Skip client mutation whenever server ledger is active.
+    if (tkState.ptoLedgerByEmp && Object.keys(tkState.ptoLedgerByEmp).length > 0) {
+      return 0;
+    }
     const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
     if (!token || getEffectiveRole() !== 'admin') return 0;
 
@@ -1923,7 +2210,7 @@
         const slice = offsets.slice(i, i + 4);
         const pageResults = await Promise.all(
           slice.map((from) =>
-            buildQuery(false).range(from, Math.min(from + step - 1, totalCount - 1))
+            buildQuery(false).range(from, Math.min(from + step - 1, maxRows - 1))
           )
         );
         for (const res of pageResults) {
@@ -1981,12 +2268,13 @@
     return flags.join(' · ');
   }
 
-  function computeClockDriftFlag(deviceIso, serverIso) {
+  function computeClockDriftFlag(deviceIso, serverIso, { futureOnly = false } = {}) {
     if (!deviceIso || !serverIso) return '';
     const dMs = new Date(deviceIso).getTime();
     const sMs = new Date(serverIso).getTime();
     if (!Number.isFinite(dMs) || !Number.isFinite(sMs)) return '';
     const diffMs = dMs - sMs;
+    if (futureOnly && diffMs <= CLOCK_DRIFT_FLAG_MS) return '';
     if (Math.abs(diffMs) <= CLOCK_DRIFT_FLAG_MS) return '';
     const mins = Math.round(Math.abs(diffMs) / 60000);
     return diffMs > 0 ? `Future device clock (+${mins}m)` : `Slow device clock (-${mins}m)`;
@@ -2023,7 +2311,9 @@
       gps_in: te.gpsIn || null,
       gps_out: te.gpsOut || null,
       notes: te.notes || '',
-      punch_photos: normalizePunchPhotos(te.punchPhotos),
+      punch_photos: normalizePunchPhotos(te.punchPhotos)
+        .filter((p) => p.url && !p.url.startsWith('data:'))
+        .map(stripPhotoLocalMeta),
       version: Number(te.version) || 1,
       idempotency_key: te.idempotencyKey || te.id,
       device_id: te.deviceId || getDeviceId(),
@@ -2041,7 +2331,9 @@
   function fromDbTimeEntry(r) {
     const deviceTs = r.device_timestamp || null;
     const serverTs = r.server_received_at || null;
-    const driftFlag = r.clock_drift_flag || computeClockDriftFlag(deviceTs, serverTs);
+    // Offline-queued punches legitimately have device_timestamp hours earlier than server_received_at;
+    // only derive future-clock drift from stored timestamps (live slow-clock drift is stamped at RPC dispatch time).
+    const driftFlag = r.clock_drift_flag || computeClockDriftFlag(deviceTs, serverTs, { futureOnly: true });
     return {
       id: r.id,
       employeeId: r.employee_id,
@@ -2092,7 +2384,9 @@
       current_break_start: ac.currentBreakStart || null,
       current_break_paid: Boolean(ac.currentBreakPaid),
       gps_in: ac.gpsIn || null,
-      punch_photos: normalizePunchPhotos(ac.punchPhotos),
+      punch_photos: normalizePunchPhotos(ac.punchPhotos)
+        .filter((p) => p.url && !p.url.startsWith('data:'))
+        .map(stripPhotoLocalMeta),
       device_id: ac.deviceId || getDeviceId(),
       device_timestamp: ac.deviceTimestamp || ac.clockInIso || new Date().toISOString(),
       updated_at: new Date().toISOString()
@@ -2119,8 +2413,15 @@
     };
   }
 
+  function isTransientNetworkError(errMsg) {
+    return /timed out|timeout|network|failed to fetch|load failed|abort|502|503|504|500|offline|econn|socket|rate|429/i.test(String(errMsg || ''));
+  }
+
   async function flushOutbox({ silent = true, force = false } = {}) {
-    if (flushInFlight) return { ok: false, busy: true, flushed: 0 };
+    if (flushInFlight) {
+      if (force) _pendingForceFlush = true;
+      return { ok: false, busy: true, flushed: 0 };
+    }
     if (!isAppOnline() || tkState.outbox.length === 0) return { ok: true, flushed: 0 };
     const sb = getSupabase();
     if (!sb) return { ok: false, flushed: 0 };
@@ -2133,16 +2434,23 @@
     flushInFlight = true;
     let flushed = 0;
     let failedInPass = 0;
+    let consecutiveNetErrors = 0;
     let needsRefreshAfterFlush = false;
     let needsPtoLedgerRefresh = false;
+    let spawnedFollowUp = false;
     const nowMs = Date.now();
     if (force) {
-      tkState.outbox.forEach((o) => { o.nextRetryAt = 0; });
+      tkState.outbox.forEach((o) => {
+        o.nextRetryAt = 0;
+        if (o.quarantined) {
+          o.quarantined = false;
+          o.attempts = 0;
+        }
+      });
     }
     const snapshot = tkState.outbox.slice();
     const succeededOpIds = new Set();
     const failedMetaByOpId = new Map();
-    const followUpOps = [];
     const blockedEntities = new Set();
 
     const checkRpc = (res, fallbackMsg) => {
@@ -2151,14 +2459,28 @@
       return null;
     };
 
+    const checkpointFollowUp = async (followOp) => {
+      spawnedFollowUp = true;
+      tkState.outbox.push(followOp);
+      try { await persistLocal(); } catch (_) {}
+    };
+
     try {
       for (let i = 0; i < snapshot.length; i++) {
         if ((Number(window._actAuthEpoch) || 0) !== flushEpoch || getSessionToken() !== token) {
           break;
         }
+        if (consecutiveNetErrors >= 2) {
+          // Lie-Fi fast abort: stop hanging serial outbox RPCs after 2 consecutive network/timeout failures
+          break;
+        }
         const op = snapshot[i];
         // Cross-user isolation: never replay another user's queued ops under current user's session token
         if (op.ownerEmployeeId && activeOwnerId && String(op.ownerEmployeeId) !== activeOwnerId) {
+          continue;
+        }
+        if (!force && op.quarantined) {
+          // Quarantined op after 5 permanent rejections: skip without blocking unrelated future punches
           continue;
         }
         const entityKeys = getOutboxEntityKeys(op);
@@ -2175,17 +2497,17 @@
 
           if (op.type === 'UPSERT_ACTIVE_CLOCK') {
             const allPhotos = normalizePunchPhotos(op.clock.punchPhotos);
-            const hasInlinePhotos = allPhotos.some((p) => typeof p.url === 'string' && p.url.startsWith('data:'));
-            const lightClock = hasInlinePhotos
-              ? { ...op.clock, punchPhotos: allPhotos.filter((p) => !String(p.url || '').startsWith('data:')) }
+            const hasPendingLocalPhotos = allPhotos.some((p) => (typeof p.url === 'string' && p.url.startsWith('data:')) || (!p.url && p._blobId));
+            const lightClock = hasPendingLocalPhotos
+              ? { ...op.clock, punchPhotos: allPhotos.filter((p) => p.url && !p.url.startsWith('data:')) }
               : op.clock;
             const res = await sb.rpc('act_upsert_active_clock', {
               p_session_token: token,
               p_clock: toDbActiveClock(lightClock)
             });
             err = checkRpc(res, 'Active clock sync failed');
-            if (!err && hasInlinePhotos) {
-              followUpOps.push({
+            if (!err && hasPendingLocalPhotos) {
+              await checkpointFollowUp({
                 opId: makeId('OP'),
                 idempotencyKey: makeId('IDEM'),
                 createdAt: new Date().toISOString(),
@@ -2206,10 +2528,11 @@
             err = checkRpc(res, 'Delete active clock failed');
           } else if (op.type === 'UPSERT_TIME_ENTRY') {
             const allPhotos = normalizePunchPhotos(op.entry.punchPhotos);
-            const hasInlinePhotos = allPhotos.some((p) => typeof p.url === 'string' && p.url.startsWith('data:'));
-            const lightEntry = hasInlinePhotos
-              ? { ...op.entry, punchPhotos: allPhotos.filter((p) => !String(p.url || '').startsWith('data:')) }
+            const hasPendingLocalPhotos = allPhotos.some((p) => (typeof p.url === 'string' && p.url.startsWith('data:')) || (!p.url && p._blobId));
+            const lightEntry = hasPendingLocalPhotos
+              ? { ...op.entry, punchPhotos: allPhotos.filter((p) => p.url && !p.url.startsWith('data:')) }
               : op.entry;
+            const requestSentAt = new Date().toISOString();
             const res = await sb.rpc('act_upsert_time_entry', {
               p_session_token: token,
               p_entry: toDbTimeEntry(lightEntry),
@@ -2218,15 +2541,25 @@
             err = checkRpc(res, 'Time entry sync failed');
             if (!err) {
               const resolution = res.data?.resolution || 'saved';
+              const newVersion = typeof res.data?.version === 'number' ? res.data.version : null;
               const local = tkState.timeEntries.find((t) => t.id === op.entry.id);
               if (local) {
                 local.syncStatus = 'synced';
-                if (typeof res.data?.version === 'number') local.version = res.data.version;
+                if (newVersion !== null) local.version = newVersion;
                 if (res.data?.server_received_at) {
                   local.serverReceivedAt = res.data.server_received_at;
-                  const drift = computeClockDriftFlag(local.deviceTimestamp, res.data.server_received_at);
+                  // Compare dispatch time (not stale offline creation time) against server clock
+                  const drift = computeClockDriftFlag(requestSentAt, res.data.server_received_at);
                   if (drift) local.clockDriftFlag = drift;
                 }
+              }
+              // Propagate confirmed server version onto any coalesced follow-up UPSERT_TIME_ENTRY queued mid-flush
+              if (newVersion !== null) {
+                tkState.outbox.forEach((o) => {
+                  if (o.opId !== op.opId && o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === op.entry.id) {
+                    o.expectedVersion = newVersion;
+                  }
+                });
               }
               if (resolution === 'conflict_copy') {
                 needsRefreshAfterFlush = true;
@@ -2235,8 +2568,8 @@
                 needsRefreshAfterFlush = true;
                 notify('Late offline punch targeted a Locked pay period — quarantined for Admin review without altering locked payroll.', true);
               }
-              if (hasInlinePhotos) {
-                followUpOps.push({
+              if (hasPendingLocalPhotos) {
+                await checkpointFollowUp({
                   opId: makeId('OP'),
                   idempotencyKey: makeId('IDEM'),
                   createdAt: new Date().toISOString(),
@@ -2250,58 +2583,55 @@
               }
             }
           } else if (op.type === 'UPLOAD_PUNCH_PHOTOS') {
-            if (op._photosInIdb === true && (!Array.isArray(op.punchPhotos) || op.punchPhotos.length === 0)) {
-              err = new Error('Punch photos awaiting IndexedDB hydration');
+            const rawPhotos = Array.isArray(op.punchPhotos) && op.punchPhotos.length > 0
+              ? op.punchPhotos
+              : (tkState.activeClocksByEntry[op.entryId]?.punchPhotos || tkState.timeEntries.find((t) => t.id === op.entryId)?.punchPhotos || []);
+            if (rawPhotos.length === 0) {
+              console.warn('[Timekeeping] Skipping empty/evicted UPLOAD_PUNCH_PHOTOS op:', op.entryId);
             } else {
               const uploadedPunchPhotos = await uploadPunchPhotosToStorage(
                 sb,
                 op.entryId || op.employeeId,
-                op.punchPhotos
+                rawPhotos
               );
               syncUploadedPunchPhotosIntoLocalState(op.entryId, op.employeeId, uploadedPunchPhotos);
-              const stillHasInline = uploadedPunchPhotos.some((p) => String(p.url || '').startsWith('data:'));
+              const stillHasLocal = uploadedPunchPhotos.some((p) => (typeof p.url === 'string' && p.url.startsWith('data:')) || (!p.url && p._blobId));
               const mergePunchPhotosById = (existingList, nextList) => {
                 const byId = new Map();
                 normalizePunchPhotos(existingList).forEach((p) => { if (p && p.id) byId.set(p.id, p); });
                 normalizePunchPhotos(nextList).forEach((p) => { if (p && p.id) byId.set(p.id, p); });
                 return Array.from(byId.values());
               };
-              if (stillHasInline) {
-                err = new Error('Punch photo upload deferred');
-              } else if (op.target === 'active_clock') {
+              const remoteOnly = uploadedPunchPhotos.filter((p) => p.url && !p.url.startsWith('data:')).map(stripPhotoLocalMeta);
+              if (remoteOnly.length > 0 && op.target === 'active_clock') {
                 const curClock = tkState.activeClocksByEntry[op.entryId];
                 if (curClock) {
                   const merged = mergePunchPhotosById(curClock.punchPhotos, uploadedPunchPhotos);
                   curClock.punchPhotos = merged;
-                  const remoteMerged = merged.filter((p) => !String(p.url || '').startsWith('data:'));
+                  const remoteMerged = merged.filter((p) => p.url && !p.url.startsWith('data:')).map(stripPhotoLocalMeta);
                   const res = await sb.rpc('act_upsert_active_clock', {
                     p_session_token: token,
                     p_clock: toDbActiveClock({ ...curClock, punchPhotos: remoteMerged })
                   });
                   err = checkRpc(res, 'Active clock photo patch failed');
                 }
-              } else if (op.target === 'time_entry') {
+              } else if (remoteOnly.length > 0 && op.target === 'time_entry') {
                 const curEntry = tkState.timeEntries.find((t) => t.id === op.entryId);
                 if (curEntry) {
                   const merged = mergePunchPhotosById(curEntry.punchPhotos, uploadedPunchPhotos);
                   curEntry.punchPhotos = merged;
-                  const remoteMerged = merged.filter((p) => !String(p.url || '').startsWith('data:'));
-                  const expectedVer = Number.isFinite(Number(curEntry.version)) ? Number(curEntry.version) : null;
-                  const res = await sb.rpc('act_upsert_time_entry', {
+                  const remoteMerged = merged.filter((p) => p.url && !p.url.startsWith('data:')).map(stripPhotoLocalMeta);
+                  // Use act_attach_time_entry_photos so photo attachment NEVER bumps version or triggers conflict copies
+                  const res = await sb.rpc('act_attach_time_entry_photos', {
                     p_session_token: token,
-                    p_entry: toDbTimeEntry({ ...curEntry, punchPhotos: remoteMerged }),
-                    p_expected_version: expectedVer
+                    p_entry_id: op.entryId,
+                    p_punch_photos: remoteMerged
                   });
-                  err = checkRpc(res, 'Time entry photo patch failed');
-                  if (!err) {
-                    const resolution = res.data?.resolution || 'saved';
-                    if (resolution === 'saved' && Number.isFinite(Number(res.data?.version))) {
-                      curEntry.version = Number(res.data.version);
-                    } else if (resolution === 'conflict_copy' || resolution === 'quarantined') {
-                      needsRefreshAfterFlush = true;
-                    }
-                  }
+                  err = checkRpc(res, 'Time entry photo attach failed');
                 }
+              }
+              if (!err && stillHasLocal) {
+                err = new Error('Punch photo upload deferred');
               }
             }
           } else if (op.type === 'DELETE_TIME_ENTRY') {
@@ -2319,8 +2649,8 @@
             }
           } else if (op.type === 'UPSERT_DAILY_LOG') {
             const allPhotos = normalizeDailyLogPhotos(op.log.photos);
-            const hasInlinePhotos = allPhotos.some((p) => typeof p.url === 'string' && p.url.startsWith('data:'));
-            const remotePhotos = allPhotos.filter((p) => !String(p.url || '').startsWith('data:'));
+            const hasPendingLocalPhotos = allPhotos.some((p) => (typeof p.url === 'string' && p.url.startsWith('data:')) || (!p.url && p._blobId));
+            const remotePhotos = allPhotos.filter((p) => p.url && !p.url.startsWith('data:')).map(stripPhotoLocalMeta);
 
             const res = await sb.rpc('act_upsert_daily_log', {
               p_session_token: token,
@@ -2339,8 +2669,8 @@
               }
             });
             err = checkRpc(res, 'Daily log sync failed');
-            if (!err && hasInlinePhotos) {
-              followUpOps.push({
+            if (!err && hasPendingLocalPhotos) {
+              await checkpointFollowUp({
                 opId: makeId('OP'),
                 idempotencyKey: makeId('IDEM'),
                 createdAt: new Date().toISOString(),
@@ -2352,17 +2682,20 @@
             }
           } else if (op.type === 'UPLOAD_DAILY_LOG_PHOTOS') {
             const localLog = tkState.dailyLogs.find((dl) => dl.id === op.logId);
-            const sourceLog = localLog ? { ...localLog, photos: normalizeDailyLogPhotos(localLog.photos.length ? localLog.photos : op.log?.photos) } : op.log;
-            if (op._photosInIdb === true && (!sourceLog || !Array.isArray(sourceLog.photos) || sourceLog.photos.length === 0)) {
-              err = new Error('Daily log photos awaiting IndexedDB hydration');
+            const mergedSourcePhotos = normalizeDailyLogPhotos(
+              localLog?.photos?.length ? localLog.photos : op.log?.photos
+            );
+            const sourceLog = localLog ? { ...localLog, photos: mergedSourcePhotos } : (op.log ? { ...op.log, photos: mergedSourcePhotos } : null);
+            if (!sourceLog || sourceLog.photos.length === 0) {
+              console.warn('[Timekeeping] Skipping empty/evicted UPLOAD_DAILY_LOG_PHOTOS op:', op.logId);
             } else {
               const uploadedPhotos = await uploadDailyLogPhotosToStorage(sb, sourceLog);
               if (op.log) op.log.photos = uploadedPhotos;
               if (localLog) localLog.photos = uploadedPhotos;
 
-              const stillHasInline = uploadedPhotos.some((p) => String(p.url || '').startsWith('data:'));
-              const remotePhotos = uploadedPhotos.filter((p) => !String(p.url || '').startsWith('data:'));
-              if (remotePhotos.length > 0 && sourceLog) {
+              const stillHasLocal = uploadedPhotos.some((p) => (typeof p.url === 'string' && p.url.startsWith('data:')) || (!p.url && p._blobId));
+              const remotePhotos = uploadedPhotos.filter((p) => p.url && !p.url.startsWith('data:')).map(stripPhotoLocalMeta);
+              if (remotePhotos.length > 0) {
                 const patchRes = await sb.rpc('act_upsert_daily_log', {
                   p_session_token: token,
                   p_log: {
@@ -2381,7 +2714,7 @@
                 });
                 err = checkRpc(patchRes, 'Daily log photo patch failed');
               }
-              if (!err && stillHasInline) {
+              if (!err && stillHasLocal) {
                 err = new Error('Some daily log photos deferred for retry');
               }
             }
@@ -2455,6 +2788,7 @@
           }
 
           if (err) throw err;
+          consecutiveNetErrors = 0;
           succeededOpIds.add(op.opId);
           flushed += 1;
           if (
@@ -2467,17 +2801,27 @@
           }
         } catch (opErr) {
           failedInPass += 1;
-          entityKeys.forEach((k) => blockedEntities.add(k));
+          const errMsg = String(opErr?.message || opErr || 'Sync failed').slice(0, 180);
+          const transient = isTransientNetworkError(errMsg);
+          if (transient) {
+            consecutiveNetErrors += 1;
+          } else {
+            consecutiveNetErrors = 0;
+          }
           const prevAttempts = Number(op.attempts) || 0;
           const nextAttempts = prevAttempts + 1;
+          const shouldQuarantine = !transient && nextAttempts >= 5;
+          if (!shouldQuarantine) {
+            entityKeys.forEach((k) => blockedEntities.add(k));
+          }
           const backoffMs = Math.min(5 * 60 * 1000, 10000 * Math.pow(2, Math.min(nextAttempts - 1, 5)));
-          const errMsg = String(opErr?.message || opErr || 'Sync failed').slice(0, 180);
           failedMetaByOpId.set(op.opId, {
             attempts: nextAttempts,
             lastError: errMsg,
+            quarantined: shouldQuarantine,
             nextRetryAt: Date.now() + backoffMs
           });
-          console.warn('[Timekeeping] Outbox op deferred:', op.type, `(attempt ${nextAttempts})`, errMsg);
+          console.warn('[Timekeeping] Outbox op deferred:', op.type, `(attempt ${nextAttempts}${shouldQuarantine ? ', quarantined' : ''})`, errMsg);
         }
       }
 
@@ -2491,10 +2835,9 @@
         .map((o) => {
           const meta = failedMetaByOpId.get(o.opId);
           return meta ? { ...o, ...meta } : o;
-        })
-        .concat(followUpOps);
+        });
 
-      if (flushed > 0 || followUpOps.length > 0 || failedInPass > 0) {
+      if (flushed > 0 || spawnedFollowUp || failedInPass > 0) {
         if (flushed > 0) tkState.lastSyncedAt = new Date().toISOString();
         await persistLocal();
         emitChange();
@@ -2505,12 +2848,16 @@
       } else if (needsPtoLedgerRefresh) {
         setTimeout(() => refreshPtoLedgerFromServer().catch(() => {}), 300);
       }
-      if (followUpOps.length > 0) {
+      if (spawnedFollowUp) {
         setTimeout(() => flushOutbox({ silent: true }), 400);
       }
       return { ok: tkState.outbox.length === 0, flushed, failed: failedInPass };
     } finally {
       flushInFlight = false;
+      if (_pendingForceFlush) {
+        _pendingForceFlush = false;
+        setTimeout(() => flushOutbox({ silent: false, force: true }), 150);
+      }
     }
   }
 
@@ -2541,24 +2888,48 @@
     return _ptoLedgerRefreshInFlight;
   }
 
+  function applyPendingEntityPatchesToCoreState() {
+    const allOps = [...(tkState.outbox || []), ..._otherUserOutbox];
+    const core = getCoreState();
+    const coreEmps = Array.isArray(core.employees) ? core.employees : [];
+    const coreJobs = Array.isArray(core.jobs) ? core.jobs : [];
+    const coreAllJobs = Array.isArray(core.allJobs) ? core.allJobs : [];
+    allOps.forEach((op) => {
+      if (!op || !op.patch) return;
+      if (op.type === 'UPDATE_EMPLOYEE' && op.empId) {
+        const emp = coreEmps.find((e) => e.id === op.empId);
+        if (emp) Object.assign(emp, op.patch);
+      } else if (op.type === 'UPDATE_JOB' && op.jobId) {
+        const j1 = coreJobs.find((j) => j.id === op.jobId);
+        if (j1) Object.assign(j1, op.patch);
+        const j2 = coreAllJobs.find((j) => j.id === op.jobId);
+        if (j2) Object.assign(j2, op.patch);
+      }
+    });
+  }
+
   let _syncInFlightPromise = null;
   let _syncInFlightScope = null;
   let _pendingFollowupSync = null;
   let _lastRealtimePullAt = 0;
+  let _lastDeltaCursorIso = null;
 
-  async function syncFromSupabase({ includeAll = true, includeDailyLogs = false, force = false } = {}) {
+  async function syncFromSupabase({ includeAll = true, includeDailyLogs = false, force = false, deltaOnly = false } = {}) {
     const sb = getSupabase();
     if (!sb || !isAppOnline()) return false;
     const syncToken = getSessionToken();
     if (!syncToken) return false;
 
     const reqWantLogs = Boolean(includeAll || includeDailyLogs);
+    const useDelta = Boolean(deltaOnly && !includeAll && !force && _lastDeltaCursorIso && tkState.remoteInitialized);
+
     if (_syncInFlightPromise) {
       const scope = _syncInFlightScope || {};
       const alreadyCovered =
         !force &&
         (!includeAll || scope.includeAll) &&
         (!reqWantLogs || scope.includeDailyLogs) &&
+        (useDelta || !scope.deltaOnly) &&
         (!tkState.loadedOlderEntries || scope.loadedOlderEntries) &&
         (!tkState.loadedOlderDailyLogs || scope.loadedOlderDailyLogs);
       if (alreadyCovered) return _syncInFlightPromise;
@@ -2566,7 +2937,8 @@
       _pendingFollowupSync = {
         includeAll: Boolean(_pendingFollowupSync?.includeAll || includeAll),
         includeDailyLogs: Boolean(_pendingFollowupSync?.includeDailyLogs || reqWantLogs),
-        force: Boolean(_pendingFollowupSync?.force || force)
+        force: Boolean(_pendingFollowupSync?.force || force),
+        deltaOnly: Boolean((_pendingFollowupSync ? _pendingFollowupSync.deltaOnly : true) && useDelta)
       };
       await _syncInFlightPromise;
       if (_pendingFollowupSync) {
@@ -2583,6 +2955,7 @@
     _syncInFlightScope = {
       includeAll: Boolean(includeAll),
       includeDailyLogs: reqWantLogs,
+      deltaOnly: useDelta,
       loadedOlderEntries: Boolean(tkState.loadedOlderEntries),
       loadedOlderDailyLogs: Boolean(tkState.loadedOlderDailyLogs)
     };
@@ -2594,10 +2967,14 @@
       if (isStaleSync()) return false;
 
       tkState.syncing = true;
+      const syncStartIso = new Date().toISOString();
       try {
         const cutoffDate = new Date();
         cutoffDate.setDate(cutoffDate.getDate() - (tkState.bootWindowDays || DEFAULT_BOOT_WINDOW_DAYS));
         const cutoffIso = formatIsoDateLocal(cutoffDate);
+        const deltaCursorWithSkew = useDelta
+          ? new Date(Math.max(0, Date.parse(_lastDeltaCursorIso) - 60000)).toISOString()
+          : null;
 
         const calls = [
           fetchAllTkRows(sb, 'active_clocks', {
@@ -2606,16 +2983,20 @@
           }),
           fetchAllTkRows(sb, 'time_entries', {
             keyCol: 'id',
-            filter: tkState.loadedOlderEntries
-              ? null
-              : (q) => q.or(`work_date.gte.${cutoffIso},status.eq.Needs Review,conflict_of_id.not.is.null,late_submission_flag.eq.true`),
+            filter: useDelta
+              ? (q) => q.gte('updated_at', deltaCursorWithSkew)
+              : (tkState.loadedOlderEntries && tkState.entriesArchiveStartDate
+                  ? (q) => q.or(`work_date.gte.${tkState.entriesArchiveStartDate},status.eq.Needs Review,conflict_of_id.not.is.null,late_submission_flag.eq.true`)
+                  : (q) => q.or(`work_date.gte.${cutoffIso},status.eq.Needs Review,conflict_of_id.not.is.null,late_submission_flag.eq.true`)),
             orders: [
               { column: 'work_date', ascending: false, nullsFirst: false },
               { column: 'start_time', ascending: false, nullsFirst: false }
             ]
           }),
-          sb.rpc('act_get_pto_ledger', { p_session_token: syncToken })
-            .then((r) => r, () => ({ data: null, error: { code: 'RPC_UNAVAILABLE' } }))
+          useDelta
+            ? Promise.resolve({ data: null, error: null })
+            : sb.rpc('act_get_pto_ledger', { p_session_token: syncToken })
+                .then((r) => r, () => ({ data: null, error: { code: 'RPC_UNAVAILABLE' } }))
         ];
 
         const wantDailyLogs = includeAll || includeDailyLogs;
@@ -2630,7 +3011,11 @@
           calls.push(
             fetchAllTkRows(sb, 'daily_logs', {
               keyCol: 'id',
-              filter: tkState.loadedOlderDailyLogs ? null : (q) => q.gte('log_date', cutoffIso),
+              filter: useDelta
+                ? (q) => q.gte('updated_at', deltaCursorWithSkew)
+                : (tkState.loadedOlderDailyLogs && tkState.logsArchiveStartDate
+                    ? (q) => q.gte('log_date', tkState.logsArchiveStartDate)
+                    : (q) => q.gte('log_date', cutoffIso)),
               orders: [
                 { column: 'log_date', ascending: false, nullsFirst: false },
                 { column: 'created_at', ascending: false, nullsFirst: false }
@@ -2744,6 +3129,7 @@
 
         if (!entriesRes.error && Array.isArray(entriesRes.data)) {
           const prevIsoById = new Map();
+          const merged = new Map();
           tkState.timeEntries.forEach((localTe) => {
             if (localTe?.id && localTe.clockInIso && localTe.clockOutIso) {
               prevIsoById.set(localTe.id, {
@@ -2754,8 +3140,10 @@
                 date: localTe.date
               });
             }
+            if (useDelta && localTe?.id && !pendingDeletedEntryIds.has(localTe.id)) {
+              merged.set(localTe.id, localTe);
+            }
           });
-          const merged = new Map();
           entriesRes.data.forEach((r) => {
             if (pendingDeletedEntryIds.has(r.id)) return;
             const item = fromDbTimeEntry(r);
@@ -2779,6 +3167,13 @@
 
         if (wantDailyLogs && logsRes && !logsRes.error && Array.isArray(logsRes.data)) {
           const mergedLogs = new Map();
+          if (useDelta) {
+            tkState.dailyLogs.forEach((localLog) => {
+              if (localLog?.id && !pendingDeletedLogIds.has(localLog.id)) {
+                mergedLogs.set(localLog.id, localLog);
+              }
+            });
+          }
           logsRes.data.forEach((r) => {
             if (pendingDeletedLogIds.has(r.id)) return;
             mergedLogs.set(r.id, {
@@ -2827,7 +3222,12 @@
 
         if (includeAll) {
           if (wcRes && !wcRes.error && Array.isArray(wcRes.data) && wcRes.data.length > 0) {
-            tkState.workClassifications = wcRes.data.map((w) => ({ id: w.id, code: w.code, name: w.name }));
+            const wcMap = new Map(wcRes.data.map((w) => [w.id, { id: w.id, code: w.code, name: w.name }]));
+            tkState.outbox.forEach((o) => {
+              if (o.type === 'UPSERT_WORK_CLASS' && o.wc?.id) wcMap.set(o.wc.id, { ...o.wc });
+              else if (o.type === 'DELETE_WORK_CLASS' && o.wcId) wcMap.delete(o.wcId);
+            });
+            tkState.workClassifications = Array.from(wcMap.values());
           }
           if (auditRes && !auditRes.error && Array.isArray(auditRes.data)) {
             const auditMap = new Map();
@@ -2846,9 +3246,15 @@
             crewsRes.data.forEach((r) => {
               map[r.supervisor_id] = Array.isArray(r.member_ids) ? r.member_ids : [];
             });
+            tkState.outbox.forEach((o) => {
+              if (o.type === 'UPSERT_SUPERVISOR_CREW' && o.supervisorId) {
+                map[o.supervisorId] = Array.isArray(o.memberIds) ? [...o.memberIds] : [];
+              }
+            });
             tkState.supervisorCrews = map;
           }
-          if (rulesRes && !rulesRes.error && rulesRes.data?.ocr_api_key) {
+          const hasPendingRules = tkState.outbox.some((o) => o.type === 'UPSERT_RULES');
+          if (!hasPendingRules && rulesRes && !rulesRes.error && rulesRes.data?.ocr_api_key) {
             try {
               const parsed = JSON.parse(rulesRes.data.ocr_api_key);
               tkState.rules = {
@@ -2858,10 +3264,12 @@
               };
             } catch {}
           }
+          applyPendingEntityPatchesToCoreState();
         }
 
         if (isStaleSync()) return false;
         tkState.lastSyncedAt = new Date().toISOString();
+        _lastDeltaCursorIso = syncStartIso;
         _lastRealtimePullAt = Date.now();
         await persistLocal();
         emitChange();
@@ -2877,6 +3285,31 @@
       _syncInFlightScope = null;
     });
     return _syncInFlightPromise;
+  }
+
+  async function fetchAuditLogsForEntity(entityId) {
+    const cleanId = String(entityId || '').trim();
+    if (!cleanId) return [];
+    const sb = getSupabase();
+    if (sb && isAppOnline() && getSessionToken()) {
+      try {
+        const { data, error } = await sb
+          .from('time_audit_logs')
+          .select('id, ts, actor, entity, action, summary')
+          .eq('entity', cleanId)
+          .order('ts', { ascending: false })
+          .limit(50);
+        if (!error && Array.isArray(data)) {
+          const byId = new Map((tkState.auditLogs || []).map((a) => [a.id, a]));
+          data.forEach((r) => { if (r && r.id) byId.set(r.id, r); });
+          tkState.auditLogs = Array.from(byId.values())
+            .sort((a, b) => String(b.ts || '').localeCompare(String(a.ts || '')))
+            .slice(0, 300);
+          emitChange();
+        }
+      } catch (_) {}
+    }
+    return (tkState.auditLogs || []).filter((a) => String(a.entity || '') === cleanId);
   }
 
   function teardownRealtimeChannel(sb, ch, { defer = false } = {}) {
@@ -2915,26 +3348,30 @@
     if (!sb || realtimeChannel || !getSessionToken()) return;
     try {
       let pullNeedsLogs = false;
+      let pullNeedsFull = false;
       const MIN_REALTIME_PULL_GAP_MS = 15000;
-      const schedulePull = (withLogs = false) => {
+      const schedulePull = (withLogs = false, isDelete = false) => {
         if (!getSessionToken() || !isAppOnline()) return;
         if (withLogs) pullNeedsLogs = true;
+        if (isDelete) pullNeedsFull = true;
         if (realtimePullTimer) return;
         const elapsed = Date.now() - _lastRealtimePullAt;
         const delay = elapsed >= MIN_REALTIME_PULL_GAP_MS ? 2000 : (MIN_REALTIME_PULL_GAP_MS - elapsed);
         realtimePullTimer = setTimeout(() => {
           realtimePullTimer = null;
           const dl = pullNeedsLogs;
+          const full = pullNeedsFull;
           pullNeedsLogs = false;
+          pullNeedsFull = false;
           if (!getSessionToken() || !isAppOnline()) return;
-          syncFromSupabase({ includeAll: false, includeDailyLogs: dl });
+          syncFromSupabase({ includeAll: false, includeDailyLogs: dl, deltaOnly: !full });
         }, delay);
       };
       const ch = sb
         .channel('act-timekeeping-live')
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'active_clocks' }, () => schedulePull(false))
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'time_entries' }, () => schedulePull(false))
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'daily_logs' }, () => schedulePull(true))
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'active_clocks' }, () => schedulePull(false, false))
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'time_entries' }, (payload) => schedulePull(false, payload?.eventType === 'DELETE'))
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'daily_logs' }, (payload) => schedulePull(true, payload?.eventType === 'DELETE'))
         .subscribe((status) => {
           if (status === 'CLOSED') {
             if (realtimeChannel === ch) realtimeChannel = null;
@@ -2990,7 +3427,13 @@
 
   const _clockActionLocks = new Set();
 
-  async function _clockInCore(empId, { jobId, workClassId = '', costCodeId = '', atIso = null, punchPhoto = null, gps = undefined }) {
+  async function commitBatchMutations() {
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+  }
+
+  async function _clockInCore(empId, { jobId, workClassId = '', costCodeId = '', atIso = null, punchPhoto = null, gps = undefined, deferPersist = false }) {
     let punchDate = new Date();
     const isBackdated = Boolean(atIso);
 
@@ -3045,9 +3488,11 @@
       isBackdated ? 'CLOCK_IN_AT' : 'CLOCK_IN',
       `Clocked in on ${check.job.name}${isBackdated ? ` (set to ${formatStampShort(punchDate)})` : ''}${punchPhotos.length ? ' (Photo Verified)' : ''}`
     );
-    await persistLocal();
-    emitChange();
-    flushOutbox();
+    if (!deferPersist) {
+      await persistLocal();
+      emitChange();
+      flushOutbox();
+    }
     return { ok: true, clock: clockObj };
   }
 
@@ -3064,7 +3509,7 @@
     }
   }
 
-  async function startBreak(empId, paid = false, { atIso = null } = {}) {
+  async function startBreak(empId, paid = false, { atIso = null, deferPersist = false } = {}) {
     if (!empId || _clockActionLocks.has(empId)) return false;
     _clockActionLocks.add(empId);
     try {
@@ -3096,16 +3541,18 @@
           `Started ${paid ? 'paid' : 'unpaid'} break (set to ${formatStampShort(brkStartD)})`
         );
       }
-      await persistLocal();
-      emitChange();
-      flushOutbox();
+      if (!deferPersist) {
+        await persistLocal();
+        emitChange();
+        flushOutbox();
+      }
       return true;
     } finally {
       _clockActionLocks.delete(empId);
     }
   }
 
-  async function endBreak(empId, { punchPhoto = null, atIso = null } = {}) {
+  async function endBreak(empId, { punchPhoto = null, atIso = null, deferPersist = false } = {}) {
     if (!empId || _clockActionLocks.has(empId)) return null;
     _clockActionLocks.add(empId);
     try {
@@ -3158,16 +3605,18 @@
           `Ended break (${mins}m${isBackdated ? `, set to ${formatStampShort(endD)}` : ''}${punchPhoto ? ', Photo Verified' : ''})`
         );
       }
-      await persistLocal();
-      emitChange();
-      flushOutbox();
+      if (!deferPersist) {
+        await persistLocal();
+        emitChange();
+        flushOutbox();
+      }
       return mins;
     } finally {
       _clockActionLocks.delete(empId);
     }
   }
 
-  async function _clockOutCore(empId, { injuryReported = false, injuryNotes = '', notes = '', signed = true, atIso = null, gps = undefined } = {}) {
+  async function _clockOutCore(empId, { injuryReported = false, injuryNotes = '', notes = '', signed = true, atIso = null, gps = undefined, deferPersist = false } = {}) {
     const ac = tkState.activeClocks[empId];
     if (!ac) return null;
 
@@ -3258,7 +3707,7 @@
       deviceId: getDeviceId(),
       deviceTimestamp: new Date().toISOString(),
       geofenceFlag,
-      syncStatus: isAppOnline() ? 'synced' : 'pending'
+      syncStatus: 'pending'
     };
 
     tkState.timeEntries = tkState.timeEntries.filter((t) => t.id !== entry.id);
@@ -3276,9 +3725,11 @@
       isBackdated ? 'CLOCK_OUT_AT' : 'CLOCK_OUT',
       `Clocked out ${startTime}–${endTime}${isBackdated ? ` (set to ${formatStampShort(endD)})` : ''}${injuryReported ? ' (INJURY FLAGGED)' : ''}`
     );
-    await persistLocal();
-    emitChange();
-    flushOutbox();
+    if (!deferPersist) {
+      await persistLocal();
+      emitChange();
+      flushOutbox();
+    }
     return entry;
   }
 
@@ -3300,6 +3751,7 @@
     _clockActionLocks.add(empId);
     try {
       const atIso = payload?.atIso || null;
+      const deferPersist = Boolean(payload?.deferPersist);
       if (atIso) {
         const tsCheck = validateCrewActionTimestamp([empId], 'switch_at', atIso);
         if (!tsCheck.ok) return { ok: false, error: tsCheck.error };
@@ -3312,12 +3764,13 @@
       const normPayload = {
         ...payload,
         atIso,
+        deferPersist,
         costCodeId: normalizeCustomCostCode(payload.jobId, payload.costCodeId)
       };
       const check = validateHierarchy(normPayload);
       if (!check.ok) return { ok: false, error: check.errors[0] };
 
-      const closed = await _clockOutCore(empId, { notes: note, signed: false, atIso, gps: payload?.gps });
+      const closed = await _clockOutCore(empId, { notes: note, signed: false, atIso, gps: payload?.gps, deferPersist: true });
       if (!closed) {
         return { ok: false, error: 'Could not close current shift for switch.' };
       }
@@ -3396,7 +3849,7 @@
         punchPhotos: [],
         version: 1,
         idempotencyKey: makeId('IDEM'),
-        syncStatus: isAppOnline() ? 'synced' : 'pending'
+        syncStatus: 'pending'
       };
       tkState.timeEntries.unshift(entry);
       queueOutboxOp({ type: 'UPSERT_TIME_ENTRY', entry: { ...entry } });
@@ -3448,6 +3901,7 @@
     const prevVersion = Number(entry.version) || 1;
     entry.status = 'Approved';
     entry.version = prevVersion + 1;
+    entry.syncStatus = 'pending';
     replaceQueuedTimeEntryOp(entry, prevVersion);
     recordAudit(entry.id, 'APPROVE_PTO', `Approved ${hrs.toFixed(2)}h PTO request (${entry.date})`);
     await persistLocal();
@@ -3469,7 +3923,7 @@
 
     tkState.timeEntries.splice(idx, 1);
     tkState.outbox = tkState.outbox.filter(
-      (o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === entryId)
+      (o) => !((o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === entryId) || (o.type === 'UPLOAD_PUNCH_PHOTOS' && o.entryId === entryId))
     );
     queueOutboxOp({ type: 'DELETE_TIME_ENTRY', entryId, storagePaths: [] });
     recordAudit(
@@ -3541,7 +3995,7 @@
       punchPhotos: [],
       version: 1,
       idempotencyKey: makeId('IDEM'),
-      syncStatus: isAppOnline() ? 'synced' : 'pending'
+      syncStatus: 'pending'
     };
 
     tkState.timeEntries.unshift(entry);
@@ -3621,7 +4075,7 @@
       version: prevVersion + 1,
       deviceId: getDeviceId(),
       deviceTimestamp: new Date().toISOString(),
-      syncStatus: isAppOnline() ? 'synced' : 'pending'
+      syncStatus: 'pending'
     });
 
     sortTimeEntriesInPlace();
@@ -3655,6 +4109,7 @@
     entry.status = nextStatus;
     if (nextStatus === 'Signed') entry.signedByEmp = true;
     entry.version = prevVersion + 1;
+    entry.syncStatus = 'pending';
     replaceQueuedTimeEntryOp(entry, prevVersion);
     recordAudit(entry.id, nextStatus.toUpperCase(), `Timecard marked ${nextStatus}`);
     await persistLocal();
@@ -3678,6 +4133,7 @@
       const prevVersion = Number(te.version) || 1;
       te.status = toStatus;
       te.version = prevVersion + 1;
+      te.syncStatus = 'pending';
       replaceQueuedTimeEntryOp(te, prevVersion);
     });
     recordAudit('BULK', toStatus.toUpperCase(), `Bulk moved ${targets.length} entries to ${toStatus}`);
@@ -3694,13 +4150,15 @@
     const target = tkState.timeEntries[idx];
     if (target.status === 'Locked') return false;
 
-    const storagePaths = normalizePunchPhotos(target.punchPhotos)
+    const normPhotos = normalizePunchPhotos(target.punchPhotos);
+    const storagePaths = normPhotos
       .map((p) => p.storagePath)
       .filter(Boolean);
+    normPhotos.forEach((p) => { if (p._blobId || p.id) LocalStore.deletePhotoBlob(p._blobId || p.id).catch(() => {}); });
 
     tkState.timeEntries.splice(idx, 1);
     tkState.outbox = tkState.outbox.filter(
-      (o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === entryId)
+      (o) => !((o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === entryId) || (o.type === 'UPLOAD_PUNCH_PHOTOS' && o.entryId === entryId))
     );
     queueOutboxOp({ type: 'DELETE_TIME_ENTRY', entryId, storagePaths });
     recordAudit(entryId, 'DELETE', reason || 'Deleted time entry');
@@ -3728,6 +4186,9 @@
 
   async function addDailyLog({ date, jobId, authorId, author, weather, crewCount, concreteYards, notes, photos = [] }) {
     const cleanNotes = String(notes || '').trim();
+    if (Array.isArray(photos) && photos.length > MAX_DAILY_LOG_PHOTOS) {
+      notify(`Maximum ${MAX_DAILY_LOG_PHOTOS} photos per Daily Field Log — keeping the first ${MAX_DAILY_LOG_PHOTOS}.`, true);
+    }
     const cleanPhotos = normalizeDailyLogPhotos(photos);
     if (!cleanNotes && cleanPhotos.length === 0) return null;
     if (!jobId || jobId === NOT_LISTED_JOB_ID || (isCustomEntryId(jobId) && !getCustomEntryText(jobId))) {
@@ -3766,6 +4227,9 @@
     }
 
     const nextNotes = updates.notes != null ? String(updates.notes).trim() : log.notes;
+    if (updates.photos != null && Array.isArray(updates.photos) && updates.photos.length > MAX_DAILY_LOG_PHOTOS) {
+      return { ok: false, error: `Maximum ${MAX_DAILY_LOG_PHOTOS} photos allowed per Daily Field Log.` };
+    }
     const nextPhotos = updates.photos != null ? normalizeDailyLogPhotos(updates.photos) : normalizeDailyLogPhotos(log.photos);
     if (!nextNotes && nextPhotos.length === 0) {
       return { ok: false, error: 'Enter field notes or attach at least one photo.' };
@@ -4117,7 +4581,15 @@
     clocksByEmp.forEach((clocks, employeeId) => {
       if (clocks.length >= 2) {
         clocks.sort((a, b) => String(a.clockInIso || '').localeCompare(String(b.clockInIso || '')));
-        duplicateActiveClocks.push({ employeeId, clocks });
+        if (!bounds || bounds.isCurrentWeek) {
+          duplicateActiveClocks.push({ employeeId, clocks });
+        } else {
+          const hitsWeek = clocks.some((ac) => {
+            const acDate = ac.clockInIso ? formatIsoDateLocal(new Date(ac.clockInIso)) : '';
+            return Boolean(acDate && acDate >= bounds.startDate && acDate <= bounds.endDate);
+          });
+          if (hitsWeek) duplicateActiveClocks.push({ employeeId, clocks });
+        }
       }
     });
 
@@ -4168,7 +4640,7 @@
 
   function getWeekExceptionsSummary(weekOffset = 0) {
     const diag = detectTimeConflictsAndOverlaps(weekOffset);
-    const forgottenClocks = Object.values(tkState.activeClocksByEntry || {}).filter((ac) => isLongOrForgottenClock(ac));
+    const forgottenClocks = diag.forgottenClocks || [];
     const entries = getEntriesForWeek(weekOffset);
     const flaggedEntryIds = new Set();
     entries.forEach((te) => {
@@ -4192,9 +4664,18 @@
     if (dropTe.status === 'Locked' && getEffectiveRole() !== 'admin') {
       return { ok: false, error: 'Only Administrators can remove locked entries.' };
     }
-    const storagePaths = normalizePunchPhotos(dropTe.punchPhotos).map((p) => p.storagePath).filter(Boolean);
+    const normDropPhotos = normalizePunchPhotos(dropTe.punchPhotos);
+    const storagePaths = normDropPhotos.map((p) => p.storagePath).filter(Boolean);
+    normDropPhotos.forEach((p) => { if (p._blobId || p.id) LocalStore.deletePhotoBlob(p._blobId || p.id).catch(() => {}); });
     tkState.timeEntries.splice(idx, 1);
-    tkState.outbox = tkState.outbox.filter((o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === dropId));
+    tkState.outbox = tkState.outbox.filter((o) => {
+      if (o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === dropId) return false;
+      if (o.type === 'UPLOAD_PUNCH_PHOTOS' && (o.entryId === dropId || o.targetId === dropId)) {
+        normalizePunchPhotos(o.punchPhotos).forEach((p) => { if (p._blobId || p.id) LocalStore.deletePhotoBlob(p._blobId || p.id).catch(() => {}); });
+        return false;
+      }
+      return true;
+    });
     queueOutboxOp({ type: 'DELETE_TIME_ENTRY', entryId: dropId, storagePaths });
     recordAudit(keepId, 'RESOLVE_OVERLAP_KEEP', `Kept ${keepId}, removed overlapping ${dropId}: ${reason}`);
     await persistLocal();
@@ -4258,8 +4739,17 @@
     if (!canManageCrewTime()) return { ok: false, error: 'Supervisor or Admin role required.' };
     const dropClock = tkState.activeClocksByEntry[dropEntryId];
     if (!dropClock) return { ok: false, error: 'Duplicate clock not found.' };
+    normalizePunchPhotos(dropClock.punchPhotos).forEach((p) => { if (p._blobId || p.id) LocalStore.deletePhotoBlob(p._blobId || p.id).catch(() => {}); });
     delete tkState.activeClocksByEntry[dropEntryId];
     rebuildActiveClocksView();
+    tkState.outbox = tkState.outbox.filter((o) => {
+      if (o.type === 'UPSERT_ACTIVE_CLOCK' && o.clock?.entryId === dropEntryId) return false;
+      if (o.type === 'UPLOAD_PUNCH_PHOTOS' && (o.entryId === dropEntryId || o.targetId === dropEntryId)) {
+        normalizePunchPhotos(o.punchPhotos).forEach((p) => { if (p._blobId || p.id) LocalStore.deletePhotoBlob(p._blobId || p.id).catch(() => {}); });
+        return false;
+      }
+      return true;
+    });
     queueOutboxOp({ type: 'DELETE_ACTIVE_CLOCK', entryId: dropEntryId, employeeId: dropClock.employeeId });
     recordAudit(keepEntryId, 'RESOLVE_DUP_CLOCK', `Kept active clock ${keepEntryId}, dropped ${dropEntryId}: ${reason}`);
     await persistLocal();
@@ -4289,17 +4779,51 @@
     return { ok: true };
   }
 
-  async function loadOlderTimeEntries() {
+  function computeNextArchiveStartDate(currentStartIso, stepDaysOrDate = 180) {
+    if (typeof stepDaysOrDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(stepDaysOrDate.trim())) {
+      return stepDaysOrDate.trim();
+    }
+    const stepDays = Math.max(30, Math.min(3650, Number(stepDaysOrDate) || 180));
+    const base = currentStartIso
+      ? (parseIsoDateLocal(currentStartIso) || new Date())
+      : (() => {
+          const d = new Date();
+          d.setDate(d.getDate() - (tkState.bootWindowDays || DEFAULT_BOOT_WINDOW_DAYS));
+          return d;
+        })();
+    base.setDate(base.getDate() - stepDays);
+    return formatIsoDateLocal(base);
+  }
+
+  async function loadOlderTimeEntries(stepDaysOrDate = 180) {
+    const prevStart = tkState.entriesArchiveStartDate;
+    const prevFlag = tkState.loadedOlderEntries;
+    const nextStart = computeNextArchiveStartDate(prevStart, stepDaysOrDate);
+    tkState.entriesArchiveStartDate = nextStart;
     tkState.loadedOlderEntries = true;
-    const ok = await syncFromSupabase({ includeAll: false });
-    if (ok) notify('Loaded full historical timecard archive.', false);
+    const ok = await syncFromSupabase({ includeAll: false, force: true });
+    if (ok) {
+      notify(`Loaded timecards back to ${nextStart}.`, false);
+    } else {
+      tkState.entriesArchiveStartDate = prevStart;
+      tkState.loadedOlderEntries = prevFlag;
+    }
     return ok;
   }
 
-  async function loadOlderDailyLogs() {
+  async function loadOlderDailyLogs(stepDaysOrDate = 180) {
+    const prevStart = tkState.logsArchiveStartDate;
+    const prevFlag = tkState.loadedOlderDailyLogs;
+    const nextStart = computeNextArchiveStartDate(prevStart, stepDaysOrDate);
+    tkState.logsArchiveStartDate = nextStart;
     tkState.loadedOlderDailyLogs = true;
-    const ok = await syncFromSupabase({ includeAll: false, includeDailyLogs: true });
-    if (ok) notify('Loaded full daily field log archive.', false);
+    const ok = await syncFromSupabase({ includeAll: false, includeDailyLogs: true, force: true });
+    if (ok) {
+      notify(`Loaded daily field logs back to ${nextStart}.`, false);
+    } else {
+      tkState.logsArchiveStartDate = prevStart;
+      tkState.loadedOlderDailyLogs = prevFlag;
+    }
     return ok;
   }
 
@@ -4611,6 +5135,7 @@
         if (cached.ptoLedgerByEmp && typeof cached.ptoLedgerByEmp === 'object') tkState.ptoLedgerByEmp = cached.ptoLedgerByEmp;
         if (Array.isArray(cached.outbox)) {
           partitionOutboxForActiveUser(cached.outbox);
+          applyPendingEntityPatchesToCoreState();
         }
         tkState.kioskLocked = Boolean(cached.kioskLocked);
         document.body.classList.toggle('act-kiosk-locked', tkState.kioskLocked);
@@ -4669,6 +5194,7 @@
       _ptoLedgerRefreshInFlight = null;
       _lastRealtimePullAt = 0;
       _lastVisibilitySyncAt = 0;
+      _lastDeltaCursorIso = null;
       const sb = getSupabase();
       if (realtimeChannel) {
         teardownRealtimeChannel(sb, realtimeChannel);
@@ -4680,6 +5206,8 @@
       tkState.remoteInitialized = false;
       tkState.loadedOlderEntries = false;
       tkState.loadedOlderDailyLogs = false;
+      tkState.entriesArchiveStartDate = null;
+      tkState.logsArchiveStartDate = null;
       tkState.lastSyncedAt = null;
       tkState.kioskLocked = false;
       document.body.classList.remove('act-kiosk-locked');
@@ -4699,7 +5227,7 @@
       if (preservedOutbox.length > 0) {
         LocalStore.save({ outbox: preservedOutbox }).catch(() => {});
       } else {
-        LocalStore.clearForLogout().catch(() => {});
+        LocalStore.clearForLogout(true).catch(() => {});
       }
     } catch (_) {}
   });
@@ -4780,6 +5308,7 @@
     startBreak,
     endBreak,
     switchJobCode,
+    commitBatchMutations,
     submitPtoBatch,
     approvePtoRequest,
     declinePtoRequest,
@@ -4819,6 +5348,7 @@
     getOutboxSummary,
     dismissOutboxOp,
     getDailyLogAuditTrail,
+    fetchAuditLogsForEntity,
 
     // Exports (Hours Only & Field Logs)
     exportSageTimeTxt,

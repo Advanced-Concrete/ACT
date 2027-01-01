@@ -337,7 +337,9 @@ async function runViewportSmoke(baseHttp, appUrl, expectedVersion, profile) {
         hasPdfLib: Boolean(window.PDFLib),
         hasErrorLogger: Boolean(window.ACTErrorLogger),
         hasPrivateImgHelper: typeof window.actBuildPrivateImgAttr === 'function',
+        hasTimeEngine: Boolean(window.ACTTimeEngine),
         hasTimekeeping: Boolean(window.ACTTimekeeping),
+        hasCalc: Boolean(window.ACTCalc),
         hasCalendar: Boolean(window.ACTCalendar),
         hasDocuments: Boolean(window.ACTDocuments),
         hasBlueprints: Boolean(window.ACTBlueprints),
@@ -365,14 +367,16 @@ async function runViewportSmoke(baseHttp, appUrl, expectedVersion, profile) {
     assert.strictEqual(snap.hasPdfLib, true, `${profile.name}: vendor/pdf-lib.min.js failed to load`);
     assert.strictEqual(snap.hasErrorLogger, true, `${profile.name}: error-logger.js failed to mount ACTErrorLogger`);
     assert.strictEqual(snap.hasPrivateImgHelper, true, `${profile.name}: app-core.js failed to mount actBuildPrivateImgAttr`);
+    assert.strictEqual(snap.hasTimeEngine, true, `${profile.name}: timekeeping-engine.js failed to mount ACTTimeEngine`);
     assert.strictEqual(snap.hasTimekeeping, true, `${profile.name}: timekeeping-ui.js failed to mount ACTTimekeeping`);
+    assert.strictEqual(snap.hasCalc, true, `${profile.name}: calc.js failed to mount ACTCalc`);
     assert.strictEqual(snap.hasCalendar, true, `${profile.name}: calendar.js failed to mount ACTCalendar`);
     assert.strictEqual(snap.hasDocuments, true, `${profile.name}: documents.js failed to mount ACTDocuments`);
     assert.strictEqual(snap.hasBlueprints, true, `${profile.name}: blueprints.js failed to mount ACTBlueprints`);
     assert.strictEqual(snap.hasBlueprintMeasure, true, `${profile.name}: blueprint-measure.js failed to mount ACTBlueprintMeasure`);
 
     assert.strictEqual(snap.loginVisible, true, `${profile.name}: Login screen should be visible on unauthenticated cold boot`);
-    assert.strictEqual(snap.keepSignedInChecked, false, `${profile.name}: #loginKeepSignedIn must default unchecked on shared devices`);
+    assert.strictEqual(snap.keepSignedInChecked, true, `${profile.name}: #loginKeepSignedIn must default checked for offline cold-boot recovery`);
     assert.deepStrictEqual(snap.modelOpts, ['auto', 'fast', 'accurate'], `${profile.name}: Blueprint Gemini selector must expose tier aliases`);
     assert(snap.swCount >= 1, `${profile.name}: Service Worker failed to register on http://127.0.0.1`);
 
@@ -393,6 +397,63 @@ async function runViewportSmoke(baseHttp, appUrl, expectedVersion, profile) {
     console.log(
       `  PASS  [${profile.name}] ${profile.width}x${profile.height} — v${snap.appVersion}, pdf.js ${snap.pdfjsVersion}, SW=${snap.swCount}, scrollW=${snap.scrollWidth}, 0 errors, 0 CSP violations`
     );
+
+    if (profile.verifyOfflineReload) {
+      // Wait for SW activation so Cache Storage has the full shell, then reload completely offline
+      const swReady = await cdp.evalJson(`(async () => {
+        if (!('serviceWorker' in navigator)) return false;
+        const reg = await Promise.race([
+          navigator.serviceWorker.ready,
+          new Promise((r) => setTimeout(() => r(null), 8000))
+        ]);
+        return Boolean(reg && reg.active);
+      })()`);
+      assert.strictEqual(swReady, true, `${profile.name}: Service Worker did not reach active state before offline reload`);
+
+      // Navigate once more while online so the activated SW claims & controls the page, then go offline
+      const claimLoad = new Promise((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error(`${profile.name}: SW claim reload timed out`)), 15000);
+        cdp.on('Page.loadEventFired', () => { clearTimeout(t); resolve(); });
+      });
+      await cdp.send('Page.reload', { ignoreCache: false });
+      await claimLoad;
+      await new Promise((r) => setTimeout(r, 400));
+
+      // Emulate full offline mode (0 bars / airplane mode) and reload from SW Cache Storage
+      await cdp.send('Network.emulateNetworkConditions', {
+        offline: true,
+        latency: 0,
+        downloadThroughput: 0,
+        uploadThroughput: 0
+      });
+
+      const offlineLoad = new Promise((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error(`${profile.name}: Offline SW reload timed out`)), 15000);
+        cdp.on('Page.loadEventFired', () => { clearTimeout(t); resolve(); });
+      });
+      await cdp.send('Page.reload', { ignoreCache: false });
+      await offlineLoad;
+      await new Promise((r) => setTimeout(r, 700));
+
+      const offSnap = await cdp.evalJson(`(() => ({
+        online: navigator.onLine,
+        appVersion: window.ACT_APP_VERSION || '',
+        hasController: Boolean(navigator.serviceWorker && navigator.serviceWorker.controller),
+        hasTimeEngine: Boolean(window.ACTTimeEngine),
+        hasCalc: Boolean(window.ACTCalc),
+        hasDocuments: Boolean(window.ACTDocuments),
+        loginVisible: Boolean(document.getElementById('loginScreen') && !document.getElementById('loginScreen').classList.contains('hidden'))
+      }))()`);
+
+      assert.strictEqual(exceptions.length, 0, `${profile.name} (Offline): Uncaught JS exceptions -> ${exceptions.join(' | ')}`);
+      assert.strictEqual(offSnap.appVersion, expectedVersion, `${profile.name} (Offline): Offline shell APP_VERSION mismatch`);
+      assert.strictEqual(offSnap.hasController, true, `${profile.name} (Offline): Expected active SW controller during offline reload`);
+      assert.strictEqual(offSnap.hasTimeEngine, true, `${profile.name} (Offline): ACTTimeEngine missing after offline reload`);
+      assert.strictEqual(offSnap.hasCalc, true, `${profile.name} (Offline): ACTCalc missing after offline reload`);
+      assert.strictEqual(offSnap.hasDocuments, true, `${profile.name} (Offline): ACTDocuments missing after offline reload`);
+      assert.strictEqual(offSnap.loginVisible, true, `${profile.name} (Offline): Login screen failed to render offline`);
+      console.log(`  PASS  [${profile.name} Offline-SW] Zero-signal reload verified cleanly from SW Cache Storage (v${offSnap.appVersion})`);
+    }
   } finally {
     cdp.close();
     try { await fetch(`${baseHttp}/json/close/${target.id}`); } catch {}
@@ -414,16 +475,18 @@ async function main() {
       width: 1280,
       height: 800,
       dpr: 1,
-      mobile: false
+      mobile: false,
+      verifyOfflineReload: false
     });
     await runViewportSmoke(chrome.baseHttp, appUrl, expectedVersion, {
       name: 'Mobile-375',
       width: 375,
       height: 667,
       dpr: 2,
-      mobile: true
+      mobile: true,
+      verifyOfflineReload: true
     });
-    console.log('\nBrowser smoke tests PASSED (2/2 viewports).');
+    console.log('\nBrowser smoke tests PASSED (2/2 viewports + Offline SW reload).');
   } finally {
     if (chrome && chrome.proc) {
       try { chrome.proc.kill('SIGKILL'); } catch {}

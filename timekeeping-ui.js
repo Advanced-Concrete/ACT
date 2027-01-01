@@ -260,8 +260,15 @@
       canvas.tk-sig-pad { touch-action: none; cursor: crosshair; }
       body.act-kiosk-locked > header { display: none !important; }
       body.act-kiosk-locked #viewTimekeeping { top: 0 !important; z-index: 60 !important; }
+      body.act-kiosk-locked.act-login-visible #viewTimekeeping { z-index: 20 !important; }
     `;
     document.head.appendChild(st);
+  }
+
+  function syncLoginOverlayFlag() {
+    const loginEl = document.getElementById('loginScreen');
+    const loginVisible = Boolean(loginEl && !loginEl.classList.contains('hidden'));
+    document.body.classList.toggle('act-login-visible', loginVisible);
   }
 
   function positionView() {
@@ -278,6 +285,13 @@
 
   function ensureShellDom() {
     injectStyles();
+    syncLoginOverlayFlag();
+
+    const loginEl = document.getElementById('loginScreen');
+    if (loginEl && !ui.loginObserver) {
+      ui.loginObserver = new MutationObserver(syncLoginOverlayFlag);
+      ui.loginObserver.observe(loginEl, { attributes: true, attributeFilter: ['class'] });
+    }
 
     let view = document.getElementById('viewTimekeeping');
     if (!view) {
@@ -417,8 +431,17 @@
   // =========================================================================
   // 2. MODAL, DOUBLE CONFIRMATION, LIVE PUNCH CAMERA & PHOTO PICKER HELPERS
   // =========================================================================
+  let _tkModalEpoch = 0;
+  let _tkKioskSignOffTimer = null;
+
   function openModal({ title, bodyHtml, footerHtml = '', borderCls = 'border border-slate-700' }) {
     ensureShellDom();
+    _tkModalEpoch += 1;
+    ui.resumePunchCameraFn = null;
+    if (_tkKioskSignOffTimer) {
+      clearTimeout(_tkKioskSignOffTimer);
+      _tkKioskSignOffTimer = null;
+    }
     stopPunchCameraStream();
     const card = document.getElementById('tkModalCard');
     if (card) {
@@ -431,6 +454,12 @@
   }
 
   function closeModal() {
+    _tkModalEpoch += 1;
+    ui.resumePunchCameraFn = null;
+    if (_tkKioskSignOffTimer) {
+      clearTimeout(_tkKioskSignOffTimer);
+      _tkKioskSignOffTimer = null;
+    }
     stopPunchCameraStream();
     if (ui.doubleConfirmTimer) {
       clearTimeout(ui.doubleConfirmTimer);
@@ -585,6 +614,8 @@
       `
     });
 
+    const myModalEpoch = _tkModalEpoch;
+
     const videoEl = document.getElementById('tkPunchVideo');
     const imgEl = document.getElementById('tkPunchImg');
     const statusEl = document.getElementById('tkPunchCamStatus');
@@ -658,6 +689,7 @@
 
     const startLiveCamera = async () => {
       const mySerial = (startLiveCamera._serial = (startLiveCamera._serial || 0) + 1);
+      releaseVideo();
       capturedPhoto = null;
       imgEl.classList.add('hidden');
       fallbackBar.classList.remove('hidden');
@@ -675,6 +707,7 @@
 
       const isAborted = () => (
         modalClosed ||
+        myModalEpoch !== _tkModalEpoch ||
         mySerial !== startLiveCamera._serial ||
         document.getElementById('tkModalBackdrop')?.classList.contains('hidden')
       );
@@ -710,6 +743,15 @@
           return;
         }
         ui.punchCameraStream = stream;
+        try {
+          stream.getVideoTracks().forEach((trk) => {
+            trk.onended = () => {
+              if (!isAborted() && ui.punchCameraStream === stream && usingLiveStream && !capturedPhoto) {
+                showFallbackState('Camera stream interrupted. Tap below to take a live photo.');
+              }
+            };
+          });
+        } catch {}
         usingLiveStream = true;
         videoEl.srcObject = stream;
         await videoEl.play();
@@ -807,7 +849,10 @@
     };
 
     ui.resumePunchCameraFn = () => {
-      if (modalClosed || capturedPhoto || !usingLiveStream) return;
+      if (modalClosed || myModalEpoch !== _tkModalEpoch || capturedPhoto || !usingLiveStream) {
+        if (myModalEpoch !== _tkModalEpoch) ui.resumePunchCameraFn = null;
+        return;
+      }
       if (document.getElementById('tkModalBackdrop')?.classList.contains('hidden')) {
         ui.resumePunchCameraFn = null;
         return;
@@ -2040,15 +2085,15 @@
           <div class="col-span-9 text-right pr-2 text-slate-400">Week Total (${filtered.filter((t) => t.status !== 'Requested').length} confirmed)</div>
           <div class="col-span-3 text-right font-mono">${totalHrs.toFixed(2)}h</div>
         </div>
-        ${!E().state.loadedOlderEntries ? `
-          <div class="px-4 py-2 bg-slate-950/40 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
-            <span>Showing last 180 days (plus all open clocks &amp; unresolved conflicts).</span>
-            <button type="button" data-tk-act="load-older-entries"
-              class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-bold">
-              Load Older Archive
-            </button>
-          </div>
-        ` : ''}
+        <div class="px-4 py-2 bg-slate-950/40 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+          <span>${E().state.entriesArchiveStartDate
+            ? `Loaded timecards back to <strong class="text-slate-200">${esc(E().state.entriesArchiveStartDate)}</strong> (plus all open clocks &amp; unresolved conflicts).`
+            : 'Showing last 180 days (plus all open clocks &amp; unresolved conflicts).'}</span>
+          <button type="button" data-tk-act="load-older-entries"
+            class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-bold">
+            ${E().state.entriesArchiveStartDate ? 'Load 6 More Months' : 'Load Older Archive'}
+          </button>
+        </div>
       </div>
     `;
   }
@@ -2257,14 +2302,15 @@
                 </div>`;
             }).join('')}
       </div>
-      ${!E().state.loadedOlderDailyLogs ? `
-        <div class="text-center pt-1">
-          <button type="button" data-tk-act="load-older-logs"
-            class="h-8 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-[11px] font-bold transition">
-            Load Logs Older Than 180 Days
-          </button>
-        </div>
-      ` : ''}
+      <div class="text-center pt-1 flex flex-wrap items-center justify-center gap-2">
+        ${E().state.logsArchiveStartDate
+          ? `<span class="text-[11px] text-slate-400">Loaded back to <strong class="text-slate-200">${esc(E().state.logsArchiveStartDate)}</strong></span>`
+          : ''}
+        <button type="button" data-tk-act="load-older-logs"
+          class="h-8 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-[11px] font-bold transition">
+          ${E().state.logsArchiveStartDate ? 'Load 6 More Months of Logs' : 'Load Logs Older Than 180 Days'}
+        </button>
+      </div>
     `;
 
     return summaryStrip + listHtml;
@@ -2693,15 +2739,20 @@
   // =========================================================================
   // 5. FEATURE MODALS (CLOCK-OUT, DAILY LOG, PTO REQUEST, MANUAL/EDIT, PTO)
   // =========================================================================
-  function openClockOutModal(empId) {
+  function openClockOutModal(empId, opts = {}) {
+    const isKiosk = Boolean(opts && opts.isKiosk);
+    const onComplete = typeof opts?.onComplete === 'function' ? opts.onComplete : null;
+    const kioskAutoCloseMs = Math.max(0, Number(opts?.kioskAutoCloseMs) || 0);
     const emp = E().findEmployee(empId);
-    const isSup = E().getEmployeeRole(emp) === 'supervisor';
+    const isSup = !isKiosk && E().getEmployeeRole(emp) === 'supervisor';
     const requireSign = Boolean(E().state.rules.requireInjurySignOff);
     const ac = E().state.activeClocks[empId];
     const activeJobId = ac?.jobId || E().getJobs(false)[0]?.id || '';
 
     openModal({
-      title: isSup ? 'Supervisor Clock Out & Daily Log' : 'Clock Out & Safety Sign-Off',
+      title: isKiosk
+        ? `${emp?.full_name || 'Employee'} — Safety Sign-Off`
+        : (isSup ? 'Supervisor Clock Out & Daily Log' : 'Clock Out & Safety Sign-Off'),
       bodyHtml: `
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-2">
           <div class="font-bold text-white">Daily Attestation</div>
@@ -2762,6 +2813,14 @@
       `
     });
 
+    if (kioskAutoCloseMs > 0) {
+      const signOffEpoch = _tkModalEpoch;
+      _tkKioskSignOffTimer = setTimeout(() => {
+        _tkKioskSignOffTimer = null;
+        if (_tkModalEpoch === signOffEpoch) closeModal();
+      }, kioskAutoCloseMs);
+    }
+
     const coPhotoPicker = isSup ? wireDailyLogPhotoPicker('tkCo', []) : null;
 
     document.getElementById('tkCoCancel').onclick = closeModal;
@@ -2808,6 +2867,7 @@
     coSubmitBtn.onclick = async () => {
       if (coSubmitBtn.disabled) return;
       const inj = document.querySelector('input[name="tkInj"]:checked')?.value === 'yes';
+      const injNotes = document.getElementById('tkInjNotes')?.value.trim() || '';
       let notes = document.getElementById('tkCoNotes')?.value.trim() || '';
       if (isSup) {
         if (coPhotoPicker?.isBusy()) {
@@ -2815,13 +2875,22 @@
         }
         const dlNotes = document.getElementById('tkCoDlNotes')?.value.trim() || '';
         const dlPhotos = coPhotoPicker ? coPhotoPicker.getPhotos() : [];
-        const cy = Math.max(0, parseFloat(document.getElementById('tkCoYards')?.value) || 0);
         if (!dlNotes && dlPhotos.length === 0) {
           return toast('Enter your Daily Field Log notes or attach a photo before clocking out.', true);
         }
       }
       coSubmitBtn.disabled = true;
       try {
+        if (onComplete) {
+          closeModal();
+          await onComplete({
+            signed: true,
+            injuryReported: inj,
+            injuryNotes: injNotes,
+            notes: notes ? `Kiosk clock-out: ${notes}` : 'Kiosk clock-out'
+          });
+          return;
+        }
         if (isSup) {
           const dlNotes = document.getElementById('tkCoDlNotes')?.value.trim() || '';
           const dlPhotos = coPhotoPicker ? coPhotoPicker.getPhotos() : [];
@@ -2840,7 +2909,7 @@
         }
         await E().clockOut(empId, {
           injuryReported: inj,
-          injuryNotes: document.getElementById('tkInjNotes')?.value.trim() || '',
+          injuryNotes: injNotes,
           notes,
           signed: true
         });
@@ -4187,6 +4256,7 @@
           ui.crewExecuting = true;
           const execBtn = document.querySelector('#viewTimekeeping [data-tk-act="crew-execute"]');
           if (execBtn) execBtn.disabled = true;
+          let mutatedCount = 0;
           try {
             const needsGps = !isAt && (
               mode === 'clock_in' || mode === 'switch' || mode === 'clock_out'
@@ -4201,15 +4271,19 @@
                 if (isSwitch) {
                   const res = await E().switchJobCode(
                     eid,
-                    { ...payload, atIso, gps: batchGps },
+                    { ...payload, atIso, gps: batchGps, deferPersist: true },
                     isAt ? `Supervisor crew switch (${atDisplay})` : 'Supervisor crew switch'
                   );
                   if (!res?.ok) { toast(res?.error || 'Switch failed.', true); return; }
+                  mutatedCount += 1;
                 } else {
-                  const res = await E().clockIn(eid, { ...payload, atIso, gps: batchGps });
+                  const res = await E().clockIn(eid, { ...payload, atIso, gps: batchGps, deferPersist: true });
                   if (!res?.ok) { toast(res?.error || 'Clock in failed.', true); return; }
+                  mutatedCount += 1;
                 }
               }
+              await E().commitBatchMutations?.();
+              mutatedCount = 0;
               toast(`${baseLabel}${stampClause} applied to ${ids.length} crew member(s).`, false);
             } else if (mode === 'clock_out' || mode === 'clock_out_at') {
               const supJobId = (r.isSup && E().state.activeClocks[user.id]) ? E().state.activeClocks[user.id].jobId : '';
@@ -4219,9 +4293,13 @@
                   notes: isAt ? `Supervisor crew clock-out (${atDisplay})` : 'Supervisor crew clock-out',
                   signed: false,
                   atIso,
-                  gps: batchGps
+                  gps: batchGps,
+                  deferPersist: true
                 });
+                mutatedCount += 1;
               }
+              await E().commitBatchMutations?.();
+              mutatedCount = 0;
               toast(`Clocked out ${ids.length} crew member(s)${stampClause}.`, false);
               ui.crewMode = null;
               ui.crewSelected = [];
@@ -4233,15 +4311,21 @@
               return;
             } else if (mode === 'start_break' || mode === 'start_break_at') {
               for (const eid of ids) {
-                const ok = await E().startBreak(eid, false, { atIso });
+                const ok = await E().startBreak(eid, false, { atIso, deferPersist: true });
                 if (!ok) return;
+                mutatedCount += 1;
               }
+              await E().commitBatchMutations?.();
+              mutatedCount = 0;
               toast(`Started break for ${ids.length} crew member(s)${stampClause}.`, false);
             } else if (mode === 'end_break' || mode === 'end_break_at') {
               for (const eid of ids) {
-                const mins = await E().endBreak(eid, { atIso });
+                const mins = await E().endBreak(eid, { atIso, deferPersist: true });
                 if (mins === null || mins === false) return;
+                mutatedCount += 1;
               }
+              await E().commitBatchMutations?.();
+              mutatedCount = 0;
               toast(`Ended break for ${ids.length} crew member(s)${stampClause}.`, false);
             }
             ui.crewMode = null;
@@ -4249,6 +4333,9 @@
             ui.crewDraftHier = null;
             renderBody();
           } finally {
+            if (mutatedCount > 0) {
+              try { await E().commitBatchMutations?.(); } catch {}
+            }
             ui.crewExecuting = false;
             const b = document.querySelector('#viewTimekeeping [data-tk-act="crew-execute"]');
             if (b) b.disabled = ui.crewSelected.length === 0;
@@ -4383,11 +4470,62 @@
       return;
     }
     if (act === 'lock-kiosk' && r.isAdmin) {
-      confirmModal({
+      const KIOSK_OFFLINE_KEY = 'act_kiosk_offline_unlock_v1';
+      openModal({
         title: 'Lock Into Kiosk Mode',
-        message: 'Hides app navigation and locks this screen to Kiosk Mode until an Admin enters their 4–6 digit Kiosk PIN.',
-        confirmLabel: 'Lock Kiosk',
-        onConfirm: async () => {
+        bodyHtml: `
+          <p class="text-xs text-slate-300 leading-relaxed">Hides app navigation and locks this screen to Kiosk Mode until an Admin enters their 4–6 digit Kiosk PIN.</p>
+          <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1.5">
+            <label for="tkLockAdminPin" class="block text-[11px] font-bold text-slate-300">Confirm Your Admin Kiosk PIN <span class="text-slate-500 font-normal">(Optional — enables 0-bar offline unlock)</span></label>
+            <input id="tkLockAdminPin" type="text" inputmode="numeric" maxlength="6" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="4–6 digits"
+              class="act-masked-secret w-full h-10 rounded-xl bg-slate-900 border border-slate-700 text-center text-base font-mono font-extrabold tracking-[0.35em] text-amber-300" />
+            <p class="text-[10px] text-slate-400">Stored only as a one-way salted SHA-256 hash in this tab's session until unlocked.</p>
+          </div>
+        `,
+        footerHtml: `
+          <button id="tkLockCancel" type="button" class="h-9 px-3.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-300">Cancel</button>
+          <button id="tkLockOk" type="button" class="h-9 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-extrabold">Lock Kiosk</button>
+        `
+      });
+      document.getElementById('tkLockCancel').onclick = closeModal;
+      const lockOkBtn = document.getElementById('tkLockOk');
+      lockOkBtn.onclick = async () => {
+        if (lockOkBtn.disabled) return;
+        const pin = (document.getElementById('tkLockAdminPin')?.value || '').trim();
+        if (pin && !/^\d{4,6}$/.test(pin)) {
+          return toast('Admin Kiosk PIN must be 4 to 6 digits (or leave blank).', true);
+        }
+        lockOkBtn.disabled = true;
+        try {
+          if (pin && user?.id && E().isOnline() && typeof window.actVerifyKioskPin === 'function') {
+            lockOkBtn.textContent = 'Verifying PIN...';
+            const vRes = await window.actVerifyKioskPin(user.id, pin);
+            if (!vRes?.ok) {
+              toast(vRes?.error || 'Invalid Admin Kiosk PIN.', true);
+              return;
+            }
+            const saltBytes = new Uint8Array(12);
+            if (window.crypto?.getRandomValues) window.crypto.getRandomValues(saltBytes);
+            else saltBytes.forEach((_, idx) => { saltBytes[idx] = Math.floor(Math.random() * 256); });
+            const salt = Array.from(saltBytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+            const raw = `act_kiosk_v1|${String(user.id)}|${salt}|${pin}`;
+            let hash = '';
+            if (window.crypto?.subtle && typeof TextEncoder !== 'undefined') {
+              const digest = await window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw));
+              hash = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+            } else {
+              let h1 = 0x811c9dc5;
+              let h2 = 0x9e3779b1;
+              for (let i = 0; i < raw.length; i++) {
+                h1 = Math.imul(h1 ^ raw.charCodeAt(i), 0x01000193) >>> 0;
+                h2 = Math.imul(h2 ^ raw.charCodeAt(i), 0x85ebca6b) >>> 0;
+              }
+              hash = `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+            }
+            try {
+              sessionStorage.setItem(KIOSK_OFFLINE_KEY, JSON.stringify({ adminId: String(user.id), salt, hash, createdAt: Date.now() }));
+            } catch {}
+          }
           clearKioskIdleTimer();
           ui.kioskEmpId = null;
           ui.kioskPendingEmpId = '';
@@ -4395,75 +4533,147 @@
           await E().setKioskLocked(true);
           try { window.history.pushState({ actKioskLock: true }, ''); } catch {}
           positionView();
-          toast('Kiosk Mode locked.', false);
+          closeModal();
+          toast(pin ? 'Kiosk Mode locked (offline unlock armed).' : 'Kiosk Mode locked.', false);
           renderBody();
+        } finally {
+          lockOkBtn.disabled = false;
+          lockOkBtn.textContent = 'Lock Kiosk';
         }
-      });
+      };
       return;
     }
     if (act === 'open-kiosk-exit') {
+      const KIOSK_OFFLINE_KEY = 'act_kiosk_offline_unlock_v1';
+      const hasSession = Boolean(typeof window.getActSessionToken === 'function' && window.getActSessionToken());
       const admins = sortByName(E().getEmployees(true).filter((emp) => E().getEmployeeRole(emp) === 'admin'));
-      if (admins.length === 0) {
+      if (admins.length === 0 && hasSession) {
         toast('No active Administrator profile found.', true);
         return;
       }
       openModal({
         title: 'Admin Kiosk PIN Required',
         bodyHtml: `
-          <p class="text-xs text-slate-400">Select an Administrator and enter their 4–6 digit Kiosk PIN to unlock Kiosk Mode.</p>
-          ${admins.length > 1 ? `
-            <div>
-              <label for="tkExitAdmin" class="block text-[11px] font-bold text-slate-300 mb-1">Administrator</label>
-              <select id="tkExitAdmin" class="w-full h-10 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white">
-                ${admins.map((a) => `<option value="${esc(a.id)}">${esc(a.full_name)}</option>`).join('')}
-              </select>
+          ${!hasSession ? `
+            <div class="p-3 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-200 space-y-2">
+              <p class="text-xs font-bold">This device's session expired while Kiosk Mode was locked.</p>
+              <p class="text-[11px] text-amber-100/90">Sign in again with an Admin account to unlock Kiosk Mode, or use the offline Admin PIN if armed when locking.</p>
+              <button id="tkExitRelogin" type="button" class="w-full h-9 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold">
+                Sign In to Unlock Kiosk
+              </button>
             </div>
-          ` : `
-            <input id="tkExitAdmin" type="hidden" value="${esc(admins[0].id)}" />
-            <div class="text-xs font-bold text-white">Admin: ${esc(admins[0].full_name)}</div>
-          `}
-          <input id="tkExitPin" type="text" inputmode="numeric" maxlength="6" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="••••••"
-            class="act-masked-secret w-full h-11 rounded-xl bg-slate-950 border border-slate-700 text-center text-lg font-mono font-extrabold tracking-[0.4em] text-amber-300" />
+          ` : ''}
+          ${admins.length > 0 ? `
+            <p class="text-xs text-slate-400">Select an Administrator and enter their 4–6 digit Kiosk PIN to unlock Kiosk Mode.</p>
+            ${admins.length > 1 ? `
+              <div>
+                <label for="tkExitAdmin" class="block text-[11px] font-bold text-slate-300 mb-1">Administrator</label>
+                <select id="tkExitAdmin" class="w-full h-10 px-3 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white">
+                  ${admins.map((a) => `<option value="${esc(a.id)}">${esc(a.full_name)}</option>`).join('')}
+                </select>
+              </div>
+            ` : `
+              <input id="tkExitAdmin" type="hidden" value="${esc(admins[0].id)}" />
+              <div class="text-xs font-bold text-white">Admin: ${esc(admins[0].full_name)}</div>
+            `}
+            <input id="tkExitPin" type="text" inputmode="numeric" maxlength="6" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="••••••"
+              class="act-masked-secret w-full h-11 rounded-xl bg-slate-950 border border-slate-700 text-center text-lg font-mono font-extrabold tracking-[0.4em] text-amber-300" />
+          ` : ''}
         `,
         footerHtml: `
           <button id="tkExitCancel" type="button" class="h-9 px-3.5 rounded-xl bg-slate-800 text-xs font-bold text-slate-300">Cancel</button>
-          <button id="tkExitOk" type="button" class="h-9 px-4 rounded-xl bg-sky-600 text-white text-xs font-extrabold">Unlock</button>
+          ${admins.length > 0 ? `<button id="tkExitOk" type="button" class="h-9 px-4 rounded-xl bg-sky-600 text-white text-xs font-extrabold">Unlock</button>` : ''}
         `
       });
       document.getElementById('tkExitCancel').onclick = closeModal;
+      const reloginBtn = document.getElementById('tkExitRelogin');
+      if (reloginBtn) {
+        reloginBtn.onclick = () => {
+          closeModal();
+          document.body.classList.add('act-login-visible');
+          document.getElementById('loginScreen')?.classList.remove('hidden');
+        };
+      }
       const unlockBtn = document.getElementById('tkExitOk');
-      unlockBtn.onclick = async () => {
-        if (unlockBtn.disabled) return;
-        const adminId = document.getElementById('tkExitAdmin')?.value || admins[0].id;
-        const pin = (document.getElementById('tkExitPin')?.value || '').trim();
-        if (!/^\d{4,6}$/.test(pin)) return toast('Enter a 4 to 6 digit Admin Kiosk PIN.', true);
-        if (typeof window.actVerifyKioskPin !== 'function') {
-          return toast('PIN verification service unavailable.', true);
-        }
+      if (unlockBtn) {
+        unlockBtn.onclick = async () => {
+          if (unlockBtn.disabled) return;
+          const adminId = document.getElementById('tkExitAdmin')?.value || admins[0].id;
+          const pin = (document.getElementById('tkExitPin')?.value || '').trim();
+          if (!/^\d{4,6}$/.test(pin)) return toast('Enter a 4 to 6 digit Admin Kiosk PIN.', true);
 
-        unlockBtn.disabled = true;
-        unlockBtn.textContent = 'Checking...';
-        let res = { ok: false, error: 'PIN verification failed.' };
-        try {
-          res = await window.actVerifyKioskPin(adminId, pin);
-        } catch (err) {
-          res = { ok: false, error: err?.message || 'Network error verifying PIN.' };
-        } finally {
-          unlockBtn.disabled = false;
-          unlockBtn.textContent = 'Unlock';
-        }
+          const verifyOfflineAdminPin = async () => {
+            if (ui._kioskOfflineLockUntil && Date.now() < ui._kioskOfflineLockUntil) {
+              const remSec = Math.ceil((ui._kioskOfflineLockUntil - Date.now()) / 1000);
+              return { ok: false, error: `Offline unlock temporarily locked (${remSec}s).` };
+            }
+            let saved = null;
+            try { saved = JSON.parse(sessionStorage.getItem(KIOSK_OFFLINE_KEY) || 'null'); } catch {}
+            if (!saved || !saved.salt || !saved.hash || String(saved.adminId) !== String(adminId)) {
+              return { ok: false, error: 'Offline unlock PIN not armed for this Admin. Connect to signal to verify PIN.' };
+            }
+            const raw = `act_kiosk_v1|${String(adminId)}|${saved.salt}|${pin}`;
+            let candidate = '';
+            if (window.crypto?.subtle && typeof TextEncoder !== 'undefined') {
+              const digest = await window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw));
+              candidate = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+            } else {
+              let h1 = 0x811c9dc5;
+              let h2 = 0x9e3779b1;
+              for (let i = 0; i < raw.length; i++) {
+                h1 = Math.imul(h1 ^ raw.charCodeAt(i), 0x01000193) >>> 0;
+                h2 = Math.imul(h2 ^ raw.charCodeAt(i), 0x85ebca6b) >>> 0;
+              }
+              candidate = `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+            }
+            if (candidate === saved.hash) {
+              ui._kioskOfflineFails = 0;
+              return { ok: true, offlineVerified: true };
+            }
+            ui._kioskOfflineFails = (ui._kioskOfflineFails || 0) + 1;
+            if (ui._kioskOfflineFails >= 5) {
+              ui._kioskOfflineLockUntil = Date.now() + 5 * 60 * 1000;
+              ui._kioskOfflineFails = 0;
+              return { ok: false, error: 'Too many invalid offline PIN attempts — locked for 5 minutes.' };
+            }
+            return { ok: false, error: 'Invalid Admin Kiosk PIN (offline verification).' };
+          };
 
-        if (!res.ok) return toast(res.error || 'Invalid Admin Kiosk PIN.', true);
-        clearKioskIdleTimer();
-        await E().setKioskLocked(false);
-        ui.kioskEmpId = null;
-        ui.kioskPendingEmpId = '';
-        ui.kioskPin = '';
-        positionView();
-        closeModal();
-        toast('Kiosk Mode unlocked.', false);
-        renderBody();
-      };
+          unlockBtn.disabled = true;
+          unlockBtn.textContent = 'Checking...';
+          let res = { ok: false, error: 'PIN verification failed.' };
+          try {
+            if (!E().isOnline() || !hasSession || typeof window.actVerifyKioskPin !== 'function') {
+              res = await verifyOfflineAdminPin();
+            } else {
+              res = await window.actVerifyKioskPin(adminId, pin);
+              const isNetErr = !res.ok && !res.locked && /network|offline|timeout|abort|failed to fetch|unavailable/i.test(String(res.error || ''));
+              if (isNetErr) {
+                const offRes = await verifyOfflineAdminPin();
+                if (offRes.ok) res = offRes;
+              }
+            }
+          } catch (err) {
+            const offRes = await verifyOfflineAdminPin();
+            res = offRes.ok ? offRes : { ok: false, error: err?.message || offRes.error || 'Network error verifying PIN.' };
+          } finally {
+            unlockBtn.disabled = false;
+            unlockBtn.textContent = 'Unlock';
+          }
+
+          if (!res.ok) return toast(res.error || 'Invalid Admin Kiosk PIN.', true);
+          try { sessionStorage.removeItem(KIOSK_OFFLINE_KEY); } catch {}
+          clearKioskIdleTimer();
+          await E().setKioskLocked(false);
+          ui.kioskEmpId = null;
+          ui.kioskPendingEmpId = '';
+          ui.kioskPin = '';
+          positionView();
+          closeModal();
+          toast(res.offlineVerified ? 'Kiosk Mode unlocked (offline Admin PIN verified).' : 'Kiosk Mode unlocked.', false);
+          renderBody();
+        };
+      }
       return;
     }
     if (act === 'kiosk-key') {
@@ -4584,13 +4794,13 @@
 
       const finishKioskClockOut = async (clockOutOpts = {}) => {
         await E().clockOut(kioskEmpId, {
-          notes: 'Kiosk clock-out',
+          notes: clockOutOpts.notes || 'Kiosk clock-out',
           signed: Boolean(clockOutOpts.signed),
           injuryReported: Boolean(clockOutOpts.injuryReported),
           injuryNotes: clockOutOpts.injuryNotes || ''
         });
         clearKioskIdleTimer();
-        toast('Kiosk clock-out saved.', false);
+        toast(clockOutOpts.injuryReported ? 'Kiosk clock-out saved & injury noted.' : 'Kiosk clock-out saved.', Boolean(clockOutOpts.injuryReported));
         ui.kioskEmpId = null;
         ui.kioskPendingEmpId = '';
         ui.kioskPin = '';
@@ -4606,8 +4816,12 @@
         }
       };
 
-      if (E().state.rules.requireInjurySignOff && typeof openClockOutSignOffModal === 'function') {
-        openClockOutSignOffModal(kioskEmpId, finishKioskClockOut);
+      if (E().state.rules.requireInjurySignOff) {
+        openClockOutModal(kioskEmpId, {
+          isKiosk: true,
+          kioskAutoCloseMs: 90000,
+          onComplete: finishKioskClockOut
+        });
         return;
       }
 
@@ -4731,6 +4945,11 @@
       const id = btn.getAttribute('data-id');
       ui.expandedLogTrailId = ui.expandedLogTrailId === id ? null : id;
       renderFieldLogListOnly();
+      if (ui.expandedLogTrailId === id && typeof E().fetchAuditLogsForEntity === 'function') {
+        E().fetchAuditLogsForEntity(id).then(() => {
+          if (ui.expandedLogTrailId === id) renderFieldLogListOnly();
+        }).catch(() => {});
+      }
       return;
     }
 
@@ -4892,11 +5111,16 @@
 
     const prevLogout = window.logoutUser;
     if (typeof prevLogout === 'function') {
-      window.logoutUser = function () {
-        if (E()?.state?.kioskLocked) {
+      window.logoutUser = function (opts) {
+        const isForcedExpiry = Boolean(
+          (opts && (opts.reason === 'session_expired' || opts.force === true)) ||
+          (typeof window.getActSessionToken === 'function' && !window.getActSessionToken())
+        );
+        if (E()?.state?.kioskLocked && !isForcedExpiry) {
           toast('Unlock Kiosk Mode with an Admin PIN first.', true);
           return;
         }
+        try { sessionStorage.removeItem('act_kiosk_offline_unlock_v1'); } catch {}
         clearKioskIdleTimer();
         ui.activeTab = 'clock';
         ui.kioskEmpId = null;

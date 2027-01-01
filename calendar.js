@@ -214,7 +214,9 @@
   }
 
   function shiftDaysYmd(ymd, deltaDays) {
-    const d = parseYmdLocal(ymd);
+    const parts = String(ymd || '').split('-').map(Number);
+    if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return String(ymd || '');
+    const d = new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0, 0);
     if (isNaN(d.getTime())) return String(ymd || '');
     d.setDate(d.getDate() + deltaDays);
     return toYmd(d);
@@ -312,7 +314,15 @@
   // =========================================================================
   // 3. EDGE FUNCTION CALLER, ACCESS CHECK & PER-USER CACHING
   // =========================================================================
-  async function invokeCalendarProxy(payload) {
+  function getClientTimeZone() {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+    } catch {
+      return '';
+    }
+  }
+
+  async function invokeCalendarProxy(payload, timeoutMs = 15000) {
     const sb = getSupabase();
     if (!sb) throw new Error('Supabase client is not configured.');
     if (!isAppOnline()) throw new Error('Device is offline.');
@@ -321,12 +331,31 @@
     const sessionToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : '';
     if (!empId || !sessionToken) throw new Error('Sign in to access calendars.');
 
-    const { data, error } = await sb.functions.invoke(PROXY_FN, {
-      body: { ...payload, employee_id: empId, sessionToken },
+    const tz = getClientTimeZone();
+    let timer = null;
+    const invokePromise = sb.functions.invoke(PROXY_FN, {
+      body: {
+        ...payload,
+        employee_id: empId,
+        sessionToken,
+        client_timezone: tz || undefined,
+        time_zone: tz || undefined
+      },
       headers: {
         'x-act-session': sessionToken,
         'x-act-session-token': sessionToken
       }
+    });
+
+    const { data, error } = await Promise.race([
+      invokePromise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error('Calendar sync timed out (slow connection). Showing cached schedule.'));
+        }, Math.max(5000, Number(timeoutMs) || 15000));
+      })
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
     });
 
     if (error) {
@@ -415,8 +444,8 @@
 
     const userKey = getUserKey();
     const rangeKey = `${userKey}::${calState.cursorYear}-${pad2(calState.cursorMonth + 1)}`;
-    const visibleMonthStartMs = new Date(calState.cursorYear, calState.cursorMonth, 1).getTime();
-    const visibleMonthEndMs = new Date(calState.cursorYear, calState.cursorMonth + 1, 0, 23, 59, 59).getTime();
+    const visibleMonthStartMs = new Date(calState.cursorYear, calState.cursorMonth, 1, 0, 0, 0, 0).getTime();
+    const visibleMonthEndMs = new Date(calState.cursorYear, calState.cursorMonth + 1, 0, 23, 59, 59, 999).getTime();
     const syncedMs = calState.syncedAt ? Date.parse(calState.syncedAt) : 0;
     const isCacheFresh = Number.isFinite(syncedMs) && (Date.now() - syncedMs) < CLIENT_CACHE_TTL_MS;
     const inLoadedWindow =
@@ -432,8 +461,8 @@
       return;
     }
 
-    const startDt = new Date(calState.cursorYear, calState.cursorMonth - 1, 1);
-    const endDt = new Date(calState.cursorYear, calState.cursorMonth + 2, 0, 23, 59, 59);
+    const startDt = new Date(calState.cursorYear, calState.cursorMonth - 1, 1, 0, 0, 0, 0);
+    const endDt = new Date(calState.cursorYear, calState.cursorMonth + 2, 0, 23, 59, 59, 999);
 
     if (!isAppOnline()) {
       fetchSerial += 1;
@@ -461,14 +490,47 @@
       });
       if (mySerial !== fetchSerial || getUserKey() !== userKey) return;
 
-      calState.calendars = Array.isArray(res?.calendars) ? res.calendars : [];
-      calState.events = Array.isArray(res?.events) ? res.events : [];
+      const freshCalendars = Array.isArray(res?.calendars) ? res.calendars : [];
+      const freshEvents = Array.isArray(res?.events) ? res.events : [];
+      const freshStartMs = startDt.getTime();
+      const freshEndMs = endDt.getTime();
+
+      // Merge contiguous/overlapping cached event windows (up to ~12 months) so offline browsing retains previously visited months
+      const prevSameUser = calState.loadedUserKey === userKey && !force && Number.isFinite(calState.loadedRangeStartMs) && Number.isFinite(calState.loadedRangeEndMs);
+      const validCalIds = new Set(freshCalendars.map((c) => c.id));
+      let mergedEvents = freshEvents;
+      let mergedStartMs = freshStartMs;
+      let mergedEndMs = freshEndMs;
+
+      if (prevSameUser) {
+        const overlapsOrAdjacent = freshStartMs <= calState.loadedRangeEndMs + 86400000 && freshEndMs >= calState.loadedRangeStartMs - 86400000;
+        const spanOk = (Math.max(freshEndMs, calState.loadedRangeEndMs) - Math.min(freshStartMs, calState.loadedRangeStartMs)) <= 370 * 86400000;
+        if (overlapsOrAdjacent && spanOk) {
+          const retainedOutsideFresh = (calState.events || []).filter((ev) => {
+            if (!ev || !validCalIds.has(ev.calendarId)) return false;
+            const sMs = Date.parse(ev.startIso || ev.startDate || '');
+            const eMs = Date.parse(ev.endIso || ev.endDateExclusive || '') || sMs;
+            if (!Number.isFinite(sMs)) return false;
+            // Drop events inside the freshly-fetched window (replaced by freshEvents)
+            return eMs < freshStartMs || sMs > freshEndMs;
+          });
+          const byId = new Map();
+          retainedOutsideFresh.forEach((ev) => byId.set(ev.id, ev));
+          freshEvents.forEach((ev) => byId.set(ev.id, ev));
+          mergedEvents = Array.from(byId.values()).slice(0, 2500);
+          mergedStartMs = Math.min(freshStartMs, calState.loadedRangeStartMs);
+          mergedEndMs = Math.max(freshEndMs, calState.loadedRangeEndMs);
+        }
+      }
+
+      calState.calendars = freshCalendars;
+      calState.events = mergedEvents;
       calState.warnings = Array.isArray(res?.warnings) ? res.warnings : [];
       calState.syncedAt = res?.syncedAt || new Date().toISOString();
       calState.loadedRangeKey = rangeKey;
       calState.loadedUserKey = userKey;
-      calState.loadedRangeStartMs = startDt.getTime();
-      calState.loadedRangeEndMs = endDt.getTime();
+      calState.loadedRangeStartMs = mergedStartMs;
+      calState.loadedRangeEndMs = mergedEndMs;
 
       if (!isManagementRole()) {
         calState.crewHasAccess = calState.calendars.length > 0;
@@ -822,9 +884,28 @@
     if (!body) return;
 
     const statusNotes = [];
+    const viewStartMs = calState.viewMode === 'day'
+      ? parseYmdLocal(calState.selectedDateStr).getTime()
+      : new Date(calState.cursorYear, calState.cursorMonth, 1, 0, 0, 0, 0).getTime();
+    const viewEndMs = calState.viewMode === 'day'
+      ? (parseYmdLocal(calState.selectedDateStr).getTime() + 86399999)
+      : new Date(calState.cursorYear, calState.cursorMonth + 1, 0, 23, 59, 59, 999).getTime();
+    const outsideOfflineRange = !isAppOnline() && (
+      !Number.isFinite(calState.loadedRangeStartMs) ||
+      !Number.isFinite(calState.loadedRangeEndMs) ||
+      viewStartMs < calState.loadedRangeStartMs ||
+      viewEndMs > calState.loadedRangeEndMs
+    );
     if (!isAppOnline()) {
       const ts = calState.syncedAt ? new Date(calState.syncedAt).toLocaleString() : 'cached copy';
-      statusNotes.push(`Offline mode — showing last synced schedule (${ts}).`);
+      if (outsideOfflineRange) {
+        const rangeLabel = (Number.isFinite(calState.loadedRangeStartMs) && Number.isFinite(calState.loadedRangeEndMs))
+          ? `${toYmd(new Date(calState.loadedRangeStartMs))} to ${toYmd(new Date(calState.loadedRangeEndMs))}`
+          : 'none';
+        statusNotes.push(`Outside offline cached date range (cached: ${rangeLabel}). Connect to the internet to load this month.`);
+      } else {
+        statusNotes.push(`Offline mode — showing last synced schedule (${ts}).`);
+      }
     }
     if (calState.errorMsg) statusNotes.push(calState.errorMsg);
     if (calState.warnings.length > 0) statusNotes.push(...calState.warnings);
@@ -1081,10 +1162,18 @@
         const eD = new Date(ev.endIso);
         const sYmd = !isNaN(sD.getTime()) ? toYmd(sD) : '';
         const eYmd = !isNaN(eD.getTime()) ? toYmd(eD) : '';
-        if (sYmd && eYmd && eYmd > sYmd) {
+        const endsAtExactNextMidnight =
+          !isNaN(sD.getTime()) &&
+          !isNaN(eD.getTime()) &&
+          eD.getHours() === 0 &&
+          eD.getMinutes() === 0 &&
+          eD.getSeconds() === 0 &&
+          eD.getMilliseconds() === 0 &&
+          eYmd === shiftDaysYmd(sYmd, 1);
+        if (sYmd && eYmd && eYmd > sYmd && !endsAtExactNextMidnight) {
           timeLabel = `${formatShortMonthDay(sYmd)} ${formatTimeShort(ev.startIso)} – ${formatShortMonthDay(eYmd)} ${formatTimeShort(ev.endIso)}`;
         } else {
-          timeLabel = `${formatTimeShort(ev.startIso)} – ${formatTimeShort(ev.endIso)}`;
+          timeLabel = `${formatTimeShort(ev.startIso)} – ${endsAtExactNextMidnight ? '12:00 AM' : formatTimeShort(ev.endIso)}`;
         }
       }
 

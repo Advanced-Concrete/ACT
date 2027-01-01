@@ -286,6 +286,7 @@
       const rows = Array.isArray(data.documents) ? data.documents : [];
       docState.docs = filterDocsForCurrentUser(rows);
       saveJSON(cacheKey, docState.docs);
+      warmOfflineDocsCache(docState.docs).catch(() => {});
     } catch (err) {
       if (reqSerial === docState.loadSerial && reqEpoch === (Number(window._actAuthEpoch) || 0)) {
         docState.errorMsg = err.message || 'Could not load documents.';
@@ -300,6 +301,215 @@
     return docState.docs;
   }
 
+  // Offline Document Blob Cache (IndexedDB LRU, ~40 MB cap)
+  const DOCS_CACHE_DB = 'ACT_CompanyDocsCache_v1';
+  const DOCS_CACHE_STORE = 'blobs';
+  const DOCS_CACHE_MAX_BYTES = 40 * 1024 * 1024;
+  let _docsCacheDb = null;
+  let _docsCacheDbOpening = null;
+  let _docsWarmInFlight = false;
+
+  function openDocsCacheDb() {
+    if (_docsCacheDb) return Promise.resolve(_docsCacheDb);
+    if (_docsCacheDbOpening) return _docsCacheDbOpening;
+    _docsCacheDbOpening = new Promise((resolve) => {
+      if (typeof indexedDB === 'undefined') {
+        _docsCacheDbOpening = null;
+        return resolve(null);
+      }
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        _docsCacheDbOpening = null;
+        resolve(null);
+      }, 5000);
+      try {
+        const req = indexedDB.open(DOCS_CACHE_DB, 1);
+        req.onupgradeneeded = (e) => {
+          const db = e.target.result;
+          if (!db.objectStoreNames.contains(DOCS_CACHE_STORE)) {
+            db.createObjectStore(DOCS_CACHE_STORE, { keyPath: 'id' });
+          }
+        };
+        req.onblocked = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          _docsCacheDbOpening = null;
+          resolve(null);
+        };
+        req.onsuccess = (e) => {
+          const db = e.target.result;
+          if (settled) {
+            try { db.close(); } catch {}
+            return;
+          }
+          settled = true;
+          clearTimeout(timer);
+          _docsCacheDb = db;
+          _docsCacheDbOpening = null;
+          db.onversionchange = () => {
+            try { db.close(); } catch {}
+            if (_docsCacheDb === db) _docsCacheDb = null;
+          };
+          db.onclose = () => {
+            if (_docsCacheDb === db) _docsCacheDb = null;
+          };
+          resolve(db);
+        };
+        req.onerror = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          _docsCacheDbOpening = null;
+          resolve(null);
+        };
+      } catch {
+        settled = true;
+        clearTimeout(timer);
+        _docsCacheDbOpening = null;
+        resolve(null);
+      }
+    });
+    return _docsCacheDbOpening;
+  }
+
+  async function getCachedDocBlob(doc) {
+    if (!doc || (!doc.id && !doc.storage_path)) return null;
+    const db = await openDocsCacheDb();
+    if (!db) return null;
+    const key = String(doc.id || doc.storage_path);
+    try {
+      const rec = await new Promise((resolve) => {
+        const tx = db.transaction(DOCS_CACHE_STORE, 'readonly');
+        const req = tx.objectStore(DOCS_CACHE_STORE).get(key);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => resolve(null);
+        tx.onabort = () => resolve(null);
+      });
+      if (!rec || !rec.blob) return null;
+      const versionKey = `${doc.storage_path || ''}|${doc.updated_at || ''}`;
+      if (rec.versionKey && rec.versionKey !== versionKey && isAppOnline()) {
+        return null;
+      }
+      // Touch lastAccessAt asynchronously for LRU accuracy
+      try {
+        const tx = db.transaction(DOCS_CACHE_STORE, 'readwrite');
+        tx.objectStore(DOCS_CACHE_STORE).put({ ...rec, lastAccessAt: Date.now() });
+      } catch {}
+      return rec.blob instanceof Blob
+        ? rec.blob
+        : new Blob([rec.blob], { type: rec.mimeType || doc.mime_type || 'application/octet-stream' });
+    } catch {
+      return null;
+    }
+  }
+
+  async function putCachedDocBlob(doc, blob) {
+    if (!doc || !blob || !(blob.size > 0) || blob.size > DOCS_CACHE_MAX_BYTES) return false;
+    const db = await openDocsCacheDb();
+    if (!db) return false;
+    const key = String(doc.id || doc.storage_path);
+    const versionKey = `${doc.storage_path || ''}|${doc.updated_at || ''}`;
+    try {
+      // Enforce 40 MB LRU budget before inserting
+      const all = await new Promise((resolve) => {
+        const tx = db.transaction(DOCS_CACHE_STORE, 'readonly');
+        const req = tx.objectStore(DOCS_CACHE_STORE).getAll();
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+        req.onerror = () => resolve([]);
+        tx.onabort = () => resolve([]);
+      });
+      let total = all.reduce((sum, r) => sum + (String(r?.id) === key ? 0 : (Number(r?.size) || 0)), 0) + blob.size;
+      if (total > DOCS_CACHE_MAX_BYTES) {
+        const victims = all
+          .filter((r) => r && String(r.id) !== key)
+          .sort((a, b) => (Number(a.lastAccessAt) || 0) - (Number(b.lastAccessAt) || 0));
+        for (const v of victims) {
+          if (total <= DOCS_CACHE_MAX_BYTES) break;
+          await new Promise((resolve) => {
+            const tx = db.transaction(DOCS_CACHE_STORE, 'readwrite');
+            tx.objectStore(DOCS_CACHE_STORE).delete(String(v.id));
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+            tx.onabort = () => resolve();
+          });
+          total -= Number(v.size) || 0;
+        }
+      }
+      return await new Promise((resolve) => {
+        const tx = db.transaction(DOCS_CACHE_STORE, 'readwrite');
+        tx.objectStore(DOCS_CACHE_STORE).put({
+          id: key,
+          storagePath: String(doc.storage_path || ''),
+          versionKey,
+          isPersonal: isPersonalDoc(doc),
+          employeeId: doc.employee_id ? String(doc.employee_id) : null,
+          mimeType: blob.type || doc.mime_type || 'application/octet-stream',
+          size: blob.size,
+          lastAccessAt: Date.now(),
+          blob
+        });
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  async function purgePersonalDocBlobs() {
+    const db = await openDocsCacheDb();
+    if (!db) return;
+    try {
+      const all = await new Promise((resolve) => {
+        const tx = db.transaction(DOCS_CACHE_STORE, 'readonly');
+        const req = tx.objectStore(DOCS_CACHE_STORE).getAll();
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+        req.onerror = () => resolve([]);
+        tx.onabort = () => resolve([]);
+      });
+      const personalIds = all.filter((r) => r && (r.isPersonal || r.employeeId != null)).map((r) => String(r.id));
+      if (!personalIds.length) return;
+      await new Promise((resolve) => {
+        const tx = db.transaction(DOCS_CACHE_STORE, 'readwrite');
+        const store = tx.objectStore(DOCS_CACHE_STORE);
+        personalIds.forEach((id) => store.delete(id));
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      });
+    } catch {}
+  }
+
+  async function warmOfflineDocsCache(docsList) {
+    if (_docsWarmInFlight || !isAppOnline() || !Array.isArray(docsList) || !docsList.length) return;
+    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    if (conn && (conn.saveData || /^(slow-2g|2g)$/i.test(String(conn.effectiveType || '')))) return;
+    const activeEmpId = getActiveEmployeeId();
+    const warmEpoch = Number(window._actAuthEpoch) || 0;
+    _docsWarmInFlight = true;
+    try {
+      // Prioritize active user's own Credit Card Policy + compact general company manuals/policies (<= 5 MB each)
+      const prioritized = [
+        ...docsList.filter((d) => d && isPersonalDoc(d) && activeEmpId && String(d.employee_id) === String(activeEmpId) && (Number(d.file_size) || 0) <= 6 * 1024 * 1024),
+        ...docsList.filter((d) => d && !isPersonalDoc(d) && (Number(d.file_size) || 0) <= 5 * 1024 * 1024)
+      ].slice(0, 12);
+      for (const d of prioritized) {
+        if (!isAppOnline() || (Number(window._actAuthEpoch) || 0) !== warmEpoch) break;
+        const hit = await getCachedDocBlob(d);
+        if (hit) continue;
+        try {
+          await downloadBlobForDoc(d.storage_path, d);
+        } catch {}
+      }
+    } finally {
+      _docsWarmInFlight = false;
+    }
+  }
+
   async function createSignedUrlForDoc(storagePath, options = undefined) {
     const sb = getSupabase();
     if (!sb) throw new Error('Supabase client not configured.');
@@ -312,12 +522,23 @@
     return data.signedUrl;
   }
 
-  async function downloadBlobForDoc(storagePath) {
+  async function downloadBlobForDoc(storagePath, docMeta = null) {
+    const meta = docMeta || (docState.docs || []).find((d) => d && d.storage_path === storagePath) || null;
+    if (meta) {
+      const cached = await getCachedDocBlob(meta);
+      if (cached) return cached;
+    }
+    if (!isAppOnline()) {
+      throw new Error('This document is not cached offline yet. Open Company Docs once while online to cache it.');
+    }
     const sb = getSupabase();
     if (!sb) throw new Error('Supabase client not configured.');
     const { data, error } = await sb.storage.from(STORAGE_BUCKET).download(storagePath);
     if (error || !data) {
       throw new Error(error?.message || 'Could not download document.');
+    }
+    if (meta) {
+      putCachedDocBlob(meta, data).catch(() => {});
     }
     return data;
   }
@@ -524,14 +745,14 @@
   }
 
   async function openEmployeeCreditCardPolicy(targetEmpId = getActiveEmployeeId()) {
-    if (!isAppOnline()) {
-      toast('Connect to the internet to open your Credit Card Policy.', true);
-      return false;
-    }
-
     const match = await findEmployeeCreditCardPolicy(targetEmpId);
     if (!match || !match.doc) {
-      toast('Your signed Credit Card Policy is not on file yet. Check Company Docs or contact the office.', true);
+      toast(
+        isAppOnline()
+          ? 'Your signed Credit Card Policy is not on file yet. Check Company Docs or contact the office.'
+          : 'Your Credit Card Policy is not cached offline yet. Open Company Docs once while online.',
+        true
+      );
       return false;
     }
 
@@ -1512,8 +1733,15 @@
       });
       activePdfRenderTasks.clear();
 
-      // Resize page CSS boxes immediately (keeps existing bitmap smoothly scaled until sharp vector re-render completes)
+      // Resize page CSS boxes immediately; release offscreen canvas buffers to prevent memory spikes during zoom
+      const bodyRect = body.getBoundingClientRect();
       pageSlots.forEach((slot) => {
+        const slotRect = slot.frame.getBoundingClientRect();
+        const isOffscreen = slotRect.bottom < (bodyRect.top - 400) || slotRect.top > (bodyRect.bottom + 400);
+        if (isOffscreen && slot.canvas && (slot.canvas.width > 0 || slot.canvas.height > 0)) {
+          slot.canvas.width = 0;
+          slot.canvas.height = 0;
+        }
         const m = computeCrispPdfRenderScale({
           unscaledW: slot.unscaledW,
           unscaledH: slot.unscaledH,
@@ -1888,8 +2116,9 @@
   }
 
   async function openDocumentViewer(doc) {
-    if (!isAppOnline()) {
-      toast('Connect to the internet to open this document.', true);
+    const cachedOfflineBlob = await getCachedDocBlob(doc);
+    if (!isAppOnline() && !cachedOfflineBlob) {
+      toast('This document is not cached offline yet. Connect to the internet to open it.', true);
       return;
     }
 
@@ -1910,7 +2139,7 @@
       : (doc.category || 'Document');
 
     titleEl.textContent = doc.title;
-    subEl.textContent = `${subPrefix} • ${formatBytes(doc.file_size)}`;
+    subEl.textContent = `${subPrefix} • ${formatBytes(doc.file_size)}${!isAppOnline() && cachedOfflineBlob ? ' • Offline Copy' : ''}`;
     dlBtn.onclick = () => triggerExternalDownload(doc);
     body.innerHTML = `<div class="py-16 text-center text-sm text-slate-400">Loading document…</div>`;
     modal.classList.remove('hidden');
@@ -1919,7 +2148,7 @@
 
     try {
       if (fk.kind === 'image') {
-        const blob = await downloadBlobForDoc(doc.storage_path);
+        const blob = cachedOfflineBlob || await downloadBlobForDoc(doc.storage_path, doc);
         if (serial !== docState.viewerRenderSerial) return;
         const objUrl = URL.createObjectURL(blob);
         docState.activeObjectUrls.push(objUrl);
@@ -1931,7 +2160,7 @@
       }
 
       if (fk.kind === 'pdf' && window.pdfjsLib) {
-        const blob = await downloadBlobForDoc(doc.storage_path);
+        const blob = cachedOfflineBlob || await downloadBlobForDoc(doc.storage_path, doc);
         if (serial !== docState.viewerRenderSerial) return;
         const buf = await blob.arrayBuffer();
         if (serial !== docState.viewerRenderSerial) return;
@@ -2299,6 +2528,8 @@
     closeViewer: closeViewerModal
   };
 
+  let _docsIdleWarmTimer = null;
+
   function boot() {
     installNavigationHooks();
     ensureMenuButton();
@@ -2310,8 +2541,21 @@
     boot();
   }
 
+  window.addEventListener('act:login', () => {
+    clearTimeout(_docsIdleWarmTimer);
+    const loginEpoch = Number(window._actAuthEpoch) || 0;
+    _docsIdleWarmTimer = setTimeout(() => {
+      if ((Number(window._actAuthEpoch) || 0) !== loginEpoch || !isAppOnline()) return;
+      const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+      if (conn && (conn.saveData || /^(slow-2g|2g)$/i.test(String(conn.effectiveType || '')))) return;
+      loadDocuments(false).catch(() => {});
+    }, 5000);
+  });
+
   window.addEventListener('act:logout', () => {
     try {
+      clearTimeout(_docsIdleWarmTimer);
+      _docsIdleWarmTimer = null;
       closeViewerModal();
       closeDocumentsView();
       docState.docs = [];
@@ -2322,6 +2566,17 @@
         docState.activeObjectUrls.forEach((u) => { try { URL.revokeObjectURL(u); } catch (_) {} });
         docState.activeObjectUrls = [];
       }
+      // Scrub cached company/personal document metadata from localStorage on shared devices
+      try {
+        const toRemove = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith(CACHE_KEY_PREFIX)) toRemove.push(k);
+        }
+        toRemove.forEach((k) => { try { localStorage.removeItem(k); } catch {} });
+      } catch {}
+      // Purge personal employee documents (e.g. signed Credit Card Policies) from IndexedDB
+      purgePersonalDocBlobs().catch(() => {});
     } catch (_) {}
   });
 })();
