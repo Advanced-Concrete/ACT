@@ -635,21 +635,50 @@
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
           <button id="actDocsViewerDownloadBtn" type="button"
-            class="h-8 px-3 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold flex items-center gap-1">
-            <span>↓</span><span>Download</span>
+            class="h-8 px-2.5 sm:px-3 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold flex items-center gap-1">
+            <span>↓</span><span class="hidden sm:inline">Download</span>
           </button>
           <button id="actDocsViewerCloseBtn" type="button"
             class="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 text-lg leading-none text-slate-200 flex items-center justify-center">&times;</button>
         </div>
       </div>
-      <div id="actDocsViewerBody" class="flex-1 min-h-0 overflow-y-auto p-3 sm:p-5 flex flex-col items-center gap-3"></div>
+      <div id="actDocsViewerZoomBar" class="hidden shrink-0 bg-slate-900/95 border-b border-slate-800 px-3 py-1.5 flex items-center justify-between gap-2">
+        <span class="text-[11px] text-slate-400 truncate">Double-tap page or use + / − for sharp zoom</span>
+        <div class="flex items-center gap-1 shrink-0">
+          <button id="actDocsZoomOutBtn" type="button" title="Zoom Out (-)"
+            class="w-8 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white font-extrabold text-sm leading-none flex items-center justify-center">−</button>
+          <button id="actDocsZoomResetBtn" type="button" title="Reset to Fit (0)"
+            class="min-w-[3.4rem] h-7 px-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-sky-300 font-mono font-bold text-xs flex items-center justify-center">100%</button>
+          <button id="actDocsZoomInBtn" type="button" title="Zoom In (+)"
+            class="w-8 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white font-extrabold text-sm leading-none flex items-center justify-center">+</button>
+          <button id="actDocsZoomFitBtn" type="button" title="Fit to Screen"
+            class="h-7 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-bold text-[11px] flex items-center justify-center">Fit</button>
+        </div>
+      </div>
+      <div id="actDocsViewerBody" class="flex-1 min-h-0 overflow-auto p-3 sm:p-5"></div>
     `;
     document.body.appendChild(modal);
 
     document.getElementById('actDocsViewerCloseBtn').onclick = closeViewerModal;
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !modal.classList.contains('hidden')) {
+      if (modal.classList.contains('hidden')) return;
+      if (e.key === 'Escape') {
         closeViewerModal();
+      } else if (e.key === '+' || e.key === '=') {
+        if (typeof activeViewerZoomHandlers.zoomIn === 'function') {
+          e.preventDefault();
+          activeViewerZoomHandlers.zoomIn();
+        }
+      } else if (e.key === '-' || e.key === '_') {
+        if (typeof activeViewerZoomHandlers.zoomOut === 'function') {
+          e.preventDefault();
+          activeViewerZoomHandlers.zoomOut();
+        }
+      } else if (e.key === '0') {
+        if (typeof activeViewerZoomHandlers.reset === 'function') {
+          e.preventDefault();
+          activeViewerZoomHandlers.reset();
+        }
       }
     });
   }
@@ -1137,6 +1166,50 @@
   let activePdfObserver = null;
   const activePdfRenderTasks = new Set();
   let activeViewerCleanupFns = [];
+  let activeViewerZoomHandlers = { zoomIn: null, zoomOut: null, reset: null };
+
+  const PDF_ZOOM_STEPS = [0.75, 1, 1.25, 1.5, 2, 2.5, 3];
+
+  function computeCrispPdfRenderScale({
+    unscaledW,
+    unscaledH,
+    availCssWidth,
+    zoomFactor = 1,
+    devicePixelRatio = 1,
+    isSmallMobile = false
+  }) {
+    const safeW = Math.max(1, Number(unscaledW) || 612);
+    const safeH = Math.max(1, Number(unscaledH) || 792);
+    const safeAvailW = Math.max(240, Number(availCssWidth) || 360);
+    const clampedZoom = Math.max(0.75, Math.min(3.0, Number(zoomFactor) || 1));
+
+    const fitScale = Math.max(0.4, safeAvailW / safeW);
+    const cssScale = fitScale * clampedZoom;
+    const cssW = Math.max(1, Math.floor(safeW * cssScale));
+    const cssH = Math.max(1, Math.floor(safeH * cssScale));
+
+    // Oversample backing canvas so small print is razor-sharp even at Fit-Width and stays sharp on pinch/button zoom
+    const effectiveDpr = Math.max(isSmallMobile ? 2.5 : 2, Math.min(Number(devicePixelRatio) || 1, 3));
+    const minCrispWidth = isSmallMobile ? 1200 : 1600;
+    const desiredRenderWidth = Math.max(cssW * effectiveDpr, minCrispWidth);
+    const rawRenderScale = desiredRenderWidth / safeW;
+
+    // Hard OOM & iOS Safari 16.7 MP single-canvas safety clamps
+    const maxCanvasPixels = isSmallMobile ? 6500000 : 14000000;
+    const maxCanvasDim = isSmallMobile ? 3072 : 4096;
+    const areaScaleCap = Math.sqrt(maxCanvasPixels / (safeW * safeH));
+    const dimScaleCap = maxCanvasDim / Math.max(safeW, safeH);
+    const renderScale = Math.max(0.5, Math.min(rawRenderScale, areaScaleCap, dimScaleCap));
+
+    return {
+      cssScale,
+      cssW,
+      cssH,
+      renderScale,
+      renderW: Math.max(1, Math.floor(safeW * renderScale)),
+      renderH: Math.max(1, Math.floor(safeH * renderScale))
+    };
+  }
 
   function releaseViewerPdfResources() {
     if (activePdfObserver) {
@@ -1147,6 +1220,9 @@
       try { fn(); } catch {}
     });
     activeViewerCleanupFns = [];
+    activeViewerZoomHandlers = { zoomIn: null, zoomOut: null, reset: null };
+    const zoomBar = document.getElementById('actDocsViewerZoomBar');
+    if (zoomBar) zoomBar.classList.add('hidden');
     activePdfRenderTasks.forEach((task) => {
       try { task?.cancel?.(); } catch {}
     });
@@ -1208,7 +1284,7 @@
     const pdf = await window.pdfjsLib.getDocument({
       data: buf,
       isEvalSupported: false,
-      canvasMaxAreaInBytes: isSmallMobile ? 16 * 1024 * 1024 : 64 * 1024 * 1024
+      canvasMaxAreaInBytes: isSmallMobile ? 28 * 1024 * 1024 : 64 * 1024 * 1024
     }).promise;
     if (serial !== docState.viewerRenderSerial) {
       try { await pdf.destroy?.(); } catch {}
@@ -1222,15 +1298,19 @@
     body.innerHTML = '';
 
     const computeAvailWidth = () =>
-      Math.max(240, Math.min((body.clientWidth || window.innerWidth || 360) - 24, 920));
+      Math.max(240, Math.min((body.clientWidth || window.innerWidth || 360) - 24, 960));
     let currentAvailWidth = computeAvailWidth();
-    const dpr = Math.min(window.devicePixelRatio || 1, isSmallMobile ? 1.5 : 2);
-    const MAX_ACTIVE_CANVASES = isSmallMobile ? 4 : 6;
+    let zoomFactor = 1.0;
+    let renderGeneration = 0;
     const MAX_CONCURRENT_RENDERS = isSmallMobile ? 1 : 2;
+    const getMaxActiveCanvases = () => {
+      if (isSmallMobile) return zoomFactor > 1.35 ? 2 : 3;
+      return zoomFactor > 1.5 ? 3 : 5;
+    };
 
-    // Read page 1 dimensions for realistic placeholder sizing
-    let estCssW = Math.floor(currentAvailWidth);
-    let estCssH = Math.floor(currentAvailWidth * 1.294);
+    // Read page 1 dimensions for realistic initial placeholder sizing
+    let defaultUnscaledW = 612;
+    let defaultUnscaledH = 792;
     try {
       const p1 = await pdf.getPage(1);
       if (serial !== docState.viewerRenderSerial) {
@@ -1238,11 +1318,21 @@
         return;
       }
       const vp1 = p1.getViewport({ scale: 1 });
-      const sc1 = Math.max(0.5, currentAvailWidth / (vp1.width || 612));
-      estCssW = Math.floor(vp1.width * sc1);
-      estCssH = Math.floor(vp1.height * sc1);
+      if (vp1.width > 0 && vp1.height > 0) {
+        defaultUnscaledW = vp1.width;
+        defaultUnscaledH = vp1.height;
+      }
       try { p1.cleanup?.(); } catch {}
     } catch {}
+
+    const initialMetrics = computeCrispPdfRenderScale({
+      unscaledW: defaultUnscaledW,
+      unscaledH: defaultUnscaledH,
+      availCssWidth: currentAvailWidth,
+      zoomFactor,
+      devicePixelRatio: window.devicePixelRatio || 1,
+      isSmallMobile
+    });
 
     const renderedQueue = [];
     const pageSlots = new Map();
@@ -1250,10 +1340,12 @@
     const pendingRenderQueue = [];
     const pendingRenderSet = new Set();
     let activeRenderCount = 0;
+    let zoomRerenderTimer = null;
 
     const evictOldCanvases = (keepPageNum) => {
+      const maxActive = getMaxActiveCanvases();
       let guard = renderedQueue.length + 2;
-      while (renderedQueue.length > MAX_ACTIVE_CANVASES && guard-- > 0) {
+      while (renderedQueue.length > maxActive && guard-- > 0) {
         const victimIdx = renderedQueue.findIndex(
           (pNum) => pNum !== keepPageNum && !intersectingPages.has(pNum) && !pageSlots.get(pNum)?.rendering
         );
@@ -1270,32 +1362,41 @@
 
     const renderSlotPageNow = async (pageNum) => {
       const slot = pageSlots.get(pageNum);
+      const myGen = renderGeneration;
       if (!slot || slot.rendered || slot.rendering || serial !== docState.viewerRenderSerial || activePdfDoc !== pdf) return;
       slot.rendering = true;
       let page = null;
       let renderTask = null;
       try {
         page = await pdf.getPage(pageNum);
-        if (serial !== docState.viewerRenderSerial || activePdfDoc !== pdf) return;
+        if (serial !== docState.viewerRenderSerial || activePdfDoc !== pdf || myGen !== renderGeneration) return;
         const unscaled = page.getViewport({ scale: 1 });
-        const cssScale = Math.max(0.5, currentAvailWidth / (unscaled.width || 612));
-        const renderVp = page.getViewport({ scale: cssScale * dpr });
-        const cssW = Math.floor(unscaled.width * cssScale);
-        const cssH = Math.floor(unscaled.height * cssScale);
-        slot.frame.style.width = `${cssW}px`;
-        slot.frame.style.height = `${cssH}px`;
+        slot.unscaledW = unscaled.width || defaultUnscaledW;
+        slot.unscaledH = unscaled.height || defaultUnscaledH;
+
+        const m = computeCrispPdfRenderScale({
+          unscaledW: slot.unscaledW,
+          unscaledH: slot.unscaledH,
+          availCssWidth: currentAvailWidth,
+          zoomFactor,
+          devicePixelRatio: window.devicePixelRatio || 1,
+          isSmallMobile
+        });
+        const renderVp = page.getViewport({ scale: m.renderScale });
+        slot.frame.style.width = `${m.cssW}px`;
+        slot.frame.style.height = `${m.cssH}px`;
         slot.canvas.width = Math.max(1, Math.floor(renderVp.width));
         slot.canvas.height = Math.max(1, Math.floor(renderVp.height));
-        slot.canvas.style.width = `${cssW}px`;
-        slot.canvas.style.height = `${cssH}px`;
+        slot.canvas.style.width = `${m.cssW}px`;
+        slot.canvas.style.height = `${m.cssH}px`;
         const ctx = slot.canvas.getContext('2d', { alpha: false });
         if (!ctx) return;
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
         renderTask = page.render({ canvasContext: ctx, viewport: renderVp });
         activePdfRenderTasks.add(renderTask);
         await renderTask.promise;
-        if (serial !== docState.viewerRenderSerial) {
-          slot.canvas.width = 0;
-          slot.canvas.height = 0;
+        if (serial !== docState.viewerRenderSerial || myGen !== renderGeneration) {
           return;
         }
         slot.rendered = true;
@@ -1360,18 +1461,120 @@
       });
     };
 
+    const updateZoomUiButtons = () => {
+      const zoomBar = document.getElementById('actDocsViewerZoomBar');
+      const outBtn = document.getElementById('actDocsZoomOutBtn');
+      const inBtn = document.getElementById('actDocsZoomInBtn');
+      const resetBtn = document.getElementById('actDocsZoomResetBtn');
+      const fitBtn = document.getElementById('actDocsZoomFitBtn');
+      if (zoomBar) zoomBar.classList.remove('hidden');
+      const pct = Math.round(zoomFactor * 100);
+      if (resetBtn) resetBtn.textContent = `${pct}%`;
+      if (outBtn) {
+        const atMin = zoomFactor <= PDF_ZOOM_STEPS[0] + 0.01;
+        outBtn.disabled = atMin;
+        outBtn.classList.toggle('opacity-40', atMin);
+      }
+      if (inBtn) {
+        const atMax = zoomFactor >= PDF_ZOOM_STEPS[PDF_ZOOM_STEPS.length - 1] - 0.01;
+        inBtn.disabled = atMax;
+        inBtn.classList.toggle('opacity-40', atMax);
+      }
+      if (fitBtn) {
+        const isZoomed = Math.abs(zoomFactor - 1.0) > 0.02;
+        fitBtn.className = isZoomed
+          ? 'h-7 px-2 rounded-lg bg-sky-500/25 hover:bg-sky-500/35 border border-sky-400/60 text-sky-200 font-bold text-[11px] flex items-center justify-center'
+          : 'h-7 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 font-bold text-[11px] flex items-center justify-center';
+      }
+    };
+
+    const applyZoomFactor = (nextZoom, focusClientPt = null) => {
+      if (serial !== docState.viewerRenderSerial || activePdfDoc !== pdf) return;
+      const clamped = Math.max(PDF_ZOOM_STEPS[0], Math.min(PDF_ZOOM_STEPS[PDF_ZOOM_STEPS.length - 1], Number(nextZoom) || 1));
+      if (Math.abs(clamped - zoomFactor) < 0.01) return;
+
+      // Capture exact scroll focal point before resizing pages so zoom centers on what the user is reading
+      const rect = body.getBoundingClientRect();
+      const relX = focusClientPt ? Math.max(0, Math.min(body.clientWidth, focusClientPt.x - rect.left)) : (body.clientWidth / 2);
+      const relY = focusClientPt ? Math.max(0, Math.min(body.clientHeight, focusClientPt.y - rect.top)) : (body.clientHeight / 2);
+      const prevScrollW = Math.max(1, body.scrollWidth);
+      const prevScrollH = Math.max(1, body.scrollHeight);
+      const ratioX = (body.scrollLeft + relX) / prevScrollW;
+      const ratioY = (body.scrollTop + relY) / prevScrollH;
+
+      zoomFactor = clamped;
+      renderGeneration += 1;
+      updateZoomUiButtons();
+
+      // Cancel stale render tasks so the new sharp zoom renders immediately
+      activePdfRenderTasks.forEach((task) => {
+        try { task?.cancel?.(); } catch {}
+      });
+      activePdfRenderTasks.clear();
+
+      // Resize page CSS boxes immediately (keeps existing bitmap smoothly scaled until sharp vector re-render completes)
+      pageSlots.forEach((slot) => {
+        const m = computeCrispPdfRenderScale({
+          unscaledW: slot.unscaledW,
+          unscaledH: slot.unscaledH,
+          availCssWidth: currentAvailWidth,
+          zoomFactor,
+          devicePixelRatio: window.devicePixelRatio || 1,
+          isSmallMobile
+        });
+        slot.frame.style.width = `${m.cssW}px`;
+        slot.frame.style.height = `${m.cssH}px`;
+        slot.canvas.style.width = `${m.cssW}px`;
+        slot.canvas.style.height = `${m.cssH}px`;
+        slot.rendered = false;
+      });
+
+      // Restore focal point
+      const nextScrollW = Math.max(1, body.scrollWidth);
+      const nextScrollH = Math.max(1, body.scrollHeight);
+      body.scrollLeft = Math.max(0, Math.round((ratioX * nextScrollW) - relX));
+      body.scrollTop = Math.max(0, Math.round((ratioY * nextScrollH) - relY));
+
+      renderedQueue.length = 0;
+      pendingRenderQueue.length = 0;
+      pendingRenderSet.clear();
+
+      if (zoomRerenderTimer) clearTimeout(zoomRerenderTimer);
+      zoomRerenderTimer = setTimeout(() => {
+        zoomRerenderTimer = null;
+        queueVisibleSlotsByRect();
+      }, 130);
+    };
+
+    const stepZoomIn = (focusPt = null) => {
+      const next = PDF_ZOOM_STEPS.find((z) => z > zoomFactor + 0.02) || PDF_ZOOM_STEPS[PDF_ZOOM_STEPS.length - 1];
+      applyZoomFactor(next, focusPt);
+    };
+    const stepZoomOut = (focusPt = null) => {
+      let prev = PDF_ZOOM_STEPS[0];
+      for (const z of PDF_ZOOM_STEPS) {
+        if (z < zoomFactor - 0.02) prev = z;
+      }
+      applyZoomFactor(prev, focusPt);
+    };
+    const resetZoom = () => applyZoomFactor(1.0);
+
     for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
       const wrap = document.createElement('div');
-      wrap.className = 'w-full flex flex-col items-center gap-1';
+      wrap.className = 'flex flex-col items-center gap-1 mb-3';
+      wrap.style.minWidth = '100%';
+      wrap.style.width = 'max-content';
       wrap.dataset.docPageNum = String(pageNum);
 
       const frame = document.createElement('div');
-      frame.style.width = `${estCssW}px`;
-      frame.style.height = `${estCssH}px`;
-      frame.className = 'max-w-full rounded shadow-xl bg-white/95 relative overflow-hidden flex items-center justify-center';
+      frame.style.width = `${initialMetrics.cssW}px`;
+      frame.style.height = `${initialMetrics.cssH}px`;
+      frame.className = 'rounded shadow-xl bg-white relative overflow-hidden flex items-center justify-center';
 
       const canvas = document.createElement('canvas');
-      canvas.className = 'max-w-full block bg-white';
+      canvas.className = 'block bg-white';
+      canvas.style.width = `${initialMetrics.cssW}px`;
+      canvas.style.height = `${initialMetrics.cssH}px`;
       frame.appendChild(canvas);
       wrap.appendChild(frame);
 
@@ -1382,8 +1585,126 @@
         wrap.appendChild(cap);
       }
       body.appendChild(wrap);
-      pageSlots.set(pageNum, { wrap, frame, canvas, rendered: false, rendering: false });
+      pageSlots.set(pageNum, {
+        wrap,
+        frame,
+        canvas,
+        unscaledW: defaultUnscaledW,
+        unscaledH: defaultUnscaledH,
+        rendered: false,
+        rendering: false
+      });
     }
+
+    // Wire zoom toolbar buttons, Ctrl+Wheel zoom, and double-tap/double-click crisp zoom
+    updateZoomUiButtons();
+    const outBtn = document.getElementById('actDocsZoomOutBtn');
+    const inBtn = document.getElementById('actDocsZoomInBtn');
+    const resetBtn = document.getElementById('actDocsZoomResetBtn');
+    const fitBtn = document.getElementById('actDocsZoomFitBtn');
+    if (outBtn) outBtn.onclick = () => stepZoomOut();
+    if (inBtn) inBtn.onclick = () => stepZoomIn();
+    if (resetBtn) resetBtn.onclick = resetZoom;
+    if (fitBtn) fitBtn.onclick = resetZoom;
+    activeViewerZoomHandlers = { zoomIn: () => stepZoomIn(), zoomOut: () => stepZoomOut(), reset: resetZoom };
+
+    const onViewerDblClick = (e) => {
+      if (!e.target || e.target.tagName !== 'CANVAS') return;
+      const targetZoom = zoomFactor > 1.15 ? 1.0 : 2.0;
+      applyZoomFactor(targetZoom, { x: e.clientX, y: e.clientY });
+    };
+    let lastTouchTapTime = 0;
+    let lastTouchTapX = 0;
+    let lastTouchTapY = 0;
+    let pinchStartDist = 0;
+    let pinchStartZoom = 1;
+    let pinchMidPt = null;
+    let pinchUsed = false;
+
+    const prevTouchAction = body.style.touchAction;
+    body.style.touchAction = 'pan-x pan-y';
+
+    const onViewerTouchStart = (e) => {
+      if (e.touches && e.touches.length === 2) {
+        const t1 = e.touches[0];
+        const t2 = e.touches[1];
+        pinchStartDist = Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY);
+        pinchStartZoom = zoomFactor;
+        pinchMidPt = { x: (t1.clientX + t2.clientX) / 2, y: (t1.clientY + t2.clientY) / 2 };
+        pinchUsed = true;
+        lastTouchTapTime = 0;
+      } else if (!e.touches || e.touches.length <= 1) {
+        pinchStartDist = 0;
+      }
+    };
+    const onViewerTouchMove = (e) => {
+      if (pinchStartDist > 12 && e.touches && e.touches.length === 2) {
+        e.preventDefault();
+        const t1 = e.touches[0];
+        const t2 = e.touches[1];
+        const curDist = Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY);
+        const ratio = curDist / pinchStartDist;
+        const nextZoom = Math.round(pinchStartZoom * ratio * 20) / 20;
+        pinchMidPt = { x: (t1.clientX + t2.clientX) / 2, y: (t1.clientY + t2.clientY) / 2 };
+        applyZoomFactor(nextZoom, pinchMidPt);
+      }
+    };
+    const onViewerTouchEnd = (e) => {
+      if (!e.touches || e.touches.length < 2) {
+        pinchStartDist = 0;
+      }
+      if (pinchUsed) {
+        if (!e.touches || e.touches.length === 0) pinchUsed = false;
+        return;
+      }
+      if (!e.target || e.target.tagName !== 'CANVAS') return;
+      if (e.touches && e.touches.length > 0) return;
+      const t = e.changedTouches && e.changedTouches[0];
+      if (!t) return;
+      const now = Date.now();
+      const dist = Math.hypot(t.clientX - lastTouchTapX, t.clientY - lastTouchTapY);
+      if (now - lastTouchTapTime < 320 && dist < 36) {
+        lastTouchTapTime = 0;
+        e.preventDefault();
+        const targetZoom = zoomFactor > 1.15 ? 1.0 : 2.0;
+        applyZoomFactor(targetZoom, { x: t.clientX, y: t.clientY });
+      } else {
+        lastTouchTapTime = now;
+        lastTouchTapX = t.clientX;
+        lastTouchTapY = t.clientY;
+      }
+    };
+    const onViewerTouchCancel = () => {
+      pinchStartDist = 0;
+      pinchUsed = false;
+    };
+    const onViewerWheel = (e) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      if (e.deltaY < 0) stepZoomIn({ x: e.clientX, y: e.clientY });
+      else if (e.deltaY > 0) stepZoomOut({ x: e.clientX, y: e.clientY });
+    };
+    body.addEventListener('dblclick', onViewerDblClick);
+    body.addEventListener('touchstart', onViewerTouchStart, { passive: true });
+    body.addEventListener('touchmove', onViewerTouchMove, { passive: false });
+    body.addEventListener('touchend', onViewerTouchEnd, { passive: false });
+    body.addEventListener('touchcancel', onViewerTouchCancel, { passive: true });
+    body.addEventListener('wheel', onViewerWheel, { passive: false });
+
+    activeViewerCleanupFns.push(() => {
+      if (zoomRerenderTimer) clearTimeout(zoomRerenderTimer);
+      body.style.touchAction = prevTouchAction;
+      body.removeEventListener('dblclick', onViewerDblClick);
+      body.removeEventListener('touchstart', onViewerTouchStart);
+      body.removeEventListener('touchmove', onViewerTouchMove);
+      body.removeEventListener('touchend', onViewerTouchEnd);
+      body.removeEventListener('touchcancel', onViewerTouchCancel);
+      body.removeEventListener('wheel', onViewerWheel);
+      if (outBtn) outBtn.onclick = null;
+      if (inBtn) inBtn.onclick = null;
+      if (resetBtn) resetBtn.onclick = null;
+      if (fitBtn) fitBtn.onclick = null;
+    });
 
     if (typeof IntersectionObserver === 'function') {
       activePdfObserver = new IntersectionObserver(
@@ -1420,14 +1741,25 @@
           const nextW = computeAvailWidth();
           if (Math.abs(nextW - currentAvailWidth) <= 24) return;
           currentAvailWidth = nextW;
+          renderGeneration += 1;
           renderedQueue.length = 0;
           pendingRenderQueue.length = 0;
           pendingRenderSet.clear();
           pageSlots.forEach((slot) => {
+            const m = computeCrispPdfRenderScale({
+              unscaledW: slot.unscaledW,
+              unscaledH: slot.unscaledH,
+              availCssWidth: currentAvailWidth,
+              zoomFactor,
+              devicePixelRatio: window.devicePixelRatio || 1,
+              isSmallMobile
+            });
+            slot.frame.style.width = `${m.cssW}px`;
+            slot.frame.style.height = `${m.cssH}px`;
+            slot.canvas.style.width = `${m.cssW}px`;
+            slot.canvas.style.height = `${m.cssH}px`;
             if (!slot.rendering) {
               slot.rendered = false;
-              slot.canvas.width = 0;
-              slot.canvas.height = 0;
             }
           });
           queueVisibleSlotsByRect();
@@ -1504,7 +1836,7 @@
         toast(`Download failed: ${dlErr?.message || 'Unable to download PDF.'}`, true);
       }
     };
-    body.innerHTML = `<div class="py-16 text-sm text-slate-400">Loading PDF inside ACT…</div>`;
+    body.innerHTML = `<div class="py-16 text-center text-sm text-slate-400">Loading PDF inside ACT…</div>`;
     modal.classList.remove('hidden');
 
     try {
@@ -1532,7 +1864,7 @@
       if (serial !== docState.viewerRenderSerial) return;
       subEl.textContent = subPrefix;
       body.innerHTML = `
-        <div class="max-w-md w-full mt-8 rounded-xl bg-rose-500/15 border border-rose-400/40 p-5 text-center space-y-3">
+        <div class="max-w-md w-full mx-auto mt-8 rounded-xl bg-rose-500/15 border border-rose-400/40 p-5 text-center space-y-3">
           <div class="text-xs text-rose-200">${esc(err?.message || 'Could not display PDF.')}</div>
           <div class="flex items-center justify-center gap-2">
             <button id="actDocsRetryExternalBtn" type="button"
@@ -1580,7 +1912,7 @@
     titleEl.textContent = doc.title;
     subEl.textContent = `${subPrefix} • ${formatBytes(doc.file_size)}`;
     dlBtn.onclick = () => triggerExternalDownload(doc);
-    body.innerHTML = `<div class="py-16 text-sm text-slate-400">Loading document…</div>`;
+    body.innerHTML = `<div class="py-16 text-center text-sm text-slate-400">Loading document…</div>`;
     modal.classList.remove('hidden');
 
     const fk = getFileKind(doc);
@@ -1593,7 +1925,7 @@
         docState.activeObjectUrls.push(objUrl);
         body.innerHTML = `
           <img src="${objUrl}" alt="${esc(doc.title)}"
-            class="max-w-full rounded-lg border border-slate-800 shadow-2xl" />
+            class="max-w-full mx-auto block rounded-lg border border-slate-800 shadow-2xl" />
         `;
         return;
       }
@@ -1616,7 +1948,7 @@
       }
 
       body.innerHTML = `
-        <div class="max-w-sm w-full mt-10 rounded-xl bg-slate-900 border border-slate-800 p-6 text-center space-y-3">
+        <div class="max-w-sm w-full mx-auto mt-10 rounded-xl bg-slate-900 border border-slate-800 p-6 text-center space-y-3">
           <div class="text-3xl">📎</div>
           <div class="text-sm font-extrabold text-white">${esc(doc.file_name)}</div>
           <p class="text-xs text-slate-400">
@@ -1632,7 +1964,7 @@
     } catch (err) {
       if (serial !== docState.viewerRenderSerial) return;
       body.innerHTML = `
-        <div class="max-w-md w-full mt-8 rounded-xl bg-rose-500/15 border border-rose-400/40 p-5 text-center space-y-3">
+        <div class="max-w-md w-full mx-auto mt-8 rounded-xl bg-rose-500/15 border border-rose-400/40 p-5 text-center space-y-3">
           <div class="text-xs text-rose-200">${esc(err.message)}</div>
           <button id="actDocsFallbackDlBtn" type="button"
             class="px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-extrabold text-xs">
