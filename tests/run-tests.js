@@ -1678,5 +1678,177 @@ test('Cardholder Job & Cost Code access: non-admins can code own statement lines
   assert.strictEqual(sandbox.isReceiptItemReadOnly(jakesLine), true, 'Non-admin must never edit another employee card line');
 });
 
+test('Receipt Upload Reliability (v2026.12.31-3): numeric overflow guard, cross-card review, durable checkpointing & visible Pending Sync retry', () => {
+  const coreSrc = readRoot('app-core.js');
+  const engSrc = readRoot('receipts-engine.js');
+  const uiSrc = readRoot('receipts-ui.js');
+  const html = readRoot('index.html');
+
+  // 1. Structural guarantees across app-core, receipts-engine, receipts-ui, and index.html
+  assert(coreSrc.includes('function dataUrlToImageBlob('), 'app-core.js must convert base64 data URLs via direct atob Blob conversion');
+  assert(coreSrc.includes('window.actUploadReceiptImageDetailed ='), 'app-core.js must expose actUploadReceiptImageDetailed with structured retries & error details');
+  assert(coreSrc.includes('isReceiptUploadOrInspectionActive'), 'app-core.js silent background pull must defer while receipt upload or inspection is active');
+
+  assert(engSrc.includes('activeReceiptWriteCount'), 'receipts-engine.js must track activeReceiptWriteCount to guard concurrent pulls');
+  assert(engSrc.includes('window.isReceiptUploadOrInspectionActive ='), 'receipts-engine.js must expose isReceiptUploadOrInspectionActive');
+  assert(engSrc.includes('includeErrored'), 'flushOfflineReceiptsQueue must support explicit includeErrored manual retry');
+  assert(engSrc.includes("'card_mismatch'"), 'receipts-engine.js must support card_mismatch review reason');
+  assert(!extractFunctionSource(engSrc, 'persistBatchStatementLines').includes('const liveIds = new Set'), 'persistBatchStatementLines must never silently drop touched items via liveIds filter');
+
+  assert(uiSrc.includes('const checkpointIds = new Set()'), 'submitCrewReceipt must write a durable IndexedDB checkpoint before network upload');
+  assert(uiSrc.includes('window._actCrewSubmitInFlight = true'), 'submitCrewReceipt must hold _actCrewSubmitInFlight across async upload');
+  assert(uiSrc.includes('window.applyMyCardToStagedReceipt ='), 'receipts-ui.js must offer 1-tap Use My Card fix on card-mismatch warnings');
+  assert(uiSrc.includes('window.retryOfflineReceiptQueueNow ='), 'receipts-ui.js must expose manual Retry Now action for Pending Sync queue');
+  assert(uiSrc.includes('window.discardOfflineReceiptItem ='), 'receipts-ui.js must expose 2-tap Discard action for Pending Sync queue');
+  assert(html.includes('id="crewPendingSyncBox"'), 'index.html must include #crewPendingSyncBox container above My Uploaded Receipts');
+
+  // 2. Live behavioral test: normalizeOcrAmount caps at +/- 9,999,999.99 (prevents NUMERIC(12,2) HTTP 400 crash)
+  const { normalizeOcrAmount } = loadFunctions('receipts-engine.js', ['normalizeOcrAmount']);
+  assert.strictEqual(normalizeOcrAmount('123456789012'), null, '12-digit barcode/invoice number must return null instead of overflowing NUMERIC(12,2)');
+  assert.strictEqual(normalizeOcrAmount(10000000), null, 'Numeric values above 9,999,999.99 must return null');
+  assert.strictEqual(normalizeOcrAmount('$9,999,999.99'), 9999999.99, 'Max valid currency amount must be preserved');
+  assert.strictEqual(normalizeOcrAmount('($45.20)'), -45.2, 'Parenthesized refunds must stay negative');
+  assert.strictEqual(normalizeOcrAmount('128.45'), 128.45, 'Normal positive receipt total must parse accurately');
+
+  // 3. Live behavioral test: computeReceiptReviewReasons flags cross-card upload for non-admin, allows own/shared card
+  const cardsList = [
+    { id: 'c-jake', last_four: '8255', assigned_employee_id: 'emp_jake' },
+    { id: 'c-shared-1', last_four: '8602', assigned_employee_id: 'emp_michael' },
+    { id: 'c-shared-2', last_four: '8602', assigned_employee_id: 'emp_grant' },
+    { id: 'c-unassigned', last_four: '2027', assigned_employee_id: null }
+  ];
+  const revCtx = loadFunctions(
+    'receipts-engine.js',
+    ['normalizeOcrAmount', 'getKnownCardSet', 'isKnownRosterCard', 'isStoreNumberFromVendor', 'isCardAssignedToAnyEmployee', 'computeReceiptReviewReasons'],
+    {
+      window: {},
+      state: { cards: cardsList },
+      normalizeOcrDate: (d) => (d ? String(d).trim() : null),
+      normalizeOcrLast4: (v) => {
+        const d = String(v || '').replace(/\D/g, '').slice(-4);
+        return d.length === 4 ? d : null;
+      }
+    }
+  );
+  const crossCardReasons = revCtx.computeReceiptReviewReasons({
+    ocrRaw: { vendor: 'LOWES', amount: 42.10, post_date: '2026-12-31', last_four: '8255' },
+    finalFields: { vendor: 'LOWES', amount: 42.10, post_date: '2026-12-31', last_four: '8255' },
+    manuallyEditedFields: [],
+    uploaderEmployeeId: 'emp_grant',
+    cardsList
+  });
+  assert(crossCardReasons.includes('card_mismatch'), 'Non-admin uploading another employee card must flag card_mismatch for Admin review');
+
+  const sharedOwnReasons = revCtx.computeReceiptReviewReasons({
+    ocrRaw: { vendor: 'LOWES', amount: 42.10, post_date: '2026-12-31', last_four: '8602' },
+    finalFields: { vendor: 'LOWES', amount: 42.10, post_date: '2026-12-31', last_four: '8602' },
+    manuallyEditedFields: [],
+    uploaderEmployeeId: 'emp_grant',
+    cardsList
+  });
+  assert(!sharedOwnReasons.includes('card_mismatch'), 'Shared card co-owned by uploader must NOT flag card_mismatch');
+
+  // 4. Live behavioral test: findPotentialDuplicateReceipt ignores failed offlineQueue entries (last_error set)
+  const dupState = {
+    statementLines: [],
+    offlineQueue: [
+      { id: 'OFF_FAILED', vendor: 'LOWES', amount: 55.25, post_date: '2026-12-31', last_four: '8255', receipt_image: 'data:image/jpeg;base64,abc', last_error: 'Network timeout' }
+    ]
+  };
+  const dupCtx = loadFunctions(
+    'receipts-engine.js',
+    ['parseUtcIsoDateMs', 'vendorSimilarityScore', 'findPotentialDuplicateReceipt'],
+    {
+      state: dupState,
+      VENDOR_MATCH_STOP_WORDS: new Set(['THE', 'INC', 'LLC', 'CO', 'CORP', 'STORE']),
+      normalizeOcrDate: (d) => (d ? String(d).trim() : null),
+      getResolvedDisplayFields: (x) => ({ vendor: x.vendor, amount: x.amount, date: x.post_date, last4: x.last_four })
+    }
+  );
+  assert.strictEqual(
+    dupCtx.findPotentialDuplicateReceipt({ vendor: 'LOWES', amount: 55.25, post_date: '2026-12-31', last_four: '8255' }),
+    null,
+    'Failed offlineQueue item with last_error must not trigger false duplicate modal on retry'
+  );
+  dupState.offlineQueue.push({
+    id: 'OFF_HEALTHY',
+    vendor: 'LOWES',
+    amount: 55.25,
+    post_date: '2026-12-31',
+    last_four: '8255',
+    receipt_image: 'data:image/jpeg;base64,def',
+    last_error: null
+  });
+  assert.strictEqual(
+    dupCtx.findPotentialDuplicateReceipt({ vendor: 'LOWES', amount: 55.25, post_date: '2026-12-31', last_four: '8255' })?.item?.id,
+    'OFF_HEALTHY',
+    'Healthy pending offlineQueue item must still be detected as a duplicate'
+  );
+
+  // 5. Live behavioral test: integrateUploadedReceipt reuses local_receipt_id for idempotent retries
+  const intState = { statementLines: [], cards: [] };
+  const intCtx = loadFunctions('receipts-engine.js', ['integrateUploadedReceipt'], {
+    state: intState,
+    findBestStatementMatch: () => null,
+    findMatchingRejectedStandaloneReceipt: () => null,
+    normalizeOcrDate: (d) => d || null,
+    normalizeStatementMonth: (m) => m || null,
+    normalizeEquipmentNumber: (e) => e || null,
+    refreshItemStatus: () => {}
+  });
+  const createdStandalone = intCtx.integrateUploadedReceipt({
+    id: 'OFF_123',
+    local_receipt_id: 'rcpt-1798744799730-0',
+    vendor: 'HOME DEPOT',
+    amount: 71.50,
+    post_date: '2026-12-31',
+    last_four: '8255',
+    receipt_image: 'https://example.supabase.co/storage/v1/object/authenticated/receipts/receipt_1.jpg'
+  });
+  assert.strictEqual(createdStandalone.id, 'rcpt-1798744799730-0', 'Standalone retry must reuse local_receipt_id for idempotent DB upsert');
+
+  // 6. Live behavioral test: getCrewVisibleOfflineQueue + renderCrewQueuedReceiptCardHtml render Waiting to Upload inline in My Uploaded Receipts
+  const visCtx = loadFunctions('receipts-ui.js', ['getCrewVisibleOfflineQueue', 'renderCrewQueuedReceiptCardHtml'], {
+    currentRole: 'crew',
+    pendingDiscardQueueId: null,
+    escCoreHtml: (v) => String(v ?? ''),
+    escCoreJsArg: (v) => String(v ?? ''),
+    buildSafeReceiptImgAttr: (u) => (u ? `src="${u}"` : ''),
+    resolveJobFast: (id, map) => map.get(id) || null,
+    resolveCostCodeFast: (id, map) => map.get(id) || null,
+    formatSignedCurrency: (n) => `$${Number(n).toFixed(2)}`,
+    formatReceiptCcLabel: (cc) => cc.name,
+    equipmentBadgeHtml: () => '',
+    state: {
+      offlineQueue: [
+        { id: 'q1', uploaded_by_employee_id: 'emp_a', vendor: 'LOWES', amount: 42.5, receipt_image: 'data:image/jpeg;base64,a', last_error: null },
+        { id: 'q2', uploaded_by_employee_id: 'emp_b', receipt_image: 'data:image/jpeg;base64,b', last_error: 'Timeout' },
+        { id: 'q3', kind: 'coding_patch', statement_line_id: 'stmt-1' }
+      ]
+    }
+  });
+  const visible = visCtx.getCrewVisibleOfflineQueue({ id: 'emp_a' }, new Set(), new Set());
+  assert.strictEqual(visible.photos.length, 1, 'Crew user must see only their own queued receipt photos');
+  assert.strictEqual(visible.photos[0].id, 'q1');
+  assert.strictEqual(visible.codingPatches, 1, 'Queued coding patches must be counted');
+
+  const emptyMaps = { jobById: new Map(), ccById: new Map() };
+  const waitingHtml = visCtx.renderCrewQueuedReceiptCardHtml(visible.photos[0], emptyMaps, false);
+  assert(waitingHtml.includes('Waiting to Upload'), 'Offline queued receipt card in My Uploaded Receipts must show "Waiting to Upload" marker');
+  const uploadingHtml = visCtx.renderCrewQueuedReceiptCardHtml(visible.photos[0], emptyMaps, true);
+  assert(uploadingHtml.includes('Uploading...'), 'Actively flushing receipt card must switch to "Uploading..." marker');
+  const failedHtml = visCtx.renderCrewQueuedReceiptCardHtml({ ...visible.photos[0], last_error: 'Network timeout' }, emptyMaps, false);
+  assert(failedHtml.includes('Upload Failed') && failedHtml.includes('Network timeout'), 'Failed upload card must display "Upload Failed" marker and exact reason');
+
+  // Ensure #crewPendingSyncBox sits inside the My Uploaded Receipts card above #crewHistoryList, and queuedHtml prepends into #crewHistoryList
+  const uploadsCardIdx = html.indexOf('My Uploaded Receipts');
+  const pendingBoxIdx = html.indexOf('id="crewPendingSyncBox"');
+  const historyListIdx = html.indexOf('id="crewHistoryList"');
+  assert(uploadsCardIdx > 0 && pendingBoxIdx > uploadsCardIdx && historyListIdx > pendingBoxIdx, '#crewPendingSyncBox must be inside the My Uploaded Receipts card right above #crewHistoryList');
+  assert(extractFunctionSource(uiSrc, 'renderCrewView').includes('histEl.innerHTML = (queuedHtml + uploadedHtml)'), 'renderCrewView must render queued receipts directly at the top of #crewHistoryList');
+  assert(uiSrc.includes('user_edited_fields:'), 'submitCrewReceipt must store user_edited_fields separately from offline OCR failure tags');
+  assert(engSrc.includes('item.user_edited_fields') && engSrc.includes("window.isReceiptsOfflineFlushActive ="), 'flushOfflineReceiptsQueue must use user_edited_fields on online OCR and expose isReceiptsOfflineFlushActive');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);
