@@ -56,7 +56,7 @@
 
     window.addEventListener('act:logout', () => {
       try { closeActReceiptCamera(); } catch (_) {}
-      try { resetCrewFormInputs(); } catch (_) {}
+      try { resetCrewFormInputs(false); } catch (_) {}
       modalNotListedItems.clear();
       reconcileFolderOpenState.clear();
       adminSearchQuery = '';
@@ -603,6 +603,20 @@
         releaseCanvas(lastProcessedMedia.processed.sourceCanvas);
       }
       lastProcessedMedia = { file, processed };
+
+      // Immediate durable IndexedDB draft checkpoint BEFORE network OCR begins:
+      // even if a 2 GB phone kills the browser tab or the user locks their screen during a 1-bar hang,
+      // the decoded receipt image is already persisted safely on disk.
+      const draftOwnerId = activeCrewEmployeeId || window.currentLoggedInEmployee?.id || null;
+      if (draftOwnerId && processed.displayDataUrl && window.ACTReceiptsOfflineDB?.saveDraft) {
+        window.ACTReceiptsOfflineDB.saveDraft(draftOwnerId, {
+          fileName: file.name || 'Receipt.jpg',
+          displayDataUrl: processed.displayDataUrl,
+          pageCount: processed.pageCount || 1,
+          savedAt: new Date().toISOString()
+        }).catch(() => {});
+      }
+
       try {
         await runOcrAndPopulateCrewStaged(file.name, processed);
       } catch (ocrFlowErr) {
@@ -644,31 +658,159 @@
       }
     }
 
+    let _activeOcrRunId = 0;
+    let _activeOcrSkipResolver = null;
+
+    window.skipActiveReceiptOcrNow = function skipActiveReceiptOcrNow() {
+      if (typeof _activeOcrSkipResolver === 'function') {
+        try { window.markActLieFiDetected?.(); } catch (_) {}
+        _activeOcrSkipResolver('skipped');
+      }
+    };
+
+    window.restorePendingReceiptCaptureDraftIfAny = async function restorePendingReceiptCaptureDraftIfAny() {
+      if (!window.ACTReceiptsOfflineDB?.loadDraft) return false;
+      if (Array.isArray(stagedReceiptsList) && stagedReceiptsList.length > 0) return false;
+      const empId = activeCrewEmployeeId || window.currentLoggedInEmployee?.id || null;
+      if (!empId) return false;
+      try {
+        const draft = await window.ACTReceiptsOfflineDB.loadDraft(empId);
+        if (!draft || !draft.displayDataUrl) return false;
+        const activeEmpCard = (state.cards || []).find(c => c && String(c.assigned_employee_id) === String(empId));
+        const fallbackCard4 = activeEmpCard?.last_four || null;
+        stagedReceiptsList = [{
+          fileName: draft.fileName || 'Recovered Receipt',
+          receipt_image: draft.displayDataUrl,
+          vendor: null,
+          amount: null,
+          post_date: null,
+          last_four: fallbackCard4,
+          cardAutoFilled: Boolean(fallbackCard4),
+          cardMismatchWarning: '',
+          errorReason: !isOnline
+            ? 'Internet connection unavailable — recovered unsaved receipt photo.'
+            : 'Recovered unsaved receipt photo from previous session — tap Retry OCR or Submit right away.',
+          ocrRaw: {
+            vendor: null,
+            amount: null,
+            post_date: null,
+            last_four: null,
+            cardAutoFilled: Boolean(fallbackCard4),
+            errorReason: 'Recovered draft'
+          },
+          manuallyEditedFields: [],
+          pageCount: draft.pageCount || 1
+        }];
+        document.getElementById('captureButtonsGrid')?.classList.add('hidden');
+        document.getElementById('crewInspectionBox')?.classList.remove('hidden');
+        renderCrewStagedReceiptsUI();
+        const statusBadge = document.getElementById('ocrStatusBadge');
+        const submitBtn = document.getElementById('submitReceiptBtn');
+        if (statusBadge) {
+          statusBadge.textContent = 'Recovered Unsaved Photo';
+          statusBadge.className = 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-amber-500/20 text-amber-200 border border-amber-500/40';
+        }
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.className = 'w-full py-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white font-bold text-sm shadow-lg transition cursor-pointer';
+          submitBtn.textContent = isOnline ? 'Submit Recovered Receipt' : 'Save to Upload Queue (Offline)';
+        }
+        return true;
+      } catch (_) {
+        return false;
+      }
+    };
+
     async function retryCurrentReceiptOcr() {
       if (lastProcessedMedia) {
-        await runOcrAndPopulateCrewStaged(lastProcessedMedia.file.name, lastProcessedMedia.processed);
+        await runOcrAndPopulateCrewStaged(lastProcessedMedia.file.name, lastProcessedMedia.processed, { forceOnlineRetry: true });
       }
     }
 
-    async function runOcrAndPopulateCrewStaged(fileName, processed) {
+    async function runOcrAndPopulateCrewStaged(fileName, processed, opts = {}) {
       const statusBadge = document.getElementById('ocrStatusBadge');
       const container = document.getElementById('crewStagedReceiptsContainer');
       const submitBtn = document.getElementById('submitReceiptBtn');
+      const runId = ++_activeOcrRunId;
 
       const pageNote = processed.isMultiPagePdf ? ` (${processed.pageCount}-page stitched PDF)` : '';
-      if (statusBadge) {
-        statusBadge.textContent = `Scanning via Gemini 4 Hydrogen${pageNote}...`;
-        statusBadge.className = 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-indigo-500/20 text-indigo-300 animate-pulse';
-      }
-      if (container) {
-        container.innerHTML = `<div class="p-6 text-center text-xs text-slate-400">Reading printed values via Gemini 4 Hydrogen...</div>`;
+      const fastOfflineMode = !isOnline || (!opts.forceOnlineRetry && Boolean(window.isActInLieFiCooldown?.()));
+
+      let splitItems = null;
+      if (fastOfflineMode) {
+        splitItems = [{
+          index: 1,
+          totalSplit: 1,
+          displayDataUrl: processed.displayDataUrl,
+          ocr: {
+            vendor: null,
+            amount: null,
+            post_date: null,
+            last_four: null,
+            errorReason: !isOnline
+              ? 'Internet connection unavailable — photo will auto-scan & upload when back online.'
+              : 'Weak signal detected — queued for automatic AI scan & upload when signal improves.'
+          }
+        }];
+      } else {
+        if (statusBadge) {
+          statusBadge.textContent = `Scanning via Gemini 4 Hydrogen${pageNote}...`;
+          statusBadge.className = 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-indigo-500/20 text-indigo-300 animate-pulse';
+        }
+        if (container) {
+          container.innerHTML = `<div id="crewOcrScanningWaitBox" class="p-6 text-center text-xs text-slate-400 space-y-3"><div>Reading printed values via Gemini 4 Hydrogen...</div></div>`;
+        }
+
+        const slowSignalTimer = setTimeout(() => {
+          if (runId !== _activeOcrRunId) return;
+          const waitBox = document.getElementById('crewOcrScanningWaitBox');
+          if (waitBox && !document.getElementById('btnSkipSlowOcrNow')) {
+            const extra = document.createElement('div');
+            extra.className = 'pt-1 space-y-1.5';
+            extra.innerHTML = `
+              <div class="text-[11px] text-amber-300 font-semibold">Weak cellular signal? Save offline right away — ACT will auto-scan when connected.</div>
+              <button id="btnSkipSlowOcrNow" type="button" onclick="skipActiveReceiptOcrNow()"
+                class="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs shadow transition cursor-pointer">
+                Save Offline Now (Skip Wait)
+              </button>
+            `;
+            waitBox.appendChild(extra);
+          }
+        }, 3500);
+
+        try {
+          const skipPromise = new Promise(resolve => {
+            _activeOcrSkipResolver = resolve;
+          });
+          const raceWinner = await Promise.race([
+            splitAndScanReceipts(processed, { foregroundInteractive: true }),
+            skipPromise
+          ]);
+          if (raceWinner === 'skipped') {
+            splitItems = [{
+              index: 1,
+              totalSplit: 1,
+              displayDataUrl: processed.displayDataUrl,
+              ocr: {
+                vendor: null,
+                amount: null,
+                post_date: null,
+                last_four: null,
+                errorReason: 'Internet connection weak — photo will auto-scan & upload when signal improves.'
+              }
+            }];
+          } else {
+            splitItems = raceWinner;
+          }
+        } finally {
+          clearTimeout(slowSignalTimer);
+          if (runId === _activeOcrRunId) _activeOcrSkipResolver = null;
+        }
       }
 
-      const splitItems = await splitAndScanReceipts(processed);
+      if (runId !== _activeOcrRunId) return;
 
       // Release high-res sourceCanvas once OCR completes for single-receipt captures
-      // so mobile browsers (especially Motorola/Android Chrome) don't hold 10-20 MB
-      // of idle canvas memory while the user selects Job / Cost Code and submits.
       if (splitItems.length <= 1 && processed?.sourceCanvas) {
         releaseCanvas(processed.sourceCanvas);
         processed.sourceCanvas = null;
@@ -741,11 +883,13 @@
       const firstErr = stagedReceiptsList.find(r => r.errorReason)?.errorReason;
       const totalCount = stagedReceiptsList.length;
       const anyMissing = stagedReceiptsList.some(r => !r.vendor || r.amount === null || !r.post_date || !r.last_four);
-      const isOfflineCapture = !isOnline;
+      const isOfflineOrLieFiCapture = !isOnline || Boolean(window.isActInLieFiCooldown?.());
 
       if (statusBadge) {
-        if (isOfflineCapture) {
-          statusBadge.textContent = 'Offline — Will Auto-Scan & Upload Online';
+        if (isOfflineOrLieFiCapture) {
+          statusBadge.textContent = !isOnline
+            ? 'Offline — Will Auto-Scan & Upload Online'
+            : 'Weak Signal — Ready to Save Offline';
           statusBadge.className = 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-amber-500/20 text-amber-200 border border-amber-500/40';
         } else if (firstErr) {
           statusBadge.textContent = 'Hydrogen OCR Error';
@@ -762,8 +906,8 @@
             : 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-emerald-500/20 text-emerald-300';
         }
       }
-      if (isOfflineCapture) {
-        showSimpleToast('Offline mode — select Job/Cost Code and tap Save to queue for upload', true);
+      if (isOfflineOrLieFiCapture) {
+        showSimpleToast('Select Job/Cost Code and tap Save — photo will auto-scan & upload when signal stabilizes', true);
       } else if (firstErr) {
         showSimpleToast(firstErr, true);
       }
@@ -771,8 +915,8 @@
       if (submitBtn) {
         submitBtn.disabled = false;
         submitBtn.className = 'w-full py-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white font-bold text-sm shadow-lg transition cursor-pointer';
-        submitBtn.textContent = isOfflineCapture
-          ? 'Save to Upload Queue (Offline)'
+        submitBtn.textContent = isOfflineOrLieFiCapture
+          ? 'Save to Upload Queue (Auto-Sync Online)'
           : (targetStmt
               ? 'Submit & Link Directly to Statement'
               : (totalCount > 1 ? `Submit All ${totalCount} Split Receipts` : 'Submit Receipt'));
@@ -1050,6 +1194,8 @@
 
           const payload = {
             id: `rcpt-${baseTs}-${i}`,
+            owner_employee_id: uploaderEmpId,
+            owner_role: currentRole || 'crew',
             employee_id: uploaderEmpId,
             uploaded_by_employee_id: uploaderEmpId,
             card_id: effectiveCardId,
@@ -1070,7 +1216,9 @@
             queued_at: new Date().toISOString()
           };
 
-          if (!isOnline) {
+          const shouldQueueDirectly = !isOnline || Boolean(window.isActInLieFiCooldown?.());
+
+          if (shouldQueueDirectly) {
             payload.last_error = null;
             state.offlineQueue.unshift(payload);
             payloadPairs.push({ payload, targetLine: null, wasInsertedLocally: false });
@@ -1094,15 +1242,26 @@
           }
         }
 
-        if (!isOnline) {
+        if (!isOnline || Boolean(window.isActInLieFiCooldown?.())) {
+          let savedOk = true;
           if (typeof persistStateToIndexedDb === 'function') {
-            await persistStateToIndexedDb();
+            savedOk = await persistStateToIndexedDb();
           } else {
-            saveState();
+            await saveState();
           }
-          resetCrewFormInputs();
+          if (!savedOk) {
+            const queuedIds = new Set(payloadPairs.map(p => p.payload?.id).filter(Boolean));
+            state.offlineQueue = (state.offlineQueue || []).filter(q => !q || !queuedIds.has(q.id));
+            throw new Error('Device storage is full or busy — free space and tap Submit again so your photo is not lost.');
+          }
+          resetCrewFormInputs(true);
           renderAll();
-          showSimpleToast('Saved Offline — marked "Waiting to Upload" in My Uploaded Receipts', true);
+          showSimpleToast(
+            !isOnline
+              ? 'Saved Offline — marked "Waiting to Upload" in My Uploaded Receipts'
+              : 'Saved to Upload Queue — will auto-scan & upload when signal stabilizes',
+            true
+          );
           return;
         }
 
@@ -1164,12 +1323,16 @@
           if (unsyncedStandaloneIds.size > 0) {
             state.statementLines = state.statementLines.filter(s => !unsyncedStandaloneIds.has(s.id));
           }
+          let savedRetryOk = true;
           if (typeof persistStateToIndexedDb === 'function') {
-            await persistStateToIndexedDb();
+            savedRetryOk = await persistStateToIndexedDb();
           } else {
-            saveState();
+            await saveState();
           }
-          resetCrewFormInputs();
+          if (!savedRetryOk) {
+            throw new Error('Cloud sync failed and local storage is full — keep this screen open until online or free device space.');
+          }
+          resetCrewFormInputs(true);
           renderAll();
           const errSnippet = syncRes?.firstError ? ` (${syncRes.firstError})` : '';
           showSimpleToast(
@@ -1190,7 +1353,7 @@
           if (typeof persistStateToIndexedDb === 'function') {
             await persistStateToIndexedDb();
           }
-          resetCrewFormInputs();
+          resetCrewFormInputs(true);
           renderAll();
           showSimpleToast(
             linkedDirectly
@@ -1219,7 +1382,13 @@
       }
     }
 
-    function resetCrewFormInputs() {
+    function resetCrewFormInputs(clearSavedDraft = true) {
+      _activeOcrRunId++;
+      _activeOcrSkipResolver = null;
+      if (clearSavedDraft && window.ACTReceiptsOfflineDB?.clearDraft) {
+        const empId = activeCrewEmployeeId || window.currentLoggedInEmployee?.id || null;
+        if (empId) window.ACTReceiptsOfflineDB.clearDraft(empId).catch(() => {});
+      }
       if (lastProcessedMedia?.processed?.sourceCanvas) {
         releaseCanvas(lastProcessedMedia.processed.sourceCanvas);
       }
@@ -2191,6 +2360,10 @@
         showSimpleToast('Only Administrators can manually assign statement lines.', true);
         return;
       }
+      if (!isOnline || !supabaseClient) {
+        showSimpleToast('Internet connection required to manually link receipts to statement lines.', true);
+        return;
+      }
 
       const sourceItem = state.statementLines.find(x => x.id === sourceId);
       const selectEl = document.getElementById(`manualStmtSelect_${sourceId}`);
@@ -2202,6 +2375,11 @@
       const targetStmt = state.statementLines.find(x => x.id === targetStmtId);
       if (!targetStmt) return;
 
+      const snapshotLines = state.statementLines.map(x => ({
+        ...x,
+        manual_entry_fields: Array.isArray(x.manual_entry_fields) ? [...x.manual_entry_fields] : [],
+        rejected_receipt_history: Array.isArray(x.rejected_receipt_history) ? [...x.rejected_receipt_history] : []
+      }));
       const wasStatementLine = Boolean(sourceItem.is_statement_row || sourceItem.reconciled_with_statement);
 
       applyReceiptOntoStatementLine(targetStmt, {
@@ -2239,7 +2417,11 @@
       if (syncRes && syncRes.ok) {
         showSimpleToast('Receipt Linked & Auto-Filled from Statement', false);
       } else {
-        showSimpleToast('Linked locally, but cloud sync failed — please retry when online', true);
+        state.statementLines = snapshotLines;
+        await persistStateToIndexedDb();
+        renderAll();
+        viewReceiptModal(sourceId);
+        showSimpleToast('Cloud sync failed — link reverted safely. Retry when signal stabilizes.', true);
       }
     }
 
@@ -2248,9 +2430,19 @@
         showSimpleToast('Only Administrators can unlink statement lines.', true);
         return;
       }
+      if (!isOnline || !supabaseClient) {
+        showSimpleToast('Internet connection required to unlink receipts from statement lines.', true);
+        return;
+      }
 
       const item = state.statementLines.find(x => x.id === itemId);
       if (!item || !item.receipt_image) return;
+
+      const snapshotLines = state.statementLines.map(x => ({
+        ...x,
+        manual_entry_fields: Array.isArray(x.manual_entry_fields) ? [...x.manual_entry_fields] : [],
+        rejected_receipt_history: Array.isArray(x.rejected_receipt_history) ? [...x.rejected_receipt_history] : []
+      }));
 
       const detachedId = 'rcpt-unlinked-' + Date.now();
       const detachedReceipt = {
@@ -2291,7 +2483,11 @@
       if (syncRes && syncRes.ok) {
         showSimpleToast('Receipt Unlinked from Statement', true);
       } else {
-        showSimpleToast('Unlinked locally, but cloud sync failed — please retry when online', true);
+        state.statementLines = snapshotLines;
+        await persistStateToIndexedDb();
+        renderAll();
+        viewReceiptModal(itemId);
+        showSimpleToast('Cloud sync failed — unlink reverted safely. Retry when signal stabilizes.', true);
       }
     }
 
@@ -2329,7 +2525,16 @@
         showSimpleToast('This receipt is read-only and cannot be deleted.', true);
         return;
       }
+      if (!isOnline || !supabaseClient) {
+        showSimpleToast('Internet connection required to delete receipt records or photos.', true);
+        return;
+      }
 
+      const snapshotLines = state.statementLines.map(x => ({
+        ...x,
+        manual_entry_fields: Array.isArray(x.manual_entry_fields) ? [...x.manual_entry_fields] : [],
+        rejected_receipt_history: Array.isArray(x.rejected_receipt_history) ? [...x.rejected_receipt_history] : []
+      }));
       const oldImgUrl = item.receipt_image;
       const touched = [];
       const deletedIds = [];
@@ -2349,7 +2554,10 @@
         if (oldImgUrl) await deleteReceiptStorageFile(oldImgUrl);
         showSimpleToast(mode === 'photo' ? 'Receipt Photo Deleted' : 'Record Deleted', true);
       } else {
-        showSimpleToast('Cloud delete could not be confirmed — photo preserved safely', true);
+        state.statementLines = snapshotLines;
+        await persistStateToIndexedDb();
+        renderAll();
+        showSimpleToast('Cloud delete failed — record & photo restored safely. Retry when signal stabilizes.', true);
       }
     }
 
@@ -2393,7 +2601,6 @@
       if (typeof openAdminPage === 'function') openAdminPage('reconcile');
       if (monthKey) reconcileFolderOpenState.set(monthKey, true);
       adminFilter = 'needs_review';
-      reconcileFolderOpenState.forEach((_, k) => reconcileFolderOpenState.set(k, true));
       updateAdminKpiFilterUi();
       renderAdminView();
     };
@@ -2594,9 +2801,6 @@
 
     function setAdminFilter(f) {
       adminFilter = (f !== 'all' && adminFilter === f) ? 'all' : (f || 'all');
-      if (adminFilter !== 'all') {
-        reconcileFolderOpenState.forEach((_, k) => reconcileFolderOpenState.set(k, true));
-      }
       updateAdminKpiFilterUi();
       renderAdminView();
     }
@@ -2739,6 +2943,9 @@
         crewJobUserTouched = false;
         crewAutoSelectedJobName = '';
         targetedStatementId = null;
+        if (emp?.id && typeof window.restorePendingReceiptCaptureDraftIfAny === 'function') {
+          window.restorePendingReceiptCaptureDraftIfAny().catch(() => {});
+        }
       }
 
       const nameEl = document.getElementById('crewHeaderName');
@@ -2983,8 +3190,13 @@
         const q = queue[i];
         if (!q || typeof q !== 'object') continue;
         if (!q.id) q.id = `OFF_LEGACY_${i}_${Date.now()}`;
+        if (q.kind === 'delete_lines') continue;
+
+        const qEmpId = String(q.owner_employee_id || q.uploaded_by_employee_id || q.employee_id || '').trim();
         if (q.kind === 'coding_patch') {
-          codingPatches++;
+          if (!qEmpId || (emp && qEmpId === String(emp.id)) || currentRole === 'admin') {
+            codingPatches++;
+          }
           continue;
         }
         if (!q.receipt_image) continue;
@@ -2994,14 +3206,12 @@
           continue;
         }
 
-        const qEmpId = String(q.uploaded_by_employee_id || q.employee_id || '').trim();
         const qCardId = String(q.card_id || '').trim();
         const qLast4 = String(q.last_four || '').trim();
         const belongsToEmp = Boolean(
           (qEmpId && qEmpId === String(emp.id)) ||
-          (qCardId && empCardIds.has(qCardId)) ||
-          (qLast4 && empCardLast4s.has(qLast4)) ||
-          (!qEmpId && !qCardId)
+          (!qEmpId && qCardId && empCardIds.has(qCardId)) ||
+          (!qEmpId && qLast4 && empCardLast4s.has(qLast4))
         );
         if (belongsToEmp || currentRole === 'admin') {
           photos.push(q);
@@ -3038,7 +3248,7 @@
         <div class="p-2.5 rounded-xl border ${cardTone} space-y-2 text-xs">
           <div class="flex items-start gap-2.5">
             ${safeImgAttr
-              ? `<img ${safeImgAttr} decoding="async" class="w-11 h-11 rounded-lg object-cover border border-amber-500/40 shrink-0 bg-black" />`
+              ? `<img ${safeImgAttr} loading="lazy" decoding="async" class="w-11 h-11 rounded-lg object-cover border border-amber-500/40 shrink-0 bg-black" />`
               : `<div class="w-11 h-11 rounded-lg bg-slate-900 border border-amber-500/40 shrink-0"></div>`
             }
             <div class="flex-1 min-w-0 space-y-1">
@@ -3410,10 +3620,10 @@
         const grp = groupMap.get(key);
 
         if (!reconcileFolderOpenState.has(key)) {
-          const defaultOpen = isFiltered || key === 'UNLINKED_RECEIPTS' || key === newestAssignedKey || (!newestAssignedKey && key === 'UNASSIGNED');
+          const defaultOpen = key === 'UNLINKED_RECEIPTS' || key === newestAssignedKey || (!newestAssignedKey && key === 'UNASSIGNED');
           reconcileFolderOpenState.set(key, defaultOpen);
         }
-        const isOpen = searchTokens.length > 0 ? true : (reconcileFolderOpenState.get(key) === true);
+        const isOpen = isFiltered ? true : (reconcileFolderOpenState.get(key) === true);
 
         const isAssignedMonth = key !== 'UNLINKED_RECEIPTS' && key !== 'UNASSIGNED';
         const folderTitle = typeof formatStatementMonthLabel === 'function'

@@ -440,6 +440,9 @@
 
       if (validation.status === 'valid') {
         needsOnlineRevalidation = false;
+        if (validation.employee && typeof window.actApplyLiveSessionEmployee === 'function') {
+          try { window.actApplyLiveSessionEmployee(validation.employee); } catch (_) {}
+        }
         // Refresh cached profile only if persistent session is active
         if (readSavedSessionSync()) {
           saveSession(token, validation.employee).catch(() => {});
@@ -448,15 +451,55 @@
         needsOnlineRevalidation = false;
         clearSavedSession();
         if (typeof window.logoutUser === 'function') {
-          window.logoutUser();
+          window.logoutUser({ reason: 'expired' });
         }
         if (typeof showSimpleToast === 'function') {
-          showSimpleToast('Account deactivated or session expired. Please sign in again.', true);
+          showSimpleToast('Account deactivated or session expired. Any unsynced offline work is preserved on this device — sign back in to sync.', true);
         }
       }
     } finally {
       liveVerifyRunning = false;
     }
+  }
+
+  const KEEP_PREF_KEY = 'act_keep_signed_in_pref';
+  const LOGOUT_SIGNAL_KEY = 'act_logout_signal_v1';
+  const AUTH_TAB_ID = `tab_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  let authBroadcastChannel = null;
+  try {
+    if (typeof BroadcastChannel === 'function') {
+      authBroadcastChannel = new BroadcastChannel('act_auth_sync');
+      authBroadcastChannel.onmessage = (ev) => {
+        const msg = ev && ev.data;
+        if (!msg || msg.sender === AUTH_TAB_ID) return;
+        if (msg.type === 'logout' && !loggedOutManually) {
+          loggedOutManually = true;
+          if (typeof window.logoutUser === 'function') {
+            window.logoutUser({ fromOtherTab: true });
+          }
+          if (typeof showSimpleToast === 'function') {
+            showSimpleToast('Signed out in another tab.', false);
+          }
+        }
+      };
+    }
+  } catch (_) {
+    authBroadcastChannel = null;
+  }
+
+  function applyKeepSignedInCheckboxPreference() {
+    try {
+      const keepBox = document.getElementById('loginKeepSignedIn');
+      if (!keepBox) return;
+      const savedPref = localStorage.getItem(KEEP_PREF_KEY);
+      keepBox.checked = savedPref === null ? true : savedPref !== 'false';
+      if (!keepBox.dataset.actPrefBound) {
+        keepBox.dataset.actPrefBound = '1';
+        keepBox.addEventListener('change', () => {
+          try { localStorage.setItem(KEEP_PREF_KEY, keepBox.checked ? 'true' : 'false'); } catch (_) {}
+        });
+      }
+    } catch (_) {}
   }
 
   window.ACTSession = {
@@ -466,12 +509,22 @@
     readAsync: readSavedSessionAsync,
     tryAutoRestore,
     verifyLiveSession,
-    markManualLogout: () => {
+    markManualLogout: (opts = {}) => {
       loggedOutManually = true;
       autoRestoreCompleted = true;
       clearTimeout(restoreFallbackTimer);
       clearSavedSession();
       setRestoringUi(false);
+      if (!opts || !opts.fromOtherTab) {
+        try {
+          if (authBroadcastChannel) {
+            authBroadcastChannel.postMessage({ type: 'logout', sender: AUTH_TAB_ID, ts: Date.now() });
+          }
+        } catch (_) {}
+        try {
+          localStorage.setItem(LOGOUT_SIGNAL_KEY, `${AUTH_TAB_ID}:${Date.now()}`);
+        } catch (_) {}
+      }
     },
     markManualLogin: () => {
       loggedOutManually = false;
@@ -479,6 +532,10 @@
       autoRestoreCompleted = true;
       needsOnlineRevalidation = false;
       lastLiveCheckMs = Date.now();
+      try {
+        const keepBox = document.getElementById('loginKeepSignedIn');
+        if (keepBox) localStorage.setItem(KEEP_PREF_KEY, keepBox.checked ? 'true' : 'false');
+      } catch (_) {}
     }
   };
 
@@ -519,11 +576,21 @@
 
   // Multi-tab desktop sync: if another tab signs out, immediately sign out this tab too
   window.addEventListener('storage', (e) => {
+    if (e.key === LOGOUT_SIGNAL_KEY && e.newValue && !String(e.newValue).startsWith(`${AUTH_TAB_ID}:`) && !loggedOutManually) {
+      loggedOutManually = true;
+      if (typeof window.logoutUser === 'function') {
+        window.logoutUser({ fromOtherTab: true });
+      }
+      if (typeof showSimpleToast === 'function') {
+        showSimpleToast('Signed out in another tab.', false);
+      }
+      return;
+    }
     if (e.key !== SESSION_STORAGE_KEY) return;
     if (!e.newValue && !loggedOutManually) {
       loggedOutManually = true;
       if (typeof window.logoutUser === 'function') {
-        window.logoutUser();
+        window.logoutUser({ fromOtherTab: true });
       }
       if (typeof showSimpleToast === 'function') {
         showSimpleToast('Signed out in another tab.', false);
@@ -532,8 +599,12 @@
   });
 
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => tryAutoRestore());
+    document.addEventListener('DOMContentLoaded', () => {
+      applyKeepSignedInCheckboxPreference();
+      tryAutoRestore();
+    });
   } else {
+    applyKeepSignedInCheckboxPreference();
     tryAutoRestore();
   }
 })();

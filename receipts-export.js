@@ -495,7 +495,35 @@
       modal.classList.remove('hidden');
     }
 
-    function exportReconciledCsv() {
+    async function ensureArchivedMonthsLoadedForPeriod(period) {
+      if (!isOnline || typeof supabaseClient === 'undefined' || !supabaseClient) return;
+      const unloaded = typeof window.getUnloadedArchivedMonths === 'function'
+        ? window.getUnloadedArchivedMonths()
+        : [];
+      if (!Array.isArray(unloaded) || unloaded.length === 0) return;
+
+      if (!period || period === 'ALL') {
+        if (typeof window.loadAllArchivedStatementMonths === 'function') {
+          setExportProgressUi(`Loading ${unloaded.length} archived statement month(s)...`, true);
+          try {
+            await window.loadAllArchivedStatementMonths();
+          } finally {
+            setExportProgressUi('', false);
+          }
+        }
+      } else if (unloaded.includes(period) && typeof window.loadArchivedStatementMonth === 'function') {
+        setExportProgressUi(`Loading archived month ${period}...`, true);
+        try {
+          await window.loadArchivedStatementMonth(period);
+        } finally {
+          setExportProgressUi('', false);
+        }
+      }
+    }
+
+    async function exportReconciledCsv() {
+      if (exportJobInFlight) return;
+      await ensureArchivedMonthsLoadedForPeriod(selectedExportPeriod);
       const entries = getFilteredExportEntries(selectedExportPeriod, selectedExportScope);
       if (!entries.length) {
         showSimpleToast('No Records Match Selected Statement Month', true);
@@ -584,7 +612,7 @@
         const buf = await resp.arrayBuffer();
         const bytes = new Uint8Array(buf);
         const fmt = detectImageBytesFormat(bytes);
-        if (fmt === 'jpg' || fmt === 'png') {
+        if (fmt === 'jpg' || (fmt === 'png' && bytes.byteLength <= 350 * 1024)) {
           return { bytes, format: fmt };
         }
         return await rasterizeImageUrlToJpegBytes(resolvedUrl);
@@ -981,6 +1009,7 @@
 
     async function exportSearchableAuditPdf() {
       if (exportJobInFlight) return;
+      await ensureArchivedMonthsLoadedForPeriod(selectedExportPeriod);
       const entries = getFilteredExportEntries(selectedExportPeriod, selectedExportScope);
       if (!entries.length) {
         showSimpleToast('No Records Match Selected Statement Month', true);
@@ -990,6 +1019,16 @@
       if (blocked.length > 0) {
         showExportBlockedByReviewModal(blocked, 'Searchable Audit PDF', selectedExportPeriod);
         return;
+      }
+
+      const isLowRamMobile =
+        (typeof navigator !== 'undefined' && Number(navigator.deviceMemory) > 0 && Number(navigator.deviceMemory) <= 3) ||
+        (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+      if (isLowRamMobile && entries.length > 100) {
+        const proceed = window.confirm(
+          `This export builds a ${entries.length}-page Searchable Audit PDF with embedded photos, which may use significant memory on a phone/tablet. Continue? (Tip: export by individual statement month or on desktop for best stability.)`
+        );
+        if (!proceed) return;
       }
 
       exportJobInFlight = true;
@@ -1098,6 +1137,7 @@
       if (exportJobInFlight) return;
       const period = selectedExportPeriod;
       const scope = selectedExportScope;
+      await ensureArchivedMonthsLoadedForPeriod(period);
       const entries = getFilteredExportEntries(period, scope);
       if (!entries.length) {
         showSimpleToast('No Records Match Selected Statement Month', true);
@@ -1258,6 +1298,7 @@
 
     async function runMonthlyAuditZipExport(period, scope, shouldCloseoutMonth) {
       if (exportJobInFlight) return;
+      await ensureArchivedMonthsLoadedForPeriod(period);
       const entries = getFilteredExportEntries(period, scope);
       if (!entries.length) {
         showSimpleToast('No Records Match Selected Statement Month', true);
@@ -1292,7 +1333,8 @@
         const imgFolder = zip.folder('receipts');
         let packedImgs = 0;
 
-        // Stream each photo once into both the Audit PDF and ZIP folder, then immediately release raw buffers
+        // Stream each photo once into both the Audit PDF and ZIP folder using Blob objects
+        // (avoids keeping raw Uint8Array copies in JS heap on 2 GB RAM devices)
         let pdfBytes = await buildSearchableAuditPdfBytes(
           entries,
           totals,
@@ -1300,10 +1342,12 @@
             _streamFetch: true,
             onImageBytes: (entry, imgData) => {
               if (!entry?.archiveFileName || !imgData?.bytes) return;
-              const fileName = imgData.format === 'png'
+              const isPng = imgData.format === 'png';
+              const fileName = isPng
                 ? entry.archiveFileName.replace(/\.jpg$/i, '.png')
                 : entry.archiveFileName;
-              imgFolder.file(fileName, imgData.bytes.slice(0), { compression: 'STORE' });
+              const imgBlob = new Blob([imgData.bytes], { type: isPng ? 'image/png' : 'image/jpeg' });
+              imgFolder.file(fileName, imgBlob, { compression: 'STORE' });
               packedImgs++;
             }
           },
@@ -1312,8 +1356,9 @@
         );
 
         setExportProgressUi('Packing Audit ZIP binder (CSV + Searchable PDF + JPEGs)...', true);
-        zip.file(`02_Searchable_Receipt_Binder_${tag}.pdf`, pdfBytes, { compression: 'STORE' });
+        const pdfBlob = new Blob([pdfBytes], { type: 'application/pdf' });
         pdfBytes = null;
+        zip.file(`02_Searchable_Receipt_Binder_${tag}.pdf`, pdfBlob, { compression: 'STORE' });
 
         const zipBlob = await zip.generateAsync({ type: 'blob', compression: 'STORE', streamFiles: true });
         triggerBlobDownload(zipBlob, `ACT_Audit_Binder_${tag}.zip`);

@@ -14,7 +14,7 @@
 //   - Cross-origin (Supabase, Dropbox, Gemini): Passed straight through
 // =========================================================================
 
-const APP_VERSION = '2026.12.31-6';
+const APP_VERSION = '2027.01.01-1';
 const VENDOR_CACHE = 'act-vendor-v2';
 const SHELL_CACHE = `act-shell-${APP_VERSION}`;
 const ACTIVE_CACHES = [VENDOR_CACHE, SHELL_CACHE];
@@ -115,6 +115,28 @@ async function precacheMissingVendorFiles(cacheName, urls) {
   });
 }
 
+// Non-blocking background warm for optional HEIC decoder on non-Safari Wi-Fi/4G devices
+function warmOptionalHeicDecoderInBackground() {
+  try {
+    const ua = String(self.navigator?.userAgent || '');
+    // Safari decodes HEIC natively; no need to download heic-to.js on iOS/macOS Safari
+    if (/^((?!chrome|android).)*safari/i.test(ua)) return;
+    const conn = self.navigator?.connection;
+    if (conn && (conn.saveData || /^(slow-2g|2g|3g)$/i.test(String(conn.effectiveType || '')))) return;
+    const [heicUrl] = resolveScopeUrls(['vendor/heic-to.js']);
+    if (!heicUrl) return;
+    safeOpenCache(VENDOR_CACHE).then(async (cache) => {
+      if (!cache) return;
+      const existing = await cache.match(heicUrl, { ignoreSearch: true }).catch(() => null);
+      if (existing) return;
+      const res = await fetchWithTimeout(heicUrl, { cache: 'no-cache' }, 20000);
+      if (res && res.status === 200) {
+        await cache.put(heicUrl, res.clone());
+      }
+    }).catch(() => {});
+  } catch (_) {}
+}
+
 // Strict atomic shell precache: aborts install (and cleans up partial cache) if any core file fails
 // or if GitHub Pages CDN serves stale HTML not matching APP_VERSION
 async function atomicPrecacheShell(cacheName, urls) {
@@ -170,6 +192,9 @@ self.addEventListener('activate', (event) => {
         )
       )
       .then(() => self.clients.claim())
+      .then(() => {
+        warmOptionalHeicDecoderInBackground();
+      })
   );
 });
 

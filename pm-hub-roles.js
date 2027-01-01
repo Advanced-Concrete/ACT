@@ -894,19 +894,9 @@
           });
         }
 
-        if (matchedEmp) {
-          const empPatch = {};
-          if (pmEmail && !matchedEmp.email) {
-            matchedEmp.email = pmEmail;
-            empPatch.email = pmEmail;
-          }
-          if (getEmployeeRole(matchedEmp) === 'crew') {
-            matchedEmp.role = 'pm';
-            empPatch.role = 'pm';
-          }
-          if (Object.keys(empPatch).length > 0) {
-            changedEmpsMap.set(matchedEmp.id, { ...(changedEmpsMap.get(matchedEmp.id) || {}), ...empPatch });
-          }
+        if (matchedEmp && pmEmail && !matchedEmp.email) {
+          matchedEmp.email = pmEmail;
+          changedEmpsMap.set(matchedEmp.id, { ...(changedEmpsMap.get(matchedEmp.id) || {}), email: pmEmail });
         }
       });
 
@@ -923,19 +913,24 @@
         const empEntries = Array.from(changedEmpsMap.entries());
         for (let i = 0; i < empEntries.length; i += 4) {
           const slice = empEntries.slice(i, i + 4);
-          await Promise.all(slice.map(([id, patch]) => window.actUpdateEmployee(id, patch)));
+          const empResults = await Promise.all(slice.map(([id, patch]) => window.actUpdateEmployee(id, patch)));
+          empResults.forEach(res => { if (!res?.ok) rpcErrors += 1; });
         }
       }
 
       await saveState();
-      closeModal();
+      if (rpcErrors === 0) closeModal();
       if (!document.getElementById('viewPmPortal')?.classList.contains('hidden')) {
         initPmPortalView();
       }
       showSimpleToast(
-        rpcErrors > 0 ? `Saved with ${rpcErrors} server sync warning(s)` : 'Project Manager Assignments Saved!',
+        rpcErrors > 0 ? `Saved with ${rpcErrors} server sync error(s) — verify connection and retry` : 'Project Manager Assignments Saved!',
         rpcErrors > 0
       );
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = 'Save All PM Assignments';
+      }
     };
 
     // =========================================================================
@@ -1167,7 +1162,8 @@
       }
       const selectedJob = document.getElementById('pmPortalSelectedJob')?.value || 'ALL';
 
-      const pmJobs = (state.jobs || []).filter(j => {
+      const jobPool = Array.isArray(state.allJobs) && state.allJobs.length ? state.allJobs : (state.jobs || []);
+      const pmJobs = jobPool.filter(j => {
         const nameMatch = selectedJob === 'ALL' || (j.name || '').trim().toLowerCase() === selectedJob.trim().toLowerCase();
         const pmMatch = jobMatchesSelectedPm(j, selectedPm, selectedPmEmp);
         return nameMatch && pmMatch;
@@ -1187,7 +1183,7 @@
         const rId   = (info.jobId || '').trim().toLowerCase();
 
         if (selectedPm === 'ALL' && selectedJob === 'ALL') {
-          return Boolean(rName || rId || (state.jobs || []).length > 0);
+          return Boolean(rName || rId);
         }
         if (rId && allowedJobIds.has(rId)) return true;
         if (rName && allowedJobNames.has(rName)) return true;
@@ -1242,6 +1238,7 @@
               ${visibleDocs.map(d => {
                 const jInfo = resolveRecordJobInfo(d);
                 const hasSafeUrl = Boolean(d.filled_pdf_url && /^https?:\/\//i.test(String(d.filled_pdf_url).trim()));
+                const canViewPdf = hasSafeUrl || Boolean(d._queuedOffline || d.id);
                 return `
                   <div class="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div class="min-w-0 flex-1">
@@ -1253,7 +1250,7 @@
                         ${d.recipient_email ? ` • ${escPmHtml(d.recipient_email)}` : ''}
                       </div>
                     </div>
-                    ${hasSafeUrl ? `<button type="button" onclick="openPrivateFormPdf(event, '${escPmJsArg(d.filled_pdf_url)}')" class="h-8 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-bold text-xs inline-flex items-center shrink-0">View PDF</button>` : ''}
+                    ${canViewPdf ? `<button type="button" onclick="openPrivateFormPdf(event, '${escPmJsArg(d.filled_pdf_url || '')}', { submissionId: '${escPmJsArg(d.id || '')}', title: '${escPmJsArg(d.template_title || 'Completed PDF')}' })" class="h-8 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-bold text-xs inline-flex items-center shrink-0">View PDF</button>` : ''}
                   </div>
                 `;
               }).join('') || `<p class="text-xs text-slate-500 py-6 text-center">No completed PDF documents for this filter.</p>`}
@@ -1482,4 +1479,5 @@ window.addEventListener('act:logout', () => {
   jobTimeEntries = [];
   pmLoadedAllJobTimeHistory = false;
   pmLoadingAllJobTimeHistory = false;
+  try { localStorage.removeItem('fieldops_job_time_entries'); } catch (_) {}
 });

@@ -198,7 +198,17 @@
       if (typeof activeCrewEmployeeId !== 'undefined' && activeCrewEmployeeId) {
         return String(activeCrewEmployeeId);
       }
+      if (typeof state !== 'undefined' && state?.activeEmployeeId) {
+        return String(state.activeEmployeeId);
+      }
+      if (typeof window !== 'undefined' && window.currentUser?.id) {
+        return String(window.currentUser.id);
+      }
     } catch {}
+    const s = getViewerState();
+    if (s?.userName) {
+      return `user_${String(s.userName).toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
+    }
     try {
       const role =
         typeof getActiveUserEffectiveRole === 'function'
@@ -208,10 +218,6 @@
           : '';
       if (String(role).toLowerCase() === 'admin') return 'ADMIN';
     } catch {}
-    const s = getViewerState();
-    if (s?.userName) {
-      return `user_${String(s.userName).toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
-    }
     return 'local_user';
   }
 
@@ -231,10 +237,16 @@
     }
   }
 
-  function saveLocalJSON(key, value) {
+  function saveLocalJSON(key, value, { notifyOnError = false } = {}) {
     try {
       window.localStorage.setItem(key, JSON.stringify(value));
-    } catch {}
+      return true;
+    } catch (err) {
+      if (notifyOnError) {
+        toast('Device storage is full — some offline blueprint measurements could not be cached locally.', 'warning');
+      }
+      return false;
+    }
   }
 
   function getDocPageKey(s) {
@@ -581,7 +593,7 @@
     if (measureQueueFlushInFlight) return 0;
     const s = getViewerState();
     const sb = s?.supabase || (typeof supabaseClient !== 'undefined' ? supabaseClient : null);
-    const online = typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
+    const online = (s ? s.isOnline !== false : true) && (typeof navigator !== 'undefined' ? navigator.onLine !== false : true);
     const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
     if (!sb || !online || !token) return 0;
 
@@ -655,7 +667,10 @@
             }
           }
         } catch {
-          // Stop early on network drop; remaining ops stay queued
+          // Record backoff on network/timeout throw and stop early so remaining ops stay queued
+          const backoffMs = Math.min(5 * 60 * 1000, 10000 * Math.pow(2, Math.min(nextAttempts - 1, 5)));
+          retryMetaById.set(op.opId, { attempts: nextAttempts, nextRetryAt: Date.now() + backoffMs });
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) break;
           break;
         }
       }
@@ -697,6 +712,7 @@
   }
 
   let _scaleLoadSerial = 0;
+  let _lastScaleRefreshAt = 0;
 
   async function loadScaleForActivePage() {
     const s = getViewerState();
@@ -731,6 +747,7 @@
       if (reqSerial !== _scaleLoadSerial || (Number(window._actAuthEpoch) || 0) !== reqEpoch) return;
       if (getDocPageKey(getViewerState()) !== key || hasQueuedScaleForKey(key)) return;
 
+      _lastScaleRefreshAt = Date.now();
       if (data && Number(data.width_ft) > 0 && Number(data.height_ft) > 0) {
         mState.pageScale = {
           scale_label: data.scale_label,
@@ -849,6 +866,7 @@
     };
   }
 
+  const MAX_LOCAL_MEASURES_CACHE_KEYS = 100;
   function updateLocalSavedCacheForCurrentPage() {
     const s = getViewerState();
     const userPageKey = getUserPageKey(s);
@@ -868,7 +886,25 @@
     } else {
       delete mState.savedCache[userPageKey];
     }
-    saveLocalJSON(LOCAL_MEASURES_CACHE_KEY, mState.savedCache);
+    const keys = Object.keys(mState.savedCache || {});
+    if (keys.length > MAX_LOCAL_MEASURES_CACHE_KEYS) {
+      const latestTsForKey = (k) => {
+        const arr = mState.savedCache[k];
+        if (!Array.isArray(arr) || !arr.length) return '';
+        return arr.reduce((m, r) => (String(r?.updated_at || '') > m ? String(r.updated_at) : m), '');
+      };
+      keys
+        .filter((k) => k !== userPageKey)
+        .sort((a, b) => latestTsForKey(a).localeCompare(latestTsForKey(b)))
+        .slice(0, keys.length - MAX_LOCAL_MEASURES_CACHE_KEYS)
+        .forEach((k) => { delete mState.savedCache[k]; });
+    }
+    if (!saveLocalJSON(LOCAL_MEASURES_CACHE_KEY, mState.savedCache)) {
+      // Prune half of older cached pages on QuotaExceededError and retry once
+      const pruneKeys = Object.keys(mState.savedCache).filter((k) => k !== userPageKey);
+      pruneKeys.slice(0, Math.ceil(pruneKeys.length / 2)).forEach((k) => { delete mState.savedCache[k]; });
+      saveLocalJSON(LOCAL_MEASURES_CACHE_KEY, mState.savedCache, { notifyOnError: true });
+    }
   }
 
   function mergeSavedShapesIntoState(savedShapes) {
@@ -919,13 +955,21 @@
 
     try {
       const userId = getCurrentUserId();
-      const { data, error } = await s.supabase
-        .from(USER_MEASURES_TABLE)
-        .select('id, shape_type, points, closed, name, updated_at')
-        .eq('user_id', userId)
-        .eq('doc_id', s.activeDoc.docId)
-        .eq('page_number', Number(s.activePage) || 1)
-        .order('updated_at', { ascending: true });
+      const docId = s.activeDoc.docId;
+      const pageNum = Number(s.activePage) || 1;
+      const { data, error } = typeof window.fetchAllSupabaseRows === 'function'
+        ? await window.fetchAllSupabaseRows(USER_MEASURES_TABLE, {
+            select: 'id, shape_type, points, closed, name, updated_at',
+            filter: (q) => q.eq('user_id', userId).eq('doc_id', docId).eq('page_number', pageNum),
+            orders: [{ column: 'updated_at', ascending: true }, { column: 'id', ascending: true }]
+          })
+        : await s.supabase
+            .from(USER_MEASURES_TABLE)
+            .select('id, shape_type, points, closed, name, updated_at')
+            .eq('user_id', userId)
+            .eq('doc_id', docId)
+            .eq('page_number', pageNum)
+            .order('updated_at', { ascending: true });
 
       if (error) return;
       if (reqSerial !== _measuresLoadSerial || (Number(window._actAuthEpoch) || 0) !== reqEpoch || mState.isSaving) return;
@@ -3325,6 +3369,10 @@
           mState.currentUserPageKey = '';
         }
       } else {
+        mState.pageScale = mState.scaleCache[nextDocKey] || mState.pageScale;
+        if (s?.isOnline && Date.now() - _lastScaleRefreshAt > 30000) {
+          loadScaleForActivePage().catch(() => {});
+        }
         renderOverlayGraphics();
       }
     },

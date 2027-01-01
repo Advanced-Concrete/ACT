@@ -198,11 +198,16 @@
     return { supported: true, reason: 'ok' };
   }
 
+  const PUSH_OWNER_EMP_KEY = 'act_push_owner_emp_id';
+
   async function getActiveRegistration() {
     if (!('serviceWorker' in navigator)) return null;
     try {
       const reg = await navigator.serviceWorker.register(SW_PATH, { scope: './', updateViaCache: 'none' });
-      await navigator.serviceWorker.ready;
+      await Promise.race([
+        navigator.serviceWorker.ready,
+        new Promise((resolve) => setTimeout(resolve, 8000))
+      ]);
       return reg;
     } catch (err) {
       console.error('[ACT Push] SW registration failed:', err);
@@ -210,7 +215,7 @@
     }
   }
 
-  function readAndClearPendingPushRotation() {
+  function readPendingPushRotation() {
     return new Promise((resolve) => {
       if (typeof indexedDB === 'undefined') return resolve(null);
       let settled = false;
@@ -234,17 +239,13 @@
               try { db.close(); } catch (_) {}
               return done(null);
             }
-            const tx = db.transaction('kv', 'readwrite');
+            const tx = db.transaction('kv', 'readonly');
             const store = tx.objectStore('kv');
             const getReq = store.get('pendingRotation');
             getReq.onsuccess = () => {
               const rec = getReq.result || null;
-              if (rec) {
-                try { store.delete('pendingRotation'); } catch (_) {}
-              }
-              tx.oncomplete = () => { try { db.close(); } catch (_) {} done(rec); };
-              tx.onerror = () => { try { db.close(); } catch (_) {} done(rec); };
-              tx.onabort = () => { try { db.close(); } catch (_) {} done(rec); };
+              try { db.close(); } catch (_) {}
+              done(rec);
             };
             getReq.onerror = () => { try { db.close(); } catch (_) {} done(null); };
           } catch (_) {
@@ -254,6 +255,46 @@
         req.onerror = () => done(null);
       } catch (_) {
         done(null);
+      }
+    });
+  }
+
+  function clearPendingPushRotation() {
+    return new Promise((resolve) => {
+      if (typeof indexedDB === 'undefined') return resolve();
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(done, 3000);
+      try {
+        const req = indexedDB.open('ACT_PushRotate_DB', 1);
+        req.onupgradeneeded = (e) => {
+          const db = e.target.result;
+          if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
+        };
+        req.onsuccess = () => {
+          try {
+            const db = req.result;
+            if (!db.objectStoreNames.contains('kv')) {
+              try { db.close(); } catch (_) {}
+              return done();
+            }
+            const tx = db.transaction('kv', 'readwrite');
+            tx.objectStore('kv').delete('pendingRotation');
+            tx.oncomplete = () => { try { db.close(); } catch (_) {} done(); };
+            tx.onerror = () => { try { db.close(); } catch (_) {} done(); };
+            tx.onabort = () => { try { db.close(); } catch (_) {} done(); };
+          } catch (_) {
+            done();
+          }
+        };
+        req.onerror = () => done();
+      } catch (_) {
+        done();
       }
     });
   }
@@ -278,13 +319,53 @@
     const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
     if (!session.employeeId || !client || !token) return;
 
-    const pendingRot = await readAndClearPendingPushRotation();
-    const sub = await getCurrentSubscription();
+    // If user denied notification permission in OS settings, prune any stale DB endpoint
+    if (typeof Notification !== 'undefined' && Notification.permission === 'denied') {
+      const staleEndpoint = cachedSubEndpoint || '';
+      if (staleEndpoint) {
+        try {
+          await client.rpc('act_delete_push_subscription', {
+            p_session_token: token,
+            p_endpoint: staleEndpoint
+          });
+        } catch (_) {}
+        cachedSubEndpoint = '';
+        cachedHasSubscription = false;
+      }
+      return;
+    }
+
+    const pendingRot = await readPendingPushRotation();
+    let sub = await getCurrentSubscription();
+
+    // Auto-resubscribe when permission is granted (or rotation occurred) and browser dropped the subscription
+    if (!sub && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      const prevOwner = (() => { try { return localStorage.getItem(PUSH_OWNER_EMP_KEY) || ''; } catch (_) { return ''; } })();
+      if (pendingRot || !prevOwner || prevOwner === String(session.employeeId)) {
+        try {
+          const { data: settings } = await client
+            .from('push_settings')
+            .select('vapid_public_key')
+            .eq('id', 'default')
+            .maybeSingle();
+          const vapidKey = settings?.vapid_public_key?.trim();
+          const reg = vapidKey ? await getActiveRegistration() : null;
+          if (reg && reg.pushManager && vapidKey) {
+            sub = await reg.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey: urlBase64ToUint8Array(vapidKey)
+            });
+          }
+        } catch (_) {}
+      }
+    }
+
+    let upsertOk = true;
     if (sub) {
       const json = sub.toJSON();
       if (json && json.endpoint && json.keys) {
         cachedSubEndpoint = json.endpoint;
-        await client.rpc('act_upsert_push_subscription', {
+        const { data: upData, error: upErr } = await client.rpc('act_upsert_push_subscription', {
           p_session_token: token,
           p_sub: {
             employee_id: session.employeeId,
@@ -294,16 +375,31 @@
             device_label: getDeviceLabel()
           }
         });
+        if (upErr || (upData && upData.ok === false)) {
+          upsertOk = false;
+        } else {
+          cachedHasSubscription = true;
+          try { localStorage.setItem(PUSH_OWNER_EMP_KEY, String(session.employeeId)); } catch (_) {}
+        }
       }
     }
 
+    let deleteOk = true;
     if (pendingRot && pendingRot.oldEndpoint && pendingRot.oldEndpoint !== cachedSubEndpoint) {
       try {
-        await client.rpc('act_delete_push_subscription', {
+        const { data: delData, error: delErr } = await client.rpc('act_delete_push_subscription', {
           p_session_token: token,
           p_endpoint: pendingRot.oldEndpoint
         });
-      } catch (_) {}
+        if (delErr || (delData && delData.ok === false)) deleteOk = false;
+      } catch (_) {
+        deleteOk = false;
+      }
+    }
+
+    // Only clear pendingRotation AFTER both RPCs succeed so offline rotations survive until synced
+    if (pendingRot && upsertOk && deleteOk) {
+      await clearPendingPushRotation();
     }
   }
 
@@ -389,6 +485,7 @@
 
       cachedHasSubscription = true;
       cachedSubEndpoint = json.endpoint;
+      try { localStorage.setItem(PUSH_OWNER_EMP_KEY, String(session.employeeId)); } catch (_) {}
       notifyToast('Notifications enabled on this device!', false);
       await refreshPushUiState();
       return true;
@@ -416,6 +513,7 @@
         }
       }
     } catch {}
+    try { localStorage.removeItem(PUSH_OWNER_EMP_KEY); } catch (_) {}
     cachedHasSubscription = false;
     cachedSubEndpoint = '';
   }
@@ -762,10 +860,11 @@
         .select('*')
         .order('created_at', { ascending: false })
         .limit(20),
-      client
-        .from('receipt_month_closeouts')
-        .select('statement_month')
-        .then((r) => r, () => ({ data: [], error: null }))
+      fetchPushTableRows(client, 'receipt_month_closeouts', {
+        select: 'statement_month',
+        keyCol: 'statement_month',
+        orders: [{ column: 'statement_month', ascending: false }]
+      }).then((r) => r, () => ({ data: [], error: null }))
     ]);
 
     const liveToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
@@ -789,13 +888,17 @@
     const empById = new Map(employees.map((e) => [String(e.id), e]));
 
     const cardById = new Map();
-    const cardByLastFour = new Map();
+    const cardOwnersByLastFour = new Map();
     for (const c of cardRes.data || []) {
       if (!c.assigned_employee_id) continue;
       const eid = String(c.assigned_employee_id);
       if (c.id) cardById.set(String(c.id), eid);
       const l4 = normalizeLastFour(c.last_four);
-      if (l4) cardByLastFour.set(l4, eid);
+      if (l4) {
+        const list = cardOwnersByLastFour.get(l4) || [];
+        if (!list.includes(eid)) list.push(eid);
+        cardOwnersByLastFour.set(l4, list);
+      }
     }
 
     const subsByEmp = new Map();
@@ -821,19 +924,24 @@
       const pDate = String(row.post_date || '').trim();
       if (/^\d{4}-\d{2}-\d{2}$/.test(pDate) && pDate < retentionCutoffYmd) continue;
 
-      let eid = null;
+      const l4 = normalizeLastFour(row.last_four);
+      const holderIds = [];
       if (row.card_id && cardById.has(String(row.card_id))) {
-        eid = cardById.get(String(row.card_id));
-      } else {
-        const l4 = normalizeLastFour(row.last_four);
-        if (l4 && cardByLastFour.has(l4)) eid = cardByLastFour.get(l4);
+        holderIds.push(cardById.get(String(row.card_id)));
       }
-
-      const empObj = eid ? empById.get(eid) : null;
+      if (l4 && cardOwnersByLastFour.has(l4)) {
+        for (const coId of cardOwnersByLastFour.get(l4)) {
+          if (!holderIds.includes(coId)) holderIds.push(coId);
+        }
+      }
+      const primaryEid = holderIds[0] || null;
+      const primaryEmp = primaryEid ? empById.get(primaryEid) : null;
       const enrichedRow = {
         ...row,
-        employee_id: eid,
-        employee_name: empObj ? empObj.full_name : `Unassigned Card (*${normalizeLastFour(row.last_four) || '????'})`
+        employee_id: primaryEid,
+        employee_name: primaryEmp
+          ? (holderIds.length > 1 ? `${primaryEmp.full_name} (+${holderIds.length - 1})` : primaryEmp.full_name)
+          : `Unassigned Card (*${l4 || '????'})`
       };
 
       if (row.discrepancy_dismissed === true) {
@@ -841,18 +949,22 @@
         continue;
       }
 
-      if (!eid || !empObj) continue;
+      if (holderIds.length === 0) continue;
 
-      const group = missingMap.get(eid) || {
-        employeeId: eid,
-        fullName: empObj.full_name || 'Cardholder',
-        deviceCount: (subsByEmp.get(eid) || []).length,
-        totalAmount: 0,
-        lines: []
-      };
-      group.lines.push(enrichedRow);
-      group.totalAmount += Number(row.amount || 0);
-      missingMap.set(eid, group);
+      for (const eid of holderIds) {
+        const empObj = empById.get(eid);
+        if (!empObj) continue;
+        const group = missingMap.get(eid) || {
+          employeeId: eid,
+          fullName: empObj.full_name || 'Cardholder',
+          deviceCount: (subsByEmp.get(eid) || []).length,
+          totalAmount: 0,
+          lines: []
+        };
+        group.lines.push({ ...enrichedRow, employee_id: eid, employee_name: empObj.full_name });
+        group.totalAmount += Number(row.amount || 0);
+        missingMap.set(eid, group);
+      }
     }
 
     const missingGroups = Array.from(missingMap.values()).sort(
@@ -1680,6 +1792,10 @@
     if (typeof window.logoutUser === 'function' && !window.logoutUser._actPushWrapped) {
       const origLogout = window.logoutUser;
       const wrappedLogout = function () {
+        if (window.ACTTimeEngine?.state?.kioskLocked) {
+          notifyToast('Unlock Kiosk Mode first before signing out.', true);
+          return false;
+        }
         const capturedToken = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
         const preSentEndpoint = cachedSubEndpoint || '';
         const client = getSupabaseClient();
@@ -1712,9 +1828,17 @@
       window.logoutUser = wrappedLogout;
     }
 
+    let lastPushVisRefreshAt = 0;
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
         checkSessionTransition();
+        const now = Date.now();
+        if (isLoggedIn() && now - lastPushVisRefreshAt >= 30000) {
+          lastPushVisRefreshAt = now;
+          syncExistingSubscriptionSilently()
+            .then(() => refreshPushUiState())
+            .catch(() => {});
+        }
       }
     });
 
@@ -1728,6 +1852,11 @@
       closeAdminPushModal();
       const section = document.getElementById('actPushSideMenuSection');
       if (section) section.remove();
+      try { localStorage.removeItem(PUSH_OWNER_EMP_KEY); } catch (_) {}
+      // Always unsubscribe browser push even on forced/token-expiry logout so the next user on a shared device never receives prior user's alerts
+      getCurrentSubscription()
+        .then((sub) => (sub ? sub.unsubscribe().catch(() => {}) : null))
+        .catch(() => {});
     });
 
     window.addEventListener('act:push-subscription-changed', () => {

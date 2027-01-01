@@ -438,9 +438,17 @@
   // 4. GLOBAL LISTENERS & BOOT FLUSH
   // =========================================================================
   window.addEventListener('error', (event) => {
+    const rawMsg = String(event?.message || event?.error?.message || '').trim();
+    const file = String(event?.filename || '').trim();
+    const line = Number(event?.lineno) || 0;
+    const stack = String(event?.error?.stack || '').trim();
+    // Ignore opaque cross-origin browser extension "Script error." noise (all ACT scripts are same-origin)
+    if (/^script error\.?$/i.test(rawMsg) && !file && line === 0 && !stack) {
+      return;
+    }
     logAppError('global', 'window.error', event.error || event.message, {
-      file: event.filename || '',
-      line: event.lineno || 0,
+      file,
+      line,
       col: event.colno || 0
     });
   });
