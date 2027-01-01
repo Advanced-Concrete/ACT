@@ -1860,6 +1860,53 @@ test('Completed Field Form PDFs open inside in-app PDF.js viewer (zero window.op
   assert(docsSrc.includes('async function openExternalPdf('), 'documents.js must implement openExternalPdf for in-app viewing');
   assert(docsSrc.includes('openExternalPdf,') || docsSrc.includes('openExternalPdf\n'), 'window.ACTDocuments must export openExternalPdf');
   assert(docsSrc.includes('closeViewerModal()'), 'documents.js must close the in-app viewer cleanly on logout and Escape');
+  assert(docsSrc.includes('actDocsViewerZoomBar') && docsSrc.includes('actDocsZoomInBtn') && docsSrc.includes('actDocsZoomOutBtn') && docsSrc.includes('actDocsZoomFitBtn'), 'documents.js must render in-app PDF zoom toolbar controls');
+  assert(docsSrc.includes('onViewerTouchMove') && docsSrc.includes('applyZoomFactor'), 'documents.js must re-render crisp vector PDF pages on zoom and 2-finger pinch');
+
+  // Behavioral check: computeCrispPdfRenderScale renders sharp small print on mobile & desktop while respecting OOM caps
+  const { computeCrispPdfRenderScale } = loadFunctions('documents.js', ['computeCrispPdfRenderScale']);
+  const mobileFit = computeCrispPdfRenderScale({
+    unscaledW: 612,
+    unscaledH: 792,
+    availCssWidth: 351,
+    zoomFactor: 1,
+    devicePixelRatio: 3,
+    isSmallMobile: true
+  });
+  assert(mobileFit.renderW >= 1200, `Mobile Fit-Width must oversample >= 1200px wide for legible small print, got ${mobileFit.renderW}`);
+  assert(mobileFit.renderW * mobileFit.renderH <= 6500000, 'Mobile Fit canvas must stay within 6.5 MP OOM cap');
+
+  const mobileZoom2x = computeCrispPdfRenderScale({
+    unscaledW: 612,
+    unscaledH: 792,
+    availCssWidth: 351,
+    zoomFactor: 2.0,
+    devicePixelRatio: 3,
+    isSmallMobile: true
+  });
+  assert(mobileZoom2x.renderW > mobileFit.renderW * 1.6, `Mobile 200% zoom must significantly increase backing resolution (${mobileZoom2x.renderW} vs ${mobileFit.renderW})`);
+  assert(mobileZoom2x.renderW * mobileZoom2x.renderH <= 6500000, 'Mobile 200% zoom canvas must stay within 6.5 MP OOM cap');
+  assert(Math.max(mobileZoom2x.renderW, mobileZoom2x.renderH) <= 3072, 'Mobile 200% zoom canvas dimension must not exceed 3072px');
+
+  const mobileZoom3x = computeCrispPdfRenderScale({
+    unscaledW: 612,
+    unscaledH: 792,
+    availCssWidth: 351,
+    zoomFactor: 3.0,
+    devicePixelRatio: 3,
+    isSmallMobile: true
+  });
+  assert(mobileZoom3x.renderW * mobileZoom3x.renderH <= 6500000, 'Mobile 300% zoom canvas must remain clamped <= 6.5 MP (safe under iOS 16.7 MP limit)');
+
+  const desktopFit = computeCrispPdfRenderScale({
+    unscaledW: 612,
+    unscaledH: 792,
+    availCssWidth: 920,
+    zoomFactor: 1,
+    devicePixelRatio: 1,
+    isSmallMobile: false
+  });
+  assert(desktopFit.renderW >= 1600, `Desktop 1x monitor Fit-Width must oversample >= 1600px wide for sharp small print, got ${desktopFit.renderW}`);
 });
 
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
