@@ -824,13 +824,12 @@ test('Timekeeping server PTO ledger blending, per-entry tier cutoff & logout scr
     outbox: []
   };
 
+  const emp = { id: 'EMP-1', hire_date: '2020-01-01', pto_bal: 40, pto_override: null };
   const ptoCtx = loadFunctions(
     'timekeeping-engine.js',
-    ['parseTimeToMinutes', 'isPtoPayId', 'calcEntryHours', 'getEmployeePtoPolicy', 'getYearsOfService', 'getNextAnniversary', 'getEmployeeTier2StartIso', 'applyPtoLedgerRows', 'calcEmployeePtoStatus'],
-    { DEFAULT_RULES, tkState, formatIsoDateLocal, getActiveClockHours: () => 0 }
+    ['getCoreState', 'parseTimeToMinutes', 'isPtoPayId', 'calcEntryHours', 'getEmployeePtoPolicy', 'getYearsOfService', 'getNextAnniversary', 'getEmployeeTier2StartIso', 'applyPtoLedgerRows', 'calcEmployeePtoStatus'],
+    { DEFAULT_RULES, tkState, state: { employees: [emp] }, formatIsoDateLocal, getActiveClockHours: () => 0 }
   );
-
-  const emp = { id: 'EMP-1', hire_date: '2020-01-01', pto_bal: 40, pto_override: null };
   // Fallback mode: Year-5 tier bump must NOT retroactively double pre-2025 hours
   tkState.timeEntries = [
     { id: 'TE-OLD', employeeId: 'EMP-1', date: '2024-06-01', startTime: '07:00', endTime: '17:00', unpaidBreakMin: 0, payId: 'REG' }, // 10h @ 0.02 = 0.20
@@ -1946,6 +1945,7 @@ test('v2027.01.01-1 Timekeeping Blob Store, Kiosk Hardening, Incremental Archive
   assert(tkEng.includes('entriesArchiveStartDate') && tkEng.includes('logsArchiveStartDate'), 'timekeeping-engine.js must support incremental 180-day archive stepping');
   assert(tkEng.includes('commitBatchMutations') && tkEng.includes('fetchAuditLogsForEntity'), 'timekeeping-engine.js must export batch commit and on-demand audit fetchers');
   assert(tkEng.includes('applyPendingEntityPatchesToCoreState'), 'timekeeping-engine.js must re-apply pending outbox patches on boot');
+  assert(!/\bwindow\.state\b/.test(tkEng), 'timekeeping-engine.js must use getCoreState(), never undefined window.state (let state is lexical global)');
   assert(tkEng.includes('(o.entryId === dropId || o.targetId === dropId)'), 'resolveOverlapKeepEntry must prune queued UPLOAD_PUNCH_PHOTOS by entryId');
   assert(tkEng.includes('(o.entryId === dropEntryId || o.targetId === dropEntryId)'), 'resolveDuplicateActiveClock must prune queued UPLOAD_PUNCH_PHOTOS by entryId');
 

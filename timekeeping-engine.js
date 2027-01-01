@@ -1858,7 +1858,8 @@
     if (!Array.isArray(rows)) return false;
     const nextLedger = {};
     const stamp = computedAt || new Date().toISOString();
-    const coreEmps = typeof window !== 'undefined' && Array.isArray(window.state?.employees) ? window.state.employees : [];
+    const core = getCoreState();
+    const coreEmps = Array.isArray(core.employees) ? core.employees : [];
     const empById = new Map(coreEmps.map((e) => [String(e.id), e]));
     rows.forEach((row) => {
       if (!row || !row.employee_id) return;
@@ -2889,9 +2890,10 @@
 
   function applyPendingEntityPatchesToCoreState() {
     const allOps = [...(tkState.outbox || []), ..._otherUserOutbox];
-    const coreEmps = typeof window !== 'undefined' && Array.isArray(window.state?.employees) ? window.state.employees : [];
-    const coreJobs = typeof window !== 'undefined' && Array.isArray(window.state?.jobs) ? window.state.jobs : [];
-    const coreAllJobs = typeof window !== 'undefined' && Array.isArray(window.state?.allJobs) ? window.state.allJobs : [];
+    const core = getCoreState();
+    const coreEmps = Array.isArray(core.employees) ? core.employees : [];
+    const coreJobs = Array.isArray(core.jobs) ? core.jobs : [];
+    const coreAllJobs = Array.isArray(core.allJobs) ? core.allJobs : [];
     allOps.forEach((op) => {
       if (!op || !op.patch) return;
       if (op.type === 'UPDATE_EMPLOYEE' && op.empId) {
