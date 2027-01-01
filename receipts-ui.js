@@ -741,9 +741,13 @@
       const firstErr = stagedReceiptsList.find(r => r.errorReason)?.errorReason;
       const totalCount = stagedReceiptsList.length;
       const anyMissing = stagedReceiptsList.some(r => !r.vendor || r.amount === null || !r.post_date || !r.last_four);
+      const isOfflineCapture = !isOnline;
 
       if (statusBadge) {
-        if (firstErr) {
+        if (isOfflineCapture) {
+          statusBadge.textContent = 'Offline — Will Auto-Scan & Upload Online';
+          statusBadge.className = 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-amber-500/20 text-amber-200 border border-amber-500/40';
+        } else if (firstErr) {
           statusBadge.textContent = 'Hydrogen OCR Error';
           statusBadge.className = 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-red-500/20 text-red-300 border border-red-500/40';
         } else if (totalCount > 1) {
@@ -758,14 +762,20 @@
             : 'px-2.5 py-0.5 rounded text-[11px] font-bold bg-emerald-500/20 text-emerald-300';
         }
       }
-      if (firstErr) showSimpleToast(firstErr, true);
+      if (isOfflineCapture) {
+        showSimpleToast('Offline mode — select Job/Cost Code and tap Save to queue for upload', true);
+      } else if (firstErr) {
+        showSimpleToast(firstErr, true);
+      }
 
       if (submitBtn) {
         submitBtn.disabled = false;
         submitBtn.className = 'w-full py-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white font-bold text-sm shadow-lg transition cursor-pointer';
-        submitBtn.textContent = targetStmt
-          ? 'Submit & Link Directly to Statement'
-          : (totalCount > 1 ? `Submit All ${totalCount} Split Receipts` : 'Submit Receipt');
+        submitBtn.textContent = isOfflineCapture
+          ? 'Save to Upload Queue (Offline)'
+          : (targetStmt
+              ? 'Submit & Link Directly to Statement'
+              : (totalCount > 1 ? `Submit All ${totalCount} Split Receipts` : 'Submit Receipt'));
       }
 
       setTimeout(scrollCrewInspectionIntoView, 80);
@@ -810,12 +820,17 @@
         const cClass = r.last_four !== null
           ? 'w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-white font-mono font-bold'
           : 'w-full bg-red-950/90 border-2 border-red-500 rounded-lg px-2.5 py-2 text-xs text-red-100 placeholder-red-300 font-mono font-bold';
+        const isOfflineErr = Boolean(!isOnline && r.errorReason && /internet connection/i.test(r.errorReason));
 
         return `
           <div class="p-3 rounded-xl bg-slate-950/70 border border-slate-800 space-y-2.5">
             ${stagedReceiptsList.length > 1 ? `<div class="text-xs font-bold text-emerald-400">Receipt ${idx + 1} of ${stagedReceiptsList.length}</div>` : ''}
             ${r.pageCount > 1 ? `<div class="text-[11px] font-bold text-sky-300">Stitched ${r.pageCount}-Page PDF Invoice</div>` : ''}
-            ${r.errorReason ? `<div class="p-2 rounded-lg bg-red-950 border border-red-500/60 text-[11px] text-red-200 font-semibold">${escCoreHtml(r.errorReason)}</div>` : ''}
+            ${r.errorReason ? (
+              isOfflineErr
+                ? `<div class="p-2 rounded-lg bg-amber-950/80 border border-amber-500/50 text-[11px] text-amber-100 font-semibold">⏳ Offline — photo will auto-scan &amp; upload when back online. You can submit right away or fill in details now.</div>`
+                : `<div class="p-2 rounded-lg bg-red-950 border border-red-500/60 text-[11px] text-red-200 font-semibold">${escCoreHtml(r.errorReason)}</div>`
+            ) : ''}
             ${r.cardMismatchWarning ? `
               <div class="p-2.5 rounded-lg bg-amber-950/85 border border-amber-500/60 text-[11px] text-amber-100 space-y-2">
                 <div class="font-bold text-amber-200">⚠ ${escCoreHtml(r.cardMismatchWarning)}</div>
@@ -1049,6 +1064,7 @@
             cardAutoFilled: Boolean(r.cardAutoFilled),
             ocr_raw_snapshot: r.ocrRaw || null,
             manual_entry_fields: reviewReasons,
+            user_edited_fields: Array.isArray(r.manuallyEditedFields) ? [...r.manuallyEditedFields] : [],
             admin_review_status: reviewStatus,
             target_statement_id: isDirectTarget ? targetStmt.id : null,
             queued_at: new Date().toISOString()
@@ -1086,7 +1102,7 @@
           }
           resetCrewFormInputs();
           renderAll();
-          showSimpleToast('Saved Offline — visible in Pending Sync & will upload when online', true);
+          showSimpleToast('Saved Offline — marked "Waiting to Upload" in My Uploaded Receipts', true);
           return;
         }
 
@@ -2889,12 +2905,22 @@
         };
       }
 
-      renderCrewPendingSyncBox(emp, empCardIds, empCardLast4s, maps);
+      const queuedInfo = getCrewVisibleOfflineQueue(emp, empCardIds, empCardLast4s);
+      const isFlushingNow = Boolean(
+        retryQueueInFlight ||
+        crewSubmitInFlight ||
+        (typeof window.isReceiptsOfflineFlushActive === 'function' && window.isReceiptsOfflineFlushActive())
+      );
+      renderCrewPendingSyncBox(queuedInfo, isFlushingNow);
 
       const histEl = document.getElementById('crewHistoryList');
       if (!histEl) return;
 
-      histEl.innerHTML = myUploaded.map(s => {
+      const queuedHtml = queuedInfo.photos
+        .map(q => renderCrewQueuedReceiptCardHtml(q, maps, isFlushingNow))
+        .join('');
+
+      const uploadedHtml = myUploaded.map(s => {
         const fields = getResolvedDisplayFields(s);
         const isRefund = fields.amount !== null && fields.amount !== undefined && Number(fields.amount) < 0;
         const job = resolveJobFast(s.job_id, maps.jobById);
@@ -2944,7 +2970,9 @@
             </div>
           </div>
         `;
-      }).join('') || `<p class="text-xs text-slate-500 py-2">${hasAssignedCards ? 'No receipts uploaded yet.' : 'No company card assigned to this profile.'}</p>`;
+      }).join('');
+
+      histEl.innerHTML = (queuedHtml + uploadedHtml) || `<p class="text-xs text-slate-500 py-2">${hasAssignedCards ? 'No receipts uploaded yet.' : 'No company card assigned to this profile.'}</p>`;
     }
 
     function getCrewVisibleOfflineQueue(emp, empCardIds, empCardLast4s) {
@@ -2982,10 +3010,92 @@
       return { photos, codingPatches };
     }
 
-    function renderCrewPendingSyncBox(emp, empCardIds, empCardLast4s, maps) {
+    function renderCrewQueuedReceiptCardHtml(q, maps, busy) {
+      const qId = String(q.id || '');
+      const safeIdJs = escCoreJsArg(qId);
+      const isFailed = Boolean(q.last_error);
+      const isConfirmingDiscard = pendingDiscardQueueId === qId;
+      const safeImgAttr = buildSafeReceiptImgAttr(q.receipt_image);
+      const job = resolveJobFast(q.job_id, maps.jobById);
+      const cc = resolveCostCodeFast(q.cost_code_id, maps.ccById);
+      const hasAmt = q.amount !== null && q.amount !== undefined && q.amount !== '' && Number.isFinite(Number(q.amount));
+      const isRefund = hasAmt && Number(q.amount) < 0;
+
+      let statusPillHtml = '';
+      if (busy && !isFailed) {
+        statusPillHtml = `<span class="inline-block px-1.5 py-0.5 rounded bg-sky-500/25 border border-sky-400/60 text-sky-200 font-bold text-[10px] animate-pulse">⬆ Uploading...</span>`;
+      } else if (isFailed) {
+        statusPillHtml = `<span class="inline-block px-1.5 py-0.5 rounded bg-red-600 text-white font-bold text-[10px]">⚠ Upload Failed</span>`;
+      } else {
+        statusPillHtml = `<span class="inline-block px-1.5 py-0.5 rounded bg-amber-500/25 border border-amber-400/60 text-amber-200 font-bold text-[10px]">⏳ Waiting to Upload</span>`;
+      }
+
+      const cardTone = isFailed
+        ? 'border-red-500/70 bg-red-950/35'
+        : 'border-amber-500/60 bg-amber-950/25';
+
+      return `
+        <div class="p-2.5 rounded-xl border ${cardTone} space-y-2 text-xs">
+          <div class="flex items-start gap-2.5">
+            ${safeImgAttr
+              ? `<img ${safeImgAttr} decoding="async" class="w-11 h-11 rounded-lg object-cover border border-amber-500/40 shrink-0 bg-black" />`
+              : `<div class="w-11 h-11 rounded-lg bg-slate-900 border border-amber-500/40 shrink-0"></div>`
+            }
+            <div class="flex-1 min-w-0 space-y-1">
+              <div class="flex items-baseline justify-between gap-2">
+                <div class="font-bold text-white truncate">${escCoreHtml(q.vendor || 'Receipt Photo (Queued Offline)')}</div>
+                ${hasAmt ? `<div class="font-mono font-extrabold ${isRefund ? 'text-sky-300' : 'text-amber-300'} shrink-0">${formatSignedCurrency(q.amount)}</div>` : ''}
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-300">
+                ${statusPillHtml}
+                ${q.post_date ? `<span class="font-mono text-slate-300">${escCoreHtml(q.post_date)}</span>` : `<span class="text-slate-400">OCR on upload</span>`}
+                ${q.last_four ? `<span class="text-slate-400">• •••• ${escCoreHtml(q.last_four)}</span>` : ''}
+                ${q.equipment_number ? equipmentBadgeHtml(q.equipment_number) : ''}
+              </div>
+              ${(job || cc) ? `
+                <div class="text-[11px] text-emerald-300/90 font-medium truncate">
+                  ${job ? escCoreHtml(job.name) : ''}${job && cc ? ' <span class="text-slate-500">•</span> ' : ''}${cc ? `<span class="text-indigo-300">${escCoreHtml(formatReceiptCcLabel(cc))}</span>` : ''}
+                </div>
+              ` : ''}
+            </div>
+          </div>
+          ${isFailed ? `
+            <div class="px-2 py-1.5 rounded-lg bg-red-950/90 border border-red-500/50 text-[11px] text-red-100 leading-snug break-words">
+              <strong class="text-red-300">Upload error:</strong> ${escCoreHtml(q.last_error)}
+            </div>
+          ` : ''}
+          <div class="flex items-center justify-end gap-1.5">
+            ${isConfirmingDiscard ? `
+              <button type="button" onclick="discardOfflineReceiptItem('${safeIdJs}', true)"
+                class="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 text-white font-bold text-[10px] transition">
+                Confirm Discard
+              </button>
+              <button type="button" onclick="cancelDiscardOfflineReceiptItem()"
+                class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-[10px] transition">
+                Cancel
+              </button>
+            ` : `
+              ${isFailed ? `
+                <button type="button" onclick="retryOfflineReceiptQueueNow(this)" ${busy ? 'disabled' : ''}
+                  class="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-[10px] transition">
+                  ${busy ? 'Retrying...' : '↻ Retry Upload'}
+                </button>
+              ` : ''}
+              <button type="button" onclick="discardOfflineReceiptItem('${safeIdJs}', false)" ${busy ? 'disabled' : ''}
+                class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-red-900/70 text-slate-300 hover:text-red-200 border border-slate-700 font-bold text-[10px] transition">
+                ✕ Discard
+              </button>
+            `}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderCrewPendingSyncBox(queuedInfo, busy) {
       const box = document.getElementById('crewPendingSyncBox');
       if (!box) return;
-      const { photos, codingPatches } = getCrewVisibleOfflineQueue(emp, empCardIds, empCardLast4s);
+      const photos = queuedInfo?.photos || [];
+      const codingPatches = queuedInfo?.codingPatches || 0;
       if (photos.length === 0 && codingPatches === 0) {
         box.classList.add('hidden');
         box.innerHTML = '';
@@ -2993,99 +3103,30 @@
       }
 
       const failedCount = photos.filter(q => Boolean(q.last_error)).length;
-      const busy = Boolean(retryQueueInFlight || crewSubmitInFlight);
+      const waitingCount = photos.length - failedCount;
       const headerTone = failedCount > 0 ? 'text-red-200' : 'text-amber-200';
-      const boxTone = failedCount > 0
-        ? 'bg-red-950/60 border border-red-500/60 rounded-2xl p-3.5 space-y-2.5'
-        : 'bg-amber-950/50 border border-amber-500/60 rounded-2xl p-3.5 space-y-2.5';
-      box.className = boxTone;
+      box.className = failedCount > 0
+        ? 'p-2.5 rounded-xl bg-red-950/60 border border-red-500/60 flex items-center justify-between gap-2'
+        : 'p-2.5 rounded-xl bg-amber-950/45 border border-amber-500/50 flex items-center justify-between gap-2';
 
-      const cardsHtml = photos.map(q => {
-        const qId = String(q.id || '');
-        const safeIdJs = escCoreJsArg(qId);
-        const isFailed = Boolean(q.last_error);
-        const isConfirmingDiscard = pendingDiscardQueueId === qId;
-        const safeImgAttr = buildSafeReceiptImgAttr(q.receipt_image);
-        const job = resolveJobFast(q.job_id, maps.jobById);
-        const cc = resolveCostCodeFast(q.cost_code_id, maps.ccById);
-        const hasAmt = q.amount !== null && q.amount !== undefined && q.amount !== '' && Number.isFinite(Number(q.amount));
-
-        return `
-          <div class="p-2.5 rounded-xl bg-slate-900/90 border ${isFailed ? 'border-red-500/60' : 'border-amber-500/40'} space-y-2 text-xs">
-            <div class="flex items-start gap-2.5">
-              ${safeImgAttr
-                ? `<img ${safeImgAttr} decoding="async" class="w-11 h-11 rounded-lg object-cover border border-slate-700 shrink-0 bg-black" />`
-                : `<div class="w-11 h-11 rounded-lg bg-slate-950 border border-slate-700 shrink-0"></div>`
-              }
-              <div class="flex-1 min-w-0 space-y-1">
-                <div class="flex items-baseline justify-between gap-2">
-                  <div class="font-bold text-white truncate">${escCoreHtml(q.vendor || 'Pending Receipt Photo')}</div>
-                  ${hasAmt ? `<div class="font-mono font-extrabold text-amber-300 shrink-0">${formatSignedCurrency(q.amount)}</div>` : ''}
-                </div>
-                <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
-                  ${q.post_date ? `<span class="font-mono text-slate-300">${escCoreHtml(q.post_date)}</span>` : `<span>Pending OCR</span>`}
-                  ${q.last_four ? `<span>• •••• ${escCoreHtml(q.last_four)}</span>` : ''}
-                  ${isFailed
-                    ? `<span class="inline-block px-1.5 py-0.5 rounded bg-red-600/80 text-white font-bold text-[10px]">⚠ Upload Failed</span>`
-                    : `<span class="inline-block px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold text-[10px]">⏳ Waiting to Sync</span>`
-                  }
-                </div>
-                ${(job || cc) ? `
-                  <div class="text-[10px] text-emerald-300/90 truncate">
-                    ${job ? escCoreHtml(job.name) : ''}${job && cc ? ' • ' : ''}${cc ? escCoreHtml(formatReceiptCcLabel(cc)) : ''}
-                  </div>
-                ` : ''}
-              </div>
-            </div>
-            ${isFailed ? `
-              <div class="px-2 py-1.5 rounded-lg bg-red-950/90 border border-red-500/50 text-[11px] text-red-100 leading-snug break-words">
-                <strong class="text-red-300">Reason:</strong> ${escCoreHtml(q.last_error)}
-              </div>
-            ` : ''}
-            <div class="flex items-center justify-end gap-1.5">
-              ${isConfirmingDiscard ? `
-                <button type="button" onclick="discardOfflineReceiptItem('${safeIdJs}', true)"
-                  class="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 text-white font-bold text-[10px] transition">
-                  Confirm Discard
-                </button>
-                <button type="button" onclick="cancelDiscardOfflineReceiptItem()"
-                  class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-[10px] transition">
-                  Cancel
-                </button>
-              ` : `
-                <button type="button" onclick="discardOfflineReceiptItem('${safeIdJs}', false)" ${busy ? 'disabled' : ''}
-                  class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-red-900/70 text-slate-300 hover:text-red-200 border border-slate-700 font-bold text-[10px] transition">
-                  ✕ Discard
-                </button>
-              `}
-            </div>
-          </div>
-        `;
-      }).join('');
-
-      const codingNoteHtml = codingPatches > 0
-        ? `<p class="text-[11px] text-amber-200/90">+ ${codingPatches} pending job/cost-code update${codingPatches === 1 ? '' : 's'} queued for sync.</p>`
-        : '';
+      const parts = [];
+      if (waitingCount > 0) parts.push(`${waitingCount} waiting to upload`);
+      if (failedCount > 0) parts.push(`${failedCount} failed`);
+      if (codingPatches > 0) parts.push(`${codingPatches} job code update${codingPatches === 1 ? '' : 's'}`);
 
       box.innerHTML = `
-        <div class="flex items-center justify-between gap-2">
-          <div class="min-w-0">
-            <p class="text-xs font-extrabold uppercase tracking-wide ${headerTone}">
-              ${failedCount > 0 ? `Upload Needs Retry (${photos.length})` : `Pending Sync (${photos.length + codingPatches})`}
-            </p>
-            <p class="text-[11px] text-slate-300 leading-snug">
-              ${failedCount > 0
-                ? 'Saved safely on this device so your photo is not lost. Tap Retry when ready.'
-                : 'Saved safely on this device — will upload automatically when connected.'}
-            </p>
+        <div class="min-w-0">
+          <div class="text-[11px] font-extrabold uppercase tracking-wide ${headerTone}">
+            ${busy ? '⬆ Uploading Queued Receipts...' : (failedCount > 0 ? '⚠ Upload Needs Retry' : '⏳ Waiting to Upload')}
           </div>
-          <button type="button" onclick="retryOfflineReceiptQueueNow(this)" ${busy ? 'disabled' : ''}
-            class="shrink-0 px-3 py-2 rounded-xl ${busy ? 'bg-slate-700 text-slate-400 cursor-wait' : 'bg-amber-500 hover:bg-amber-400 text-slate-950'} font-extrabold text-xs shadow transition">
-            ${busy ? 'Retrying...' : '↻ Retry Now'}
-          </button>
+          <div class="text-[11px] text-slate-300 leading-snug">
+            ${escCoreHtml(parts.join(' • '))} — saved safely on this device until uploaded.
+          </div>
         </div>
-        ${cardsHtml}
-        ${codingNoteHtml}
+        <button type="button" onclick="retryOfflineReceiptQueueNow(this)" ${busy ? 'disabled' : ''}
+          class="shrink-0 px-2.5 py-1.5 rounded-lg ${busy ? 'bg-slate-700 text-slate-400 cursor-wait' : 'bg-amber-500 hover:bg-amber-400 text-slate-950'} font-extrabold text-[11px] shadow transition">
+          ${busy ? 'Uploading...' : '↻ Upload Now'}
+        </button>
       `;
     }
 

@@ -1807,12 +1807,21 @@ test('Receipt Upload Reliability (v2026.12.31-3): numeric overflow guard, cross-
   });
   assert.strictEqual(createdStandalone.id, 'rcpt-1798744799730-0', 'Standalone retry must reuse local_receipt_id for idempotent DB upsert');
 
-  // 6. Live behavioral test: getCrewVisibleOfflineQueue scopes queue entries to caller on shared devices
-  const visCtx = loadFunctions('receipts-ui.js', ['getCrewVisibleOfflineQueue'], {
+  // 6. Live behavioral test: getCrewVisibleOfflineQueue + renderCrewQueuedReceiptCardHtml render Waiting to Upload inline in My Uploaded Receipts
+  const visCtx = loadFunctions('receipts-ui.js', ['getCrewVisibleOfflineQueue', 'renderCrewQueuedReceiptCardHtml'], {
     currentRole: 'crew',
+    pendingDiscardQueueId: null,
+    escCoreHtml: (v) => String(v ?? ''),
+    escCoreJsArg: (v) => String(v ?? ''),
+    buildSafeReceiptImgAttr: (u) => (u ? `src="${u}"` : ''),
+    resolveJobFast: (id, map) => map.get(id) || null,
+    resolveCostCodeFast: (id, map) => map.get(id) || null,
+    formatSignedCurrency: (n) => `$${Number(n).toFixed(2)}`,
+    formatReceiptCcLabel: (cc) => cc.name,
+    equipmentBadgeHtml: () => '',
     state: {
       offlineQueue: [
-        { id: 'q1', uploaded_by_employee_id: 'emp_a', receipt_image: 'data:image/jpeg;base64,a', last_error: 'Timeout' },
+        { id: 'q1', uploaded_by_employee_id: 'emp_a', vendor: 'LOWES', amount: 42.5, receipt_image: 'data:image/jpeg;base64,a', last_error: null },
         { id: 'q2', uploaded_by_employee_id: 'emp_b', receipt_image: 'data:image/jpeg;base64,b', last_error: 'Timeout' },
         { id: 'q3', kind: 'coding_patch', statement_line_id: 'stmt-1' }
       ]
@@ -1822,6 +1831,23 @@ test('Receipt Upload Reliability (v2026.12.31-3): numeric overflow guard, cross-
   assert.strictEqual(visible.photos.length, 1, 'Crew user must see only their own queued receipt photos');
   assert.strictEqual(visible.photos[0].id, 'q1');
   assert.strictEqual(visible.codingPatches, 1, 'Queued coding patches must be counted');
+
+  const emptyMaps = { jobById: new Map(), ccById: new Map() };
+  const waitingHtml = visCtx.renderCrewQueuedReceiptCardHtml(visible.photos[0], emptyMaps, false);
+  assert(waitingHtml.includes('Waiting to Upload'), 'Offline queued receipt card in My Uploaded Receipts must show "Waiting to Upload" marker');
+  const uploadingHtml = visCtx.renderCrewQueuedReceiptCardHtml(visible.photos[0], emptyMaps, true);
+  assert(uploadingHtml.includes('Uploading...'), 'Actively flushing receipt card must switch to "Uploading..." marker');
+  const failedHtml = visCtx.renderCrewQueuedReceiptCardHtml({ ...visible.photos[0], last_error: 'Network timeout' }, emptyMaps, false);
+  assert(failedHtml.includes('Upload Failed') && failedHtml.includes('Network timeout'), 'Failed upload card must display "Upload Failed" marker and exact reason');
+
+  // Ensure #crewPendingSyncBox sits inside the My Uploaded Receipts card above #crewHistoryList, and queuedHtml prepends into #crewHistoryList
+  const uploadsCardIdx = html.indexOf('My Uploaded Receipts');
+  const pendingBoxIdx = html.indexOf('id="crewPendingSyncBox"');
+  const historyListIdx = html.indexOf('id="crewHistoryList"');
+  assert(uploadsCardIdx > 0 && pendingBoxIdx > uploadsCardIdx && historyListIdx > pendingBoxIdx, '#crewPendingSyncBox must be inside the My Uploaded Receipts card right above #crewHistoryList');
+  assert(extractFunctionSource(uiSrc, 'renderCrewView').includes('histEl.innerHTML = (queuedHtml + uploadedHtml)'), 'renderCrewView must render queued receipts directly at the top of #crewHistoryList');
+  assert(uiSrc.includes('user_edited_fields:'), 'submitCrewReceipt must store user_edited_fields separately from offline OCR failure tags');
+  assert(engSrc.includes('item.user_edited_fields') && engSrc.includes("window.isReceiptsOfflineFlushActive ="), 'flushOfflineReceiptsQueue must use user_edited_fields on online OCR and expose isReceiptsOfflineFlushActive');
 });
 
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);

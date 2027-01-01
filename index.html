@@ -584,15 +584,13 @@
         </div>
       </div>
 
-      <!-- Pending Sync / Upload Retry Banner (offline or failed uploads) -->
-      <div id="crewPendingSyncBox" class="hidden bg-amber-950/50 border border-amber-500/60 rounded-2xl p-3.5 space-y-2.5"></div>
-
-      <!-- Crew History List -->
+      <!-- Crew History List (My Uploaded Receipts + Waiting to Upload items) -->
       <div class="bg-slate-800 border border-slate-700 rounded-2xl p-4 space-y-2.5">
         <div class="flex items-center justify-between">
           <h2 class="text-xs font-bold uppercase tracking-wider text-slate-400">My Uploaded Receipts</h2>
           <span class="text-[11px] text-slate-400">Tap item to inspect or edit</span>
         </div>
+        <div id="crewPendingSyncBox" class="hidden"></div>
         <div id="crewHistoryList" class="space-y-2"></div>
       </div>
     </section>

@@ -519,6 +519,7 @@
       receiptsFlushInFlight = true;
       const prevBulkInFlight = bulkOperationInFlight;
       bulkOperationInFlight = true;
+      if (typeof renderAll === 'function') renderAll();
       try {
         pending.forEach((item, idx) => {
           if (item && !item.id) {
@@ -583,6 +584,7 @@
                       if (matchedCard && !item.card_id) item.card_id = matchedCard.id;
                     }
                   }
+                  const userEdits = Array.isArray(item.user_edited_fields) ? item.user_edited_fields : [];
                   const reasons = computeReceiptReviewReasons({
                     ocrRaw,
                     finalFields: {
@@ -591,7 +593,7 @@
                       post_date: item.post_date,
                       last_four: item.last_four
                     },
-                    manuallyEditedFields: item.manual_entry_fields || [],
+                    manuallyEditedFields: userEdits,
                     errorReason: ocr.errorReason || null,
                     cardAutoFilled: Boolean(!ocr.last_four && item.last_four && hadCardAutoFill),
                     uploaderEmployeeId: currentRole === 'admin' ? null : (item.uploaded_by_employee_id || item.employee_id || null),
@@ -600,8 +602,11 @@
                   });
                   item.ocr_raw_snapshot = ocrRaw;
                   item.manual_entry_fields = reasons;
-                  if (reasons.length > 0) {
-                    item.admin_review_status = currentRole === 'admin' ? 'approved' : 'pending';
+                  item.admin_review_status = reasons.length > 0
+                    ? (currentRole === 'admin' ? 'approved' : 'pending')
+                    : 'none';
+                  if (currentRole !== 'admin' && reasons.includes('card_mismatch')) {
+                    item.card_id = null;
                   }
                 }
               }
@@ -698,7 +703,7 @@
           }
         }
 
-        // Keep unsynced standalone uploads solely in offlineQueue (shown in Pending Sync UI) to avoid ghost duplicates
+        // Keep unsynced standalone uploads solely in offlineQueue (shown in My Uploaded Receipts as Waiting/Retry) to avoid ghost duplicates
         if (unsyncedStandaloneIdsToRemove.size > 0) {
           state.statementLines = state.statementLines.filter(s => !unsyncedStandaloneIdsToRemove.has(s.id));
         }
@@ -720,25 +725,25 @@
           } catch (e) {}
         }
 
-        if (typeof renderAll === 'function') renderAll();
-
         const syncedCount = pending.length - remaining.length;
         if (showToast) {
           if (remaining.length > 0) {
             const firstErr = remaining.find(r => r.last_error)?.last_error || '';
             showSimpleToast(
-              `Synced ${syncedCount}; ${remaining.length} still pending${firstErr ? ` (${firstErr})` : ''}`,
+              `Synced ${syncedCount}; ${remaining.length} still waiting to upload${firstErr ? ` (${firstErr})` : ''}`,
               true
             );
           } else if (syncedCount > 0) {
-            showSimpleToast(`Synced ${syncedCount} Pending Receipt / Coding Item(s)`, false);
+            showSimpleToast(`Uploaded ${syncedCount} Queued Receipt / Coding Item(s)`, false);
           }
         }
       } finally {
         bulkOperationInFlight = prevBulkInFlight;
         receiptsFlushInFlight = false;
+        if (typeof renderAll === 'function') renderAll();
       }
     };
+    window.isReceiptsOfflineFlushActive = () => Boolean(receiptsFlushInFlight);
 
     // =========================================================================
     // 2. BROADCAST + TAB-FOCUS SYNC, STORAGE ORPHAN CLEANUP & PARALLEL PERSIST
