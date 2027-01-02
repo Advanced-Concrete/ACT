@@ -2013,5 +2013,85 @@ test('v2027.01.01-1 Calendar DST/Offline Window, Calc Hilti/Fraction/Persistence
   assert(css.includes(':not(.bp-m-color-btn)'), 'styles.css landscape button compaction must exclude Measure color swatches');
 });
 
+test('v2027.01.01-2 Blueprints 1:1 Retina viewport rendering, density trigger, 32x zoom & low-RAM safety', () => {
+  const bpSrc = readRoot('blueprints.js');
+  const html = readRoot('index.html');
+  const css = readRoot('styles.css');
+
+  const {
+    computeBlueprintRenderProfile,
+    shouldUseCrispViewportOverlay,
+    computeBlueprintViewportTilePlan
+  } = loadFunctions('blueprints.js', [
+    'computeBlueprintRenderProfile',
+    'shouldUseCrispViewportOverlay',
+    'computeBlueprintViewportTilePlan'
+  ]);
+
+  // 1. Adaptive RAM/DPR profiles protect 2 GB Android & iOS 16.7 MP ceiling while unlocking native Retina crispness
+  const lowRam = computeBlueprintRenderProfile({ mobile: true, iosPhone: false, rawDpr: 2, deviceMemoryGb: 2 });
+  assert.strictEqual(lowRam.lowRam, true);
+  assert.strictEqual(lowRam.canvasMaxAreaInBytes, 16 * 1024 * 1024);
+  assert(lowRam.detailMaxPixels <= 4200000, '2 GB Android detail tile must stay <= 4.2 MP');
+
+  const iosFlagship = computeBlueprintRenderProfile({ mobile: true, iosPhone: true, rawDpr: 3, deviceMemoryGb: 0 });
+  assert.strictEqual(iosFlagship.lowRam, false);
+  assert(iosFlagship.detailPixelRatio >= 2.5, `iPhone 3x DPR must target >= 2.5x native clarity, got ${iosFlagship.detailPixelRatio}`);
+  assert(iosFlagship.detailMaxPixels <= 6500000, 'iPhone detail tile must stay safely under iOS 16.7 MP hard limit');
+
+  const desktop = computeBlueprintRenderProfile({ mobile: false, iosPhone: false, rawDpr: 2, deviceMemoryGb: 8 });
+  assert(desktop.canvasMaxAreaInBytes >= 96 * 1024 * 1024, 'Desktop should allow high-DPI embedded scans (96 MB)');
+  assert(desktop.detailMaxPixels <= 14000000 && desktop.detailMaxSide <= 4096, 'Desktop/iPad detail tile must stay <= 4096px / <= 14 MP');
+
+  // 2. Density-based trigger fires on Arch E1 (3024pt) sheets at medium phone zoom (zoom=0.35 < 1.05!) without wasting work at Fit Page
+  const baseScaleArchE = 2200 / 3024; // ~0.727
+  assert.strictEqual(
+    shouldUseCrispViewportOverlay({ zoom: 0.12, baseRenderScale: baseScaleArchE, targetPixelRatio: iosFlagship.detailPixelRatio }),
+    false,
+    'Fit-Page view already oversampled by baseCanvas must not trigger redundant detail render'
+  );
+  assert.strictEqual(
+    shouldUseCrispViewportOverlay({ zoom: 0.35, baseRenderScale: baseScaleArchE, targetPixelRatio: iosFlagship.detailPixelRatio }),
+    true,
+    'Medium zoom (0.35x on 3024pt Arch E1 sheet) must trigger 1:1 Retina detail overlay even when zoom < 1.05'
+  );
+
+  // 3. Exact 0.000px coordinate identity at 25x (2500%) zoom on 390x700 iPhone + bounded RAM (< 3.5 MP)
+  const panX = -20000;
+  const panY = -12000;
+  const zoom = 25.0;
+  const plan = computeBlueprintViewportTilePlan({
+    panX,
+    panY,
+    zoom,
+    stageW: 2592,
+    stageH: 1728,
+    vw: 390,
+    vh: 700,
+    profile: iosFlagship
+  });
+  assert(plan && plan.outW > 1000 && plan.outH > 1800, '25x Retina viewport tile should render full native phone width/height');
+  assert(plan.outW * plan.outH <= iosFlagship.detailMaxPixels, '25x tile must respect iPhone pixel budget');
+
+  // Check exact screen coordinate alignment of PDF point (805, 490) between #bpDrawingStage and 1:1 #bpPdfDetailCanvas
+  const sx = 805.0;
+  const sy = 490.0;
+  const stageScreenX = panX + sx * zoom;
+  const stageScreenY = panY + sy * zoom;
+  const canvasScreenX = plan.rectLeft + ((sx - plan.stageLeft) * plan.effScale) / plan.pixelRatio;
+  const canvasScreenY = plan.rectTop + ((sy - plan.stageTop) * plan.effScale) / plan.pixelRatio;
+  assert(Math.abs(stageScreenX - canvasScreenX) < 1e-6, `X alignment drift: ${stageScreenX} vs ${canvasScreenX}`);
+  assert(Math.abs(stageScreenY - canvasScreenY) < 1e-6, `Y alignment drift: ${stageScreenY} vs ${canvasScreenY}`);
+
+  // 4. DOM/CSS/JS invariants: viewport-space canvas behind #bpDrawingStage overlays, 32x zoom ceiling, atomic swap
+  const detailIdx = html.indexOf('id="bpPdfDetailCanvas"');
+  const stageIdx = html.indexOf('id="bpDrawingStage"');
+  assert(detailIdx > 0 && stageIdx > detailIdx, '#bpPdfDetailCanvas must precede #bpDrawingStage so callouts & Measure overlays always stay on top');
+  assert(css.includes('#bpDrawingStage.bp-crisp-active'), 'styles.css must define .bp-crisp-active transparency rule');
+  assert(bpSrc.includes('maxZoom: 32.0'), 'blueprints.js must support up to 32x deep zoom');
+  assert(bpSrc.includes('currentLiveCanvas.replaceWith(offscreen)'), 'blueprints.js must use zero-copy atomic DOM canvas swap');
+  assert(bpSrc.includes('syncViewportDetailTransform()'), 'applyStageTransform must lockstep-track crisp viewport canvas');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);

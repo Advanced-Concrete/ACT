@@ -563,11 +563,13 @@
     stageW: 1500,
     stageH: 1000,
     zoom: 1,
-    minZoom: 0.18,
-    maxZoom: 10.0,
+    minZoom: 0.12,
+    maxZoom: 32.0,
     panX: 20,
     panY: 20,
     qualityMultiplier: 1.25,
+    baseRenderScale: 0,
+    detailSnap: null,
     isInteracting: false,
     detailDebounceTimer: null,
     activeBaseRenderTask: null,
@@ -2944,6 +2946,198 @@ STRICT RULES:
     throw new Error(`Unable to load PDF binary for "${docMeta.name}".`);
   }
 
+  function computeBlueprintRenderProfile({ mobile = false, iosPhone = false, rawDpr = 1, deviceMemoryGb = 0 } = {}) {
+    const dpr = Math.max(1, Number(rawDpr) || 1);
+    const mem = Number(deviceMemoryGb) || 0;
+    const isLowRamMobile = Boolean(mobile && mem > 0 && mem <= 3);
+
+    if (isLowRamMobile) {
+      return {
+        lowRam: true,
+        canvasMaxAreaInBytes: 16 * 1024 * 1024,
+        baseDpr: Math.min(dpr, 1.75),
+        baseMaxSide: 1800,
+        baseMaxPixels: 3200000,
+        detailPixelRatio: Math.min(Math.max(dpr, 1.25), 2.0),
+        detailMaxSide: 2200,
+        detailMaxPixels: 4200000,
+        overscan: 0.05,
+        detailDelayMs: 150
+      };
+    }
+
+    if (mobile) {
+      return {
+        lowRam: false,
+        canvasMaxAreaInBytes: (iosPhone ? 28 : 36) * 1024 * 1024,
+        baseDpr: Math.min(dpr, iosPhone ? 2.0 : 2.25),
+        baseMaxSide: iosPhone ? 2200 : 2560,
+        baseMaxPixels: iosPhone ? 4500000 : 6000000,
+        detailPixelRatio: Math.min(Math.max(dpr, 1.5), iosPhone ? 2.75 : 3.0),
+        detailMaxSide: iosPhone ? 2800 : 3200,
+        detailMaxPixels: iosPhone ? 6200000 : 7500000,
+        overscan: 0.06,
+        detailDelayMs: 120
+      };
+    }
+
+    return {
+      lowRam: false,
+      canvasMaxAreaInBytes: 96 * 1024 * 1024,
+      baseDpr: Math.min(Math.max(dpr, 1.5), 2.5),
+      baseMaxSide: 3840,
+      baseMaxPixels: 12000000,
+      detailPixelRatio: Math.min(Math.max(dpr, 1.6), 2.5),
+      detailMaxSide: 4096,
+      detailMaxPixels: 12500000,
+      overscan: 0.06,
+      detailDelayMs: 85
+    };
+  }
+
+  function getBlueprintRenderProfile() {
+    const mobile = isMobileBlueprintViewport();
+    const iosPhone = isIosMobileDevice() && mobile;
+    const rawDpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
+    const deviceMemoryGb = (typeof navigator !== 'undefined' && Number(navigator.deviceMemory)) || 0;
+    return computeBlueprintRenderProfile({ mobile, iosPhone, rawDpr, deviceMemoryGb });
+  }
+
+  function shouldUseCrispViewportOverlay({ zoom = 1, baseRenderScale = 0, targetPixelRatio = 1 } = {}) {
+    if (!(zoom > 0) || !(targetPixelRatio > 0)) return false;
+    const desiredScale = zoom * targetPixelRatio;
+    return desiredScale > Math.max(0, Number(baseRenderScale) || 0) * 1.06;
+  }
+
+  function computeBlueprintViewportTilePlan({ panX, panY, zoom, stageW, stageH, vw, vh, profile } = {}) {
+    if (!(zoom > 0) || !(stageW > 0) || !(stageH > 0) || !(vw > 0) || !(vh > 0) || !profile) return null;
+    const sheetCssLeft = panX;
+    const sheetCssTop = panY;
+    const sheetCssRight = panX + stageW * zoom;
+    const sheetCssBottom = panY + stageH * zoom;
+
+    const padCss = Math.round(Math.min(vw, vh) * (profile.overscan ?? 0.06));
+    const rectLeft = Math.max(sheetCssLeft, -padCss);
+    const rectTop = Math.max(sheetCssTop, -padCss);
+    const rectRight = Math.min(sheetCssRight, vw + padCss);
+    const rectBottom = Math.min(sheetCssBottom, vh + padCss);
+
+    const cssW = rectRight - rectLeft;
+    const cssH = rectBottom - rectTop;
+    if (cssW <= 2 || cssH <= 2) return null;
+
+    const sideCapRatio = profile.detailMaxSide / Math.max(cssW, cssH);
+    const pixelCapRatio = Math.sqrt(profile.detailMaxPixels / Math.max(1, cssW * cssH));
+    const pixelRatio = Math.min(profile.detailPixelRatio, sideCapRatio, pixelCapRatio);
+    if (!(pixelRatio > 0)) return null;
+
+    const outW = Math.max(1, Math.floor(cssW * pixelRatio));
+    const outH = Math.max(1, Math.floor(cssH * pixelRatio));
+    const displayCssW = outW / pixelRatio;
+    const displayCssH = outH / pixelRatio;
+
+    const stageLeft = (rectLeft - panX) / zoom;
+    const stageTop = (rectTop - panY) / zoom;
+    const stageRight = stageLeft + displayCssW / zoom;
+    const stageBottom = stageTop + displayCssH / zoom;
+    const effScale = zoom * pixelRatio;
+
+    return {
+      rectLeft,
+      rectTop,
+      cssW: displayCssW,
+      cssH: displayCssH,
+      outW,
+      outH,
+      pixelRatio,
+      effScale,
+      stageLeft,
+      stageTop,
+      stageRight,
+      stageBottom
+    };
+  }
+
+  function clearViewportDetailOverlay() {
+    clearTimeout(bpState.detailDebounceTimer);
+    if (bpState.activeDetailRenderTask) {
+      try { bpState.activeDetailRenderTask.cancel(); } catch {}
+      bpState.activeDetailRenderTask = null;
+    }
+    bpState.detailSnap = null;
+    const stage = document.getElementById('bpDrawingStage');
+    if (stage) stage.classList.remove('bp-crisp-active');
+    const dc = document.getElementById('bpPdfDetailCanvas');
+    if (dc) {
+      dc.classList.add('hidden');
+      dc.style.transform = 'none';
+      releaseBpCanvas(dc);
+    }
+  }
+
+  function syncViewportDetailTransform() {
+    const stage = document.getElementById('bpDrawingStage');
+    const dc = document.getElementById('bpPdfDetailCanvas');
+    const snap = bpState.detailSnap;
+    if (!stage || !dc) return;
+    if (
+      !snap ||
+      !bpState.activeDoc ||
+      snap.docId !== bpState.activeDoc.docId ||
+      snap.page !== bpState.activePage ||
+      dc.width === 0 ||
+      dc.height === 0
+    ) {
+      stage.classList.remove('bp-crisp-active');
+      dc.classList.add('hidden');
+      return;
+    }
+
+    const exactMatch =
+      Math.abs(bpState.panX - snap.panX) < 0.01 &&
+      Math.abs(bpState.panY - snap.panY) < 0.01 &&
+      Math.abs(bpState.zoom - snap.zoom) < 1e-6;
+
+    if (exactMatch) {
+      dc.style.transform = 'none';
+      dc.classList.remove('hidden');
+      stage.classList.add('bp-crisp-active');
+      return;
+    }
+
+    const viewport = document.getElementById('bpCanvasViewport');
+    const vw = viewport ? viewport.clientWidth : 0;
+    const vh = viewport ? viewport.clientHeight : 0;
+    const zoomRatio = bpState.zoom / Math.max(1e-6, snap.zoom);
+
+    const visStageLeft = Math.max(0, -bpState.panX / bpState.zoom);
+    const visStageTop = Math.max(0, -bpState.panY / bpState.zoom);
+    const visStageRight = Math.min(bpState.stageW, (vw - bpState.panX) / bpState.zoom);
+    const visStageBottom = Math.min(bpState.stageH, (vh - bpState.panY) / bpState.zoom);
+    const eps = 1.5 / Math.max(0.1, bpState.zoom);
+
+    const stillCovered =
+      vw > 0 &&
+      vh > 0 &&
+      zoomRatio >= 0.55 &&
+      zoomRatio <= 2.2 &&
+      visStageLeft >= snap.stageLeft - eps &&
+      visStageTop >= snap.stageTop - eps &&
+      visStageRight <= snap.stageRight + eps &&
+      visStageBottom <= snap.stageBottom + eps;
+
+    if (stillCovered) {
+      const dx = (bpState.panX + snap.stageLeft * bpState.zoom) - snap.rectLeft;
+      const dy = (bpState.panY + snap.stageTop * bpState.zoom) - snap.rectTop;
+      dc.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(${zoomRatio})`;
+      dc.classList.remove('hidden');
+      stage.classList.add('bp-crisp-active');
+    } else {
+      stage.classList.remove('bp-crisp-active');
+      dc.classList.add('hidden');
+    }
+  }
+
   async function getOrLoadPdfProxy(docId) {
     if (bpState.pdfProxies.has(docId)) {
       const existing = bpState.pdfProxies.get(docId);
@@ -2961,11 +3155,11 @@ STRICT RULES:
       const buf = await getDocumentBuffer(meta);
       if (!buf) throw new Error(`Could not retrieve PDF data for "${meta.name}".`);
 
-      const mobile = isMobileBlueprintViewport();
+      const profile = getBlueprintRenderProfile();
       const loadingTask = window.pdfjsLib.getDocument({
         data: buf.slice(0),
         isEvalSupported: false,
-        canvasMaxAreaInBytes: mobile ? 16 * 1024 * 1024 : 64 * 1024 * 1024
+        canvasMaxAreaInBytes: profile.canvasMaxAreaInBytes
       });
       const proxy = await loadingTask.promise;
       meta.numPages = proxy.numPages || 1;
@@ -3003,15 +3197,7 @@ STRICT RULES:
       });
     }
 
-    if (bpState.activeDetailRenderTask) {
-      try { bpState.activeDetailRenderTask.cancel(); } catch {}
-      bpState.activeDetailRenderTask = null;
-    }
-    const detailCanvas = document.getElementById('bpPdfDetailCanvas');
-    if (detailCanvas) {
-      detailCanvas.classList.add('hidden');
-      releaseBpCanvas(detailCanvas);
-    }
+    clearViewportDetailOverlay();
 
     const busy = document.getElementById('bpPdfBusyIndicator');
     const busyText = document.getElementById('bpPdfBusyText');
@@ -3079,26 +3265,19 @@ STRICT RULES:
     const stage = document.getElementById('bpDrawingStage');
     const emptyEl = document.getElementById('bpEmptyViewportState');
     const baseCanvas = document.getElementById('bpPdfBaseCanvas');
-    const detailCanvas = document.getElementById('bpPdfDetailCanvas');
 
     if (!bpState.activeDoc) {
       stage?.classList.add('hidden');
       emptyEl?.classList.remove('hidden');
-      if (detailCanvas) releaseBpCanvas(detailCanvas);
+      bpState.baseRenderScale = 0;
+      clearViewportDetailOverlay();
       updateViewerHeaderBar();
       return;
     }
 
     stage?.classList.remove('hidden');
     emptyEl?.classList.add('hidden');
-    if (detailCanvas) {
-      detailCanvas.classList.add('hidden');
-      releaseBpCanvas(detailCanvas);
-    }
-    if (bpState.activeDetailRenderTask) {
-      try { bpState.activeDetailRenderTask.cancel(); } catch {}
-      bpState.activeDetailRenderTask = null;
-    }
+    clearViewportDetailOverlay();
 
     const serial = ++bpState.renderSerial;
 
@@ -3130,15 +3309,11 @@ STRICT RULES:
       if (shouldFit) fitViewport('page');
       else applyStageTransform();
 
-      const mobile = isMobileBlueprintViewport();
-      const iosPhone = isIosMobileDevice() && mobile;
-      const dpr = Math.min(window.devicePixelRatio || 1, iosPhone ? 1.35 : (mobile ? 1.5 : 2));
-      const maxSide = iosPhone ? 1600 : (mobile ? 2048 : 3072);
-      const maxPixels = iosPhone ? 2600000 : (mobile ? 4200000 : 9500000);
-      const sideCapScale = maxSide / Math.max(1, Math.max(bpState.stageW, bpState.stageH));
-      const pixelCapScale = Math.sqrt(maxPixels / Math.max(1, bpState.stageW * bpState.stageH));
+      const profile = getBlueprintRenderProfile();
+      const sideCapScale = profile.baseMaxSide / Math.max(1, Math.max(bpState.stageW, bpState.stageH));
+      const pixelCapScale = Math.sqrt(profile.baseMaxPixels / Math.max(1, bpState.stageW * bpState.stageH));
       const targetScale = Math.min(
-        dpr * bpState.qualityMultiplier * (mobile ? 1.25 : 1.5),
+        profile.baseDpr * bpState.qualityMultiplier,
         sideCapScale,
         pixelCapScale
       );
@@ -3157,13 +3332,19 @@ STRICT RULES:
       baseCanvas.height = Math.max(1, Math.floor(vp.height));
       baseCanvas.style.width = `${bpState.stageW}px`;
       baseCanvas.style.height = `${bpState.stageH}px`;
+      bpState.baseRenderScale = baseCanvas.width / Math.max(1, bpState.stageW);
 
       const ctx = baseCanvas.getContext('2d', { alpha: false });
       if (!ctx) {
         notify('Device ran out of graphics memory rendering this sheet.', 'error');
         return;
       }
-      renderTask = page.render({ canvasContext: ctx, viewport: vp });
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, baseCanvas.width, baseCanvas.height);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+
+      renderTask = page.render({ canvasContext: ctx, viewport: vp, intent: 'display' });
       bpState.activeBaseRenderTask = renderTask;
 
       try {
@@ -3188,95 +3369,177 @@ STRICT RULES:
 
   function scheduleViewportDetailRender() {
     clearTimeout(bpState.detailDebounceTimer);
-    if (!bpState.activeDoc || bpState.zoom <= 1.05 || !bpState.isOpen) {
-      const dc = document.getElementById('bpPdfDetailCanvas');
-      if (dc) {
-        dc.classList.add('hidden');
-        releaseBpCanvas(dc);
-      }
+    if (!bpState.activeDoc || !bpState.isOpen) {
+      clearViewportDetailOverlay();
       return;
     }
-    const delay = isMobileBlueprintViewport() ? 180 : 120;
-    bpState.detailDebounceTimer = setTimeout(() => renderViewportDetailOverlay(), delay);
+    const profile = getBlueprintRenderProfile();
+    const needDetail = shouldUseCrispViewportOverlay({
+      zoom: bpState.zoom,
+      baseRenderScale: bpState.baseRenderScale,
+      targetPixelRatio: profile.detailPixelRatio
+    });
+    if (!needDetail) {
+      clearViewportDetailOverlay();
+      return;
+    }
+    bpState.detailDebounceTimer = setTimeout(() => renderViewportDetailOverlay(), profile.detailDelayMs);
   }
 
   async function renderViewportDetailOverlay() {
-    if (!bpState.activeDoc || bpState.zoom <= 1.05 || bpState.isInteracting || !bpState.isOpen) return;
+    if (!bpState.activeDoc || bpState.isInteracting || !bpState.isOpen) return;
     const viewport = document.getElementById('bpCanvasViewport');
+    const stage = document.getElementById('bpDrawingStage');
     const detailCanvas = document.getElementById('bpPdfDetailCanvas');
-    if (!viewport || !detailCanvas) return;
+    if (!viewport || !stage || !detailCanvas) return;
+
+    const profile = getBlueprintRenderProfile();
+    if (
+      !shouldUseCrispViewportOverlay({
+        zoom: bpState.zoom,
+        baseRenderScale: bpState.baseRenderScale,
+        targetPixelRatio: profile.detailPixelRatio
+      })
+    ) {
+      clearViewportDetailOverlay();
+      return;
+    }
+
+    const vw = viewport.clientWidth;
+    const vh = viewport.clientHeight;
+    const snapDocId = bpState.activeDoc.docId;
+    const snapPage = bpState.activePage;
+    const snapPanX = bpState.panX;
+    const snapPanY = bpState.panY;
+    const snapZoom = bpState.zoom;
+
+    // Skip redundant re-render when the current 1:1 Retina canvas already matches this exact view
+    const prevSnap = bpState.detailSnap;
+    if (
+      prevSnap &&
+      prevSnap.docId === snapDocId &&
+      prevSnap.page === snapPage &&
+      prevSnap.vw === vw &&
+      prevSnap.vh === vh &&
+      Math.abs(prevSnap.panX - snapPanX) < 0.01 &&
+      Math.abs(prevSnap.panY - snapPanY) < 0.01 &&
+      Math.abs(prevSnap.zoom - snapZoom) < 1e-6 &&
+      detailCanvas.width > 0 &&
+      detailCanvas.height > 0
+    ) {
+      syncViewportDetailTransform();
+      return;
+    }
+
+    const plan = computeBlueprintViewportTilePlan({
+      panX: snapPanX,
+      panY: snapPanY,
+      zoom: snapZoom,
+      stageW: bpState.stageW,
+      stageH: bpState.stageH,
+      vw,
+      vh,
+      profile
+    });
+    if (!plan) return;
 
     if (bpState.activeDetailRenderTask) {
       try { bpState.activeDetailRenderTask.cancel(); } catch {}
       bpState.activeDetailRenderTask = null;
     }
 
+    // On low-RAM devices, release hidden stale canvas pixels before allocating the next buffer
+    if (profile.lowRam && detailCanvas.classList.contains('hidden')) {
+      releaseBpCanvas(detailCanvas);
+      bpState.detailSnap = null;
+    }
+
     const serial = ++bpState.detailRenderSerial;
-    const proxy = await getOrLoadPdfProxy(bpState.activeDoc.docId);
-    const page = await proxy.getPage(bpState.activePage);
+    const proxy = await getOrLoadPdfProxy(snapDocId);
+    const page = await proxy.getPage(snapPage);
     let offscreen = null;
     let task = null;
     try {
-      if (serial !== bpState.detailRenderSerial) return;
-
-      const vw = viewport.clientWidth;
-      const vh = viewport.clientHeight;
-      const mobile = isMobileBlueprintViewport();
-      const margin = mobile ? 0.15 : 0.2;
-
-      const leftStage = Math.max(0, (-bpState.panX / bpState.zoom) - (vw / bpState.zoom) * margin);
-      const topStage = Math.max(0, (-bpState.panY / bpState.zoom) - (vh / bpState.zoom) * margin);
-      const rightStage = Math.min(bpState.stageW, ((-bpState.panX + vw) / bpState.zoom) + (vw / bpState.zoom) * margin);
-      const bottomStage = Math.min(bpState.stageH, ((-bpState.panY + vh) / bpState.zoom) + (vh / bpState.zoom) * margin);
-
-      const cropW = rightStage - leftStage;
-      const cropH = bottomStage - topStage;
-      if (cropW <= 10 || cropH <= 10) return;
-
-      const iosPhone = isIosMobileDevice() && mobile;
-      const dpr = Math.min(window.devicePixelRatio || 1, iosPhone ? 1.5 : (mobile ? 1.75 : 2));
-      const maxSide = iosPhone ? 1800 : (mobile ? 2400 : 3600);
-      const maxPixels = iosPhone ? 3000000 : (mobile ? 5000000 : 12000000);
-      const effScale = Math.min(
-        bpState.zoom * dpr * bpState.qualityMultiplier,
-        maxSide / Math.max(cropW, cropH),
-        Math.sqrt(maxPixels / Math.max(1, cropW * cropH))
-      );
-      const outW = Math.floor(cropW * effScale);
-      const outH = Math.floor(cropH * effScale);
-      if (outW <= 0 || outH <= 0) return;
+      if (
+        serial !== bpState.detailRenderSerial ||
+        !bpState.isOpen ||
+        bpState.isInteracting ||
+        bpState.activeDoc?.docId !== snapDocId ||
+        bpState.activePage !== snapPage
+      ) {
+        return;
+      }
 
       offscreen = document.createElement('canvas');
-      offscreen.width = outW;
-      offscreen.height = outH;
+      offscreen.width = plan.outW;
+      offscreen.height = plan.outH;
       const offCtx = offscreen.getContext('2d', { alpha: false });
       if (!offCtx) return;
 
+      offCtx.fillStyle = '#ffffff';
+      offCtx.fillRect(0, 0, plan.outW, plan.outH);
+      offCtx.imageSmoothingEnabled = true;
+      offCtx.imageSmoothingQuality = 'high';
+
       const vp = page.getViewport({
-        scale: effScale,
-        offsetX: -leftStage * effScale,
-        offsetY: -topStage * effScale
+        scale: plan.effScale,
+        offsetX: -plan.stageLeft * plan.effScale,
+        offsetY: -plan.stageTop * plan.effScale
       });
 
-      task = page.render({ canvasContext: offCtx, viewport: vp });
+      task = page.render({ canvasContext: offCtx, viewport: vp, intent: 'display' });
       bpState.activeDetailRenderTask = task;
 
       await task.promise;
-      if (serial !== bpState.detailRenderSerial) return;
-
-      detailCanvas.width = outW;
-      detailCanvas.height = outH;
-      detailCanvas.style.left = `${leftStage}px`;
-      detailCanvas.style.top = `${topStage}px`;
-      detailCanvas.style.width = `${cropW}px`;
-      detailCanvas.style.height = `${cropH}px`;
-      const detailCtx = detailCanvas.getContext('2d');
-      if (!detailCtx) {
-        releaseBpCanvas(detailCanvas);
+      if (
+        serial !== bpState.detailRenderSerial ||
+        !bpState.isOpen ||
+        bpState.isInteracting ||
+        bpState.activeDoc?.docId !== snapDocId ||
+        bpState.activePage !== snapPage ||
+        Math.abs(bpState.panX - snapPanX) > 0.5 ||
+        Math.abs(bpState.panY - snapPanY) > 0.5 ||
+        Math.abs(bpState.zoom - snapZoom) > 1e-5
+      ) {
         return;
       }
-      detailCtx.drawImage(offscreen, 0, 0);
-      detailCanvas.classList.remove('hidden');
+
+      // Atomic zero-copy DOM canvas swap directly into 1:1 viewport space (zero drawImage copy, zero CSS scale blur)
+      const currentLiveCanvas = document.getElementById('bpPdfDetailCanvas');
+      if (!currentLiveCanvas) return;
+
+      offscreen.id = 'bpPdfDetailCanvas';
+      offscreen.className = 'absolute top-0 left-0 block pointer-events-none origin-top-left';
+      offscreen.style.zIndex = '2';
+      offscreen.style.left = `${plan.rectLeft}px`;
+      offscreen.style.top = `${plan.rectTop}px`;
+      offscreen.style.width = `${plan.cssW}px`;
+      offscreen.style.height = `${plan.cssH}px`;
+      offscreen.style.transform = 'none';
+
+      currentLiveCanvas.replaceWith(offscreen);
+      offscreen = null; // Ownership transferred to live DOM; do not release in finally
+      releaseBpCanvas(currentLiveCanvas);
+
+      bpState.detailSnap = {
+        docId: snapDocId,
+        page: snapPage,
+        panX: snapPanX,
+        panY: snapPanY,
+        zoom: snapZoom,
+        vw,
+        vh,
+        rectLeft: plan.rectLeft,
+        rectTop: plan.rectTop,
+        cssW: plan.cssW,
+        cssH: plan.cssH,
+        stageLeft: plan.stageLeft,
+        stageTop: plan.stageTop,
+        stageRight: plan.stageRight,
+        stageBottom: plan.stageBottom,
+        pixelRatio: plan.pixelRatio
+      };
+      stage.classList.add('bp-crisp-active');
     } catch {
       return;
     } finally {
@@ -3359,6 +3622,7 @@ STRICT RULES:
       stage.style.transform = `translate3d(${bpState.panX}px, ${bpState.panY}px, 0) scale(${bpState.zoom})`;
       stage.style.setProperty('--bp-inv-zoom', String(1 / Math.max(bpState.zoom || 1, 0.15)));
     }
+    syncViewportDetailTransform();
     const zoomLabel = document.getElementById('bpZoomPercentLabel');
     if (zoomLabel) zoomLabel.textContent = `${Math.round(bpState.zoom * 100)}%`;
     window.ACTBlueprintMeasure?.onTransformChanged?.(bpState.zoom);
@@ -6011,14 +6275,10 @@ STRICT RULES:
     document.getElementById('bpCalloutRubberband')?.classList.add('hidden');
     document.getElementById('bpSwipePreviewPill')?.classList.add('hidden');
     document.body.classList.remove('bp-viewer-open');
-    clearTimeout(bpState.detailDebounceTimer);
+    clearViewportDetailOverlay();
     if (bpState.activeBaseRenderTask) {
       try { bpState.activeBaseRenderTask.cancel(); } catch {}
       bpState.activeBaseRenderTask = null;
-    }
-    if (bpState.activeDetailRenderTask) {
-      try { bpState.activeDetailRenderTask.cancel(); } catch {}
-      bpState.activeDetailRenderTask = null;
     }
     if (bpState.activePointers && typeof bpState.activePointers.clear === 'function') {
       bpState.activePointers.clear();
@@ -6028,10 +6288,9 @@ STRICT RULES:
     bpState.isInteracting = false;
     bpState.swipeGesture = null;
     bpState.pinchStartDist = 0;
+    bpState.baseRenderScale = 0;
     const baseCanvas = document.getElementById('bpPdfBaseCanvas');
-    const detailCanvas = document.getElementById('bpPdfDetailCanvas');
     if (baseCanvas) releaseBpCanvas(baseCanvas);
-    if (detailCanvas) releaseBpCanvas(detailCanvas);
     // Free 48-160 MB of decoded PDF buffers and PDF.js worker caches while user is outside Blueprints
     bpState.memoryBlobs.clear();
     for (const proxy of bpState.pdfProxies.values()) {

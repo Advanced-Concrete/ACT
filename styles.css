@@ -228,6 +228,18 @@ body.bp-viewer-open {
   -webkit-user-select: none;
 }
 
+#bpPdfDetailCanvas {
+  transform-origin: 0 0;
+}
+
+#bpDrawingStage.bp-crisp-active {
+  background-color: transparent !important;
+}
+
+#bpDrawingStage.bp-crisp-active #bpPdfBaseCanvas {
+  visibility: hidden !important;
+}
+
 .bp-callout-badge {
   position: absolute;
   border-radius: 4px;
